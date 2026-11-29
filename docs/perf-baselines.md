@@ -842,3 +842,73 @@ against it (846,879,088 vs 845,797,900) and saves about 1 KB of code.
 
 Size gates: tiny unchanged; full +680 B, max +696 B, xl +584 B. Ratchets
 are raised by those amounts, each well under `justify_over`.
+
+## index leaf insert rewrites every cell (baseline at fd2714f)
+
+`bolt_workload` (callgrind, release + debuginfo). An index insert
+whose cell fits its leaf rebuilds the leaf image
+(`write_index_leaf_inserted`): it zeroes the 4 KiB frame, then copies
+each old cell with its own `copy_from_slice` and writes each pointer
+through an out-of-line `put_be_u16`. The leaves of the workload's two
+`CREATE INDEX` builds hold up to ~400 cells, so the 4,000 inserts copy
+1,290,788 cells one at a time. The cells of a leaf this function wrote
+already sit back to back in key order, so most of those copies are
+adjacent.
+
+| n    | total Ir    |
+|------|-------------|
+| 500  | 160,264,293 |
+| 1000 | 363,344,467 |
+| 2000 | 846,879,010 |
+
+n=2000: `index_insert_core` 323,354,222 inclusive (38.18%). The leaf
+rewrite is at least 82.4 M Ir (9.7%): its own lines and calls in
+`btree.rs` 47,773,110 (`put_be_u16` 10,326,304 over 1,290,788 calls,
+`padded_cell_len` 5,147,384), `memcpy` from `index_insert_core`
+18,396,680 over 1,290,788 calls, and the frame `memset` 16,213,446
+over 3,942 calls. The `index_search_raw` validation scan that
+measures the cells is a separate 122,035,949 (14.41%).
+
+Reproduce: `CARGO_PROFILE_RELEASE_DEBUG=true cargo build --release --example bolt_workload`;
+`cp target/release/examples/bolt_workload bw`;
+`valgrind --tool=callgrind --callgrind-out-file=cg.out ./bw 2000`;
+`callgrind_annotate --inclusive=yes cg.out | grep -E 'index_insert_core|memcpy|memset'`;
+`callgrind_annotate --auto=yes cg.out src/btree.rs` (the
+`write_index_leaf_inserted` lines)
+
+### After: copy runs of adjacent cells, zero only the gap
+
+`write_index_leaf_inserted` still walks the cells in key order and
+places them back to back from the page end. An old cell that sits
+directly below the previous one in `old` extends the pending run, and
+each run is copied once (`flush_run`). Only the gap between the pointer
+array and the cells is zeroed, since the header, pointers and cells
+cover the rest. A cell's padding is still read from `old`, zero past
+the page end. Pointers are written as two bytes in place.
+
+Workload checksums are identical (176089 / 657610 / 4083309). A
+script with rowid and WITHOUT ROWID tables, DESC, NOCASE, multi-column
+and BLOB-key indexes (some spilling to overflow pages), interleaved
+DELETE / UPDATE, and `CREATE INDEX` on a populated table gives
+byte-identical output and `.db` files from `hipp` before and after, at
+UTF-8, UTF-16le and UTF-16be. So do 3,000 inserts into two indexes of a
+database Python's sqlite3 (3.45) wrote with every third row deleted,
+whose leaves are not back to back. `PRAGMA integrity_check` is `ok`
+in both.
+
+| n    | total Ir before | total Ir after | Δ Ir       |
+|------|-----------------|----------------|------------|
+| 500  | 160,264,293     | 150,566,893    | -6.05%     |
+| 1000 | 363,344,467     | 339,261,753    | -6.63%     |
+| 2000 | 846,879,010     | 792,261,441    | **-6.45%** |
+
+n=2000: `index_insert_core` 323,354,222 -> 268,736,757 inclusive
+(-16.9%). `memcpy` 61,772,133 -> 44,531,298 (the 1,290,788 per-cell
+calls from `index_insert_core` are gone); `memset` 34,289,394 ->
+19,838,941 (`index_insert_core`'s share 16,213,446 -> 1,762,993);
+`put_be_u16` 10,420,912 -> 94,608. The per-cell loop is still O(cells)
+(the run check, `padded_cell_len` and the two pointer bytes), and the
+`index_search_raw` scan that validates every cell is unchanged.
+
+Size gates: tiny unchanged; full +280 B, max +224 B, xl +224 B.
+Ratchets are raised by those amounts, each well under `justify_over`.

@@ -161,7 +161,10 @@ justify_over = 4096
 # +680 B (Bolt): read-path rows are decoded straight into their owned
 # list (`decode_record_each`) and `eval_vals` forces them in place
 # (dhat blocks -11.4% on bolt_workload at n=2000).
-ratchet = 498868
+# +280 B (Bolt): an index leaf insert copies runs of adjacent cells
+# at once and zeroes only the free gap (`write_index_leaf_inserted`;
+# instructions -6.5% on bolt_workload at n=2000).
+ratchet = 499148
 budget = 524288
 statics_budget = 8192
 justify_over = 16384
@@ -307,7 +310,10 @@ justify_over = 16384
 # +696 B (Bolt): read-path rows are decoded straight into their owned
 # list (`decode_record_each`) and `eval_vals` forces them in place
 # (dhat blocks -11.4% on bolt_workload at n=2000).
-ratchet = 1003020
+# +224 B (Bolt): an index leaf insert copies runs of adjacent cells
+# at once and zeroes only the free gap (`write_index_leaf_inserted`;
+# instructions -6.5% on bolt_workload at n=2000).
+ratchet = 1003244
 budget = 1048576
 statics_budget = 8192
 justify_over = 32768
@@ -434,7 +440,10 @@ justify_over = 32768
 # +584 B (Bolt): read-path rows are decoded straight into their owned
 # list (`decode_record_each`) and `eval_vals` forces them in place
 # (dhat blocks -11.4% on bolt_workload at n=2000).
-ratchet = 1107248
+# +224 B (Bolt): an index leaf insert copies runs of adjacent cells
+# at once and zeroes only the free gap (`write_index_leaf_inserted`;
+# instructions -6.5% on bolt_workload at n=2000).
+ratchet = 1107472
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768

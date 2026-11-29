@@ -5,6 +5,16 @@ All notable changes to hipp. Versions follow the milestones in
 
 ## Unreleased (0.17)
 
+### Performance: cheaper index leaf inserts
+
+- An index insert whose cell fits its leaf rebuilds the leaf image by
+  copying runs of cells that already sit back to back as one copy, and
+  zeroes only the free gap instead of the whole page
+  (`btree::write_index_leaf_inserted`). The page bytes are unchanged.
+  On `examples/bolt_workload` the change runs 6.1% / 6.6% / 6.5% fewer
+  instructions at n=500 / 1000 / 2000 (`docs/perf-baselines.md`).
+  Size: full +280 B, max +224 B, xl +224 B, tiny unchanged.
+
 ### Performance: fewer row copies on the read path
 
 - Index entries, table rows read through an index, and the join's scan
