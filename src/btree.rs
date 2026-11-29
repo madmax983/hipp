@@ -3994,10 +3994,19 @@ async fn write_index_leaf_inserted<S: Storage>(
     }
     let idx = pager.dirty_page(page).await?;
     let out = pager.frame_data_mut(idx);
-    out.fill(0);
+    // The cells land back to back from the page end in key order.
+    // Old cells that already sit back to back (the next one in key
+    // order just below the last) are copied as one run, so a page
+    // written this way before costs two copies, not one per cell.
+    // The bytes are those of zeroing the page and copying each cell
+    // (its padding read from `old`, zero past the page end) in turn.
     let mut content = out.len();
+    // The pending run: `old[run_at..run_end]`, not yet copied.
+    let (mut run_at, mut run_end) = (0usize, 0usize);
     for j in 0..=n {
         let ptr = if j == pos {
+            flush_run(out, old, run_at, run_end, content, page)?;
+            (run_at, run_end) = (0, 0);
             content -= new.bytes.len();
             out[content..content + new.bytes.len()].copy_from_slice(new.bytes.as_slice());
             content
@@ -4005,20 +4014,54 @@ async fn write_index_leaf_inserted<S: Storage>(
             let src = if j < pos { j } else { j - 1 };
             let (at, total) = (usize::from(spans[src].0), usize::from(spans[src].1));
             let len = padded_cell_len(total);
-            content -= len;
-            out[content..content + total].copy_from_slice(&old[at..at + total]);
-            for k in total..len {
-                out[content + k] = old.get(at + k).copied().unwrap_or(0);
+            if run_end == 0 || at + len != run_at {
+                flush_run(out, old, run_at, run_end, content, page)?;
+                run_end = at + len;
             }
+            run_at = at;
+            content -= len;
             content
         };
-        put_be_u16(out, 8 + 2 * j, ptr as u16);
+        out[8 + 2 * j] = (ptr >> 8) as u8;
+        out[9 + 2 * j] = ptr as u8;
     }
+    flush_run(out, old, run_at, run_end, content, page)?;
+    // The caller checked the cells fit, so the pointer array ends at
+    // or below `content`.
+    out.get_mut(8 + 2 * (n + 1)..content)
+        .ok_or(Error::CorruptPage { page })?
+        .fill(0);
     out[0] = KIND_LEAF_INDEX;
     put_be_u16(out, 1, 0);
     put_be_u16(out, 3, (n + 1) as u16);
     put_be_u16(out, 5, content_code(content));
     out[7] = 0;
+    Ok(())
+}
+
+/// Copy the run `old[at..end]` of `write_index_leaf_inserted` to
+/// `out[dst..]`, zero past the end of `old` (a padded cell at the
+/// page end). An empty run (`end == 0`) copies nothing.
+#[cfg(feature = "indexes")]
+fn flush_run<E>(
+    out: &mut [u8],
+    old: &[u8],
+    at: usize,
+    end: usize,
+    dst: usize,
+    page: u32,
+) -> Result<(), E> {
+    if end == 0 {
+        return Ok(());
+    }
+    let have = end.min(old.len());
+    let src = old.get(at..have).ok_or(Error::CorruptPage { page })?;
+    let to = out
+        .get_mut(dst..dst + (end - at))
+        .ok_or(Error::CorruptPage { page })?;
+    let (copied, pad) = to.split_at_mut(src.len());
+    copied.copy_from_slice(src);
+    pad.fill(0);
     Ok(())
 }
 

@@ -875,3 +875,40 @@ Reproduce: `CARGO_PROFILE_RELEASE_DEBUG=true cargo build --release --example bol
 `callgrind_annotate --inclusive=yes cg.out | grep -E 'index_insert_core|memcpy|memset'`;
 `callgrind_annotate --auto=yes cg.out src/btree.rs` (the
 `write_index_leaf_inserted` lines)
+
+### After: copy runs of adjacent cells, zero only the gap
+
+`write_index_leaf_inserted` still walks the cells in key order and
+places them back to back from the page end. An old cell that sits
+directly below the previous one in `old` extends the pending run, and
+each run is copied once (`flush_run`). Only the gap between the pointer
+array and the cells is zeroed, since the header, pointers and cells
+cover the rest. A cell's padding is still read from `old`, zero past
+the page end. Pointers are written as two bytes in place.
+
+Workload checksums are identical (176089 / 657610 / 4083309). A
+script with rowid and WITHOUT ROWID tables, DESC, NOCASE, multi-column
+and BLOB-key indexes (some spilling to overflow pages), interleaved
+DELETE / UPDATE, and `CREATE INDEX` on a populated table gives
+byte-identical output and `.db` files from `hipp` before and after, at
+UTF-8, UTF-16le and UTF-16be. So do 3,000 inserts into two indexes of a
+database Python's sqlite3 (3.45) wrote with every third row deleted,
+whose leaves are not back to back. `PRAGMA integrity_check` is `ok`
+in both.
+
+| n    | total Ir before | total Ir after | Δ Ir       |
+|------|-----------------|----------------|------------|
+| 500  | 160,264,293     | 150,566,893    | -6.05%     |
+| 1000 | 363,344,467     | 339,261,753    | -6.63%     |
+| 2000 | 846,879,010     | 792,261,441    | **-6.45%** |
+
+n=2000: `index_insert_core` 323,354,222 -> 268,736,757 inclusive
+(-16.9%). `memcpy` 61,772,133 -> 44,531,298 (the 1,290,788 per-cell
+calls from `index_insert_core` are gone); `memset` 34,289,394 ->
+19,838,941 (`index_insert_core`'s share 16,213,446 -> 1,762,993);
+`put_be_u16` 10,420,912 -> 94,608. The per-cell loop is still O(cells)
+(the run check, `padded_cell_len` and the two pointer bytes), and the
+`index_search_raw` scan that validates every cell is unchanged.
+
+Size gates: tiny unchanged; full +280 B, max +224 B, xl +224 B.
+Ratchets are raised by those amounts, each well under `justify_over`.
