@@ -842,3 +842,36 @@ against it (846,879,088 vs 845,797,900) and saves about 1 KB of code.
 
 Size gates: tiny unchanged; full +680 B, max +696 B, xl +584 B. Ratchets
 are raised by those amounts, each well under `justify_over`.
+
+## index leaf insert rewrites every cell (baseline at fd2714f)
+
+`bolt_workload` (callgrind, release + debuginfo). An index insert
+whose cell fits its leaf rebuilds the leaf image
+(`write_index_leaf_inserted`): it zeroes the 4 KiB frame, then copies
+each old cell with its own `copy_from_slice` and writes each pointer
+through an out-of-line `put_be_u16`. The leaves of the workload's two
+`CREATE INDEX` builds hold up to ~400 cells, so the 4,000 inserts copy
+1,290,788 cells one at a time. The cells of a leaf this function wrote
+already sit back to back in key order, so most of those copies are
+adjacent.
+
+| n    | total Ir    |
+|------|-------------|
+| 500  | 160,264,293 |
+| 1000 | 363,344,467 |
+| 2000 | 846,879,010 |
+
+n=2000: `index_insert_core` 323,354,222 inclusive (38.18%). The leaf
+rewrite is at least 82.4 M Ir (9.7%): its own lines and calls in
+`btree.rs` 47,773,110 (`put_be_u16` 10,326,304 over 1,290,788 calls,
+`padded_cell_len` 5,147,384), `memcpy` from `index_insert_core`
+18,396,680 over 1,290,788 calls, and the frame `memset` 16,213,446
+over 3,942 calls. The `index_search_raw` validation scan that
+measures the cells is a separate 122,035,949 (14.41%).
+
+Reproduce: `CARGO_PROFILE_RELEASE_DEBUG=true cargo build --release --example bolt_workload`;
+`cp target/release/examples/bolt_workload bw`;
+`valgrind --tool=callgrind --callgrind-out-file=cg.out ./bw 2000`;
+`callgrind_annotate --inclusive=yes cg.out | grep -E 'index_insert_core|memcpy|memset'`;
+`callgrind_annotate --auto=yes cg.out src/btree.rs` (the
+`write_index_leaf_inserted` lines)
