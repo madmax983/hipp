@@ -951,36 +951,43 @@ runs 857,614,344 / 2,950,798,552 / 10,764,388,197 Ir at n=500 / 1000 /
 once per `u` row (`cond_body` 48.4% inclusive). This is the documented
 behaviour of full and max, and this change does not touch it.
 
-### After: one seek per rowid probe in access_rows
+### After: keep each probe's payload from the seek that found it
 
-`access_rows` handles a rowid-equality access path itself. It evaluates
-the range bounds and every probe list in the same order `access_walk`
-does, with the same early returns. It then seeks each probe value once,
-keeps the payloads, and decodes the rows after every seek is done, so
-the order of errors is unchanged. `access_walk` is unchanged and still
-serves the UPDATE / DELETE rowid paths.
+`access_walk` gains an optional payload sink. On the rowid-equality path
+it keeps the payload of each row its existence seek finds, and
+`access_rows` decodes those rows instead of seeking each rowid again. The
+bounds and probe lists are evaluated exactly as before, by the same code.
+Every other caller passes `None`.
+
+An earlier version duplicated `access_walk`'s bound and probe-list
+evaluation in `access_rows`. It ran 0.5 points fewer instructions
+(bolt_lookup -3.37% at n=2000) but cost +1,032 B on max and +1,200 B on
+xl, so the sink version was kept.
 
 Workload checksums are identical before and after (bolt_lookup 632644 /
 2513377 / 10066877, bolt_workload 176089 / 657610 / 4083309).
 
 | workload      | n    | Ir before   | Ir after    | Δ Ir   |
 |---------------|------|-------------|-------------|--------|
-| bolt_lookup   | 500  | 111,111,914 | 107,688,191 | -3.08% |
-| bolt_lookup   | 1000 | 226,677,446 | 219,124,352 | -3.33% |
-| bolt_lookup   | 2000 | 457,235,038 | 441,809,716 | -3.37% |
-| bolt_workload | 500  | 150,567,164 | 148,454,732 | -1.40% |
-| bolt_workload | 1000 | 339,262,020 | 334,851,061 | -1.30% |
-| bolt_workload | 2000 | 792,261,712 | 781,215,519 | -1.39% |
+| bolt_lookup   | 500  | 111,111,914 | 108,039,018 | -2.77% |
+| bolt_lookup   | 1000 | 226,677,446 | 220,041,752 | -2.93% |
+| bolt_lookup   | 2000 | 457,235,038 | 444,065,425 | -2.88% |
+| bolt_workload | 500  | 150,567,164 | 148,793,223 | -1.18% |
+| bolt_workload | 1000 | 339,262,020 | 335,326,161 | -1.16% |
+| bolt_workload | 2000 | 792,261,712 | 782,265,226 | -1.26% |
 
 The join statements themselves, measured as `join_next` inclusive at n=2000:
 
 | workload      | before      | after       | Δ          |
 |---------------|-------------|-------------|------------|
-| bolt_lookup   | 66,552,538  | 51,124,713  | **-23.2%** |
-| bolt_workload | 140,959,377 | 129,616,580 | -8.0%      |
+| bolt_lookup   | 66,552,538  | 53,378,508  | **-19.8%** |
+| bolt_workload | 140,959,377 | 130,913,325 | -7.1%      |
 
 `seek_rowid` inclusive (every caller) at n=2000 drops from 52,474,168 to
-38,899,334 on bolt_lookup and from 30,190,113 to 19,953,517 on
-bolt_workload. dhat blocks: bolt_lookup 474,219 -> 454,219 (-4.2%, five
-fewer allocations per probe), bolt_workload 616,947 -> 604,947 (-1.9%).
-Bytes are flat (-0.15% / +0.06%).
+38,899,493 on bolt_lookup and from 30,190,113 to 19,954,135 on
+bolt_workload, which is one descent per probe. dhat blocks: bolt_lookup
+474,219 -> 462,219 (-2.5%), bolt_workload 616,947 -> 609,747 (-1.2%).
+Bytes are flat (+0.10% / +0.07%).
+
+Size gates: tiny and full unchanged (no `access_rows` there), max +224 B,
+xl +256 B.

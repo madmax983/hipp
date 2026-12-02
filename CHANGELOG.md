@@ -12,9 +12,10 @@ All notable changes to hipp. Versions follow the milestones in
   the seek that finds it. Before, `access_walk` seeked once to check
   that the row exists and `access_rows` seeked again to read it. The
   answers are unchanged. The join statements of the new
-  `examples/bolt_lookup` profiling workload run 23.2% fewer
-  instructions, and the whole workload runs 3.4% fewer at n=2000
-  (`docs/perf-baselines.md`).
+  `examples/bolt_lookup` profiling workload run 19.8% fewer
+  instructions, and the whole workload runs 2.9% fewer at n=2000
+  (`docs/perf-baselines.md`). Size: max +224 B, xl +256 B, tiny and
+  full unchanged.
 
 ### Performance: cheaper index leaf inserts
 
