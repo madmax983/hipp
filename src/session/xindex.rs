@@ -599,6 +599,41 @@ impl<'c, S: Storage> Statement<'c, S> {
             }
             return Ok(out);
         }
+        // The rowid B-tree probed by equality: each row is read by the
+        // seek that finds it. (`access_walk` seeks to test that the
+        // row exists, so reading the rows of its rowids would seek
+        // each one twice.) The bounds and every probe list are still
+        // evaluated as `access_walk` evaluates them, and every row is
+        // found before any is decoded.
+        if acc.root == 0 && !acc.eq.is_empty() {
+            let (Some(_), Some(_)) = (
+                self.bound_val(&acc.lo, row).await?,
+                self.bound_val(&acc.hi, row).await?,
+            ) else {
+                return Ok(out);
+            };
+            let mut first: Option<AVec<OwnedValue>> = None;
+            for (j, p) in acc.eq.iter().enumerate() {
+                let key = acc.desc.as_slice().get(j).copied().unwrap_or_default();
+                let v = self.probe_vals(p, key, acc.reverse, row).await?;
+                if v.is_empty() {
+                    return Ok(out);
+                }
+                first.get_or_insert(v);
+            }
+            let mut found: AVec<(i64, AVec<u8>)> = AVec::new();
+            for v in first.iter().flat_map(|l| l.iter()) {
+                if let Some(r) = rowid_eq(v)
+                    && let Some(p) = on_db!(self, db, |p| btree::seek_rowid(p, sp.root, r))
+                {
+                    found.push((r, p));
+                }
+            }
+            for (r, p) in found.iter() {
+                out.push((source_row::<S::Error>(sp, *r, p.as_slice())?, Some(*r)));
+            }
+            return Ok(out);
+        }
         let rowids = self.access_walk(sp.root, acc, row, db, None).await?;
         for rowid in rowids.iter() {
             if let Some(p) = on_db!(self, db, |p| btree::seek_rowid(p, sp.root, *rowid)) {

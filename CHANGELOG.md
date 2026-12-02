@@ -5,6 +5,17 @@ All notable changes to hipp. Versions follow the milestones in
 
 ## Unreleased (0.17)
 
+### Performance: one seek per rowid probe
+
+- A join or lookup that probes a table by rowid equality (`ON t.id =
+  u.t_id`, `WHERE id IN (...)` on an access path) reads each row with
+  the seek that finds it. Before, `access_walk` seeked once to check
+  that the row exists and `access_rows` seeked again to read it. The
+  answers are unchanged. The join statements of the new
+  `examples/bolt_lookup` profiling workload run 23.2% fewer
+  instructions, and the whole workload runs 3.4% fewer at n=2000
+  (`docs/perf-baselines.md`).
+
 ### Performance: cheaper index leaf inserts
 
 - An index insert whose cell fits its leaf rebuilds the leaf image by
