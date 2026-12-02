@@ -912,3 +912,41 @@ calls from `index_insert_core` are gone); `memset` 34,289,394 ->
 
 Size gates: tiny unchanged; full +280 B, max +224 B, xl +224 B.
 Ratchets are raised by those amounts, each well under `justify_over`.
+
+## Rowid equality probes seek twice (baseline at 09e2342)
+
+A new workload, `examples/bolt_lookup.rs`, covers primary-key reads:
+`n` rows into two tables through prepared, bound INSERTs, `4n`
+executions of one prepared `SELECT ... WHERE id = ?1` (one key in 8
+misses), and two joins that probe `t`'s rowid B-tree once per `u` row
+(`ON t.id = u.t_id`, and `WHERE t.id = u.id`). Reproduce as above with
+`--example bolt_lookup`.
+
+In the default (xl) build, a join's inner rowid probe goes through
+`Statement::access_rows`. That calls `access_walk`, which runs
+`btree::seek_rowid` for each probe value to check that the row exists
+and keeps only the rowid. `access_rows` then runs `seek_rowid` again
+for the same rowid to read the payload. Every probed row is found by
+two root-to-leaf descents and its payload assembled twice.
+
+| n    | bolt_lookup Ir | bolt_workload Ir |
+|------|----------------|------------------|
+| 500  | 111,111,914    | 150,567,164      |
+| 1000 | 226,677,446    | 339,262,020      |
+| 2000 | 457,235,038    | 792,261,712      |
+
+n=2000, callgrind inclusive:
+
+| workload      | `join_next` (join probes) | `seek_rowid` from `access_walk` (the first seek) |
+|---------------|---------------------------|--------------------------------------------------|
+| bolt_lookup   | 66,552,538 (14.56%)       | 13,648,038 (2.98%; 4,000 calls; 20.5% of `join_next`) |
+| bolt_workload | 140,959,377 (17.79%)      | 10,683,560 (1.35%; 2,400 calls)                  |
+
+dhat, n=2000: bolt_lookup 474,219 blocks / 114,058,802 B; bolt_workload
+616,947 blocks / 215,090,023 B.
+
+For context, the same bolt_lookup in the `full` build (no `planner`)
+runs 857,614,344 / 2,950,798,552 / 10,764,388,197 Ir at n=500 / 1000 /
+2000. Joins run in FROM order there, so each join reads `t` in full
+once per `u` row (`cond_body` 48.4% inclusive). This is the documented
+behaviour of full and max, and this change does not touch it.

@@ -20,7 +20,7 @@ profiles=("$@")
 examples_for() {
   case "$1" in
     tiny) echo "tiny custom_storage mem_demo" ;;
-    full) echo "$(examples_for tiny) full params bolt_workload" ;;
+    full) echo "$(examples_for tiny) full params bolt_workload bolt_lookup" ;;
     max) echo "$(examples_for full) max" ;;
     xl) echo "$(examples_for max) xl" ;;
     default) echo "$(examples_for xl) file_db crash_writer" ;;
@@ -47,7 +47,7 @@ for p in "${profiles[@]}"; do
   for ex in $(examples_for "$p"); do
     echo "::group::[${p}] example ${ex}"
     case "${ex}" in
-      bolt_workload)
+      bolt_workload | bolt_lookup)
         # A profiling workload; a small n keeps it quick.
         cargo run -q --example "${ex}" $(flags_for "$p") -- 200 ;;
       crash_writer)
