@@ -991,3 +991,54 @@ Bytes are flat (+0.10% / +0.07%).
 
 Size gates: tiny and full unchanged (no `access_rows` there), max +224 B,
 xl +256 B.
+
+## Every execution re-expands a statement with nothing to expand (baseline at 006ea57)
+
+A prepared statement with parameters is planned again on every
+execution (`Statement::replan`: `bind_ast` substitutes the values,
+then `Connection::plan`). `plan_inner` first calls `expand_ast`, which
+clones the bound tree and walks it twice (expand, then fix) even when
+the statement names no view or CTE and holds no subquery, so the walk
+changes nothing. bolt_lookup prepares each statement once and runs it
+12,000 times at n=2000, so this is paid 12,000 times.
+
+Workload: `examples/bolt_lookup.rs` (unchanged), `MemStorage`, release
+with debuginfo:
+
+```
+CARGO_PROFILE_RELEASE_DEBUG=true cargo build --release --example bolt_lookup --example bolt_workload
+valgrind --tool=callgrind --callgrind-out-file=cg.out target/release/examples/bolt_lookup 2000
+callgrind_annotate --inclusive=yes cg.out | grep -E 'expand_ast|::plan |plan_inner|Expander'
+```
+
+| workload      | n    | Ir          |
+|---------------|------|-------------|
+| bolt_lookup   | 500  | 108,043,810 |
+| bolt_lookup   | 1000 | 220,048,558 |
+| bolt_lookup   | 2000 | 444,070,231 |
+| bolt_workload | 500  | 148,795,737 |
+| bolt_workload | 1000 | 335,326,709 |
+| bolt_workload | 2000 | 782,267,712 |
+
+bolt_lookup at n=2000, callgrind inclusive:
+
+| function                                   | Ir          | %      | calls  |
+|--------------------------------------------|-------------|--------|--------|
+| `Connection::plan` (from `step` / replan)  | 118,997,540 | 26.80% | 12,009 |
+| ↳ `expand_ast`                             | 54,579,291  | 12.29% | 12,009 |
+| ↳↳ `Expander::ast` (two walks)             | 40,267,668  | 9.07%  | 24,010 |
+| ↳↳ `Ast::clone`                            | 11,633,936  | 2.62%  | 12,005 |
+| ↳ `plan_select`                            | 21,178,811  | 4.77%  | 8,003  |
+| `bind_ast`                                 | 18,600,338  | 4.19%  | 12,000 |
+
+Within the walk, `outer_of` (16,006 calls, 11.4M), `sources` (13.6M)
+and `share_views` (4.5M) compute shapes that only matter for FROM
+subqueries, views and CTEs. None of the 12,000 statements has any.
+
+dhat, bolt_lookup n=2000: 462,219 blocks / 114,172,335 B.
+Workload checksums: bolt_lookup 632644 / 2513377 / 10066877,
+bolt_workload 176089 / 657610 / 4083309.
+
+bolt_workload prepares every statement from text once and has no
+parameters, so it plans each statement once. It is measured to show
+that the change does not cost it anything.
