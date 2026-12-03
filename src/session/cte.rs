@@ -297,7 +297,10 @@ impl<S: Storage> Connection<S> {
                 _ => true,
             })
         };
-        let table = |h: ABytes| self.catalog.find(&self.catalog_arena, handle_bytes(arena, h));
+        let table = |h: ABytes| {
+            self.catalog
+                .find(&self.catalog_arena, handle_bytes(arena, h))
+        };
         match ast {
             Ast::Select(s) => {
                 #[cfg(feature = "window")]
