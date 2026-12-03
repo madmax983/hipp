@@ -11,6 +11,7 @@
 | [`params.rs`](params.rs) | `params` | prepare once, bind / step / reset per row |
 | [`mem_demo.rs`](mem_demo.rs) | tiny | the smallest end-to-end program |
 | [`bolt_workload.rs`](bolt_workload.rs) | full | the profiling workload behind [`docs/perf-baselines.md`](../docs/perf-baselines.md) |
+| [`bolt_lookup.rs`](bolt_lookup.rs) | full | a second profiling workload: prepared primary-key reads and a rowid-probing join |
 | [`crash_writer.rs`](crash_writer.rs) | `std` | the crash-injection harness `tests/crash.rs` drives |
 
 The async-runtime examples live in their own crate, [`../runtimes`](../runtimes),

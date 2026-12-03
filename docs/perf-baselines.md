@@ -912,3 +912,82 @@ calls from `index_insert_core` are gone); `memset` 34,289,394 ->
 
 Size gates: tiny unchanged; full +280 B, max +224 B, xl +224 B.
 Ratchets are raised by those amounts, each well under `justify_over`.
+
+## Rowid equality probes seek twice (baseline at 09e2342)
+
+A new workload, `examples/bolt_lookup.rs`, covers primary-key reads:
+`n` rows into two tables through prepared, bound INSERTs, `4n`
+executions of one prepared `SELECT ... WHERE id = ?1` (one key in 8
+misses), and two joins that probe `t`'s rowid B-tree once per `u` row
+(`ON t.id = u.t_id`, and `WHERE t.id = u.id`). Reproduce as above with
+`--example bolt_lookup`.
+
+In the default (xl) build, a join's inner rowid probe goes through
+`Statement::access_rows`. That calls `access_walk`, which runs
+`btree::seek_rowid` for each probe value to check that the row exists
+and keeps only the rowid. `access_rows` then runs `seek_rowid` again
+for the same rowid to read the payload. Every probed row is found by
+two root-to-leaf descents and its payload assembled twice.
+
+| n    | bolt_lookup Ir | bolt_workload Ir |
+|------|----------------|------------------|
+| 500  | 111,111,914    | 150,567,164      |
+| 1000 | 226,677,446    | 339,262,020      |
+| 2000 | 457,235,038    | 792,261,712      |
+
+n=2000, callgrind inclusive:
+
+| workload      | `join_next` (join probes) | `seek_rowid` from `access_walk` (the first seek) |
+|---------------|---------------------------|--------------------------------------------------|
+| bolt_lookup   | 66,552,538 (14.56%)       | 13,648,038 (2.98%; 4,000 calls; 20.5% of `join_next`) |
+| bolt_workload | 140,959,377 (17.79%)      | 10,683,560 (1.35%; 2,400 calls)                  |
+
+dhat, n=2000: bolt_lookup 474,219 blocks / 114,058,802 B; bolt_workload
+616,947 blocks / 215,090,023 B.
+
+For context, the same bolt_lookup in the `full` build (no `planner`)
+runs 857,614,344 / 2,950,798,552 / 10,764,388,197 Ir at n=500 / 1000 /
+2000. Joins run in FROM order there, so each join reads `t` in full
+once per `u` row (`cond_body` 48.4% inclusive). This is the documented
+behaviour of full and max, and this change does not touch it.
+
+### After: keep each probe's payload from the seek that found it
+
+`access_walk` gains an optional payload sink. On the rowid-equality path
+it keeps the payload of each row its existence seek finds, and
+`access_rows` decodes those rows instead of seeking each rowid again. The
+bounds and probe lists are evaluated exactly as before, by the same code.
+Every other caller passes `None`.
+
+An earlier version duplicated `access_walk`'s bound and probe-list
+evaluation in `access_rows`. It ran 0.5 points fewer instructions
+(bolt_lookup -3.37% at n=2000) but cost +1,032 B on max and +1,200 B on
+xl, so the sink version was kept.
+
+Workload checksums are identical before and after (bolt_lookup 632644 /
+2513377 / 10066877, bolt_workload 176089 / 657610 / 4083309).
+
+| workload      | n    | Ir before   | Ir after    | Δ Ir   |
+|---------------|------|-------------|-------------|--------|
+| bolt_lookup   | 500  | 111,111,914 | 108,039,018 | -2.77% |
+| bolt_lookup   | 1000 | 226,677,446 | 220,041,752 | -2.93% |
+| bolt_lookup   | 2000 | 457,235,038 | 444,065,425 | -2.88% |
+| bolt_workload | 500  | 150,567,164 | 148,793,223 | -1.18% |
+| bolt_workload | 1000 | 339,262,020 | 335,326,161 | -1.16% |
+| bolt_workload | 2000 | 792,261,712 | 782,265,226 | -1.26% |
+
+The join statements themselves, measured as `join_next` inclusive at n=2000:
+
+| workload      | before      | after       | Δ          |
+|---------------|-------------|-------------|------------|
+| bolt_lookup   | 66,552,538  | 53,378,508  | **-19.8%** |
+| bolt_workload | 140,959,377 | 130,913,325 | -7.1%      |
+
+`seek_rowid` inclusive (every caller) at n=2000 drops from 52,474,168 to
+38,899,493 on bolt_lookup and from 30,190,113 to 19,954,135 on
+bolt_workload, which is one descent per probe. dhat blocks: bolt_lookup
+474,219 -> 462,219 (-2.5%), bolt_workload 616,947 -> 609,747 (-1.2%).
+Bytes are flat (+0.10% / +0.07%).
+
+Size gates: tiny and full unchanged (no `access_rows` there), max +224 B,
+xl +256 B.

@@ -580,7 +580,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         if let Some(cover) = &acc.cover {
             let mut ents: AVec<AVec<OwnedValue>> = AVec::new();
             let rowids = self
-                .access_walk(sp.root, acc, row, db, Some(&mut ents))
+                .access_walk(sp.root, acc, row, db, Some(&mut ents), None)
                 .await?;
             for (rowid, e) in rowids.iter().zip(ents.iter()) {
                 let mut rec: AVec<OwnedValue> = AVec::new();
@@ -599,7 +599,21 @@ impl<'c, S: Storage> Statement<'c, S> {
             }
             return Ok(out);
         }
-        let rowids = self.access_walk(sp.root, acc, row, db, None).await?;
+        // A rowid equality probe keeps each row's payload from the seek
+        // that found it (`access_walk`), instead of seeking it again.
+        let mut pays: AVec<AVec<u8>> = AVec::new();
+        let rowids = self
+            .access_walk(sp.root, acc, row, db, None, Some(&mut pays))
+            .await?;
+        if acc.root == 0 && !acc.eq.is_empty() {
+            for (rowid, p) in rowids.iter().zip(pays.iter()) {
+                out.push((
+                    source_row::<S::Error>(sp, *rowid, p.as_slice())?,
+                    Some(*rowid),
+                ));
+            }
+            return Ok(out);
+        }
         for rowid in rowids.iter() {
             if let Some(p) = on_db!(self, db, |p| btree::seek_rowid(p, sp.root, *rowid)) {
                 out.push((
@@ -745,7 +759,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         acc: &crate::xplan::IdxAccess,
         row: &RowData,
     ) -> Result<AVec<i64>, S::Error> {
-        self.access_walk(table_root, acc, row, 0, None).await
+        self.access_walk(table_root, acc, row, 0, None, None).await
     }
 
     /// `access_rowids`, also keeping each index entry's values in
@@ -758,6 +772,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         row: &RowData,
         db: u8,
         mut ents: Option<&mut AVec<AVec<OwnedValue>>>,
+        mut pays: Option<&mut AVec<AVec<u8>>>,
     ) -> Result<AVec<i64>, S::Error> {
         use crate::record::{compare_coll, compare_coll_in};
         use core::cmp::Ordering;
@@ -778,9 +793,10 @@ impl<'c, S: Storage> Statement<'c, S> {
             for sub in o.subs.iter() {
                 match &sub.acc {
                     Some(a) => {
-                        let found =
-                            alloc::boxed::Box::pin(self.access_walk(table_root, a, row, db, None))
-                                .await?;
+                        let found = alloc::boxed::Box::pin(
+                            self.access_walk(table_root, a, row, db, None, None),
+                        )
+                        .await?;
                         out.extend_from_slice(found.as_slice());
                     }
                     None => {
@@ -845,6 +861,7 @@ impl<'c, S: Storage> Statement<'c, S> {
                     row,
                     db,
                     ents.as_deref_mut(),
+                    None,
                 ))
                 .await?;
                 out.extend_from_slice(found.as_slice());
@@ -866,9 +883,12 @@ impl<'c, S: Storage> Statement<'c, S> {
             if let Some(vals) = lists.as_slice().first() {
                 for v in vals.iter() {
                     if let Some(r) = rowid_eq(v)
-                        && on_db!(self, db, |p| btree::seek_rowid(p, table_root, r)).is_some()
+                        && let Some(p) = on_db!(self, db, |p| btree::seek_rowid(p, table_root, r))
                     {
                         out.push(r);
+                        if let Some(ps) = pays.as_deref_mut() {
+                            ps.push(p);
+                        }
                     }
                 }
                 return Ok(out);
