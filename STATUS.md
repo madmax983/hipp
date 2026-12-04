@@ -42,11 +42,13 @@ container: sqlite.org is blocked, so CI's live-pin run is the check).
   active"), `Error::error_offset(sql)`, `impl core::error::Error`.
   No string is stored in an error; the tables are linked only where
   printed (the thumb demo does not), so no profile grows.
-- CLI: `Parse error` / `Runtime error` by the phase that failed, `in Nth
+- CLI: `Parse error` (prepare) / `Error` (step: the pin's result
+  formatter, `qrfResetStmt`, reports the bare `sqlite3_errmsg()`, no
+  code; CI showed the first cut's `Runtime error` lines), `in Nth
   command line argument` (SQLite's `%r` ordinals; `-cmd` by its own
   argument), `near line N` (stdin), `near line N of FILE` (a `.read`
   file, `<pipe>` for `.read |cmd`, also under an argument), ` (rc)` for
-  a primary code above 1, the context lines of a prepare error with an
+  a prepare error's primary code above 1, the context lines of a prepare error with an
   offset. RAISE() prints its message; a failed file open prints the
   pin's `unable to open database "x": unable to open database file`.
 - A nested BEGIN prepares and fails at step (the pin's OP_AutoCommit);
@@ -77,7 +79,7 @@ went).
 - Several kinds cover more than one pin message (`TooManyColumns`,
   `WindowOverride`, `PercentileFraction`, `CannotDropColumn`, the fts5
   kinds); each gives the most common one, or a nameless summary.
-- The phase (`Parse` vs `Runtime error`) is where hipp fails, which may
+- The phase (`Parse error` vs `Error`) is where hipp fails, which may
   differ from the pin's for errors hipp finds later or earlier.
 - Found while testing: hipp accepts reserved words as column names in
   expressions (`SELECT FROM t`, `WHERE ORDER`), where the pin says `near

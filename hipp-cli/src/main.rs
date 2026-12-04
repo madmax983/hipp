@@ -1026,10 +1026,13 @@ enum Phase {
     Step,
 }
 
-/// The pin shell's `save_err_msg`: `in prepare, MSG` / `stepping, MSG`,
-/// the primary result code when above 1 (`UNIQUE constraint failed: t.a
-/// (19)`), and for a prepare error with an offset the context lines
+/// The pin shell's error text for a failed statement. A prepare error
+/// is `save_err_msg`'s: `in prepare, MSG`, the primary result code when
+/// above 1, and for an error with an offset the context lines
 /// (`shell_error_context`) over `rest`, the text from the statement on.
+/// A step error is the bare message, as the pin's query-result
+/// formatter (`qrfResetStmt`) reports it: its line reads `Error ...:
+/// UNIQUE constraint failed: t.a`, no code.
 fn err_msg<S: hipp::Storage>(
     db: &Connection<S>,
     phase: Phase,
@@ -1040,7 +1043,7 @@ fn err_msg<S: hipp::Storage>(
     use std::fmt::Write as _;
     let mut m = String::from(match phase {
         Phase::Prepare => "in prepare, ",
-        Phase::Step => "stepping, ",
+        Phase::Step => "",
     });
     match e {
         // (A trigger's RAISE() message is the error's text.)
@@ -1052,7 +1055,7 @@ fn err_msg<S: hipp::Storage>(
         }
     }
     let rc = e.result_code().primary().get();
-    if rc > 1 {
+    if rc > 1 && matches!(phase, Phase::Prepare) {
         let _ = write!(m, " ({rc})");
     }
     if let (Phase::Prepare, Some(off)) = (phase, e.error_offset(sql)) {

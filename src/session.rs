@@ -2924,7 +2924,7 @@ impl<S: Storage> Connection<S> {
                 })
             }
             // (A nested BEGIN fails when stepped, as the pin's
-            // OP_AutoCommit: v0.17, the CLI's `Runtime error`.)
+            // OP_AutoCommit: v0.17, a step error in the CLI.)
             Ast::Begin => Ok(Plan::Begin),
             #[cfg(feature = "sql")]
             Ast::BeginImmediate => Ok(Plan::BeginImmediate),

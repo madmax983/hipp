@@ -21,16 +21,16 @@ All notable changes to hipp. Versions follow the milestones in
   no strings, so where SQLite's message names an object (`no such table:
   t`) hipp's leaves the name out. The text is linked only into programs
   that print it: no profile grows.
-- The CLI prints an SQL error as `sqlite3` does: `Parse error` /
-  `Runtime error`, where the SQL came from (`in 2nd command line
-  argument`, `near line 3`, `near line 3 of f.sql`), the message, the
-  primary result code above 1 (`(19)`), and a parse error's `^--- error
-  here` context lines. It printed hipp's debug text before (`Error:
+- The CLI prints an SQL error as `sqlite3` does: `Parse error` (at
+  prepare) or `Error` (while stepping), where the SQL came from (`in 2nd
+  command line argument`, `near line 3`, `near line 3 of f.sql`), the
+  message, for a prepare error the primary result code above 1, and a
+  parse error's `^--- error here` context lines. It printed hipp's debug text before (`Error:
   Schema { kind: UnknownTable }`). A trigger's `RAISE()` prints its
   message. Opening a file that cannot be opened prints the pin's
   `unable to open database "x": unable to open database file`.
 - A nested `BEGIN` now prepares and fails when stepped, as in SQLite
-  (the CLI reports it as a `Runtime error`). It failed at prepare
+  (the CLI reports it as `Error near line N:`). It failed at prepare
   before. Size: tiny -20 B, full -40 B, max -48 B.
 - `hipp-runtimes`' `try_rows` / `rows` errors are the message text
   (`no such table`), not the debug text.

@@ -108,7 +108,7 @@ pub enum Ctx {
 
 /// Where an SQL statement came from, as the pin names it in an SQL
 /// error (`runOneSqlLine`): `Parse error in 2nd command line argument:`,
-/// `Runtime error near line 3:` (standard input), `... near line 3 of
+/// `Error near line 3:` (standard input), `... near line 3 of
 /// FILE:` (a `.read` file, also under a command-line argument).
 #[derive(Clone, Debug)]
 pub enum SqlAt {
@@ -143,7 +143,9 @@ pub fn ordinal(n: usize) -> String {
 }
 
 /// The pin's error line for a statement's error message `m` (as
-/// `run_statement` words it, `in prepare, ...` / `stepping, ...`).
+/// `run_statement` words it: `in prepare, ...` for a prepare error, the
+/// bare message for a step error; `stepping, ...` is the pin's when a
+/// finalize fails unreported, which hipp never has).
 pub fn sql_error_line(at: &SqlAt, m: &str) -> String {
     let (kind, tail) = if let Some(t) = m.strip_prefix("in prepare, ") {
         ("Parse error", t)
@@ -168,7 +170,9 @@ impl Ctx {
 /// Whether an open error says the file is not a database (the pin's
 /// `SQLITE_NOTADB`, which it reports only once a page is read).
 fn not_a_database(e: &str) -> bool {
-    matches!(e, "BadMagic" | "TruncatedHeader" | "UnsupportedPageSize")
+    // (`open_db` reports the error's message: `BadMagic`,
+    // `TruncatedHeader` and `UnsupportedPageSize` all read so.)
+    e == "file is not a database"
 }
 
 /// What the input loop does after a dot-command.

@@ -630,7 +630,7 @@ dot-commands. An SQL error prints as `sqlite3` prints it:
 Parse error near line 2: near ";": syntax error
   SELECT * FROM;
                ^--- error here
-Runtime error in 2nd command line argument: UNIQUE constraint failed (19)
+Error in 2nd command line argument: UNIQUE constraint failed
 ```
 
 ## 16. Recipes

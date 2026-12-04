@@ -1,11 +1,12 @@
 //! v0.17: SQL errors print as the pin shell prints them.
 //!
 //! The pin's `runOneSqlLine` writes one line per failed chunk:
-//! `Parse error` (the statement failed to prepare) or `Runtime error`
-//! (it failed while stepping), where the SQL came from (`in 2nd command
+//! `Parse error` (the statement failed to prepare) or `Error` (it
+//! failed while stepping: the pin's result formatter reports the bare
+//! message, with no code), where the SQL came from (`in 2nd command
 //! line argument`, `near line 3`, `near line 3 of f.sql`), the
-//! message, the primary result code when above 1 (`(19)`), and for a
-//! prepare error with an offset two context lines pointing at it. hipp
+//! message, for a prepare error the primary result code when above 1,
+//! and for one with an offset two context lines pointing at it. hipp
 //! printed its own `Error: Schema { kind: UnknownTable }` before.
 //!
 //! The first tests check hipp's lines as the pin's 3.54.1 shell source
@@ -111,14 +112,14 @@ const CASES: &[Case] = &[
         args: &[":memory:"],
         stdin: "SELECT 1;\n\nSELECT abs(-9223372036854775808);\n",
         file: "",
-        hipp: "Runtime error near line 3: integer overflow\n",
+        hipp: "Error near line 3: integer overflow\n",
         exact: true,
     },
     Case {
         args: &[":memory:"],
         stdin: "CREATE TABLE t(a);\nCREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT RAISE(ABORT, 'boom'); END;\nINSERT INTO t\n  VALUES(1);\n",
         file: "",
-        hipp: "Runtime error near line 3: boom (19)\n",
+        hipp: "Error near line 3: boom\n",
         exact: true,
     },
     Case {
@@ -132,7 +133,7 @@ const CASES: &[Case] = &[
         args: &[":memory:"],
         stdin: "BEGIN;\nBEGIN;\n",
         file: "",
-        hipp: "Runtime error near line 2: cannot start a transaction within a transaction\n",
+        hipp: "Error near line 2: cannot start a transaction within a transaction\n",
         exact: true,
     },
     Case {
@@ -149,7 +150,7 @@ const CASES: &[Case] = &[
         ],
         stdin: "",
         file: "",
-        hipp: "Runtime error in 2nd command line argument: UNIQUE constraint failed (19)",
+        hipp: "Error in 2nd command line argument: UNIQUE constraint failed",
         exact: false,
     },
     Case {

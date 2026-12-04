@@ -434,7 +434,7 @@ fn txn_state_errors() {
             );
         }
         // Nested BEGIN prepares and is refused when stepped, as the
-        // pin's (v0.17: its shell reports a `Runtime error`).
+        // pin's (v0.17).
         exec(&mut db, "BEGIN").await.unwrap();
         let mut st = db.prepare("BEGIN").await.expect("nested BEGIN prepares");
         let r = st.step().await;
