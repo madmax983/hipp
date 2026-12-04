@@ -13,7 +13,7 @@
 
 mod common;
 
-use common::{check, exec, exec_all, fails, rows, section};
+use common::{check, columns, exec, exec_all, fails, rows, section};
 use hipp::storage::block_on;
 use hipp::{Config, Connection, MemStorage, Step, Value};
 
@@ -497,6 +497,26 @@ async fn views_and_ctes(db: &mut Db) {
         .map(|v| String::from_utf8_lossy(v.name).into_owned())
         .collect();
     assert_eq!(views, ["payroll"]);
+    // Result column names and declared types, as the pin's
+    // sqlite3_column_name / sqlite3_column_decltype give them.
+    columns(
+        db,
+        "SELECT *, cost * 2 FROM payroll",
+        &["dept TEXT", "cost -", "cost * 2 -"],
+    )
+    .await;
+    columns(
+        db,
+        "SELECT e.rowid, e.name AS who, salary + 1, d.* FROM emp e JOIN dept d ON d.id = e.dept",
+        &[
+            "id INTEGER",
+            "who TEXT",
+            "salary + 1 -",
+            "id INTEGER",
+            "name TEXT",
+        ],
+    )
+    .await;
     check(
         db,
         "WITH rich AS (SELECT name, salary FROM emp WHERE salary > 100) SELECT name FROM rich ORDER BY salary",

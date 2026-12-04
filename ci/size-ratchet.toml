@@ -164,7 +164,11 @@ justify_over = 4096
 # +280 B (Bolt): an index leaf insert copies runs of adjacent cells
 # at once and zeroes only the free gap (`write_index_leaf_inserted`;
 # instructions -6.5% on bolt_workload at n=2000).
-ratchet = 499148
+# 499,148 -> 499,180 (v0.17 column names, #53): Statement::column_name /
+# column_decltype (`session::colnames`, `sql`). The demo never asks for a
+# name, so only the statement's empty `OnceCell` cache field remains:
+# +32 B.
+ratchet = 499180
 budget = 524288
 statics_budget = 8192
 justify_over = 16384
@@ -316,7 +320,11 @@ justify_over = 16384
 # 1,003,244 -> 1,003,468 (Bolt): +224 B, access_walk keeps a rowid
 # probe's payload so access_rows does not seek it again (join probes
 # -19.8% instructions on bolt_lookup).
-ratchet = 1003468
+# 1,003,468 -> 1,003,456 (v0.17 column names, #53): Statement::column_name /
+# column_decltype (`session::colnames`, `sql`). The demo never asks for a
+# name, so only the statement's empty `OnceCell` cache field remains:
+# -12 B (layout).
+ratchet = 1003456
 budget = 1048576
 statics_budget = 8192
 justify_over = 32768
@@ -448,7 +456,11 @@ justify_over = 32768
 # instructions -6.5% on bolt_workload at n=2000).
 # 1,107,472 -> 1,107,728 (Bolt): +256 B, the same single-seek rowid
 # probe (join probes -19.8% instructions on bolt_lookup).
-ratchet = 1107728
+# 1,107,728 -> 1,107,716 (v0.17 column names, #53): Statement::column_name /
+# column_decltype (`session::colnames`, `sql`). The demo never asks for a
+# name, so only the statement's empty `OnceCell` cache field remains:
+# -12 B (layout).
+ratchet = 1107716
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768
