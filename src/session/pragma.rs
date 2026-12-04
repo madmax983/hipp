@@ -20,15 +20,28 @@ use crate::arena::ABytes;
 use crate::pager::{be_u16, be_u32};
 use crate::record::{Affinity, decode_varint};
 
+#[cfg(feature = "pragma_lists")]
+#[path = "pragma_lists.rs"]
+mod lists;
+
 /// One implemented pragma.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Prag {
+    /// `analysis_limit` (v0.17).
+    AnalysisLimit,
     ApplicationId,
     AutoVacuum,
     BusyTimeout,
     CacheSize,
     CaseSensitiveLike,
+    /// `cell_size_check` (v0.17).
+    CellSizeCheck,
     CollationList,
+    /// `compile_options` (v0.17, `pragma_lists`).
+    #[cfg(feature = "pragma_lists")]
+    CompileOptions,
+    /// `data_version` (v0.17).
+    DataVersion,
     DatabaseList,
     Encoding,
     /// `defer_foreign_keys` (v0.16, `foreign_keys`).
@@ -40,6 +53,9 @@ pub(super) enum Prag {
     ForeignKeyList,
     ForeignKeys,
     FreelistCount,
+    /// `function_list` (v0.17, `pragma_lists`).
+    #[cfg(feature = "pragma_lists")]
+    FunctionList,
     IgnoreCheckConstraints,
     /// `incremental_vacuum [(N)]` (v0.16, `autovacuum`).
     #[cfg(feature = "autovacuum")]
@@ -52,10 +68,28 @@ pub(super) enum Prag {
     /// `journal_size_limit` (v0.16, `wal`).
     #[cfg(feature = "wal")]
     JournalSizeLimit,
+    /// `locking_mode` (v0.17, `journal_modes`).
+    #[cfg(feature = "journal_modes")]
+    LockingMode,
+    /// `max_page_count` (v0.17).
+    MaxPageCount,
+    /// `mmap_size` (v0.17).
+    MmapSize,
+    /// `module_list` (v0.17, `pragma_lists`).
+    #[cfg(feature = "pragma_lists")]
+    ModuleList,
+    /// `optimize [(mask)]` (v0.17).
+    Optimize,
     PageCount,
     PageSize,
+    /// `pragma_list` (v0.17, `pragma_lists`).
+    #[cfg(feature = "pragma_lists")]
+    PragmaList,
+    QueryOnly,
     QuickCheck,
     RecursiveTriggers,
+    /// `secure_delete` (v0.17).
+    SecureDelete,
     /// `writable_schema` (v0.16 review fix, `vtab`): while on, a
     /// `.dump`'s virtual-table schema rows and shadow-table rows
     /// replay (see `Connection::plan_schema_insert`).
@@ -66,6 +100,8 @@ pub(super) enum Prag {
     TableInfo,
     TableList,
     TableXinfo,
+    /// `temp_store` (v0.17).
+    TempStore,
     UserVersion,
     /// `wal_autocheckpoint` (v0.16, `wal`).
     #[cfg(feature = "wal")]
@@ -76,17 +112,24 @@ pub(super) enum Prag {
 }
 
 const PRAGMAS: &[(&str, Prag)] = &[
+    ("analysis_limit", Prag::AnalysisLimit),
     ("application_id", Prag::ApplicationId),
     ("auto_vacuum", Prag::AutoVacuum),
     ("busy_timeout", Prag::BusyTimeout),
     ("cache_size", Prag::CacheSize),
     ("case_sensitive_like", Prag::CaseSensitiveLike),
+    ("cell_size_check", Prag::CellSizeCheck),
     ("collation_list", Prag::CollationList),
+    #[cfg(feature = "pragma_lists")]
+    ("compile_options", Prag::CompileOptions),
+    ("data_version", Prag::DataVersion),
     ("database_list", Prag::DatabaseList),
     ("encoding", Prag::Encoding),
     ("foreign_key_list", Prag::ForeignKeyList),
     ("foreign_keys", Prag::ForeignKeys),
     ("freelist_count", Prag::FreelistCount),
+    #[cfg(feature = "pragma_lists")]
+    ("function_list", Prag::FunctionList),
     ("ignore_check_constraints", Prag::IgnoreCheckConstraints),
     #[cfg(feature = "autovacuum")]
     ("incremental_vacuum", Prag::IncrementalVacuum),
@@ -97,15 +140,27 @@ const PRAGMAS: &[(&str, Prag)] = &[
     ("journal_mode", Prag::JournalMode),
     #[cfg(feature = "wal")]
     ("journal_size_limit", Prag::JournalSizeLimit),
+    #[cfg(feature = "journal_modes")]
+    ("locking_mode", Prag::LockingMode),
+    ("max_page_count", Prag::MaxPageCount),
+    ("mmap_size", Prag::MmapSize),
+    #[cfg(feature = "pragma_lists")]
+    ("module_list", Prag::ModuleList),
+    ("optimize", Prag::Optimize),
     ("page_count", Prag::PageCount),
     ("page_size", Prag::PageSize),
+    #[cfg(feature = "pragma_lists")]
+    ("pragma_list", Prag::PragmaList),
+    ("query_only", Prag::QueryOnly),
     ("quick_check", Prag::QuickCheck),
     ("recursive_triggers", Prag::RecursiveTriggers),
     ("schema_version", Prag::SchemaVersion),
+    ("secure_delete", Prag::SecureDelete),
     ("synchronous", Prag::Synchronous),
     ("table_info", Prag::TableInfo),
     ("table_list", Prag::TableList),
     ("table_xinfo", Prag::TableXinfo),
+    ("temp_store", Prag::TempStore),
     ("user_version", Prag::UserVersion),
     #[cfg(feature = "vtab")]
     ("writable_schema", Prag::WritableSchema),
@@ -125,13 +180,14 @@ const FK_PRAGMAS: &[(&str, Prag)] = &[
 
 /// The pin's other pragmas (its `PRAGMA pragma_list`): known
 /// there, not implemented here, so refused rather than ignored.
-const REFUSED: &str = "analysis_limit automatic_index cache_spill cell_size_check \
-checkpoint_fullfsync compile_options count_changes data_version default_cache_size \
+/// (Names a leaf implements are found in `PRAGMAS` first.)
+const REFUSED: &str = "automatic_index cache_spill \
+checkpoint_fullfsync compile_options count_changes default_cache_size \
 defer_foreign_keys empty_result_callbacks foreign_key_check full_column_names fullfsync \
 function_list hard_heap_limit incremental_vacuum journal_size_limit legacy_alter_table locking_mode \
-max_page_count mmap_size module_list optimize pragma_list query_only read_uncommitted \
-reverse_unordered_selects secure_delete short_column_names shrink_memory soft_heap_limit \
-temp_store temp_store_directory threads trusted_schema wal_autocheckpoint wal_checkpoint \
+module_list pragma_list read_uncommitted \
+reverse_unordered_selects short_column_names shrink_memory soft_heap_limit \
+temp_store_directory threads trusted_schema wal_autocheckpoint wal_checkpoint \
 writable_schema";
 
 /// Look a pragma name up: `Ok(None)` for a name the pin ignores.
@@ -161,6 +217,10 @@ impl Prag {
         if matches!(self, Prag::JournalSizeLimit | Prag::WalCheckpoint) {
             return true;
         }
+        #[cfg(feature = "journal_modes")]
+        if self == Prag::LockingMode {
+            return true;
+        }
         matches!(
             self,
             Prag::AutoVacuum
@@ -168,6 +228,8 @@ impl Prag {
                 | Prag::JournalMode
                 | Prag::PageSize
                 | Prag::Synchronous
+                | Prag::MmapSize
+                | Prag::SecureDelete
         )
     }
 
@@ -192,6 +254,15 @@ impl Prag {
         if self == Prag::WritableSchema {
             return true;
         }
+        // The introspection lists name no database (v0.17,
+        // `pragma_lists`).
+        #[cfg(feature = "pragma_lists")]
+        if matches!(
+            self,
+            Prag::CompileOptions | Prag::FunctionList | Prag::ModuleList | Prag::PragmaList
+        ) {
+            return true;
+        }
         matches!(
             self,
             Prag::ForeignKeys
@@ -200,6 +271,10 @@ impl Prag {
                 | Prag::BusyTimeout
                 | Prag::CaseSensitiveLike
                 | Prag::CollationList
+                | Prag::TempStore
+                | Prag::QueryOnly
+                | Prag::CellSizeCheck
+                | Prag::AnalysisLimit
         )
     }
 
@@ -237,6 +312,10 @@ impl Prag {
             #[cfg(feature = "wal")]
             Prag::WalCheckpoint => &["busy", "log", "checkpointed"],
             Prag::CollationList => &["seq", "name"],
+            #[cfg(feature = "pragma_lists")]
+            Prag::FunctionList => &["name", "builtin", "type", "enc", "narg", "flags"],
+            #[cfg(feature = "pragma_lists")]
+            Prag::ModuleList | Prag::PragmaList => &["name"],
             _ => &[],
         }
     }
@@ -268,6 +347,10 @@ impl Prag {
 
     /// No table-valued form on the pin (v0.16).
     fn no_table(self) -> bool {
+        // (The pin's `mmap_size` has no result flag, so no table.)
+        if self == Prag::MmapSize {
+            return true;
+        }
         #[cfg(feature = "autovacuum")]
         if self == Prag::IncrementalVacuum {
             return true;
@@ -284,6 +367,16 @@ impl Prag {
     fn sized_journal(self) -> bool {
         #[cfg(feature = "wal")]
         if self == Prag::JournalSizeLimit {
+            return true;
+        }
+        false
+    }
+
+    /// `locking_mode` (v0.17, `journal_modes`), whose table-valued
+    /// form takes a schema.
+    fn locking(self) -> bool {
+        #[cfg(feature = "journal_modes")]
+        if self == Prag::LockingMode {
             return true;
         }
         false
@@ -328,6 +421,41 @@ pub(super) struct PragState {
     /// A `PRAGMA auto_vacuum` change waiting for the next VACUUM,
     /// as on the pin.
     pub vacuum_autovac: Option<u8>,
+    /// `PRAGMA cache_size` (v0.17): stored and reported (the pin's
+    /// default -2000); hipp's page pool is `Config::cache_pages`.
+    pub cache_size: i32,
+    /// `PRAGMA temp_store` (v0.17): 0 DEFAULT, 1 FILE, 2 MEMORY;
+    /// stored and reported (hipp's TEMP database is always in memory),
+    /// and a change discards the TEMP database, as on the pin.
+    pub temp_store: u8,
+    /// `PRAGMA cell_size_check` (v0.17): stored and reported; hipp
+    /// checks every cell's bounds whatever it says.
+    pub cell_size_check: bool,
+    /// `PRAGMA query_only` (v0.17; also `Pager::query_only` on every
+    /// database of the connection).
+    pub query_only: bool,
+    /// `PRAGMA analysis_limit` (v0.17): 0 (none) or the rows ANALYZE
+    /// may read of an index; an ANALYZE that would read more is
+    /// refused (`Error::Unsupported`): hipp does not sample.
+    pub analysis_limit: i32,
+    /// `PRAGMA mmap_size` (v0.17): stored and reported; hipp maps
+    /// nothing.
+    pub mmap_size: i64,
+    /// The default locking mode (v0.17, `journal_modes`): the
+    /// unqualified `PRAGMA locking_mode` answer, and the mode a
+    /// database attached later takes.
+    #[cfg(feature = "journal_modes")]
+    pub lock_exclusive: bool,
+}
+
+impl PragState {
+    /// A new connection's flags.
+    pub(super) fn new() -> PragState {
+        PragState {
+            cache_size: -2000,
+            ..PragState::default()
+        }
+    }
 }
 
 /// A planned PRAGMA: `prag: None` is an ignored name.
@@ -516,7 +644,6 @@ fn p_query(p: &PragmaPlan) -> PragmaPlan {
 /// it (v0.16, `wal`): `0x` and hex digits (wrapping into 64 bits),
 /// else an optionally signed decimal prefix after leading spaces,
 /// clamped to 64 bits; no digits read as 0.
-#[cfg(feature = "wal")]
 fn atoi64(z: &[u8]) -> i64 {
     if let Some(h) = z
         .strip_prefix(b"0x")
@@ -544,6 +671,57 @@ fn atoi64(z: &[u8]) -> i64 {
     }
     let v = if neg { -v } else { v };
     v.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+}
+
+/// The pin's `sqlite3DecOrHexToI64` when it succeeds (v0.17): the
+/// whole value (spaces around it allowed) is `0x` and at most 16 hex
+/// digits, or an optionally signed decimal integer within 64 bits.
+fn dec_or_hex(z: &[u8]) -> Option<i64> {
+    if let Some(h) = z.strip_prefix(b"0x").or_else(|| z.strip_prefix(b"0X")) {
+        let n = h.iter().take_while(|c| c.is_ascii_hexdigit()).count();
+        return (n > 0 && n <= 16 && n == h.len()).then(|| atoi64(z));
+    }
+    let t = z.trim_ascii();
+    let digits = t
+        .strip_prefix(b"-")
+        .or_else(|| t.strip_prefix(b"+"))
+        .unwrap_or(t);
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let v = atoi64(t);
+    // Clamped means out of range (the pin's rc 2), but for i64::MIN.
+    let clamped = (v == i64::MAX
+        && t != b"9223372036854775807".as_slice()
+        && t != b"+9223372036854775807".as_slice())
+        || (v == i64::MIN && t != b"-9223372036854775808".as_slice());
+    (!clamped).then_some(v)
+}
+
+/// The pin's `sqlite3LogEst` (v0.17, `PRAGMA optimize`).
+fn log_est(x: u64) -> i32 {
+    const A: [i32; 8] = [0, 2, 3, 5, 6, 7, 8, 9];
+    let mut x = x;
+    let mut y: i32 = 40;
+    if x < 8 {
+        if x < 2 {
+            return 0;
+        }
+        while x < 8 {
+            y -= 10;
+            x <<= 1;
+        }
+    } else {
+        while x > 255 {
+            y += 40;
+            x >>= 4;
+        }
+        while x > 15 {
+            y += 10;
+            x >>= 1;
+        }
+    }
+    A.get((x & 7) as usize).copied().unwrap_or(0) + y - 10
 }
 
 /// A STRICT column's standard type name for its declaration (the
@@ -629,6 +807,16 @@ enum Obj<'x> {
 }
 
 impl<S: Storage> Connection<S> {
+    /// This connection is an attached database of another (v0.16,
+    /// `attach`).
+    #[cfg(feature = "journal_modes")]
+    fn is_attached(&self) -> bool {
+        #[cfg(feature = "attach")]
+        return self.alias.is_some();
+        #[cfg(not(feature = "attach"))]
+        false
+    }
+
     /// Plan a PRAGMA (validated as far as the pin's prepare
     /// validates it).
     pub(super) fn plan_pragma(
@@ -768,12 +956,22 @@ impl<S: Storage> Connection<S> {
                 #[cfg(feature = "utf16")]
                 crate::record::TextEnc::Utf16be => b"UTF-16be",
             })),
+            // The mode in force (v0.17, `journal_modes`).
+            #[cfg(feature = "journal_modes")]
+            Prag::JournalMode => {
+                #[cfg(feature = "wal")]
+                if self.pager.wal_mode() {
+                    return Ok(row1(text(b"wal")));
+                }
+                row1(text(self.pager.journal_mode().name()))
+            }
             // An in-memory database's mode is `memory` (v0.16 fix:
             // hipp's `:memory:` reported `delete`).
+            #[cfg(not(feature = "journal_modes"))]
             Prag::JournalMode if self.pager.storage().is_memory() => row1(text(b"memory")),
-            #[cfg(not(feature = "wal"))]
+            #[cfg(not(any(feature = "wal", feature = "journal_modes")))]
             Prag::JournalMode => row1(text(b"delete")),
-            #[cfg(feature = "wal")]
+            #[cfg(all(feature = "wal", not(feature = "journal_modes")))]
             Prag::JournalMode => row1(text(if self.pager.wal_mode() {
                 b"wal"
             } else {
@@ -796,7 +994,38 @@ impl<S: Storage> Connection<S> {
             // Run by the statement (`run_pragma`).
             #[cfg(feature = "autovacuum")]
             Prag::IncrementalVacuum => return Err(Error::Unsupported),
-            Prag::CacheSize => row1(int(self.cfg.cache_pages as i64)),
+            Prag::CacheSize => row1(int(i64::from(self.prag.cache_size))),
+            Prag::TempStore => row1(int(i64::from(self.prag.temp_store))),
+            Prag::CellSizeCheck => row1(int(i64::from(self.prag.cell_size_check))),
+            Prag::QueryOnly => row1(int(i64::from(self.prag.query_only))),
+            Prag::AnalysisLimit => row1(int(i64::from(self.prag.analysis_limit))),
+            Prag::DataVersion => row1(int(i64::from(self.pager.data_version))),
+            Prag::SecureDelete => row1(int(i64::from(self.pager.secure_delete))),
+            Prag::MaxPageCount => row1(int(i64::from(self.pager.max_pages))),
+            // No row for an in-memory or TEMP database (the pin's
+            // file control is not found there).
+            Prag::MmapSize if self.pager.storage().is_memory() || self.is_temp => AVec::new(),
+            Prag::MmapSize => row1(int(self.prag.mmap_size)),
+            // Rows only with mask bit 0x01, which the statement runs
+            // (`Statement::optimize`).
+            Prag::Optimize => AVec::new(),
+            // The TEMP database's (and an in-memory one's) locking is
+            // always EXCLUSIVE; unqualified, the default mode.
+            #[cfg(feature = "journal_modes")]
+            Prag::LockingMode => {
+                let x = if self.is_temp {
+                    true
+                } else if p.main_only || self.is_attached() {
+                    self.pager.exclusive()
+                } else {
+                    self.prag.lock_exclusive
+                };
+                row1(text(if x { b"exclusive" } else { b"normal" }))
+            }
+            #[cfg(feature = "pragma_lists")]
+            Prag::CompileOptions | Prag::FunctionList | Prag::ModuleList | Prag::PragmaList => {
+                self.list_rows(prag)
+            }
             Prag::BusyTimeout => row1(int(i64::from(self.prag.busy_timeout))),
             Prag::ForeignKeys => row1(int(i64::from(self.prag.foreign_keys))),
             #[cfg(feature = "foreign_keys")]
@@ -1608,8 +1837,10 @@ CAST(NULL AS TEXT) AS tbl_name, CAST(NULL AS INT) AS rootpage, CAST(NULL AS TEXT
                         | Prag::PageCount
                         | Prag::PageSize
                         | Prag::Synchronous
+                        | Prag::MaxPageCount
                 )
-                || prag.sized_journal());
+                || prag.sized_journal()
+                || prag.locking());
         if vals.len() > usize::from(has_arg) + usize::from(has_schema) {
             return Err(Error::Schema {
                 kind: SchemaKind::WrongArgumentCount,
@@ -1999,6 +2230,9 @@ impl<S: Storage> Statement<'_, S> {
             }
             return Ok(rows);
         }
+        if prag == Prag::Optimize {
+            return self.optimize(p.arg.as_ref().map(|a| a.as_slice())).await;
+        }
         let Some(arg) = p.arg.as_ref().map(|a| copy_vec(a.as_slice())) else {
             return self.conn.pragma_rows(&self.arena, &p);
         };
@@ -2126,18 +2360,22 @@ impl<S: Storage> Statement<'_, S> {
                         && eq_ci(m.as_bytes().get(..arg.len()).unwrap_or_default(), arg)
                 });
                 match mode {
-                    // An unknown mode queries the current one; an
-                    // in-memory database keeps `memory` whatever is
+                    // An unknown mode queries the current one.
+                    None => self.conn.pragma_rows(&self.arena, &p_query(&p)),
+                    #[cfg(feature = "journal_modes")]
+                    Some(m) => self.set_jmode(m, &p).await,
+                    // An in-memory database keeps `memory` whatever is
                     // asked, as on the pin (v0.16 fix: hipp's
                     // `:memory:` entered WAL mode).
-                    None => self.conn.pragma_rows(&self.arena, &p_query(&p)),
+                    #[cfg(not(feature = "journal_modes"))]
                     Some(_) if self.conn.pager.storage().is_memory() => {
                         self.conn.pragma_rows(&self.arena, &p_query(&p))
                     }
-                    #[cfg(feature = "wal")]
+                    #[cfg(all(feature = "wal", not(feature = "journal_modes")))]
                     Some(m @ (0 | 5)) => self.set_journal_mode(m == 5, &p).await,
-                    #[cfg(not(feature = "wal"))]
+                    #[cfg(not(any(feature = "wal", feature = "journal_modes")))]
                     Some(0) => Ok(row1(text(b"delete"))),
+                    #[cfg(not(feature = "journal_modes"))]
                     Some(_) => Err(Error::Unsupported),
                 }
             }
@@ -2171,13 +2409,118 @@ impl<S: Storage> Statement<'_, S> {
                 self.conn.pager.wal_cfg.size_limit = atoi64(arg).max(-1);
                 self.conn.pragma_rows(&self.arena, &p)
             }
+            // Stored and reported (v0.17): the page pool is fixed by
+            // `Config::cache_pages`.
             Prag::CacheSize => {
-                if i64::from(atoi(arg)) == self.conn.cfg.cache_pages as i64 {
-                    Ok(AVec::new())
-                } else {
-                    // The page pool is fixed by `Config`.
-                    Err(Error::Unsupported)
+                self.conn.prag.cache_size = atoi(arg);
+                Ok(AVec::new())
+            }
+            // v0.17: as the pin's `getTempStore`. A change discards
+            // the TEMP database (its `invalidateTempStorage`), which
+            // a transaction forbids.
+            Prag::TempStore => {
+                let ts = match arg.first() {
+                    Some(c @ b'0'..=b'2') => c - b'0',
+                    _ if eq_ci(arg, b"file") => 1,
+                    _ if eq_ci(arg, b"memory") => 2,
+                    _ => 0,
+                };
+                if ts != self.conn.prag.temp_store {
+                    if self.conn.temp.is_some() {
+                        if self.conn.explicit_txn {
+                            return Err(Error::Schema {
+                                kind: SchemaKind::TempStoreInTransaction,
+                            });
+                        }
+                        self.conn.temp = None;
+                    }
+                    self.conn.prag.temp_store = ts;
                 }
+                Ok(AVec::new())
+            }
+            Prag::CellSizeCheck => {
+                self.conn.prag.cell_size_check = boolean(arg);
+                Ok(AVec::new())
+            }
+            Prag::QueryOnly => {
+                self.conn.set_query_only(boolean(arg));
+                Ok(AVec::new())
+            }
+            // v0.17: a non-negative whole number (the pin's
+            // `sqlite3DecOrHexToI64` succeeding), its low 31 bits.
+            Prag::AnalysisLimit => {
+                if let Some(n) = dec_or_hex(arg).filter(|n| *n >= 0) {
+                    self.conn.prag.analysis_limit = (n & 0x7fff_ffff) as i32;
+                }
+                self.conn.pragma_rows(&self.arena, &p)
+            }
+            // v0.17: FAST is 2, else the pin's boolean; unqualified it
+            // sets every database's.
+            Prag::SecureDelete => {
+                let b = if eq_ci(arg, b"fast") {
+                    2
+                } else {
+                    u8::from(boolean(arg))
+                };
+                self.conn.pager.secure_delete = b;
+                if !p.main_only {
+                    if let Some(t) = self.conn.temp.as_deref_mut() {
+                        t.pager.secure_delete = b;
+                    }
+                    #[cfg(feature = "attach")]
+                    for a in self.conn.attached.as_mut_slice().iter_mut() {
+                        a.conn.pager.secure_delete = b;
+                    }
+                }
+                self.conn.pragma_rows(&self.arena, &p)
+            }
+            // v0.17: a positive count, at least the file's size (the
+            // pin's `OP_MaxPgcnt`); anything else queries.
+            Prag::MaxPageCount => {
+                let x = dec_or_hex(arg).map_or(0, |x| x.clamp(0, 0xffff_fffe));
+                if x > 0 {
+                    let last = if self.conn.pager.pristine() {
+                        0
+                    } else {
+                        self.conn.pager.header().page_count
+                    };
+                    self.conn.pager.max_pages = (x as u32).max(last);
+                }
+                self.conn.pragma_rows(&self.arena, &p)
+            }
+            // v0.17: negative is the default (0), capped at the pin's
+            // SQLITE_MAX_MMAP_SIZE.
+            Prag::MmapSize => {
+                self.conn.prag.mmap_size = atoi64(arg).clamp(0, 0x7fff_0000);
+                self.conn.pragma_rows(&self.arena, &p)
+            }
+            // v0.17 (`journal_modes`): NORMAL or EXCLUSIVE, else a
+            // query. Unqualified, the default mode and every attached
+            // database's (not TEMP's, always EXCLUSIVE) change too.
+            #[cfg(feature = "journal_modes")]
+            Prag::LockingMode => {
+                let want = if eq_ci(arg, b"exclusive") {
+                    Some(true)
+                } else if eq_ci(arg, b"normal") {
+                    Some(false)
+                } else {
+                    None
+                };
+                let Some(x) = want else {
+                    return self.conn.pragma_rows(&self.arena, &p_query(&p));
+                };
+                if self.conn.is_temp {
+                    return Ok(row1(text(b"exclusive")));
+                }
+                if !p.main_only && !self.conn.is_attached() {
+                    self.conn.prag.lock_exclusive = x;
+                    #[cfg(feature = "attach")]
+                    for a in self.conn.attached.as_mut_slice().iter_mut() {
+                        a.conn.pager.locking_mode(Some(x)).await;
+                    }
+                }
+                let now = self.conn.pager.locking_mode(Some(x)).await;
+                Ok(row1(text(if now { b"exclusive" } else { b"normal" })))
             }
             Prag::BusyTimeout => {
                 self.conn.prag.busy_timeout = atoi(arg).max(0);
@@ -3664,11 +4007,16 @@ impl<S: Storage> Statement<'_, S> {
                     kind: SchemaKind::WalModeInTransaction,
                 });
             }
-            if wal {
-                self.conn.pager.enter_wal().await?;
+            // The pin switches under `query_only` (v0.17): the header's
+            // version bytes are not a write it checks.
+            let qo = core::mem::replace(&mut self.conn.pager.query_only, false);
+            let r = if wal {
+                self.conn.pager.enter_wal().await
             } else {
-                self.conn.pager.leave_wal().await?;
-            }
+                self.conn.pager.leave_wal().await
+            };
+            self.conn.pager.query_only = qo;
+            r?;
         }
         self.conn.pragma_rows(&self.arena, &p_query(p))
     }
@@ -3707,4 +4055,257 @@ impl<S: Storage> Statement<'_, S> {
         push_row(&mut rows, &[int(0), int(log), int(done)]);
         Ok(rows)
     }
+}
+
+impl<S: Storage> Connection<S> {
+    /// `PRAGMA query_only` (v0.17): the flag, and every database's
+    /// pager, which refuses to begin a write while it is set.
+    pub(super) fn set_query_only(&mut self, on: bool) {
+        self.prag.query_only = on;
+        self.pager.query_only = on;
+        if let Some(t) = self.temp.as_deref_mut() {
+            t.prag.query_only = on;
+            t.pager.query_only = on;
+        }
+        #[cfg(feature = "attach")]
+        for a in self.attached.as_mut_slice().iter_mut() {
+            a.conn.set_query_only(on);
+        }
+    }
+}
+
+#[cfg(feature = "journal_modes")]
+impl<S: Storage> Statement<'_, S> {
+    /// `PRAGMA journal_mode = m` (v0.17, `journal_modes`; `m` indexes
+    /// delete, persist, off, truncate, memory, wal), as the pin's
+    /// `OP_JournalMode` decides: no change once the open transaction
+    /// has written (the mode in force is reported); WAL in or out as
+    /// `set_journal_mode` (v0.16, `wal`) does it; the other modes
+    /// through `Pager::set_journal_mode`. Reports the mode after.
+    async fn set_jmode(&mut self, m: usize, p: &PragmaPlan) -> Result<Rows, S::Error> {
+        use crate::pager::JournalMode as J;
+        let target = match m {
+            0 => Some(J::Delete),
+            1 => Some(J::Persist),
+            2 => Some(J::Off),
+            3 => Some(J::Truncate),
+            4 => Some(J::Memory),
+            _ => None,
+        };
+        #[cfg(feature = "wal")]
+        {
+            let in_wal = self.conn.pager.wal_mode();
+            // An in-memory database never enters WAL mode.
+            if target.is_none() && self.conn.pager.storage().is_memory() {
+                return self.conn.pragma_rows(&self.arena, &p_query(p));
+            }
+            if target.is_none() || in_wal {
+                let rows = self.set_journal_mode(target.is_none(), p).await?;
+                if let Some(t) = target
+                    && !self.conn.pager.wal_mode()
+                {
+                    self.conn.pager.set_journal_mode(t).await;
+                    return self.conn.pragma_rows(&self.arena, &p_query(p));
+                }
+                return Ok(rows);
+            }
+        }
+        let Some(t) = target else {
+            // WAL mode needs the `wal` leaf.
+            return Err(Error::Unsupported);
+        };
+        self.conn.pager.set_journal_mode(t).await;
+        self.conn.pragma_rows(&self.arena, &p_query(p))
+    }
+}
+
+impl<S: Storage> Statement<'_, S> {
+    /// `PRAGMA optimize [(mask)]` (v0.17), as the pin's (3.46+): for
+    /// each ordinary table of the database (not `sqlite_*`), in the
+    /// schema's hash order, that has an index without statistics, or
+    /// any table under mask bit 0x10000: ANALYZE it unless its size
+    /// (the pin's `sqlite3BtreeRowCountEst` estimate, as a LogEst) is
+    /// within 10x of the size its statistics recorded (or, with an
+    /// unanalyzed index, the table is empty). Mask bit 0x01 lists the
+    /// ANALYZE statements instead of running them; without bit 0x02
+    /// nothing is done; bit 0x10 (in the default 0xfffe) limits each
+    /// ANALYZE to 2000 rows (`analysis_limit`). Honest gaps: the pin
+    /// also re-checks a table a query of this connection used with
+    /// statistics (its TF_MaybeReanalyze), which hipp does not track;
+    /// and it visits every attached database, where hipp visits the
+    /// one the statement names.
+    async fn optimize(&mut self, arg: Option<&[u8]>) -> Result<Rows, S::Error> {
+        let mut rows: Rows = AVec::new();
+        let mask = match arg {
+            Some(a) => atoi(a) as u32,
+            None => 0xfffe,
+        };
+        if mask & 0x02 == 0 {
+            return Ok(rows);
+        }
+        let lim0 = self.conn.prag.analysis_limit;
+        let mut limit = if mask & 0x10 == 0 || (1..2000).contains(&lim0) {
+            0
+        } else {
+            2000
+        };
+        // The statistics as the pin loads them: a table's row LogEst
+        // (200 without any) and the indexes that have a row.
+        let ca = &self.conn.catalog_arena;
+        let mut stat_rows: AVec<(AVec<u8>, Option<AVec<u8>>, u64)> = AVec::new();
+        if let Some(t) = self.conn.catalog.find(ca, b"sqlite_stat1") {
+            let mut cur = ScanCursor::new(t.root);
+            while let Some((_, payload)) = cur.next_row(&mut self.conn.pager).await? {
+                let vals = crate::record::decode_record::<S::Error>(payload.as_slice(), 3)?;
+                let txt = |i: usize| match vals.as_slice().get(i) {
+                    Some(Value::Text(t)) => Some(copy_vec(t)),
+                    _ => None,
+                };
+                let (Some(tbl), idx, Some(stat)) = (txt(0), txt(1), txt(2)) else {
+                    continue;
+                };
+                let first = stat
+                    .iter()
+                    .take_while(|c| c.is_ascii_digit())
+                    .fold(0u64, |a, c| {
+                        a.saturating_mul(10).saturating_add(u64::from(c - b'0'))
+                    });
+                stat_rows.push((tbl, idx, first));
+            }
+        }
+        let ca = &self.conn.catalog_arena;
+        let mut todo: AVec<(AVec<u8>, u32, i32)> = AVec::new();
+        let mut nbtree = 0usize;
+        for o in self.conn.hash_order().iter() {
+            let Obj::Table(t) = o else { continue };
+            let tn = handle_bytes(ca, t.name);
+            if tn.len() >= 7 && eq_ci(tn.get(..7).unwrap_or_default(), b"sqlite_") {
+                continue;
+            }
+            let mut thr: i32 = 200;
+            for (tbl, idx, n) in stat_rows.iter() {
+                if !eq_ci(tbl.as_slice(), tn) {
+                    continue;
+                }
+                let partial = idx.as_ref().is_some_and(|i| {
+                    self.conn
+                        .catalog
+                        .find_index(ca, i.as_slice())
+                        .is_some_and(ix_partial)
+                });
+                if !partial {
+                    thr = log_est(*n);
+                }
+            }
+            let mut nidx = 0usize;
+            for ix in self.conn.catalog.indexes_for(ca, tn) {
+                nidx += 1;
+                let iname = handle_bytes(ca, ix.name);
+                let has = stat_rows.iter().any(|(tbl, idx, _)| {
+                    eq_ci(tbl.as_slice(), tn)
+                        && idx.as_ref().is_some_and(|i| {
+                            eq_ci(i.as_slice(), iname)
+                                || (ix_clustered(ix) && eq_ci(i.as_slice(), tn))
+                        })
+                });
+                if !has {
+                    thr = -1;
+                }
+            }
+            if !(mask & 0x10000 != 0 || (nidx > 0 && thr < 0)) {
+                continue;
+            }
+            nbtree += nidx + 1;
+            todo.push((copy_vec(tn), t.root, thr));
+        }
+        if limit > 0 && nbtree > 100 {
+            limit = (100 * limit / nbtree).max(100);
+        }
+        for (tn, root, thr) in todo.iter() {
+            let sz = match row_count_est(&mut self.conn.pager, *root).await? {
+                0 => -1,
+                n => log_est(n),
+            };
+            let skip = if *thr >= 0 {
+                let lo = if *thr >= 33 { thr - 33 } else { -1 };
+                sz >= lo && sz <= thr + 33
+            } else {
+                sz < 0
+            };
+            if skip {
+                continue;
+            }
+            if mask & 0x01 != 0 {
+                let mut q = copy_vec(b"ANALYZE \"main\".\"");
+                for &c in tn.iter() {
+                    if c == b'"' {
+                        q.push(b'"');
+                    }
+                    q.push(c);
+                }
+                q.push(b'"');
+                rows.push({
+                    let mut r = AVec::new();
+                    r.push(text(q.as_slice()));
+                    r
+                });
+                continue;
+            }
+            if limit > 0 {
+                self.conn.prag.analysis_limit = limit as i32;
+            }
+            let r = self
+                .analyze(&super::maint::Analyze::Table(tn.clone()))
+                .await;
+            self.conn.prag.analysis_limit = lim0;
+            self.finish_write(r).await?;
+        }
+        Ok(rows)
+    }
+}
+
+/// A partial index (v0.16, `expr_index`).
+fn ix_partial(ix: &crate::schema::IndexDef) -> bool {
+    #[cfg(feature = "expr_index")]
+    return ix.ext.as_ref().is_some_and(|e| e.filter.is_some());
+    #[cfg(not(feature = "expr_index"))]
+    {
+        let _ = ix;
+        false
+    }
+}
+
+/// A WITHOUT ROWID table's key (v0.16, `without_rowid`).
+fn ix_clustered(ix: &crate::schema::IndexDef) -> bool {
+    #[cfg(feature = "without_rowid")]
+    return ix.clustered;
+    #[cfg(not(feature = "without_rowid"))]
+    {
+        let _ = ix;
+        false
+    }
+}
+
+/// The pin's `sqlite3BtreeRowCountEst` on a cursor at the tree's first
+/// entry (v0.17, `PRAGMA optimize`): the leftmost leaf's cell count
+/// times each interior page's on the way down; 0 for an empty tree.
+async fn row_count_est<S: Storage>(pager: &mut Pager<S>, root: u32) -> Result<u64, S::Error> {
+    let mut page = root;
+    let mut n: u64 = 1;
+    for _ in 0..64 {
+        let idx = pager.load(page).await?;
+        let d = pager.frame_data(idx);
+        let h = btree::head::<S::Error>(d, page)?;
+        n = n.saturating_mul(u64::from(h.ncell));
+        if h.is_leaf() {
+            return Ok(n);
+        }
+        if h.ncell == 0 {
+            page = h.rightmost;
+            continue;
+        }
+        let off = btree::cell_ptr::<S::Error>(d, &h, 0, page)?;
+        page = crate::pager::be_u32(d, off);
+    }
+    Err(Error::CorruptPage { page })
 }

@@ -35,7 +35,7 @@ xl = ["max", "fts5_delete", "planner"]
 # functions, triggers, foreign keys, JSON, ...) that do not fit
 # `full`'s 512 KiB embedded budget. Std builds (the CLI, the
 # differential tests) use it; CI ratchets its size separately.
-max = ["full", "window", "triggers", "foreign_keys", "json", "expr_index", "without_rowid", "utf16", "wal", "datetime", "attach", "autovacuum", "vtab", "rtree", "fts5", "explain"]
+max = ["full", "window", "triggers", "foreign_keys", "json", "expr_index", "without_rowid", "utf16", "wal", "datetime", "attach", "autovacuum", "vtab", "rtree", "fts5", "explain", "journal_modes", "pragma_lists"]
 # Every dialect feature, without `std`: the full no_std profile
 # (what a target with room for the whole core dialect builds; CI
 # ratchets its size alongside the tiny profile's). Small dialect
@@ -428,6 +428,29 @@ vm = ["query"]
 # EXPLAIN is an unsupported statement. The tiny profile excludes it
 # per Sec. 2.
 explain = ["sql"]
+# The rollback-journal modes past DELETE (v0.17): PRAGMA journal_mode
+# = TRUNCATE (the journal is cut to zero bytes at the end of each
+# transaction), PERSIST (its header is zeroed and the file kept,
+# trimmed to journal_size_limit), MEMORY (the journal is a buffer:
+# no crash recovery) and OFF (no journal: ROLLBACK drops the cached
+# changes only, ROLLBACK TO and a failed statement undo nothing, an
+# in-memory database keeps every change), with the pin's rules for
+# when the mode may change; and PRAGMA locking_mode = NORMAL |
+# EXCLUSIVE, under which a DELETE-mode journal is kept as PERSIST
+# keeps it (hipp takes no file locks, so locking is otherwise
+# unchanged). Builds on the PRAGMA statement of `sql`, so it implies
+# `sql`. Without it those modes and locking_mode are refused
+# (Error::Unsupported). The tiny profile excludes it per Sec. 2.
+journal_modes = ["sql"]
+# The introspection lists (v0.17): PRAGMA compile_options (hipp's
+# build described in the pin's option names), function_list (the
+# pin's rows for each SQL function this build has, in the pin's
+# order), module_list (this build's virtual-table modules) and
+# pragma_list (the pragmas this build answers), and their pragma_*
+# table-valued forms. Builds on the PRAGMA statement of `sql`, so it
+# implies `sql`. Without it they are refused (Error::Unsupported).
+# The tiny profile excludes it per Sec. 2.
+pragma_lists = ["sql"]
 
 [dependencies]
 

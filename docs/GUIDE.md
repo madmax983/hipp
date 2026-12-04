@@ -278,6 +278,14 @@ with 12 operations of power the commit completes: ids 1, 2, 3
 
 With the `wal` feature, `PRAGMA journal_mode = WAL` switches to write-ahead
 logging, in SQLite's file format (see the [max profile](profiles/max.md#write-ahead-logging-wal)).
+With the `journal_modes` feature, `PRAGMA journal_mode` also takes
+`MEMORY`, `OFF`, `TRUNCATE` and `PERSIST`, and `PRAGMA locking_mode` takes
+`EXCLUSIVE`, with SQLite's files and rollback rules (see the
+[max profile](profiles/max.md#journal-modes-and-locking-journal_modes)). OFF
+and MEMORY give up crash safety, as they do on SQLite.
+`PRAGMA query_only = 1` refuses writes with
+`Schema { kind: ReadOnlyDatabase }`. `PRAGMA max_page_count` caps the file,
+and a write past the cap fails with `Schema { kind: DatabaseFull }`.
 
 ## 7. Errors
 

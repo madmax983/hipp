@@ -4,7 +4,7 @@
 hipp = { git = "https://github.com/madmax983/hipp", default-features = false, features = ["full"] }
 ```
 
-**Budget:** 512 KiB of code on thumbv7em (ratchet 498,188 B). `no_std`.
+**Budget:** 512 KiB of code on thumbv7em (ratchet 504,936 B). `no_std`.
 **Example:** [`examples/full.rs`](../../examples/full.rs).
 
 ```bash
@@ -494,6 +494,16 @@ sqlite> PRAGMA integrity_check
 ok
 sqlite> PRAGMA quick_check
 ok
+sqlite> PRAGMA cache_size
+-2000
+sqlite> PRAGMA cache_size
+500
+sqlite> PRAGMA secure_delete = fast
+2
+sqlite> PRAGMA max_page_count
+4294967294
+sqlite> INSERT INTO dept (name) VALUES ('ro')     -- under PRAGMA query_only = 1
+Error: Schema { kind: ReadOnlyDatabase }
 sqlite> SELECT tbl, idx FROM sqlite_stat1 WHERE tbl = 'emp' ORDER BY idx
 emp|emp_dept
 emp|emp_name
@@ -510,6 +520,33 @@ The PRAGMAs cover header values (`page_size`, `user_version`,
 `database_list`, ...), and `integrity_check` / `quick_check`. Each one that
 returns rows is also a table-valued `pragma_*` function. `sqlite_schema` (and
 `sqlite_master`) is readable.
+
+Settings read back as SQLite's. Some of them take effect:
+
+- `secure_delete` zeroes the pages a delete frees (`fast` does not, as on
+  SQLite).
+- `query_only` refuses writes (`ReadOnlyDatabase`).
+- `max_page_count` stops the file growing (`DatabaseFull`).
+- `analysis_limit` makes `ANALYZE` sample the first entries of each index.
+- `optimize` runs `ANALYZE` on the tables that need it, by SQLite's rules.
+- `data_version` moves when the connection's cache is reset (entering WAL
+  mode). hipp has one connection per database, so no other connection's
+  commit moves it.
+
+Others are **stored only**, because hipp has nothing for them to control:
+
+- `cache_size` (no page-cache budget; size the cache with
+  `Config::cache_pages`);
+- `mmap_size` (no memory map; capped at SQLite's 2147418112, and no row for
+  an in-memory database);
+- `temp_store` (TEMP is always in memory). Changing it still drops the TEMP
+  database, and refuses inside a transaction once TEMP exists, as on SQLite;
+- `cell_size_check` (cells are always bounds-checked).
+
+`journal_mode` is `delete` (`memory` for an in-memory database) here. The
+other journal modes and `locking_mode` come with the `journal_modes` leaf
+(max), and `function_list`, `module_list`, `pragma_list` and
+`compile_options` with `pragma_lists` (max).
 
 `VACUUM` rebuilds the file. `VACUUM INTO 'name'` writes a copy through
 `Config::vacuum_into` (a file under `std`). `REINDEX` rebuilds indexes, and

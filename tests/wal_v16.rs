@@ -956,8 +956,8 @@ fn a_second_hipp_connection_is_refused() {
 }
 
 /// `MemStorage::memory_db` is an in-memory database (v0.16 review
-/// fix): its journal mode is `memory` whatever is asked, as the pin's
-/// `:memory:` — no WAL mode, `wal_checkpoint` `0|-1|-1`. A plain
+/// fix): its journal mode is `memory` (or `off`) whatever is asked,
+/// as the pin's `:memory:` — no WAL mode, `wal_checkpoint` `0|-1|-1`. A plain
 /// `MemStorage` models a file and switches as one.
 #[test]
 fn memory_db_stays_memory() {
@@ -999,9 +999,16 @@ fn memory_db_stays_memory() {
         "PRAGMA wal_checkpoint",
         "PRAGMA journal_mode",
     ];
+    // OFF is the other mode an in-memory database takes, with the
+    // `journal_modes` leaf (v0.17), as on the pin.
+    let off = if cfg!(feature = "journal_modes") {
+        "off"
+    } else {
+        "memory"
+    };
     assert_eq!(
         rows(MemStorage::memory_db(), &sql),
-        ["memory", "memory", "memory", "0|-1|-1", "memory"]
+        ["memory", "memory", off, "0|-1|-1", off]
     );
     let file = MemStorage::new();
     let got = rows(file.clone(), &sql[..2]);

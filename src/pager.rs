@@ -26,6 +26,11 @@ pub fn super_cksum(name: &[u8]) -> u32 {
         .fold(0u32, |c, &b| c.wrapping_add(i32::from(b as i8) as u32))
 }
 pub const SECTOR_SIZE: u32 = 512;
+
+/// The pin's largest page number (`SQLITE_MAX_PAGE_COUNT`), the
+/// default `PRAGMA max_page_count` (v0.17, `sql`).
+#[cfg(feature = "sql")]
+pub const MAX_PAGE_COUNT: u32 = 0xffff_fffe;
 /// SQLITE_VERSION_NUMBER written into header offset 96 (D1 pin).
 pub const PIN_VERSION_NUMBER: u32 = 3_054_001;
 
@@ -308,6 +313,253 @@ impl Default for WalCfg {
     }
 }
 
+/// A rollback-journal mode (v0.17, `journal_modes`; `PRAGMA
+/// journal_mode`), numbered as the pin's `PAGER_JOURNALMODE_*`. WAL is
+/// `Pager::wal_mode`, not a value here.
+#[cfg(feature = "journal_modes")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JournalMode {
+    /// The journal file is deleted when the transaction ends.
+    Delete = 0,
+    /// The journal's header is zeroed when the transaction ends.
+    Persist = 1,
+    /// No journal: ROLLBACK drops the cached changes (and nothing
+    /// else), ROLLBACK TO and a failed statement undo nothing.
+    Off = 2,
+    /// The journal file is truncated to zero bytes when the
+    /// transaction ends.
+    Truncate = 3,
+    /// The journal is kept in memory: no crash recovery.
+    Memory = 4,
+}
+
+#[cfg(feature = "journal_modes")]
+impl JournalMode {
+    /// The pin's name for the mode.
+    pub fn name(self) -> &'static [u8] {
+        match self {
+            JournalMode::Delete => b"delete",
+            JournalMode::Persist => b"persist",
+            JournalMode::Off => b"off",
+            JournalMode::Truncate => b"truncate",
+            JournalMode::Memory => b"memory",
+        }
+    }
+}
+
+/// Where a MEMORY-mode journal's savepoint area starts (v0.17,
+/// `journal_modes`): offsets from here go to `MemJournal::sp`, so the
+/// area needs no room reserved past the largest rollback journal.
+#[cfg(feature = "journal_modes")]
+const MEM_SP_BASE: u64 = 1 << 48;
+
+/// A MEMORY-mode journal (v0.17, `journal_modes`): the rollback
+/// journal and the savepoint area as two buffers, read and written
+/// through the sidecar interface so replay is the file's code path.
+/// It never fails: the pager reserves room before every write
+/// (`Pager::mem_reserve`), and a read past the end reads zeros.
+#[cfg(feature = "journal_modes")]
+pub struct MemJournal<E> {
+    j: Vec<u8>,
+    sp: Vec<u8>,
+    _e: core::marker::PhantomData<E>,
+}
+
+#[cfg(feature = "journal_modes")]
+impl<E> MemJournal<E> {
+    fn new() -> MemJournal<E> {
+        MemJournal {
+            j: Vec::new(),
+            sp: Vec::new(),
+            _e: core::marker::PhantomData,
+        }
+    }
+
+    fn buf(&self, off: u64) -> (&Vec<u8>, usize) {
+        if off >= MEM_SP_BASE {
+            (&self.sp, (off - MEM_SP_BASE) as usize)
+        } else {
+            (&self.j, off as usize)
+        }
+    }
+
+    fn buf_mut(&mut self, off: u64) -> (&mut Vec<u8>, usize) {
+        if off >= MEM_SP_BASE {
+            (&mut self.sp, (off - MEM_SP_BASE) as usize)
+        } else {
+            (&mut self.j, off as usize)
+        }
+    }
+
+    /// Make room for `n` bytes at `off`, or fail (the caller's
+    /// out-of-memory error).
+    fn reserve(&mut self, off: u64, n: usize) -> bool {
+        let (v, at) = self.buf_mut(off);
+        let want = at.saturating_add(n);
+        want <= v.len() || v.try_reserve(want - v.len()).is_ok()
+    }
+}
+
+#[cfg(feature = "journal_modes")]
+impl<E> SidecarFile for MemJournal<E> {
+    type Error = E;
+    fn existed(&self) -> bool {
+        false
+    }
+    async fn len(&self) -> core::result::Result<u64, E> {
+        Ok(self.j.len() as u64)
+    }
+    async fn read_at(&self, offset: u64, buf: &mut [u8]) -> core::result::Result<(), E> {
+        let (v, at) = self.buf(offset);
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = v.get(at + i).copied().unwrap_or(0);
+        }
+        Ok(())
+    }
+    async fn write_at(&mut self, offset: u64, buf: &[u8]) -> core::result::Result<(), E> {
+        let (v, at) = self.buf_mut(offset);
+        let end = at + buf.len();
+        if v.len() < end {
+            v.resize(end, 0);
+        }
+        if let Some(d) = v.get_mut(at..end) {
+            d.copy_from_slice(buf);
+        }
+        Ok(())
+    }
+    async fn set_len(&mut self, len: u64) -> core::result::Result<(), E> {
+        self.j.truncate(len as usize);
+        Ok(())
+    }
+    async fn sync(&mut self) -> core::result::Result<(), E> {
+        Ok(())
+    }
+    async fn delete(&mut self) -> core::result::Result<(), E> {
+        self.j = Vec::new();
+        self.sp = Vec::new();
+        Ok(())
+    }
+}
+
+/// The journal file a pager method reads and writes (v0.17,
+/// `journal_modes`): the MEMORY-mode buffer while there is one, else
+/// the rollback-journal sidecar. Expands to field accesses, so the
+/// frames can be borrowed alongside.
+#[cfg(feature = "sql")]
+macro_rules! jfile {
+    ($p:ident) => {{
+        #[cfg(feature = "journal_modes")]
+        {
+            match $p.mem_j.as_mut() {
+                Some(m) => JFile::Mem(m),
+                None => JFile::Disk($p.sidecar.as_mut().ok_or(Error::OperationInFlight)?),
+            }
+        }
+        #[cfg(not(feature = "journal_modes"))]
+        {
+            JFile::Disk($p.sidecar.as_mut().expect("sidecar from open"))
+        }
+    }};
+}
+
+/// See `jfile!`.
+/// One journal call: through `JFile` with `journal_modes`, straight
+/// to the sidecar without it (no wrapper state machine in tiny).
+macro_rules! jcall {
+    ($p:ident . $m:ident ( $($a:expr),* )) => {{
+        #[cfg(feature = "journal_modes")]
+        {
+            jfile!($p).$m($($a),*).await?
+        }
+        #[cfg(not(feature = "journal_modes"))]
+        {
+            $p.sidecar
+                .as_mut()
+                .expect("sidecar from open")
+                .$m($($a),*)
+                .await
+                .map_err(Error::Storage)?
+        }
+    }};
+}
+
+/// End the transaction's journal: `Pager::end_journal` with
+/// `journal_modes`, a plain delete without it.
+macro_rules! end_journal {
+    ($p:ident) => {{
+        #[cfg(feature = "journal_modes")]
+        {
+            $p.end_journal().await
+        }
+        #[cfg(not(feature = "journal_modes"))]
+        {
+            $p.sidecar
+                .as_mut()
+                .expect("sidecar from open")
+                .delete()
+                .await
+                .map_err(Error::Storage)
+        }
+    }};
+}
+
+#[cfg(feature = "sql")]
+enum JFile<'a, F: SidecarFile> {
+    Disk(&'a mut F),
+    #[cfg(feature = "journal_modes")]
+    Mem(&'a mut MemJournal<F::Error>),
+}
+
+#[cfg(feature = "sql")]
+impl<F: SidecarFile> JFile<'_, F> {
+    async fn write_at(&mut self, off: u64, buf: &[u8]) -> Result<(), F::Error> {
+        match self {
+            JFile::Disk(f) => f.write_at(off, buf).await.map_err(Error::Storage),
+            #[cfg(feature = "journal_modes")]
+            JFile::Mem(m) => {
+                if !m.reserve(off, buf.len()) {
+                    return Err(Error::ArenaExhausted {
+                        scope: crate::error::Scope::Transaction,
+                        needed: buf.len(),
+                    });
+                }
+                m.write_at(off, buf).await.map_err(Error::Storage)
+            }
+        }
+    }
+    #[cfg(feature = "sql")]
+    async fn read_at(&mut self, off: u64, buf: &mut [u8]) -> Result<(), F::Error> {
+        match self {
+            JFile::Disk(f) => f.read_at(off, buf).await.map_err(Error::Storage),
+            #[cfg(feature = "journal_modes")]
+            JFile::Mem(m) => m.read_at(off, buf).await.map_err(Error::Storage),
+        }
+    }
+    async fn sync(&mut self) -> Result<(), F::Error> {
+        match self {
+            JFile::Disk(f) => f.sync().await.map_err(Error::Storage),
+            #[cfg(feature = "journal_modes")]
+            JFile::Mem(_) => Ok(()),
+        }
+    }
+    #[cfg(any(feature = "attach", feature = "journal_modes"))]
+    async fn len(&mut self) -> Result<u64, F::Error> {
+        match self {
+            JFile::Disk(f) => f.len().await.map_err(Error::Storage),
+            #[cfg(feature = "journal_modes")]
+            JFile::Mem(m) => m.len().await.map_err(Error::Storage),
+        }
+    }
+    #[cfg(feature = "attach")]
+    async fn set_len(&mut self, n: u64) -> Result<(), F::Error> {
+        match self {
+            JFile::Disk(f) => f.set_len(n).await.map_err(Error::Storage),
+            #[cfg(feature = "journal_modes")]
+            JFile::Mem(m) => m.set_len(n).await.map_err(Error::Storage),
+        }
+    }
+}
+
 struct Frame {
     page: u32,
     data: Vec<u8>,
@@ -457,6 +709,39 @@ pub struct Pager<S: Storage> {
     /// `attach`: phase one of a multi-database commit).
     #[cfg(feature = "attach")]
     hold: bool,
+    /// The rollback-journal mode (v0.17, `journal_modes`).
+    #[cfg(feature = "journal_modes")]
+    jmode: JournalMode,
+    /// MEMORY mode's journal (v0.17, `journal_modes`): `Some` while a
+    /// file database is in MEMORY mode.
+    #[cfg(feature = "journal_modes")]
+    mem_j: Option<MemJournal<S::Error>>,
+    /// `PRAGMA locking_mode = EXCLUSIVE` (v0.17, `journal_modes`): a
+    /// DELETE-mode journal is kept with a zeroed header, as PERSIST
+    /// keeps it (the pin's `pager_end_transaction`).
+    #[cfg(feature = "journal_modes")]
+    exclusive: bool,
+    /// A kept journal's length when this transaction began (v0.17,
+    /// `journal_modes`): older records may lie past this one's end.
+    #[cfg(feature = "journal_modes")]
+    kept_len: u64,
+    /// `PRAGMA max_page_count` (v0.17, `sql`): growing the file past
+    /// it is the pin's "database or disk is full".
+    #[cfg(feature = "sql")]
+    pub max_pages: u32,
+    /// `PRAGMA secure_delete` (v0.17, `sql`): 0 off, 1 on, 2 FAST.
+    /// Non-zero zeroes a page as it is freed.
+    #[cfg(feature = "sql")]
+    pub secure_delete: u8,
+    /// `PRAGMA query_only` (v0.17, `sql`): no write transaction
+    /// begins (the pin's "attempt to write a readonly database").
+    #[cfg(feature = "sql")]
+    pub query_only: bool,
+    /// `PRAGMA data_version` (v0.17, `sql`): the pin's counter, which
+    /// moves when the pager resets its cache (here: on entering WAL
+    /// mode; no other connection's commit is ever seen).
+    #[cfg(feature = "sql")]
+    pub data_version: u32,
 }
 
 impl<S: Storage> Pager<S> {
@@ -604,6 +889,8 @@ impl<S: Storage> Pager<S> {
         #[cfg(not(feature = "wal"))]
         let in_log = false;
         let ptrmaps = probe[52..56] != [0; 4];
+        #[cfg(feature = "journal_modes")]
+        let memdb = storage.is_memory();
         // A header that claims more pages than the file holds is
         // the pin's "malformed" (v0.16, `sql`: hipp read past the
         // end as empty pages, which integrity_check reported).
@@ -675,6 +962,26 @@ impl<S: Storage> Pager<S> {
                 super_name: None,
                 #[cfg(feature = "attach")]
                 hold: false,
+                #[cfg(feature = "journal_modes")]
+                jmode: if memdb {
+                    JournalMode::Memory
+                } else {
+                    JournalMode::Delete
+                },
+                #[cfg(feature = "journal_modes")]
+                mem_j: None,
+                #[cfg(feature = "journal_modes")]
+                exclusive: false,
+                #[cfg(feature = "journal_modes")]
+                kept_len: 0,
+                #[cfg(feature = "sql")]
+                max_pages: MAX_PAGE_COUNT,
+                #[cfg(feature = "sql")]
+                secure_delete: 0,
+                #[cfg(feature = "sql")]
+                query_only: false,
+                #[cfg(feature = "sql")]
+                data_version: 1,
             },
             is_new,
         ))
@@ -876,6 +1183,13 @@ impl<S: Storage> Pager<S> {
             CommitStage::Writing => return Ok(()),
             _ => return Err(Error::OperationInFlight),
         }
+        // `PRAGMA query_only` (v0.17, `sql`).
+        #[cfg(feature = "sql")]
+        if self.query_only {
+            return Err(Error::Schema {
+                kind: crate::error::SchemaKind::ReadOnlyDatabase,
+            });
+        }
         // Charge the transaction arena for per-txn bookkeeping
         // (dirty/journal lists sized by the page pool) — this is the
         // A9 enforcement point for the transaction scope (SPEC
@@ -911,8 +1225,28 @@ impl<S: Storage> Pager<S> {
         put_be_u32(&mut hdr, 16, self.orig_page_count);
         put_be_u32(&mut hdr, 20, SECTOR_SIZE);
         put_be_u32(&mut hdr, 24, self.header.page_size);
-        let sidecar = self.sidecar.as_mut().expect("sidecar from open");
-        sidecar.write_at(0, &hdr).await.map_err(Error::Storage)?;
+        // OFF mode (v0.17, `journal_modes`) writes no journal.
+        #[cfg(feature = "journal_modes")]
+        if self.jmode == JournalMode::Off {
+            self.txn_header = Some(self.header);
+            self.stage = CommitStage::Writing;
+            return Ok(());
+        }
+        #[cfg(feature = "journal_modes")]
+        let kept = self.keeps_journal();
+        jcall!(self.write_at(0, &hdr));
+        // A kept journal (PERSIST, or EXCLUSIVE locking; v0.17,
+        // `journal_modes`) may hold an older transaction's records past
+        // this one's: a zero page number ends replay before them
+        // (written only over such bytes, so the file does not grow).
+        #[cfg(feature = "journal_modes")]
+        {
+            let mut jf = jfile!(self);
+            self.kept_len = if kept { jf.len().await? } else { 0 };
+            if self.kept_len >= u64::from(SECTOR_SIZE) + 4 {
+                jf.write_at(u64::from(SECTOR_SIZE), &[0u8; 4]).await?;
+            }
+        }
         self.journal_len = u64::from(SECTOR_SIZE);
         self.txn_header = Some(self.header);
         self.stage = CommitStage::Writing;
@@ -935,28 +1269,47 @@ impl<S: Storage> Pager<S> {
         if self.wal.is_some() {
             return Ok(());
         }
+        // Nor does OFF mode (v0.17, `journal_modes`).
+        #[cfg(feature = "journal_modes")]
+        if self.jmode == JournalMode::Off {
+            return Ok(());
+        }
+        #[cfg(feature = "journal_modes")]
+        let kept = self.kept_len;
         let ps = self.header.page_size as usize;
         let cksum = journal_checksum(self.nonce, &self.frames[frame_idx].data);
         let mut tail = [0u8; 8];
         put_be_u32(&mut tail, 0, page);
-        let sidecar = self.sidecar.as_mut().expect("sidecar from open");
         let off = self.journal_len;
-        sidecar
-            .write_at(off, &tail[0..4])
-            .await
-            .map_err(Error::Storage)?;
-        // Write the page image directly from the frame via a split
-        // borrow dance: copy the frame ref first.
+        #[cfg(feature = "journal_modes")]
+        let mut jf = jfile!(self);
+        #[cfg(not(feature = "journal_modes"))]
+        let jf = self.sidecar.as_mut().expect("sidecar from open");
+        // `JFile` maps its errors; a bare sidecar's need mapping.
+        #[cfg(feature = "journal_modes")]
+        macro_rules! w {
+            ($e:expr) => {
+                $e.await?
+            };
+        }
+        #[cfg(not(feature = "journal_modes"))]
+        macro_rules! w {
+            ($e:expr) => {
+                $e.await.map_err(Error::Storage)?
+            };
+        }
+        w!(jf.write_at(off, &tail[0..4]));
+        // Write the page image directly from the frame (disjoint
+        // field borrows).
         let img_ptr: &[u8] = &self.frames[frame_idx].data;
-        sidecar
-            .write_at(off + 4, img_ptr)
-            .await
-            .map_err(Error::Storage)?;
+        w!(jf.write_at(off + 4, img_ptr));
         put_be_u32(&mut tail, 0, cksum);
-        sidecar
-            .write_at(off + 4 + ps as u64, &tail[0..4])
-            .await
-            .map_err(Error::Storage)?;
+        w!(jf.write_at(off + 4 + ps as u64, &tail[0..4]));
+        // The kept journal's end marker (see `begin_write`).
+        #[cfg(feature = "journal_modes")]
+        if kept >= off + 12 + ps as u64 {
+            w!(jf.write_at(off + 8 + ps as u64, &[0u8; 4]));
+        }
         self.journal_len = off + 8 + ps as u64;
         self.journaled.push(page);
         Ok(())
@@ -1116,6 +1469,8 @@ impl<S: Storage> Pager<S> {
         }
         // Grow: page_count + 1.
         let page = self.header.page_count + 1;
+        #[cfg(feature = "sql")]
+        self.check_max_page(page)?;
         self.header.page_count = page;
         self.fresh_frame(page).await
     }
@@ -1143,6 +1498,15 @@ impl<S: Storage> Pager<S> {
             return Err(Error::PageOutOfRange { page });
         }
         self.begin_write().await?;
+        // `PRAGMA secure_delete` (v0.17, `sql`): the freed page's
+        // content is overwritten with zeros, as the pin's `freePage2`
+        // does (the trunk paths below then write their 8 bytes). FAST
+        // (2) leaves freed pages as they are, as there.
+        #[cfg(feature = "sql")]
+        if self.secure_delete == 1 {
+            let idx = self.dirty_page(page).await?;
+            self.frames[idx].data.fill(0);
+        }
         if self.header.freelist_count == 0 {
             let idx = self.dirty_page(page).await?;
             let d = &mut self.frames[idx].data;
@@ -1182,6 +1546,18 @@ impl<S: Storage> Pager<S> {
         put_be_u32(d, 4, 0);
         self.header.freelist_trunk = page;
         self.header.freelist_count += 1;
+        Ok(())
+    }
+
+    /// The file may grow to `page` pages (v0.17, `sql`): `PRAGMA
+    /// max_page_count`, the pin's "database or disk is full" past it.
+    #[cfg(feature = "sql")]
+    fn check_max_page(&self, page: u32) -> Result<(), S::Error> {
+        if page > self.max_pages {
+            return Err(Error::Schema {
+                kind: crate::error::SchemaKind::DatabaseFull,
+            });
+        }
         Ok(())
     }
 
@@ -1525,15 +1901,17 @@ impl<S: Storage> Pager<S> {
                     if let Some(name) = self.super_name.take() {
                         self.write_super(name.as_slice()).await?;
                     }
-                    let sidecar = self.sidecar.as_mut().expect("sidecar from open");
                     // `PRAGMA synchronous = OFF` skips every sync
-                    // (v0.16, `wal`).
+                    // (v0.16, `wal`); OFF mode has no journal (v0.17,
+                    // `journal_modes`).
                     #[cfg(feature = "wal")]
                     let skip = self.wal_cfg.sync < 2;
                     #[cfg(not(feature = "wal"))]
                     let skip = false;
+                    #[cfg(feature = "journal_modes")]
+                    let skip = skip || self.jmode == JournalMode::Off;
                     if !skip {
-                        sidecar.sync().await.map_err(Error::Storage)?;
+                        jcall!(self.sync());
                     }
                     self.stage = CommitStage::WritePages { next: 0 };
                 }
@@ -1593,8 +1971,7 @@ impl<S: Storage> Pager<S> {
                     }
                 }
                 CommitStage::DeleteJournal => {
-                    let sidecar = self.sidecar.as_mut().expect("sidecar from open");
-                    sidecar.delete().await.map_err(Error::Storage)?;
+                    end_journal!(self)?;
                     // The deferred truncation of a shrunk auto-vacuum
                     // file (v0.16, `autovacuum`; see `SyncData`). The
                     // commit point has passed, so it is best effort: a
@@ -1630,6 +2007,142 @@ impl<S: Storage> Pager<S> {
         }
     }
 
+    /// End the transaction's journal (the commit point, or the end
+    /// of a rollback): delete the file, or as the mode says (v0.17,
+    /// `journal_modes`, the pin's `pager_end_transaction`) truncate it
+    /// (TRUNCATE), zero its header (PERSIST, or any mode but WAL under
+    /// EXCLUSIVE locking; then cut to `journal_size_limit`), or drop
+    /// the MEMORY buffer. Without the leaf, `end_journal!` deletes
+    /// the file inline.
+    #[cfg(feature = "journal_modes")]
+    async fn end_journal(&mut self) -> Result<(), S::Error> {
+        {
+            if let Some(m) = self.mem_j.as_mut() {
+                return m.delete().await.map_err(Error::Storage);
+            }
+            if self.jmode == JournalMode::Off {
+                return Ok(());
+            }
+            #[cfg(feature = "wal")]
+            let (sync, limit) = (self.wal_cfg.sync >= 2, self.wal_cfg.size_limit);
+            #[cfg(not(feature = "wal"))]
+            let (sync, limit) = (true, -1i64);
+            let written = self.journal_len > 0;
+            let truncate = self.jmode == JournalMode::Truncate;
+            let keep = self.keeps_journal();
+            let sc = self.sidecar.as_mut().ok_or(Error::OperationInFlight)?;
+            if truncate || (keep && limit == 0) {
+                if written {
+                    sc.set_len(0).await.map_err(Error::Storage)?;
+                    if sync {
+                        sc.sync().await.map_err(Error::Storage)?;
+                    }
+                }
+                return Ok(());
+            }
+            if keep {
+                if written {
+                    sc.write_at(0, &[0u8; 28]).await.map_err(Error::Storage)?;
+                    if sync {
+                        sc.sync().await.map_err(Error::Storage)?;
+                    }
+                }
+                if limit > 0 && sc.len().await.map_err(Error::Storage)? > limit as u64 {
+                    sc.set_len(limit as u64).await.map_err(Error::Storage)?;
+                }
+                return Ok(());
+            }
+        }
+        let sc = self.sidecar.as_mut().ok_or(Error::OperationInFlight)?;
+        sc.delete().await.map_err(Error::Storage)
+    }
+
+    /// The journal file outlives its transaction, its header zeroed
+    /// (v0.17, `journal_modes`): PERSIST, or EXCLUSIVE locking.
+    #[cfg(feature = "journal_modes")]
+    fn keeps_journal(&self) -> bool {
+        self.mem_j.is_none()
+            && (self.jmode == JournalMode::Persist
+                || (self.exclusive && self.jmode != JournalMode::Off))
+    }
+
+    /// The rollback-journal mode (v0.17, `journal_modes`).
+    #[cfg(feature = "journal_modes")]
+    pub fn journal_mode(&self) -> JournalMode {
+        self.jmode
+    }
+
+    /// Set the rollback-journal mode (v0.17, `journal_modes`), as the
+    /// pin's `sqlite3PagerSetJournalMode`: an in-memory database takes
+    /// only MEMORY and OFF; leaving PERSIST or TRUNCATE for a mode
+    /// that keeps no file deletes the kept journal (unless locking is
+    /// EXCLUSIVE). The caller has checked no transaction has written.
+    #[cfg(feature = "journal_modes")]
+    pub async fn set_journal_mode(&mut self, mode: JournalMode) -> JournalMode {
+        let old = self.jmode;
+        if self.storage.is_memory() && !matches!(mode, JournalMode::Memory | JournalMode::Off) {
+            return old;
+        }
+        if mode == old || self.stage != CommitStage::Idle {
+            return old;
+        }
+        self.jmode = mode;
+        if !self.exclusive
+            && matches!(old, JournalMode::Persist | JournalMode::Truncate)
+            && matches!(
+                mode,
+                JournalMode::Delete | JournalMode::Off | JournalMode::Memory
+            )
+            && let Some(sc) = self.sidecar.as_mut()
+        {
+            let _ = sc.delete().await;
+        }
+        self.mem_j = if mode == JournalMode::Memory && !self.storage.is_memory() {
+            Some(MemJournal::new())
+        } else {
+            None
+        };
+        mode
+    }
+
+    /// The locking mode is EXCLUSIVE (v0.17, `journal_modes`).
+    #[cfg(feature = "journal_modes")]
+    pub fn exclusive(&self) -> bool {
+        self.exclusive || self.storage.is_memory()
+    }
+
+    /// `PRAGMA locking_mode` (v0.17, `journal_modes`): `Some` sets
+    /// EXCLUSIVE (true) or NORMAL; answers the mode in force. An
+    /// in-memory database is always EXCLUSIVE, as the pin's temporary
+    /// files are.
+    #[cfg(feature = "journal_modes")]
+    pub async fn locking_mode(&mut self, set: Option<bool>) -> bool {
+        if self.storage.is_memory() {
+            return true;
+        }
+        if let Some(x) = set {
+            if !x {
+                self.drop_kept_journal().await;
+            }
+            self.exclusive = x;
+        }
+        self.exclusive
+    }
+
+    /// The journal a DELETE-mode transaction kept under EXCLUSIVE
+    /// locking goes once the lock would be released (v0.17,
+    /// `journal_modes`): on the switch back to NORMAL, and at close.
+    #[cfg(feature = "journal_modes")]
+    pub async fn drop_kept_journal(&mut self) {
+        if self.exclusive
+            && self.jmode == JournalMode::Delete
+            && self.stage == CommitStage::Idle
+            && let Some(sc) = self.sidecar.as_mut()
+        {
+            let _ = sc.delete().await;
+        }
+    }
+
     /// This pager's write transaction needs a super-journal when it
     /// commits with others (v0.16, `attach`; the pin's `aMJNeeded`):
     /// a rollback journal (not WAL), a database with a file (not
@@ -1638,6 +2151,12 @@ impl<S: Storage> Pager<S> {
     pub fn super_candidate(&self) -> bool {
         #[cfg(feature = "wal")]
         if self.wal.is_some() || self.wal_cfg.sync == 0 {
+            return false;
+        }
+        // A MEMORY or OFF journal takes no part (v0.17,
+        // `journal_modes`; the pin's `aMJNeeded`).
+        #[cfg(feature = "journal_modes")]
+        if matches!(self.jmode, JournalMode::Off | JournalMode::Memory) {
             return false;
         }
         self.stage == CommitStage::Writing
@@ -1709,17 +2228,14 @@ impl<S: Storage> Pager<S> {
         put_be_u32(&mut tail, 0, len);
         put_be_u32(&mut tail, 4, super_cksum(name));
         tail[8..16].copy_from_slice(&JOURNAL_MAGIC);
-        let sidecar = self.sidecar.as_mut().expect("sidecar from open");
-        sidecar.write_at(off, &head).await.map_err(Error::Storage)?;
-        sidecar
-            .write_at(off + 4, name)
-            .await
-            .map_err(Error::Storage)?;
+        let mut jf = jfile!(self);
+        jf.write_at(off, &head).await?;
+        jf.write_at(off + 4, name).await?;
         let end = off + 4 + u64::from(len);
-        sidecar.write_at(end, &tail).await.map_err(Error::Storage)?;
+        jf.write_at(end, &tail).await?;
         let total = end + 16;
-        if sidecar.len().await.map_err(Error::Storage)? > total {
-            sidecar.set_len(total).await.map_err(Error::Storage)?;
+        if jf.len().await? > total {
+            jf.set_len(total).await?;
         }
         self.journal_len = total;
         Ok(())
@@ -1736,6 +2252,16 @@ impl<S: Storage> Pager<S> {
         }
         #[cfg(feature = "sql")]
         self.sp_clear();
+        // An in-memory database in OFF mode keeps its changes (v0.17,
+        // `journal_modes`): the pin's pages are the database, and no
+        // journal restores them.
+        #[cfg(feature = "journal_modes")]
+        if self.jmode == JournalMode::Off
+            && self.storage.is_memory()
+            && self.stage == CommitStage::Writing
+        {
+            return self.drive_commit().await;
+        }
         match self.stage {
             CommitStage::Idle => return Ok(()),
             // WAL mode (v0.16, `wal`): nothing reached the database
@@ -1753,8 +2279,7 @@ impl<S: Storage> Pager<S> {
                 self.drop_sp_file().await;
             }
             CommitStage::Writing if !self.spilled => {
-                let sidecar = self.sidecar.as_mut().expect("sidecar from open");
-                sidecar.delete().await.map_err(Error::Storage)?;
+                end_journal!(self)?;
                 // No data page has moved: restore the in-memory
                 // header (schema cookie / freelist / page count may
                 // have been mutated by the aborted txn).
@@ -1768,12 +2293,23 @@ impl<S: Storage> Pager<S> {
                 // Borrowed in place (v0.16 fix, ungated: the sidecar
                 // was taken out and lost when the replay failed, so
                 // the next transaction panicked).
-                let sc = self.sidecar.as_mut().expect("sidecar from open");
-                let jlen = sc.len().await.map_err(Error::Storage)?;
-                if jlen > 0 {
-                    replay_journal(&mut self.storage, sc, jlen).await?;
-                } else {
-                    sc.delete().await.map_err(Error::Storage)?;
+                #[cfg(feature = "journal_modes")]
+                if let Some(m) = self.mem_j.as_mut() {
+                    let jlen = m.len().await.map_err(Error::Storage)?;
+                    replay_journal(&mut self.storage, m, jlen).await?;
+                }
+                #[cfg(feature = "journal_modes")]
+                let file = self.mem_j.is_none() && self.jmode != JournalMode::Off;
+                #[cfg(not(feature = "journal_modes"))]
+                let file = true;
+                if file {
+                    let sc = self.sidecar.as_mut().expect("sidecar from open");
+                    let jlen = sc.len().await.map_err(Error::Storage)?;
+                    if jlen > 0 {
+                        replay_journal(&mut self.storage, sc, jlen).await?;
+                    } else {
+                        sc.delete().await.map_err(Error::Storage)?;
+                    }
                 }
                 // Restore header counters from the rolled-back page 1.
                 let mut probe = [0u8; 100];
@@ -1837,6 +2373,12 @@ impl<S: Storage> Pager<S> {
         if since.iter().any(|r| r.page == page) {
             return Ok(());
         }
+        // OFF mode (v0.17, `journal_modes`): ROLLBACK TO undoes
+        // nothing, as on the pin, so nothing is recorded.
+        #[cfg(feature = "journal_modes")]
+        if self.jmode == JournalMode::Off {
+            return Ok(());
+        }
         // WAL mode (v0.16, `wal`) keeps no rollback journal: every
         // image is copied to the savepoint area, which starts past a
         // zero first sector (a hot-journal check never takes it for
@@ -1862,6 +2404,12 @@ impl<S: Storage> Pager<S> {
                 self.sub_off = u64::from(SECTOR_SIZE);
                 self.sp_file = true;
             }
+            // A MEMORY-mode journal's area is a buffer of its own
+            // (v0.17, `journal_modes`).
+            #[cfg(feature = "journal_modes")]
+            if self.sub_off == 0 && self.mem_j.is_some() {
+                self.sub_off = MEM_SP_BASE;
+            }
             if self.sub_off == 0 {
                 // Past the largest rollback journal this transaction
                 // can write (every original page once), plus one
@@ -1870,18 +2418,12 @@ impl<S: Storage> Pager<S> {
                     + (u64::from(self.orig_page_count) + 1).saturating_mul(ps + 8);
             }
             let off = self.sub_off;
-            let Some(sc) = self.sidecar.as_mut() else {
-                return Err(Error::OperationInFlight);
-            };
-            sc.write_at(off, &self.frames[idx].data)
-                .await
-                .map_err(Error::Storage)?;
+            let mut jf = jfile!(self);
+            jf.write_at(off, &self.frames[idx].data).await?;
             // Four zero bytes after each image: the journal file
             // never ends in the journal magic, which the pin would
             // read as a super-journal name.
-            sc.write_at(off + ps, &[0u8; 4])
-                .await
-                .map_err(Error::Storage)?;
+            jf.write_at(off + ps, &[0u8; 4]).await?;
             self.sub_off = off + ps + 4;
             off
         } else {
@@ -1982,6 +2524,14 @@ impl<S: Storage> Pager<S> {
             return Ok(());
         };
         let (start, hdr) = (m.sub_len, m.header);
+        // OFF mode undoes nothing (v0.17, `journal_modes`; the pin
+        // plays back no journal): the savepoint stays, its changes too.
+        #[cfg(feature = "journal_modes")]
+        if self.jmode == JournalMode::Off {
+            self.sub.truncate(start);
+            self.sp.truncate(level + 1);
+            return Ok(());
+        }
         // The last page kept: this savepoint's size, or (v0.16,
         // `autovacuum`) an older savepoint's when larger — `PRAGMA
         // incremental_vacuum` shrinks the file, and a page past this
@@ -2021,12 +2571,7 @@ impl<S: Storage> Pager<S> {
                 continue;
             }
             done.push(page);
-            let Some(sc) = self.sidecar.as_ref() else {
-                return Err(Error::OperationInFlight);
-            };
-            sc.read_at(rec.off, buf.as_mut_slice())
-                .await
-                .map_err(Error::Storage)?;
+            jfile!(self).read_at(rec.off, buf.as_mut_slice()).await?;
             let idx = self.frame_slot(page).await?;
             let f = &mut self.frames[idx];
             f.data.copy_from_slice(buf.as_slice());
@@ -2103,10 +2648,7 @@ impl<S: Storage> Pager<S> {
             let idx = self.load(page).await?;
             self.journal_original(page, idx).await?;
         }
-        let Some(sc) = self.sidecar.as_mut() else {
-            return Err(Error::OperationInFlight);
-        };
-        sc.sync().await.map_err(Error::Storage)?;
+        jfile!(self).sync().await?;
         // From here the main file changes: a rollback must replay
         // the journal.
         self.spilled = true;
@@ -2114,11 +2656,7 @@ impl<S: Storage> Pager<S> {
             let _ = self.rollback().await;
             return Err(e);
         }
-        let deleted = match self.sidecar.as_mut() {
-            Some(sc) => sc.delete().await.map_err(Error::Storage),
-            None => Err(Error::OperationInFlight),
-        };
-        if let Err(e) = deleted {
+        if let Err(e) = end_journal!(self) {
             let _ = self.rollback().await;
             return Err(e);
         }
@@ -2218,6 +2756,8 @@ impl<S: Storage> Pager<S> {
         if page == pend {
             page += 1;
         }
+        #[cfg(feature = "sql")]
+        self.check_max_page(page)?;
         if crate::autovac::is_ptrmap(usable, ps, page) {
             self.header.page_count = page;
             self.grow_frame(page).await?;
@@ -2505,6 +3045,11 @@ impl<S: Storage> Pager<S> {
         };
         self.wal = Some(w);
         self.wal_fresh = true;
+        // The pin resets its cache to open the log (v0.17, `sql`).
+        #[cfg(feature = "sql")]
+        {
+            self.data_version = self.data_version.wrapping_add(1);
+        }
         Ok(())
     }
 
@@ -2844,9 +3389,9 @@ async fn del_super<S: Storage>(storage: &mut S, name: &[u8]) -> Result<(), S::Er
     sup.delete().await.map_err(Error::Storage)
 }
 
-async fn replay_journal<S: Storage>(
+async fn replay_journal<S: Storage, J: SidecarFile<Error = S::Error>>(
     storage: &mut S,
-    sidecar: &mut S::Sidecar,
+    sidecar: &mut J,
     jlen: u64,
 ) -> Result<bool, S::Error> {
     let mut hdr = [0u8; 28];

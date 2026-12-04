@@ -15,6 +15,47 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### Parity: pragmas — journal modes and the refused pragmas (2026-12-04, issue #55)
+
+**Built.**
+
+- **`journal_modes` leaf (max, xl): MEMORY / OFF / TRUNCATE / PERSIST and `locking_mode`.**
+  - The pager ends a transaction as the pin's `pager_end_transaction` does: it deletes the journal, truncates it, or zeroes its 28-byte header and then applies `journal_size_limit`.
+  - A kept journal's stale tail is fenced off: a zero page number after the header, and an end marker after each record written over old bytes. The file never grows for this, so PERSIST journal sizes match the pin's.
+  - MEMORY journals into a heap buffer (`MemJournal`, allocated with `try_reserve`, so exhaustion is `ArenaExhausted`). Savepoints use the same buffer.
+  - OFF writes no journal. ROLLBACK drops the cache; ROLLBACK TO and a failed statement undo nothing. An in-memory database keeps every change.
+  - The mode does not change once a transaction has written. An in-memory database takes only MEMORY or OFF.
+  - Under EXCLUSIVE locking, a DELETE-mode journal is kept with a zeroed header and deleted at close or on the switch back to NORMAL. `temp.locking_mode` is `exclusive`.
+- **Under `sql` (full and up).**
+  - `query_only`: a statement check, plus the pager's `begin_write`. Switching to WAL clears it for the switch, as on the pin.
+  - `max_page_count`: the pin's OP_MaxPgcnt clamp, then `DatabaseFull` past the limit.
+  - `secure_delete`: ON zeroes freed pages in `free_page`, as `freePage2` does. FAST leaves them, as the pin's BTS_OVERWRITE alone does.
+  - `data_version` starts at 1 and moves on entering WAL mode.
+  - `analysis_limit`: distinct counts come from the first limit+1 index entries, and the row count is exact.
+  - `optimize`: masks 0x01 / 0x02 / 0x10 / 0x10000, IfSizeBetween at ±33 LogEst, and nLimit 2000 scaled when there are more than 100 B-trees.
+  - Stored only (they change nothing else in hipp; documented on the profile pages): `cache_size` (default -2000), `temp_store` (a change drops TEMP, and is refused in a transaction once TEMP exists), `mmap_size` (capped at 0x7fff0000, no row for in-memory or TEMP), `cell_size_check`.
+- **`pragma_lists` leaf (max, xl).**
+  - `function_list` is the pin's 196 rows, packed into `u16` codes and filtered to the functions this build has.
+  - `module_list` and `pragma_list` are filtered the same way.
+  - `compile_options` names hipp's build in SQLite's option words.
+- **Ungated `ANALYZE` fixes.** A table whose indexes are all partial gets its row count (`needTableCnt`). An empty partial index gets a "0 0..." row.
+
+**Evidence.**
+
+- `tests/pragmas_v17.rs` covers stored values, query_only, temp_store, secure_delete bytes, max_page_count, each mode's files, OFF / MEMORY rollback, mode changes inside a transaction, exclusive locking, optimize, analysis_limit and the lists.
+- Its `pin_agrees` test runs against the live pin in CI.
+- `tests/crash.rs::v17_crash_persist_journal_with_stale_tail` cuts power at every operation of a small PERSIST transaction behind a long stale journal. Each reopen finds the pre-image or the post-image, and the integrity check passes.
+- Every probe script also matched Python's sqlite3 3.53.1. The 3.54.1 pin could not be fetched or built in this cloud session, so CI's live pin is the check of record.
+- The full workspace run against main, with the same approximate oracle, had no new failures.
+- Sizes: tiny unchanged (the journal dispatch compiles to the old direct sidecar calls without the leaf), full +5,788 B, max +17,592 B, xl +13,960 B. All are under `justify_over`.
+
+**Honest gaps.**
+
+- `optimize` does not track the pin's TF_MaybeReanalyze or visit attached databases. With 4 or more tables, its visit order is hipp's hash order (as `table_list`).
+- The lists hold the library's functions and modules, not the pin's CLI and lazily registered extras (`pragma_*`, `json_*` eponymous modules, CLI-only functions). They are taken from 3.53.1's list.
+- A rolled-back replay deletes the journal even in PERSIST mode. The pin keeps it zeroed. Recovery is the same.
+- In-page cell deletion leaves no residue even with `secure_delete` OFF. The pin's bytes keep the old cell content there.
+- hipp is one connection per database, so `data_version` never sees another connection's commit, and `locking_mode` has no other process to lock out.
 ### Parity: order_eqp — review fixes (2026-11-22)
 
 Five review findings on `order_eqp` (38e4c53), each reproduced and

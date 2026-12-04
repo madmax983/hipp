@@ -518,9 +518,22 @@ pub enum SchemaKind {
     /// larger rowid exists and AUTOINCREMENT never reuses one.
     /// Insert with an explicit smaller rowid, or reset the table's
     /// `sqlite_sequence` row. Also a table holding every positive
-    /// rowid, with no rowid left for a new row.
+    /// rowid, with no rowid left for a new row. Also (v0.17) a
+    /// write that would grow the file past `PRAGMA max_page_count`:
+    /// raise the limit.
     #[cfg(feature = "sql")]
     DatabaseFull,
+    /// A write while `PRAGMA query_only` is on (v0.17, `sql`; the
+    /// pin's "attempt to write a readonly database"). Turn it off
+    /// with `PRAGMA query_only = 0`.
+    #[cfg(feature = "sql")]
+    ReadOnlyDatabase,
+    /// `PRAGMA temp_store` changed inside a transaction while the TEMP
+    /// database exists (v0.17, `sql`; the pin's "temporary storage
+    /// cannot be changed from within a transaction"): the change
+    /// discards the TEMP database. Change it outside the transaction.
+    #[cfg(feature = "sql")]
+    TempStoreInTransaction,
     /// A write to a table (or view) that has triggers, in a build
     /// without the `triggers` feature (v0.16, every profile): the
     /// triggers would not fire, so the write is refused rather

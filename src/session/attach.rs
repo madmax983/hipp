@@ -1993,6 +1993,11 @@ impl<S: Storage> Connection<S> {
             Box::pin(Connection::open(storage, self.cfg.clone()));
         let mut c = open.await?;
         c.alias = Some(copy_vec(name));
+        // v0.17: `query_only` holds there; it takes the default
+        // locking mode (`journal_modes`).
+        c.set_query_only(self.prag.query_only);
+        #[cfg(feature = "journal_modes")]
+        c.pager.locking_mode(Some(self.prag.lock_exclusive)).await;
         // The pin's rule: an attached database stores text as main
         // does; an empty one takes main's encoding.
         #[cfg(feature = "utf16")]

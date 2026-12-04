@@ -1666,7 +1666,7 @@ impl<S: Storage> Connection<S> {
             #[cfg(feature = "query")]
             env: crate::query::Env::new(seed),
             #[cfg(feature = "sql")]
-            prag: pragma::PragState::default(),
+            prag: pragma::PragState::new(),
             #[cfg(feature = "sql")]
             alter_trace: None,
             #[cfg(feature = "sql")]
@@ -6764,9 +6764,16 @@ impl<S: Storage> Connection<S> {
         #[cfg(feature = "attach")]
         self.close_attached().await;
         #[cfg(feature = "wal")]
-        return self.pager.close_wal().await;
+        let r = self.pager.close_wal().await;
         #[cfg(not(feature = "wal"))]
-        self.pager.rollback().await
+        let r = self.pager.rollback().await;
+        // A journal kept under EXCLUSIVE locking goes (v0.17,
+        // `journal_modes`), as the pin's close releases the lock.
+        #[cfg(feature = "journal_modes")]
+        if r.is_ok() {
+            self.pager.drop_kept_journal().await;
+        }
+        r
     }
 
     /// Roll back the connection's open transaction, if any.
@@ -8065,6 +8072,30 @@ impl<'c, S: Storage> Statement<'c, S> {
             // read none of their rows).
             #[cfg(feature = "attach")]
             self.conn.lock_ext();
+            // `PRAGMA query_only` (v0.17): a statement that writes is
+            // refused before it starts, rows or not, as the pin's
+            // OP_Transaction refuses it (DDL meets the pager's check
+            // when it writes: an IF [NOT] EXISTS no-op is allowed).
+            if self.conn.prag.query_only
+                && matches!(
+                    self.plan,
+                    Plan::Insert { .. } | Plan::BeginImmediate | Plan::Maint(_)
+                ) | {
+                    #[cfg(feature = "write")]
+                    {
+                        matches!(self.plan, Plan::Update { .. } | Plan::Delete { .. })
+                    }
+                    #[cfg(not(feature = "write"))]
+                    {
+                        false
+                    }
+                }
+                && !self.query_only_ok()
+            {
+                return Err(Error::Schema {
+                    kind: SchemaKind::ReadOnlyDatabase,
+                });
+            }
         }
         #[cfg(feature = "sql")]
         let was_txn = self.conn.explicit_txn;

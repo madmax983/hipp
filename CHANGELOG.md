@@ -5,6 +5,36 @@ All notable changes to hipp. Versions follow the milestones in
 
 ## Unreleased (0.17)
 
+### Pragmas and journal modes (issue #55)
+
+- `PRAGMA journal_mode` takes `MEMORY`, `OFF`, `TRUNCATE` and
+  `PERSIST`, and `PRAGMA locking_mode` takes `EXCLUSIVE`, with
+  SQLite's files and rollback rules. Both come with the new
+  `journal_modes` leaf (in `max` and `xl`). PERSIST keeps the journal
+  with a zeroed header, and a later transaction marks the end of its
+  records, so a crash never replays a stale tail. OFF rolls back as
+  SQLite does: `ROLLBACK` drops the cached changes, and `ROLLBACK TO`
+  undoes nothing. An in-memory database takes MEMORY or OFF only.
+- New pragmas under `sql` (full and up):
+  - `query_only` refuses writes (`SchemaKind::ReadOnlyDatabase`).
+  - `max_page_count` caps the file (`SchemaKind::DatabaseFull`).
+  - `secure_delete` zeroes freed pages.
+  - `data_version`.
+  - `analysis_limit` makes `ANALYZE` sample, as SQLite does.
+  - `optimize` follows SQLite 3.46+'s rules.
+- `cache_size`, `temp_store`, `mmap_size` and `cell_size_check` are
+  stored and read back as SQLite's. They change nothing else in hipp
+  (the profile pages say so). `cache_size` now reads `-2000`. Changing
+  `temp_store` drops the TEMP database, and inside a transaction it is
+  `SchemaKind::TempStoreInTransaction`, as on SQLite.
+- `function_list`, `module_list`, `pragma_list` and `compile_options`
+  describe the build. They come with the new `pragma_lists` leaf (in
+  `max` and `xl`).
+- Fix (ungated): `ANALYZE` on a table whose indexes are all partial
+  now writes the table's row count. An empty partial index now gets
+  its `sqlite_stat1` row, as on SQLite.
+- Size: tiny unchanged, full +5,788 B, max +17,592 B, xl +13,960 B.
+
 ### Performance: one seek per rowid probe
 
 - A join or lookup that probes a table by rowid equality (`ON t.id =
