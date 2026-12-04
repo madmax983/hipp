@@ -7,7 +7,7 @@
 //! bundles it: `Cursor.getdescription()` is `sqlite3_column_name` and
 //! `sqlite3_column_decltype`), so this file is a claim test without
 //! the oracle binary. `names_match_the_pin_shell` also checks the
-//! names against the pinned shell's `.headers on` output when the
+//! names against the pinned shell's `-header` output when the
 //! oracle is the pin.
 #![cfg(feature = "sql")]
 
@@ -502,7 +502,20 @@ fn names_match_the_pin_shell() {
         // (The writes run on a fresh copy each time: the pin's shell
         // opens the file afresh.)
         let _ = std::fs::remove_file(&path);
-        let out = common::cli(&path, &format!("{setup}.headers on\n{sql};"));
+        // (`-header`: the shell's one-shot SQL argument takes no
+        // dot-commands.)
+        let out = std::process::Command::new(common::oracle())
+            .arg("-header")
+            .arg(&path)
+            .arg(format!("{setup}{sql};"))
+            .output()
+            .expect("oracle runs");
+        assert!(
+            out.status.success(),
+            "{sql}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let out = String::from_utf8_lossy(&out.stdout).to_string();
         let pin = out.lines().next().unwrap_or_default().to_string();
         let st = block_on(db.prepare(sql)).expect("prepare");
         let ours: Vec<String> = (0..st.column_count())
