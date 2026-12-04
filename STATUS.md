@@ -15,6 +15,74 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### Parity: error codes and messages (2026-12-04)
+
+Errors were hipp's own enum only: the CLI printed `Error: Schema {
+kind: UnknownFunction }` where the pin prints `Parse error near line 1:
+no such function: f`. Probed first: messages and extended codes on
+Python's `sqlite3` (3.53.1) and through `ctypes` (`sqlite3_errmsg`,
+`sqlite3_extended_errcode`, `sqlite3_error_offset`); the CLI's error
+line from the 3.54.1 shell's `runOneSqlLine` / `save_err_msg` /
+`shell_error_context` (the pin itself is not reachable from the cloud
+container: sqlite.org is blocked, so CI's live-pin run is the check).
+
+**Built** (ungated, every profile; `src/error/sqlite.rs`).
+- `ResultCode` (SQLite's integers: primary, extended, name, errstr) and
+  `Error::result_code()` / `SchemaKind::result_code()`: CONSTRAINT_UNIQUE
+  2067, _PRIMARYKEY 1555 (`DuplicateRowid`), _NOTNULL 1299, _CHECK 275,
+  _FOREIGNKEY 787, _TRIGGER 1811 (RAISE), _DATATYPE 3091 (STRICT),
+  MISMATCH 20, TOOBIG 18, FULL 13, NOTADB 26, CORRUPT 11, CORRUPT_VTAB
+  267, ERROR_MISSING_COLLSEQ 257, NOMEM 7 (arenas, cache), IOERR 10
+  (`Storage`), BUSY 5, LOCKED 6, RANGE 25, MISUSE 21; the rest ERROR 1.
+- `Error::message()` / `Display` (the pin's `sqlite3_errmsg()` text up
+  to any object name), `Error::message_in(sql)` (a parse error's whole
+  message from its offset: `near "X": syntax error`, `unrecognized
+  token: "X"`, `incomplete input` when only blanks / comments remain,
+  `hex literal too big: 0x..`; COMMIT vs ROLLBACK's "no transaction is
+  active"), `Error::error_offset(sql)`, `impl core::error::Error`.
+  No string is stored in an error; the tables are linked only where
+  printed (the thumb demo does not), so no profile grows.
+- CLI: `Parse error` / `Runtime error` by the phase that failed, `in Nth
+  command line argument` (SQLite's `%r` ordinals; `-cmd` by its own
+  argument), `near line N` (stdin), `near line N of FILE` (a `.read`
+  file, `<pipe>` for `.read |cmd`, also under an argument), ` (rc)` for
+  a primary code above 1, the context lines of a prepare error with an
+  offset. RAISE() prints its message; a failed file open prints the
+  pin's `unable to open database "x": unable to open database file`.
+- A nested BEGIN prepares and fails at step (the pin's OP_AutoCommit);
+  hipp refused it at prepare.
+
+**Evidence.** `tests/error_messages_v17.rs` (26 statements: codes and
+messages against the pin's; parse messages and offsets exactly),
+`hipp-cli/tests/cli_v17_errors.rs` (hipp's lines as the pin words
+them, and the same lines diffed against the live pin: exact where hipp
+has the whole message, `: NAME` inserted where not), unit tests in
+`src/error/sqlite.rs`, `examples/full.rs` (`fails_as`). Size: tiny
+-20 B, full -40 B, max -48 B, xl unchanged (the prepare-time BEGIN check
+went).
+
+**Honest gaps.**
+- No object names: `no such table`, `UNIQUE constraint failed`, `CHECK
+  constraint failed` stop where the pin names `t`, `t.a`, `a>0`; mid-text
+  names (`table t already exists`, `table t has 1 columns but 2 values
+  were supplied`, `cannot store TEXT value in INT column t.a`) become a
+  nameless sentence. Carrying names needs the raise sites to record them
+  (about 200 sites).
+- Only parse errors have an offset, so the CLI's context lines are
+  missing where the pin points at a name (`no such column: b`, `no such
+  function: f`).
+- `UniqueViolation` on a non-INTEGER PRIMARY KEY is 2067 where the pin
+  says 1555 (same primary code, same text): hipp's kind does not say
+  which constraint.
+- Several kinds cover more than one pin message (`TooManyColumns`,
+  `WindowOverride`, `PercentileFraction`, `CannotDropColumn`, the fts5
+  kinds); each gives the most common one, or a nameless summary.
+- The phase (`Parse` vs `Runtime error`) is where hipp fails, which may
+  differ from the pin's for errors hipp finds later or earlier.
+- Found while testing: hipp accepts reserved words as column names in
+  expressions (`SELECT FROM t`, `WHERE ORDER`), where the pin says `near
+  "FROM": syntax error`; hipp then fails with `no such column`.
+
 ### Parity: order_eqp — review fixes (2026-11-22)
 
 Five review findings on `order_eqp` (38e4c53), each reproduced and

@@ -433,14 +433,17 @@ fn txn_state_errors() {
                 "{sql}: {e:?}"
             );
         }
-        // Nested BEGIN is refused at prepare time already.
+        // Nested BEGIN prepares and is refused when stepped, as the
+        // pin's (v0.17: its shell reports a `Runtime error`).
         exec(&mut db, "BEGIN").await.unwrap();
-        let r = db.prepare("BEGIN").await;
+        let mut st = db.prepare("BEGIN").await.expect("nested BEGIN prepares");
+        let r = st.step().await;
         assert!(
             matches!(r, Err(Error::TransactionState { nested: true })),
             "nested begin: {:?}",
             r.err()
         );
+        drop(st);
         // A read-only bracket commits fine (no journal ever opened).
         exec(&mut db, "COMMIT").await.unwrap();
         assert!(!db.in_explicit_transaction());

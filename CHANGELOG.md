@@ -5,6 +5,36 @@ All notable changes to hipp. Versions follow the milestones in
 
 ## Unreleased (0.17)
 
+### SQLite result codes and error messages
+
+- Every `hipp::Error` now says what SQLite 3.54.1 reports for the same
+  failure. `Error::result_code()` returns the extended result code as a
+  new `hipp::ResultCode` (`.get()` 2067, `.primary()` 19, `.name()`
+  `SQLITE_CONSTRAINT_UNIQUE`, `.description()`). `Error::message()` and
+  the new `Display` impl give SQLite's `sqlite3_errmsg()` text (`no such
+  table`, `UNIQUE constraint failed`, `integer overflow`).
+  `Error::message_in(sql)` renders a parse error exactly as SQLite does
+  (`near ";": syntax error`, `unrecognized token: "'abc"`, `incomplete
+  input`), and `Error::error_offset(sql)` is SQLite's
+  `sqlite3_error_offset()`. `Error` implements `core::error::Error`.
+  `ParseKind` is re-exported at the crate root. hipp's errors still carry
+  no strings, so where SQLite's message names an object (`no such table:
+  t`) hipp's leaves the name out. The text is linked only into programs
+  that print it: no profile grows.
+- The CLI prints an SQL error as `sqlite3` does: `Parse error` /
+  `Runtime error`, where the SQL came from (`in 2nd command line
+  argument`, `near line 3`, `near line 3 of f.sql`), the message, the
+  primary result code above 1 (`(19)`), and a parse error's `^--- error
+  here` context lines. It printed hipp's debug text before (`Error:
+  Schema { kind: UnknownTable }`). A trigger's `RAISE()` prints its
+  message. Opening a file that cannot be opened prints the pin's
+  `unable to open database "x": unable to open database file`.
+- A nested `BEGIN` now prepares and fails when stepped, as in SQLite
+  (the CLI reports it as a `Runtime error`). It failed at prepare
+  before. Size: tiny -20 B, full -40 B, max -48 B.
+- `hipp-runtimes`' `try_rows` / `rows` errors are the message text
+  (`no such table`), not the debug text.
+
 ### Performance: one seek per rowid probe
 
 - A join or lookup that probes a table by rowid equality (`ON t.id =

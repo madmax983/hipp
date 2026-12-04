@@ -6,6 +6,12 @@ modes, dot-commands and error messages. Its output can be diffed byte for
 byte against the real shell's, and its main job is the differential test
 suite (`hipp-cli/tests/`). It also works for exploring a database.
 
+An SQL error prints the pin's line (`Parse error near line 3: near ";":
+syntax error`, `Runtime error in 2nd command line argument: ... (19)`,
+with the `^--- error here` context of a parse error). Where the pin's
+message names an object (`no such table: t`), hipp's leaves the name
+out, and only a parse error carries the context lines.
+
 It is a separate `std` crate in the workspace, built on the default (`xl`)
 profile. It adds 0 bytes to the core library's builds.
 

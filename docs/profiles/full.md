@@ -61,6 +61,24 @@ sqlite> UPDATE emp SET total = 0
 Error: Schema { kind: GeneratedColumnWrite }
 ```
 
+Each error also carries SQLite's result code and message
+(`Error::result_code`, `Error::message_in`; every profile). Where SQLite's
+message names an object (`no such table: nowhere`), hipp's stops before the
+name:
+
+```text
+sqlite> INSERT INTO emp (name, salary) VALUES ('neg', -1)
+Error: CHECK constraint failed (275 SQLITE_CONSTRAINT_CHECK)
+sqlite> INSERT INTO dept (name) VALUES ('eng')
+Error: UNIQUE constraint failed (2067 SQLITE_CONSTRAINT_UNIQUE)
+sqlite> SELECT * FROM nowhere
+Error: no such table (1 SQLITE_ERROR)
+sqlite> SELECT name FROM emp WHERE
+Error: incomplete input (1 SQLITE_ERROR)
+sqlite> SELECT name FROM emp WHERE id = ;
+Error: near ";": syntax error (1 SQLITE_ERROR)
+```
+
 STRICT tables enforce column types (`ANY` accepts anything):
 
 ```text
