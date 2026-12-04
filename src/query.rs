@@ -310,6 +310,24 @@ pub enum ScalarFn {
     /// `'3.54.1'`.
     #[cfg(feature = "sql")]
     SqliteVersion,
+    /// `sqlite_source_id()` (v0.17, `sql`): the pin's source id.
+    #[cfg(feature = "sql")]
+    SqliteSourceId,
+    /// `sqlite_compileoption_used(X)` (v0.17, `sql`): whether hipp
+    /// claims the compile option (`crate::func::COMPILE_OPTIONS`).
+    #[cfg(feature = "sql")]
+    CompileoptionUsed,
+    /// `sqlite_compileoption_get(N)` (v0.17, `sql`): the N-th
+    /// claimed compile option, or NULL.
+    #[cfg(feature = "sql")]
+    CompileoptionGet,
+    /// `unistr(X)` (v0.17, `sql`): X with its `\` escapes decoded.
+    #[cfg(feature = "sql")]
+    Unistr,
+    /// `unistr_quote(X)` (v0.17, `sql`): `quote(X)`, with a text's
+    /// control characters written as `unistr()` escapes.
+    #[cfg(feature = "sql")]
+    UnistrQuote,
     /// The math functions (v0.16, leaf feature `math`):
     /// `crate::math::eval`.
     #[cfg(feature = "math")]
@@ -332,6 +350,20 @@ pub enum ScalarFn {
 }
 
 impl ScalarFn {
+    /// Whether the pin registers the function `SQLITE_FUNC_SLOCHNG`
+    /// (v0.17: its `DFUNCTION`s): non-deterministic, yet constant
+    /// within a statement.
+    #[cfg(feature = "sql")]
+    pub fn slow_change(self) -> bool {
+        matches!(
+            self,
+            ScalarFn::SqliteVersion
+                | ScalarFn::SqliteSourceId
+                | ScalarFn::CompileoptionUsed
+                | ScalarFn::CompileoptionGet
+        )
+    }
+
     /// Whether the pin counts the function non-deterministic
     /// (v0.16): refused in generated columns.
     #[cfg(feature = "sql")]
@@ -344,6 +376,9 @@ impl ScalarFn {
                 | ScalarFn::Changes
                 | ScalarFn::TotalChanges
                 | ScalarFn::SqliteVersion
+                | ScalarFn::SqliteSourceId
+                | ScalarFn::CompileoptionUsed
+                | ScalarFn::CompileoptionGet
         ) || {
             #[cfg(feature = "datetime")]
             {
@@ -3111,6 +3146,11 @@ fn scalar_fn(name: &[u8]) -> Option<ScalarFn> {
         (b"octet_length", ScalarFn::OctetLength),
         (b"unhex", ScalarFn::Unhex),
         (b"sqlite_version", ScalarFn::SqliteVersion),
+        (b"sqlite_source_id", ScalarFn::SqliteSourceId),
+        (b"sqlite_compileoption_used", ScalarFn::CompileoptionUsed),
+        (b"sqlite_compileoption_get", ScalarFn::CompileoptionGet),
+        (b"unistr", ScalarFn::Unistr),
+        (b"unistr_quote", ScalarFn::UnistrQuote),
     ];
     #[cfg(not(feature = "sql"))]
     const V16: &[(&[u8], ScalarFn)] = &[];
@@ -3192,7 +3232,8 @@ fn arity(f: ScalarFn) -> (usize, usize) {
         | ScalarFn::LastInsertRowid
         | ScalarFn::Changes
         | ScalarFn::TotalChanges
-        | ScalarFn::SqliteVersion => (0, 0),
+        | ScalarFn::SqliteVersion
+        | ScalarFn::SqliteSourceId => (0, 0),
         #[cfg(feature = "sql")]
         ScalarFn::Likely | ScalarFn::Unhex => (1, 2),
         #[cfg(feature = "sql")]
@@ -7088,6 +7129,8 @@ fn eval_scalar16<E>(
             // the math functions: NULL for a BLOB) not at all, stays.
             let keep_blob = match f {
                 F::Length | F::OctetLength | F::Hex | F::Quote | F::Sign => true,
+                #[cfg(feature = "sql")]
+                F::UnistrQuote => true,
                 // log(B, X) reads X with `sqlite3_value_double`,
                 // through its UTF-16 text.
                 #[cfg(feature = "math")]
@@ -7198,6 +7241,11 @@ fn scalar_values<E>(
                 t.extend_from_slice(b"3.54.1");
                 return Ok(OwnedValue::Text(t));
             }
+            ScalarFn::SqliteSourceId => {
+                let mut t = AVec::new();
+                t.extend_from_slice(crate::func::SOURCE_ID);
+                return Ok(OwnedValue::Text(t));
+            }
             _ => {}
         }
         return Err(Error::Unsupported);
@@ -7229,6 +7277,14 @@ fn scalar_values<E>(
         ScalarFn::OctetLength => crate::func::octet_length(v0),
         #[cfg(feature = "sql")]
         ScalarFn::Unhex => crate::func::unhex(v0, v1),
+        #[cfg(feature = "sql")]
+        ScalarFn::Unistr => crate::func::unistr::<E>(v0)?,
+        #[cfg(feature = "sql")]
+        ScalarFn::UnistrQuote => crate::func::unistr_quote::<E>(v0)?,
+        #[cfg(feature = "sql")]
+        ScalarFn::CompileoptionUsed => crate::func::compileoption_used(v0),
+        #[cfg(feature = "sql")]
+        ScalarFn::CompileoptionGet => crate::func::compileoption_get(int_value(v0)),
         // The pin's `(u8)sqlite3_value_int(ndim)`, and the blob's
         // bytes (text reads as its bytes).
         #[cfg(feature = "rtree")]

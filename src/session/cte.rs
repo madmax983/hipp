@@ -442,7 +442,8 @@ impl Expander<'_> {
                 if let Some(s) = select {
                     self.select::<E>(s)?;
                 }
-                if let Some(u) = upsert {
+                let mut cur = upsert.as_deref_mut();
+                while let Some(u) = cur {
                     if let Some(f) = &mut u.target_filter {
                         self.expr::<E>(f)?;
                     }
@@ -458,6 +459,7 @@ impl Expander<'_> {
                             self.expr::<E>(f)?;
                         }
                     }
+                    cur = u.next_mut();
                 }
                 self.returning_items::<E>(returning.as_mut_slice())?;
             }

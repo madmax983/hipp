@@ -160,7 +160,8 @@ impl Walker<'_> {
                 if let Some(s) = select {
                     self.select::<E>(s)?;
                 }
-                if let Some(u) = upsert {
+                let mut cur = upsert.as_deref_mut();
+                while let Some(u) = cur {
                     let n = self.scope.len();
                     self.scope.push(*table);
                     if let Some(f) = &mut u.target_filter {
@@ -179,6 +180,7 @@ impl Walker<'_> {
                         }
                     }
                     self.scope.truncate(n);
+                    cur = u.next_mut();
                 }
                 Ok(())
             }

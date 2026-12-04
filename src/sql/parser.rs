@@ -2675,24 +2675,34 @@ impl<'a> Parser<'a> {
     /// follow (the caller's `expect_end` rejects trailing input).
     #[cfg(feature = "sql")]
     fn insert_tail<E>(&mut self) -> Result<(Option<Box<Upsert>>, AVec<SelectItem>), E> {
-        let upsert = if self.eat_kw(b"ON") {
-            Some(Box::new(self.upsert_clause::<E>()?))
-        } else {
-            None
-        };
         // `... select [upsert] RETURNING`: the pin's RETURNING is
-        // the tail of its upsert rule, above that clause's symbols
+        // the tail of its upsert rule, above every clause's symbols
         // (`ON CONFLICT [LP sortlist RP where_opt] DO NOTHING |
-        // UPDATE SET setlist where_opt`).
-        let held = match &upsert {
-            None => INS_RETURNING,
-            Some(u) => {
-                let target = !u.target.is_empty();
-                let nothing = matches!(u.action, UpsertAction::Nothing);
-                INS_RETURNING + 3 + if target { 4 } else { 0 } + if nothing { 1 } else { 4 }
-            }
-        };
-        let returning = self.returning_clause::<E>(held)?;
+        // UPDATE SET setlist where_opt upsert`): each chained clause
+        // (v0.17, #45) nests the next one, so `held` grows by each.
+        let mut clauses: AVec<Upsert> = AVec::new();
+        let mut held = 0;
+        // Only the last clause may omit its target: the pin's
+        // untargeted forms end the rule (`... DO NOTHING
+        // returning`), so an `ON` after one is trailing input.
+        while !clauses
+            .as_slice()
+            .last()
+            .is_some_and(|u| u.target.is_empty())
+            && self.eat_kw(b"ON")
+        {
+            let u = self.upsert_clause::<E>(held)?;
+            let target = !u.target.is_empty();
+            let nothing = matches!(u.action, UpsertAction::Nothing);
+            held += 3 + if target { 4 } else { 0 } + if nothing { 1 } else { 4 };
+            clauses.push(u);
+        }
+        let mut upsert: Option<Box<Upsert>> = None;
+        while let Some(mut u) = clauses.pop() {
+            u.next = upsert;
+            upsert = Some(Box::new(u));
+        }
+        let returning = self.returning_clause::<E>(INS_RETURNING + held)?;
         Ok((upsert, returning))
     }
 
@@ -2704,8 +2714,11 @@ impl<'a> Parser<'a> {
     /// `CONFLICT [(col, ...)] [WHERE expr] DO NOTHING | DO
     /// UPDATE SET ... [WHERE expr]` — the leading `ON` is eaten
     /// by the caller (v0.7).
+    ///
+    /// `held`: the pin's parser symbols of the clauses before this
+    /// one (v0.17, chained upsert), below each of its items.
     #[cfg(feature = "sql")]
-    fn upsert_clause<E>(&mut self) -> Result<Upsert, E> {
+    fn upsert_clause<E>(&mut self, held: usize) -> Result<Upsert, E> {
         self.expect_kw::<E>(b"CONFLICT")?;
         let mut target = AVec::new();
         let mut target_colls = AVec::new();
@@ -2717,7 +2730,7 @@ impl<'a> Parser<'a> {
         #[cfg(feature = "expr_index")]
         if self.eat(Tok::LParen) {
             loop {
-                let e = self.item::<E>(INS_BASE + 9)?;
+                let e = self.item::<E>(INS_BASE + 9 + held)?;
                 let (inner, coll) = match e {
                     Expr::Collate(x, c) => (*x, Some(c)),
                     x => (x, None),
@@ -2767,7 +2780,7 @@ impl<'a> Parser<'a> {
         // `with insert_cmd INTO xfullname idlist_opt select ON
         // CONFLICT LP sortlist RP WHERE expr`.
         let target_filter = if self.eat_kw(b"WHERE") {
-            Some(self.item::<E>(INS_BASE + 7)?)
+            Some(self.item::<E>(INS_BASE + 7 + held)?)
         } else {
             None
         };
@@ -2779,7 +2792,7 @@ impl<'a> Parser<'a> {
             self.expect_kw::<E>(b"SET")?;
             // `... ON CONFLICT [LP sortlist RP where_opt] DO UPDATE
             // SET nm EQ expr ... [WHERE expr]`.
-            let at = INS_BASE + if target.is_empty() { 8 } else { 12 };
+            let at = INS_BASE + held + if target.is_empty() { 8 } else { 12 };
             let assignments = self.set_list::<E>(at)?;
             let filter = if self.eat_kw(b"WHERE") {
                 Some(self.item::<E>(at)?)
@@ -2798,6 +2811,7 @@ impl<'a> Parser<'a> {
             target_exprs,
             target_filter,
             action,
+            next: None,
         })
     }
 

@@ -339,9 +339,19 @@ Error: Schema { kind: UniqueViolation }
 
 `OR ROLLBACK | ABORT | FAIL | IGNORE | REPLACE` work on INSERT and UPDATE,
 and on column and table constraints. UPSERT takes a conflict target with an
-optional `WHERE`, and `DO UPDATE ... WHERE`. Known gap: SQLite's chained
-upsert (several `ON CONFLICT` clauses on one INSERT) is a parse error in
-hipp (`STATUS.md`, honest gaps).
+optional `WHERE`, and `DO UPDATE ... WHERE`. Several `ON CONFLICT` clauses
+can be chained on one INSERT, as in SQLite; only the last may omit its
+target. The constraint SQLite checks first among those that conflict picks
+the clause that names it:
+
+```text
+sqlite> CREATE TABLE acct (id INTEGER PRIMARY KEY, email TEXT UNIQUE, n INTEGER)
+sqlite> INSERT INTO acct VALUES (1, 'a@x', 1)
+sqlite> INSERT INTO acct VALUES (2, 'a@x', 1) ON CONFLICT (id) DO UPDATE SET n = n + 10 ON CONFLICT (email) DO UPDATE SET n = n + 100
+sqlite> INSERT INTO acct VALUES (1, 'b@x', 1) ON CONFLICT (id) DO UPDATE SET n = n + 10 ON CONFLICT (email) DO UPDATE SET n = n + 100
+sqlite> SELECT * FROM acct
+1|a@x|111
+```
 
 ## Views and CTEs
 
@@ -396,11 +406,24 @@ sqlite> SELECT iif(1 > 2, 'a', 'b'), if(0, 'x', 1, 'y'), likely(1), typeof(rando
 b|y|1|integer|8
 sqlite> SELECT sqlite_version()
 3.54.1
+sqlite> SELECT unistr('caf\u00e9 \+01F600'), unistr_quote(char(65, 10))
+café 😀|unistr('A\u000a')
+sqlite> SELECT substr(sqlite_source_id(), 1, 19), sqlite_compileoption_used('THREADSAFE')
+2026-10-16 14:45:20|1
 ```
 
 Also: `like()`, `glob()`, `last_insert_rowid()`, `changes()`,
 `total_changes()`, `unlikely()`, `likelihood()`, and the rest of SQLite's
 core functions (`length`, `lower`, `upper`, `typeof`, `zeroblob`, ...).
+
+`sqlite_source_id()` is the pinned release's (SQLite 3.54.1), to go with
+`sqlite_version()`. `sqlite_compileoption_used()` and
+`sqlite_compileoption_get()` answer for hipp's own build: `THREADSAFE=0`,
+`ENABLE_PERCENTILE`, and per Cargo feature the `ENABLE_*` options of what it
+adds (`ENABLE_MATH_FUNCTIONS`, `ENABLE_FTS5`, `ENABLE_RTREE`,
+`ENABLE_DBSTAT_VTAB`) and the `OMIT_*` options of what it leaves out
+(`OMIT_JSON`, `OMIT_TRIGGER`, `OMIT_WINDOWFUNC`, ...). `sqlite_offset()` is
+not a function, as in SQLite's own build, which leaves it out.
 
 ## Math functions
 

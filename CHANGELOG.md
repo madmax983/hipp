@@ -5,6 +5,32 @@ All notable changes to hipp. Versions follow the milestones in
 
 ## Unreleased (0.17)
 
+### SQL: chained upsert and the last missing scalar functions
+
+- An INSERT takes several `ON CONFLICT` clauses, as in SQLite 3.35+
+  (#45). Only the last may omit its target (an `ON` after an
+  untargeted clause is a parse error, as on the pin). The conflicts are
+  checked in SQLite's order (the indexes the targeted clauses name, in
+  clause order, then the rest; the rowid first, unless the first clause
+  targets an index, then after the clause before the rowid's) and the
+  first one decides: the first clause that names its constraint, else
+  the untargeted last clause, else the statement's conflict action. A
+  repeated target never fires. EXPLAIN QUERY PLAN shows each DO UPDATE
+  once per conflict check it is coded for, in the pin's code order;
+  this also fixes a single untargeted `DO UPDATE`, which was shown once
+  where the pin shows it per check.
+- New functions (#56): `unistr(X)` (the pin's `\XXXX`, `\uXXXX`,
+  `\+XXXXXX`, `\UXXXXXXXX` and `\\` escapes, "invalid Unicode
+  escape" otherwise: `SchemaKind::UnicodeEscape`), `unistr_quote(X)`,
+  `sqlite_source_id()` (the pinned release's id, beside
+  `sqlite_version()`'s `3.54.1`), and `sqlite_compileoption_used(X)` /
+  `sqlite_compileoption_get(N)` over the options hipp's own build
+  claims (`THREADSAFE=0`, `ENABLE_PERCENTILE`, and per Cargo feature
+  `ENABLE_*` / `OMIT_*`). `sqlite_offset()` stays unknown, as on the
+  pin, whose build leaves it out.
+- Size: full +3,584 B, max +4,672 B, xl +5,032 B, tiny unchanged
+  (`STATUS.md`, upsert_chain).
+
 ### Performance: one seek per rowid probe
 
 - A join or lookup that probes a table by rowid equality (`ON t.id =
