@@ -323,9 +323,8 @@ pub enum JournalMode {
     Delete = 0,
     /// The journal's header is zeroed when the transaction ends.
     Persist = 1,
-    /// No journal: ROLLBACK drops the cached changes (and nothing
-    /// else), ROLLBACK TO and a failed statement undo nothing.
-    Off = 2,
+    // 2 is the pin's OFF, which its defensive shell (and so hipp)
+    // never enters: `PRAGMA journal_mode = OFF` is a query.
     /// The journal file is truncated to zero bytes when the
     /// transaction ends.
     Truncate = 3,
@@ -340,7 +339,6 @@ impl JournalMode {
         match self {
             JournalMode::Delete => b"delete",
             JournalMode::Persist => b"persist",
-            JournalMode::Off => b"off",
             JournalMode::Truncate => b"truncate",
             JournalMode::Memory => b"memory",
         }
@@ -1225,13 +1223,6 @@ impl<S: Storage> Pager<S> {
         put_be_u32(&mut hdr, 16, self.orig_page_count);
         put_be_u32(&mut hdr, 20, SECTOR_SIZE);
         put_be_u32(&mut hdr, 24, self.header.page_size);
-        // OFF mode (v0.17, `journal_modes`) writes no journal.
-        #[cfg(feature = "journal_modes")]
-        if self.jmode == JournalMode::Off {
-            self.txn_header = Some(self.header);
-            self.stage = CommitStage::Writing;
-            return Ok(());
-        }
         #[cfg(feature = "journal_modes")]
         let kept = self.keeps_journal();
         jcall!(self.write_at(0, &hdr));
@@ -1267,11 +1258,6 @@ impl<S: Storage> Pager<S> {
         // WAL mode keeps no rollback journal (v0.16, `wal`).
         #[cfg(feature = "wal")]
         if self.wal.is_some() {
-            return Ok(());
-        }
-        // Nor does OFF mode (v0.17, `journal_modes`).
-        #[cfg(feature = "journal_modes")]
-        if self.jmode == JournalMode::Off {
             return Ok(());
         }
         #[cfg(feature = "journal_modes")]
@@ -1902,14 +1888,11 @@ impl<S: Storage> Pager<S> {
                         self.write_super(name.as_slice()).await?;
                     }
                     // `PRAGMA synchronous = OFF` skips every sync
-                    // (v0.16, `wal`); OFF mode has no journal (v0.17,
-                    // `journal_modes`).
+                    // (v0.16, `wal`).
                     #[cfg(feature = "wal")]
                     let skip = self.wal_cfg.sync < 2;
                     #[cfg(not(feature = "wal"))]
                     let skip = false;
-                    #[cfg(feature = "journal_modes")]
-                    let skip = skip || self.jmode == JournalMode::Off;
                     if !skip {
                         jcall!(self.sync());
                     }
@@ -2020,9 +2003,6 @@ impl<S: Storage> Pager<S> {
             if let Some(m) = self.mem_j.as_mut() {
                 return m.delete().await.map_err(Error::Storage);
             }
-            if self.jmode == JournalMode::Off {
-                return Ok(());
-            }
             #[cfg(feature = "wal")]
             let (sync, limit) = (self.wal_cfg.sync >= 2, self.wal_cfg.size_limit);
             #[cfg(not(feature = "wal"))]
@@ -2061,9 +2041,7 @@ impl<S: Storage> Pager<S> {
     /// (v0.17, `journal_modes`): PERSIST, or EXCLUSIVE locking.
     #[cfg(feature = "journal_modes")]
     fn keeps_journal(&self) -> bool {
-        self.mem_j.is_none()
-            && (self.jmode == JournalMode::Persist
-                || (self.exclusive && self.jmode != JournalMode::Off))
+        self.mem_j.is_none() && (self.jmode == JournalMode::Persist || self.exclusive)
     }
 
     /// The rollback-journal mode (v0.17, `journal_modes`).
@@ -2074,13 +2052,13 @@ impl<S: Storage> Pager<S> {
 
     /// Set the rollback-journal mode (v0.17, `journal_modes`), as the
     /// pin's `sqlite3PagerSetJournalMode`: an in-memory database takes
-    /// only MEMORY and OFF; leaving PERSIST or TRUNCATE for a mode
+    /// only MEMORY; leaving PERSIST or TRUNCATE for a mode
     /// that keeps no file deletes the kept journal (unless locking is
     /// EXCLUSIVE). The caller has checked no transaction has written.
     #[cfg(feature = "journal_modes")]
     pub async fn set_journal_mode(&mut self, mode: JournalMode) -> JournalMode {
         let old = self.jmode;
-        if self.storage.is_memory() && !matches!(mode, JournalMode::Memory | JournalMode::Off) {
+        if self.storage.is_memory() && mode != JournalMode::Memory {
             return old;
         }
         if mode == old || self.stage != CommitStage::Idle {
@@ -2089,10 +2067,7 @@ impl<S: Storage> Pager<S> {
         self.jmode = mode;
         if !self.exclusive
             && matches!(old, JournalMode::Persist | JournalMode::Truncate)
-            && matches!(
-                mode,
-                JournalMode::Delete | JournalMode::Off | JournalMode::Memory
-            )
+            && matches!(mode, JournalMode::Delete | JournalMode::Memory)
             && let Some(sc) = self.sidecar.as_mut()
         {
             let _ = sc.delete().await;
@@ -2153,10 +2128,10 @@ impl<S: Storage> Pager<S> {
         if self.wal.is_some() || self.wal_cfg.sync == 0 {
             return false;
         }
-        // A MEMORY or OFF journal takes no part (v0.17,
+        // A MEMORY journal takes no part (v0.17,
         // `journal_modes`; the pin's `aMJNeeded`).
         #[cfg(feature = "journal_modes")]
-        if matches!(self.jmode, JournalMode::Off | JournalMode::Memory) {
+        if self.jmode == JournalMode::Memory {
             return false;
         }
         self.stage == CommitStage::Writing
@@ -2252,16 +2227,6 @@ impl<S: Storage> Pager<S> {
         }
         #[cfg(feature = "sql")]
         self.sp_clear();
-        // An in-memory database in OFF mode keeps its changes (v0.17,
-        // `journal_modes`): the pin's pages are the database, and no
-        // journal restores them.
-        #[cfg(feature = "journal_modes")]
-        if self.jmode == JournalMode::Off
-            && self.storage.is_memory()
-            && self.stage == CommitStage::Writing
-        {
-            return self.drive_commit().await;
-        }
         match self.stage {
             CommitStage::Idle => return Ok(()),
             // WAL mode (v0.16, `wal`): nothing reached the database
@@ -2299,7 +2264,7 @@ impl<S: Storage> Pager<S> {
                     replay_journal(&mut self.storage, m, jlen).await?;
                 }
                 #[cfg(feature = "journal_modes")]
-                let file = self.mem_j.is_none() && self.jmode != JournalMode::Off;
+                let file = self.mem_j.is_none();
                 #[cfg(not(feature = "journal_modes"))]
                 let file = true;
                 if file {
@@ -2371,12 +2336,6 @@ impl<S: Storage> Pager<S> {
         }
         let since = self.sub.as_slice().get(top.sub_len..).unwrap_or(&[]);
         if since.iter().any(|r| r.page == page) {
-            return Ok(());
-        }
-        // OFF mode (v0.17, `journal_modes`): ROLLBACK TO undoes
-        // nothing, as on the pin, so nothing is recorded.
-        #[cfg(feature = "journal_modes")]
-        if self.jmode == JournalMode::Off {
             return Ok(());
         }
         // WAL mode (v0.16, `wal`) keeps no rollback journal: every
@@ -2524,14 +2483,6 @@ impl<S: Storage> Pager<S> {
             return Ok(());
         };
         let (start, hdr) = (m.sub_len, m.header);
-        // OFF mode undoes nothing (v0.17, `journal_modes`; the pin
-        // plays back no journal): the savepoint stays, its changes too.
-        #[cfg(feature = "journal_modes")]
-        if self.jmode == JournalMode::Off {
-            self.sub.truncate(start);
-            self.sp.truncate(level + 1);
-            return Ok(());
-        }
         // The last page kept: this savepoint's size, or (v0.16,
         // `autovacuum`) an older savepoint's when larger — `PRAGMA
         // incremental_vacuum` shrinks the file, and a page past this

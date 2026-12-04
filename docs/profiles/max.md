@@ -4,7 +4,7 @@
 hipp = { git = "https://github.com/madmax983/hipp", default-features = false, features = ["max"] }
 ```
 
-**Budget:** 1 MiB of code on thumbv7em (ratchet 1,021,060 B). `no_std`.
+**Budget:** 1 MiB of code on thumbv7em (ratchet 1,020,836 B). `no_std`.
 **Example:** [`examples/max.rs`](../../examples/max.rs).
 
 ```bash
@@ -33,7 +33,7 @@ tables. Use it when your files come from, or go to, desktop SQLite.
 | `rtree` | the R*Tree module, with SQLite's shadow tables |
 | `fts5` | FTS5 full-text search, with SQLite's shadow tables |
 | `explain` | `EXPLAIN QUERY PLAN` |
-| `journal_modes` | `journal_mode = MEMORY / OFF / TRUNCATE / PERSIST`, `locking_mode = EXCLUSIVE` |
+| `journal_modes` | `journal_mode = MEMORY / TRUNCATE / PERSIST`, `locking_mode = EXCLUSIVE` |
 | `pragma_lists` | `PRAGMA function_list`, `module_list`, `pragma_list`, `compile_options` |
 
 Every leaf can also be enabled on its own on top of `sql` (for example
@@ -461,11 +461,11 @@ Each mode leaves the files SQLite leaves:
   the stale tail.
 - TRUNCATE cuts the journal to 0 bytes.
 - MEMORY journals in heap memory.
-- OFF keeps no journal. As on SQLite, `ROLLBACK` drops the cached changes,
-  while `ROLLBACK TO` and a failed statement undo nothing. On an in-memory
-  database every change stays.
+- OFF is read as a query: `PRAGMA journal_mode = OFF` answers the current
+  mode and changes nothing, as in SQLite's shell, which runs in defensive
+  mode (`SQLITE_DBCONFIG_DEFENSIVE`).
 
-An in-memory database takes only MEMORY or OFF, and a transaction that has
+An in-memory database takes only MEMORY, and a transaction that has
 written keeps its mode, as on SQLite. `locking_mode = EXCLUSIVE` keeps a
 DELETE-mode journal (header zeroed) until close or the switch back to
 NORMAL, as SQLite's exclusive mode does. hipp has no other processes to lock

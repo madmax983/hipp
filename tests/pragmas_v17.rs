@@ -10,9 +10,9 @@
 //! - Honoured flags: `secure_delete` (freed pages are zeroed),
 //!   `query_only` (writes refused), `max_page_count` (the file
 //!   stops growing: `Error::DatabaseFull`), `data_version`.
-//! - `journal_mode` MEMORY / OFF / TRUNCATE / PERSIST and
-//!   `locking_mode` (the `journal_modes` leaf), with the files they
-//!   leave and the pin's OFF-mode rollback semantics.
+//! - `journal_mode` MEMORY / TRUNCATE / PERSIST and `locking_mode`
+//!   (the `journal_modes` leaf), with the files they leave; OFF is a
+//!   query, as in the pin's defensive shell.
 //! - `optimize` and the list pragmas (`pragma_lists`).
 
 #![cfg(feature = "sql")]
@@ -273,7 +273,6 @@ fn journal_modes_leave_the_pins_files() {
         ("persist", Some(true)),
         ("truncate", Some(false)),
         ("memory", None),
-        ("off", None),
     ] {
         let path = common::temp_db(&format!("v17pg-jm-{mode}"));
         let out = on_file_at(
@@ -313,29 +312,24 @@ fn on_file_at(path: &std::path::Path, script: &str) -> Vec<String> {
 
 #[cfg(feature = "journal_modes")]
 #[test]
-fn journal_mode_off_and_memory_rollback() {
-    // OFF on a file: ROLLBACK drops the cached changes, ROLLBACK TO
-    // and a failed statement undo nothing.
+fn journal_mode_off_is_a_query_and_memory_rolls_back() {
+    // The pin's shell is defensive (SQLITE_DBCONFIG_DEFENSIVE): OFF
+    // changes nothing and answers the current mode (probed on the
+    // pin in CI; Python's sqlite3, not defensive, would switch).
     let out = on_file(
         "off",
-        "PRAGMA journal_mode = off; CREATE TABLE t(a UNIQUE); BEGIN; INSERT INTO t VALUES (1); \
-         ROLLBACK; SELECT count(*) FROM t; BEGIN; INSERT INTO t VALUES (1); SAVEPOINT s; \
-         INSERT INTO t VALUES (2); ROLLBACK TO s; COMMIT; SELECT group_concat(a) FROM t",
+        "PRAGMA journal_mode = off; PRAGMA journal_mode = truncate; PRAGMA journal_mode = off; \
+         PRAGMA journal_mode; CREATE TABLE t(a); BEGIN; INSERT INTO t VALUES (1); ROLLBACK; \
+         SELECT count(*) FROM t",
     );
-    assert_eq!(out, ["off", "0", "1,2"]);
-    // An in-memory database: only MEMORY and OFF, and OFF keeps
-    // every change.
+    assert_eq!(out, ["delete", "truncate", "truncate", "truncate", "0"]);
+    // An in-memory database takes only MEMORY.
     let out = on_memory(
         "PRAGMA journal_mode; PRAGMA journal_mode = truncate; PRAGMA journal_mode = persist; \
          PRAGMA journal_mode = off; CREATE TABLE t(a); BEGIN; INSERT INTO t VALUES (1); ROLLBACK; \
-         SELECT count(*) FROM t; SAVEPOINT s; INSERT INTO t VALUES (2); ROLLBACK TO s; RELEASE s; \
-         SELECT count(*) FROM t; PRAGMA journal_mode = memory; BEGIN; INSERT INTO t VALUES (3); \
-         ROLLBACK; SELECT count(*) FROM t",
+         SELECT count(*) FROM t",
     );
-    assert_eq!(
-        out,
-        ["memory", "memory", "memory", "off", "1", "2", "memory", "2"]
-    );
+    assert_eq!(out, ["memory", "memory", "memory", "memory", "0"]);
     // MEMORY on a file: rollback and savepoints work, no file.
     let path = common::temp_db("v17pg-memf");
     let out = on_file_at(
@@ -353,10 +347,10 @@ fn journal_mode_off_and_memory_rollback() {
 fn journal_mode_does_not_change_mid_transaction() {
     let out = on_file(
         "jmtx",
-        "CREATE TABLE t(a); BEGIN; INSERT INTO t VALUES (1); PRAGMA journal_mode = off; \
-         PRAGMA journal_mode; ROLLBACK; SELECT count(*) FROM t; PRAGMA journal_mode = off",
+        "CREATE TABLE t(a); BEGIN; INSERT INTO t VALUES (1); PRAGMA journal_mode = persist; \
+         PRAGMA journal_mode; ROLLBACK; SELECT count(*) FROM t; PRAGMA journal_mode = persist",
     );
-    assert_eq!(out, ["delete", "delete", "0", "off"]);
+    assert_eq!(out, ["delete", "delete", "0", "persist"]);
 }
 
 #[cfg(feature = "journal_modes")]

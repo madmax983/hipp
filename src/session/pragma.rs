@@ -4084,10 +4084,15 @@ impl<S: Storage> Statement<'_, S> {
     /// through `Pager::set_journal_mode`. Reports the mode after.
     async fn set_jmode(&mut self, m: usize, p: &PragmaPlan) -> Result<Rows, S::Error> {
         use crate::pager::JournalMode as J;
+        // The pin's shell runs in defensive mode, where OFF is read as
+        // a query (pragma.c: SQLITE_Defensive); so does hipp, as for
+        // `schema_version` writes.
+        if m == 2 {
+            return self.conn.pragma_rows(&self.arena, &p_query(p));
+        }
         let target = match m {
             0 => Some(J::Delete),
             1 => Some(J::Persist),
-            2 => Some(J::Off),
             3 => Some(J::Truncate),
             4 => Some(J::Memory),
             _ => None,

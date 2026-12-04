@@ -19,12 +19,12 @@ below.
 
 **Built.**
 
-- **`journal_modes` leaf (max, xl): MEMORY / OFF / TRUNCATE / PERSIST and `locking_mode`.**
+- **`journal_modes` leaf (max, xl): MEMORY / TRUNCATE / PERSIST and `locking_mode`.**
   - The pager ends a transaction as the pin's `pager_end_transaction` does: it deletes the journal, truncates it, or zeroes its 28-byte header and then applies `journal_size_limit`.
   - A kept journal's stale tail is fenced off: a zero page number after the header, and an end marker after each record written over old bytes. The file never grows for this, so PERSIST journal sizes match the pin's.
   - MEMORY journals into a heap buffer (`MemJournal`, allocated with `try_reserve`, so exhaustion is `ArenaExhausted`). Savepoints use the same buffer.
-  - OFF writes no journal. ROLLBACK drops the cache; ROLLBACK TO and a failed statement undo nothing. An in-memory database keeps every change.
-  - The mode does not change once a transaction has written. An in-memory database takes only MEMORY or OFF.
+  - OFF is read as a query (it answers the current mode), as in the pin's defensive shell (`SQLITE_Defensive` in pragma.c). CI's pin caught this; Python's sqlite3, which is not defensive, switches. A first cut implemented OFF mode and was removed.
+  - The mode does not change once a transaction has written. An in-memory database takes only MEMORY.
   - Under EXCLUSIVE locking, a DELETE-mode journal is kept with a zeroed header and deleted at close or on the switch back to NORMAL. `temp.locking_mode` is `exclusive`.
 - **Under `sql` (full and up).**
   - `query_only`: a statement check, plus the pager's `begin_write`. Switching to WAL clears it for the switch, as on the pin.
@@ -42,12 +42,12 @@ below.
 
 **Evidence.**
 
-- `tests/pragmas_v17.rs` covers stored values, query_only, temp_store, secure_delete bytes, max_page_count, each mode's files, OFF / MEMORY rollback, mode changes inside a transaction, exclusive locking, optimize, analysis_limit and the lists.
+- `tests/pragmas_v17.rs` covers stored values, query_only, temp_store, secure_delete bytes, max_page_count, each mode's files, OFF as a query, MEMORY rollback, mode changes inside a transaction, exclusive locking, optimize, analysis_limit and the lists.
 - Its `pin_agrees` test runs against the live pin in CI.
 - `tests/crash.rs::v17_crash_persist_journal_with_stale_tail` cuts power at every operation of a small PERSIST transaction behind a long stale journal. Each reopen finds the pre-image or the post-image, and the integrity check passes.
 - Every probe script also matched Python's sqlite3 3.53.1. The 3.54.1 pin could not be fetched or built in this cloud session, so CI's live pin is the check of record.
 - The full workspace run against main, with the same approximate oracle, had no new failures.
-- Sizes: tiny unchanged (the journal dispatch compiles to the old direct sidecar calls without the leaf), full +5,788 B, max +17,592 B, xl +13,960 B. All are under `justify_over`.
+- Sizes: tiny unchanged (the journal dispatch compiles to the old direct sidecar calls without the leaf), full +5,788 B, max +17,368 B, xl +13,784 B. All are under `justify_over`.
 
 **Honest gaps.**
 
