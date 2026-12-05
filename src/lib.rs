@@ -108,7 +108,7 @@ pub mod xmulti;
 #[cfg(feature = "expr_index")]
 pub mod xplan;
 
-pub use error::{Error, SchemaKind, Scope};
+pub use error::{Error, ParseKind, ResultCode, SchemaKind, Scope};
 pub use record::{OwnedValue, Value};
 pub use session::{
     ArenaStats, Config, Connection, IndexMeta, Statement, Step, TableMeta, ViewMeta,

@@ -313,15 +313,14 @@ most:
 | `Unsupported` | A statement shape this build cannot execute (for example a non-rowid WHERE in tiny). |
 | `ArenaExhausted { scope, needed }` | A statement, transaction or catalog arena hit its maximum. Raise it in `Config`. See [§8](#8-configuration-and-memory). |
 | `CacheExhausted` | Every page-cache frame is pinned. Raise `Config::cache_pages`. |
-| `TransactionState { nested }` | `BEGIN` inside a transaction (`nested: true`), or `COMMIT` / `ROLLBACK` with none open. |
+| `TransactionState { nested }` | `BEGIN` stepped inside a transaction (`nested: true`), or `COMMIT` / `ROLLBACK` with none open. |
 | `OperationInFlight` | A commit was cut off by a dropped future. Call `resume_txn` or `rollback` first. See [§9](#9-async-executors-cancellation-threads). |
 | `BadMagic`, `TruncatedHeader`, `CorruptPage { page }`, `CorruptRecord`, `CorruptJournal`, ... | The file is not a SQLite database, or it is damaged. |
 | `WalUnsupported`, `UnsupportedEncoding`, `AutoVacuumUnsupported` | The file needs a feature this build does not have. |
 | `NoClock` | A statement needs the time and no `Config::clock` is set. |
 | `Storage(E)` | Your storage returned an error. It is passed through untouched. |
 
-The error types implement `Debug` (not `Display`), so match on them or log
-them with `{:?}`:
+Match on the variants to handle an error:
 
 ```rust
 match db.prepare("INSERT INTO dept (name) VALUES ('eng')").await?.step().await {
@@ -333,6 +332,43 @@ match db.prepare("INSERT INTO dept (name) VALUES ('eng')").await?.step().await {
 
 `Error::generalize` converts `Error<E>` to `Error<F>` when `E: Into<F>`,
 which helps when you combine several storage types.
+
+### SQLite result codes and messages
+
+Each error also says what SQLite 3.54.1 reports for the same failure, so
+code that already speaks SQLite's codes, or a user who reads its messages,
+sees the same thing:
+
+- `e.result_code()` is the extended result code as a `hipp::ResultCode`:
+  `.get()` is SQLite's integer (2067 for a UNIQUE violation),
+  `.primary()` the primary code (19, `SQLITE_CONSTRAINT`), `.name()` the
+  symbol (`SQLITE_CONSTRAINT_UNIQUE`) and `.description()` SQLite's
+  `sqlite3_errstr()` text.
+- `e.message()`, and `Display` (`{e}`), are SQLite's `sqlite3_errmsg()`
+  text, as far as hipp knows it: the errors carry no strings, so where
+  SQLite names an object (`no such table: t`, `UNIQUE constraint failed:
+  t.a`) hipp gives the text without the name (`no such table`).
+- `e.message_in(sql)` renders the message with the SQL that was prepared.
+  A parse error then reads exactly as SQLite's: `near "FROM": syntax
+  error`, `unrecognized token: "'abc"`, `incomplete input`.
+  `e.error_offset(sql)` is SQLite's `sqlite3_error_offset()` for it.
+- `Error` implements `core::error::Error`, so `?` into `Box<dyn Error>` or
+  `anyhow::Error` works.
+
+```rust
+let sql = "SELECT * FROM missing";
+match db.prepare(sql).await {
+    Err(e) => {
+        assert_eq!(e.result_code(), hipp::ResultCode::ERROR);
+        assert_eq!(e.to_string(), "no such table");
+    }
+    Ok(_) => unreachable!(),
+}
+```
+
+A trigger's `RAISE(ABORT, 'msg')` reports `SQLITE_CONSTRAINT_TRIGGER`;
+its message is `Connection::raise_message()`. The text is linked only into
+programs that print it.
 
 ## 8. Configuration and memory
 
@@ -608,7 +644,14 @@ cargo run -p hipp-cli -- app.db
 ```
 
 See [`hipp-cli/README.md`](../hipp-cli/README.md) for options, modes and
-dot-commands.
+dot-commands. An SQL error prints as `sqlite3` prints it:
+
+```text
+Parse error near line 2: near ";": syntax error
+  SELECT * FROM;
+               ^--- error here
+Error in 2nd command line argument: UNIQUE constraint failed
+```
 
 ## 16. Recipes
 

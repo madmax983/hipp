@@ -71,7 +71,7 @@ and writes pages through the caller's `Storage`.
 | `datetime` | a model of SQLite's `date.c` | `datetime` |
 | `rules` | CHECK, generated-column, STRICT and DEFAULT rules | `query` |
 | `systime` | the host clock and time zone | `std` |
-| `error` | the remedy-named error enums | core |
+| `error` | the remedy-named error enums; `error::sqlite` maps each to SQLite's result code and message text | core |
 | `vm` | an experimental register VM (ADR 0005 / 0007). It is hidden, in no profile, and frozen: it measured larger than the tree executor in every profile. | `vm` (hidden) |
 | `bin/hipp_thumb_demo` | the bare-metal program the size gates measure | — |
 

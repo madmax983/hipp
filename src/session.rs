@@ -2927,19 +2927,11 @@ impl<S: Storage> Connection<S> {
                     },
                 })
             }
-            Ast::Begin => {
-                if self.explicit_txn {
-                    return Err(Error::TransactionState { nested: true });
-                }
-                Ok(Plan::Begin)
-            }
+            // (A nested BEGIN fails when stepped, as the pin's
+            // OP_AutoCommit: v0.17, a step error in the CLI.)
+            Ast::Begin => Ok(Plan::Begin),
             #[cfg(feature = "sql")]
-            Ast::BeginImmediate => {
-                if self.explicit_txn {
-                    return Err(Error::TransactionState { nested: true });
-                }
-                Ok(Plan::BeginImmediate)
-            }
+            Ast::BeginImmediate => Ok(Plan::BeginImmediate),
             Ast::Commit => Ok(Plan::Commit),
             Ast::Rollback => Ok(Plan::Rollback),
             Ast::Select(stmt) => self.plan_select(stmt, arena),

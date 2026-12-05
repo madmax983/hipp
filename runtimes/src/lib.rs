@@ -22,20 +22,21 @@ pub fn render(v: Option<Value<'_>>) -> String {
 }
 
 /// Run one statement to completion. Rows come back as `a|b|c`. Errors
-/// come back as their debug text, so a caller on another task or
+/// come back as their message text, so a caller on another task or
 /// thread can receive them.
 ///
 /// # Errors
 ///
-/// The statement's `hipp::Error`, formatted with `{:?}`.
+/// The statement's `hipp::Error` as SQLite words it (`{}`: `no such
+/// table`).
 pub async fn try_rows<S>(db: &mut Connection<S>, sql: &str) -> Result<Vec<String>, String>
 where
     S: Storage,
     S::Error: core::fmt::Debug,
 {
-    let mut st = db.prepare(sql).await.map_err(|e| format!("{e:?}"))?;
+    let mut st = db.prepare(sql).await.map_err(|e| e.to_string())?;
     let mut out = Vec::new();
-    while st.step().await.map_err(|e| format!("{e:?}"))? == Step::Row {
+    while st.step().await.map_err(|e| e.to_string())? == Step::Row {
         let cells: Vec<String> = (0..st.column_count())
             .map(|i| render(st.column_value(i)))
             .collect();

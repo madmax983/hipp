@@ -38,7 +38,7 @@ use std::io::{IsTerminal, Write};
 use std::process::ExitCode;
 
 use hipp::storage::block_on;
-use hipp::{Config, Connection, FileStorage, MemStorage, OwnedValue, Step, Value};
+use hipp::{Config, Connection, FileStorage, MemStorage, OwnedValue, SchemaKind, Step, Value};
 
 /// The `.parameter` bindings (v0.16): the oracle shell's
 /// `temp.sqlite_parameters` table — key (the parameter's name as
@@ -57,14 +57,17 @@ fn open_db(path: &str) -> Result<Db, String> {
         if path == ":memory:" {
             let conn = Connection::open(MemStorage::memory_db(), cli_config())
                 .await
-                .map_err(|e| format!("{e:?}"))?;
+                .map_err(|e| format!("{e}"))?;
             Ok(Db::Mem(conn))
         } else {
-            let fs = FileStorage::open(std::path::Path::new(path)).map_err(|e| format!("{e:?}"))?;
+            // (The pin shell's `open_db` message.)
+            let fs = FileStorage::open(std::path::Path::new(path)).map_err(|_| {
+                format!("unable to open database \"{path}\": unable to open database file")
+            })?;
             let fs = lazy::LazyFile::new(fs);
             let conn = Connection::open(fs, cli_config())
                 .await
-                .map_err(|e| format!("{e:?}"))?;
+                .map_err(|e| format!("{e}"))?;
             Ok(Db::File(conn))
         }
     })
@@ -76,8 +79,8 @@ fn open_db(path: &str) -> Result<Db, String> {
 fn close_db(db: Db) -> Result<(), String> {
     block_on(async {
         match db {
-            Db::File(c) => c.close().await.map_err(|e| format!("{e:?}")),
-            Db::Mem(c) => c.close().await.map_err(|e| format!("{e:?}")),
+            Db::File(c) => c.close().await.map_err(|e| format!("{e}")),
+            Db::Mem(c) => c.close().await.map_err(|e| format!("{e}")),
         }
     })
 }
@@ -999,16 +1002,120 @@ fn eqp_render(out: &mut dyn Write, rows: &[(i64, i64, Vec<u8>)]) {
 
 /// Run one SQL statement, writing its rows in the current output mode
 /// (v0.17: `.mode`, `.headers`, `.nullvalue`, ...; `render`). `Err`
-/// carries the user-facing message (hipp's remedy-named Debug form).
+/// carries the pin shell's error text (`err_msg`).
 async fn run_statement<S: hipp::Storage>(
     db: &mut Connection<S>,
     sql: &str,
+    rest: &str,
     io: &mut shell::Io,
 ) -> Result<(), String>
 where
     S::Error: core::fmt::Debug,
 {
-    let mut st = db.prepare(sql).await.map_err(|e| format!("{e:?}"))?;
+    match run_statement_inner(db, sql, io).await {
+        Ok(()) => Ok(()),
+        Err((phase, e)) => Err(err_msg(db, phase, &e, sql, rest)),
+    }
+}
+
+/// When a statement failed: the pin shell's `save_err_msg` phases.
+#[derive(Clone, Copy)]
+enum Phase {
+    Prepare,
+    Step,
+}
+
+/// The pin shell's error text for a failed statement. A prepare error
+/// is `save_err_msg`'s: `in prepare, MSG`, the primary result code when
+/// above 1, and for an error with an offset the context lines
+/// (`shell_error_context`) over `rest`, the text from the statement on.
+/// A step error is the bare message, as the pin's query-result
+/// formatter (`qrfResetStmt`) reports it: its line reads `Error ...:
+/// UNIQUE constraint failed: t.a`, no code.
+fn err_msg<S: hipp::Storage>(
+    db: &Connection<S>,
+    phase: Phase,
+    e: &hipp::Error<S::Error>,
+    sql: &str,
+    rest: &str,
+) -> String {
+    use std::fmt::Write as _;
+    let mut m = String::from(match phase {
+        Phase::Prepare => "in prepare, ",
+        Phase::Step => "",
+    });
+    match e {
+        // (A trigger's RAISE() message is the error's text.)
+        hipp::Error::Schema {
+            kind: SchemaKind::RaiseAbort | SchemaKind::RaiseRollback | SchemaKind::RaiseFail,
+        } => m.push_str(&String::from_utf8_lossy(db.raise_message().as_slice())),
+        _ => {
+            let _ = write!(m, "{}", e.message_in(sql));
+        }
+    }
+    let rc = e.result_code().primary().get();
+    if rc > 1 && matches!(phase, Phase::Prepare) {
+        let _ = write!(m, " ({rc})");
+    }
+    if let (Phase::Prepare, Some(off)) = (phase, e.error_offset(sql)) {
+        m.push_str(&error_context(rest, off));
+    }
+    m
+}
+
+/// The pin shell's `shell_error_context`: the SQL around byte `off`
+/// (at most 50 bytes before it, 78 in all, blanks as spaces) and a
+/// pointer to it.
+fn error_context(sql: &str, off: usize) -> String {
+    let z = sql.as_bytes();
+    if off >= z.len() {
+        return String::new();
+    }
+    let (mut start, mut at) = (0usize, off);
+    while at > 50 {
+        at -= 1;
+        start += 1;
+        while start < z.len() && z[start] & 0xc0 == 0x80 {
+            start += 1;
+            at = at.saturating_sub(1);
+        }
+    }
+    let rest = &z[start..];
+    let mut len = rest.len();
+    if len > 78 {
+        len = 78;
+        while len > 0 && rest[len] & 0xc0 == 0x80 {
+            len -= 1;
+        }
+    }
+    let code: Vec<u8> = rest[..len]
+        .iter()
+        .map(|&b| {
+            if b.is_ascii_whitespace() || b == 0x0b {
+                b' '
+            } else {
+                b
+            }
+        })
+        .collect();
+    let code = String::from_utf8_lossy(&code);
+    if at < 25 {
+        format!("\n  {code}\n  {:at$}^--- error here", "")
+    } else {
+        format!("\n  {code}\n  {:w$}error here ---^", "", w = at - 14)
+    }
+}
+
+/// `run_statement`'s work: the error with the phase it failed in.
+async fn run_statement_inner<S: hipp::Storage>(
+    db: &mut Connection<S>,
+    sql: &str,
+    io: &mut shell::Io,
+) -> Result<(), (Phase, hipp::Error<S::Error>)>
+where
+    S::Error: core::fmt::Debug,
+{
+    let mut st = db.prepare(sql).await.map_err(|e| (Phase::Prepare, e))?;
     // The oracle shell's `bind_prepared_stmt`: each parameter
     // from the `.parameter` table by name, else NULL.
     for i in 1..=st.parameter_count() {
@@ -1017,13 +1124,13 @@ where
             .map_or_else(|| format!("?{i}"), str::to_string);
         if let Some(v) = io.params.get(&key) {
             st.bind_value(i, v.as_value())
-                .map_err(|e| format!("{e:?}"))?;
+                .map_err(|e| (Phase::Prepare, e))?;
         }
     }
     // EXPLAIN QUERY PLAN (v0.16): the oracle shell's tree.
     if st.is_explain() == 2 {
         let mut rows: Vec<(i64, i64, Vec<u8>)> = Vec::new();
-        while let Step::Row = st.step().await.map_err(|e| format!("{e:?}"))? {
+        while let Step::Row = st.step().await.map_err(|e| (Phase::Step, e))? {
             rows.push((
                 st.column_i64(0).unwrap_or(0),
                 st.column_i64(1).unwrap_or(0),
@@ -1051,7 +1158,7 @@ where
             })
             .collect()
     };
-    while let Step::Row = st.step().await.map_err(|e| format!("{e:?}"))? {
+    while let Step::Row = st.step().await.map_err(|e| (Phase::Step, e))? {
         let w = st.column_count();
         let vals: Vec<render::Val> = (0..w)
             .map(|i| render::Val::of(st.column_value(i).unwrap_or(Value::Null)))
@@ -1770,8 +1877,8 @@ where
         select = format!("SELECT {} FROM {quoted}", exprs.join(", "));
     }
     head.extend_from_slice(b" VALUES(");
-    let mut st = db.prepare(&select).await.map_err(|e| format!("{e:?}"))?;
-    while let Step::Row = st.step().await.map_err(|e| format!("{e:?}"))? {
+    let mut st = db.prepare(&select).await.map_err(|e| format!("{e}"))?;
+    while let Step::Row = st.step().await.map_err(|e| format!("{e}"))? {
         let mut line = head.clone();
         for i in 0..st.column_count() {
             if i > 0 {
@@ -2216,7 +2323,7 @@ fn parse_args(argv0: &str, args: impl Iterator<Item = String>) -> Result<Args, E
                 "-separator" => Pre::Sep(v.clone().into_bytes()),
                 "-newline" => Pre::Newline(v.clone().into_bytes()),
                 "-nullvalue" => Pre::Null(v.clone().into_bytes()),
-                _ => Pre::Cmd(v.clone()),
+                _ => Pre::Cmd(k, v.clone()),
             });
             continue;
         }
@@ -2287,8 +2394,10 @@ pub enum Pre {
     /// `-batch`: no prompts even on a terminal.
     Batch,
     /// `-cmd COMMAND`: a dot-command or SQL run before the input; a
-    /// failure ends the program only under `-bail`.
-    Cmd(String),
+    /// failure ends the program only under `-bail`. With the command's
+    /// argument number, which names an SQL error (`Parse error in 3rd
+    /// command line argument:`).
+    Cmd(usize, String),
 }
 
 /// `-version` (v0.17): the pin's `VERSION DATE TIME SOURCE-ID
@@ -2335,9 +2444,11 @@ fn run() -> ExitCode {
             Pre::Bail => sh.io.bail = true,
             Pre::Echo => sh.io.echo = true,
             Pre::Batch => batch = true,
-            Pre::Cmd(c) => {
-                // (The pin reports a `-cmd` error as at `line 0:`.)
+            Pre::Cmd(at, c) => {
+                // (The pin reports a `-cmd` dot-command error as at
+                // `line 0:`, an SQL error by the argument's number.)
                 sh.ctx = shell::Ctx::Line(None, 0);
+                sh.sql_at = shell::SqlAt::Arg(at);
                 let r = if c.starts_with('.') {
                     match sh.meta(c.trim_end()) {
                         Ok(shell::Flow::Continue) => Ok(()),
@@ -2387,6 +2498,7 @@ fn session(sh: &mut shell::Shell, cmds: &[(usize, String)], batch: bool) -> Exit
     if !cmds.is_empty() {
         for (k, arg) in cmds {
             sh.ctx = shell::Ctx::Argv(*k);
+            sh.sql_at = shell::SqlAt::Arg(*k);
             sh.echo(arg);
             let r = if arg.starts_with('.') {
                 match sh.meta(arg.trim_end()) {
