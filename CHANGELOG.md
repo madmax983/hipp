@@ -5,6 +5,18 @@ All notable changes to hipp. Versions follow the milestones in
 
 ## Unreleased (0.17)
 
+### Performance: table leaf inserts write the page in place
+
+- An INSERT whose row fits on its table leaf writes the leaf straight
+  into the page cache, copying runs of cells that already sit next to
+  each other in one go. Before, it built a zeroed page image, copied
+  every cell into it one at a time, and then copied the image into
+  the page cache. The file bytes are unchanged. `btree_insert` runs
+  12.3% / 12.3% / 11.9% fewer instructions on `examples/bolt_workload`
+  at n=500 / 1000 / 2000 (2.2% to 2.7% of the whole workload), with
+  7.6% fewer bytes allocated at n=2000 (`docs/perf-baselines.md`).
+  Size: tiny +56 B, full +152 B, max +56 B, xl +32 B.
+
 ### Performance: no expansion pass for plain statements
 
 - A SELECT or INSERT with no view, CTE, subquery, compound or window

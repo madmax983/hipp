@@ -290,44 +290,56 @@ fn build_leaf_image(page: u32, page_size: usize, cells: &[LeafCell], base: &[u8]
     img
 }
 
-/// `build_leaf_image` of `metas` with `new_cell` inserted at `pos`,
-/// copying cell bytes straight from the page image `snap`.
-fn build_leaf_image_inserted(
+/// Write table leaf `page` (its frame `out`) as its image `snap` with
+/// `new_cell` inserted at `pos`: the bytes `build_leaf_image` would
+/// build from the parsed cells (page 1 keeps its first 100 bytes).
+/// Old cells that already sit back to back in key order are copied
+/// as one run, as `write_index_leaf_inserted` does, so a leaf written
+/// this way before costs two copies, not one per cell.
+fn write_leaf_inserted<E>(
+    out: &mut [u8],
     page: u32,
-    page_size: usize,
     snap: &[u8],
     metas: &[CellMeta],
     pos: usize,
     new_cell: &[u8],
-    base: &[u8],
-) -> AVec<u8> {
-    let mut img = vec_zeroed(page_size);
-    if page == 1 {
-        img.as_mut_slice()[0..100].copy_from_slice(&base[0..100]);
-    }
+) -> Result<(), E> {
     let hdr_off = if page == 1 { 100 } else { 0 };
-    let out = img.as_mut_slice();
-    let mut content = page_size;
-    let total = metas.len() + 1;
-    let mut k = 0usize;
-    for i in 0..total {
-        let src: &[u8] = if i == pos {
-            new_cell
+    let n = metas.len();
+    let mut content = out.len();
+    // The pending run: `snap[run_at..run_end]`, not yet copied.
+    let (mut run_at, mut run_end) = (0usize, 0usize);
+    for j in 0..=n {
+        let ptr = if j == pos {
+            flush_run(out, snap, run_at, run_end, content, page)?;
+            (run_at, run_end) = (0, 0);
+            content -= new_cell.len();
+            out[content..content + new_cell.len()].copy_from_slice(new_cell);
+            content
         } else {
-            let m = &metas[k];
-            k += 1;
-            &snap[m.cell_off..m.cell_off + m.cell_len]
+            let m = &metas[if j < pos { j } else { j - 1 }];
+            if run_end == 0 || m.cell_off + m.cell_len != run_at {
+                flush_run(out, snap, run_at, run_end, content, page)?;
+                run_end = m.cell_off + m.cell_len;
+            }
+            run_at = m.cell_off;
+            content -= m.cell_len;
+            content
         };
-        content -= src.len();
-        out[content..content + src.len()].copy_from_slice(src);
-        put_be_u16(out, hdr_off + 8 + 2 * i, content as u16);
+        put_be_u16(out, hdr_off + 8 + 2 * j, content_code(ptr));
     }
+    flush_run(out, snap, run_at, run_end, content, page)?;
+    // The caller checked the cells fit, so the pointer array ends at
+    // or below `content`.
+    out.get_mut(hdr_off + 8 + 2 * (n + 1)..content)
+        .ok_or(Error::CorruptPage { page })?
+        .fill(0);
     out[hdr_off] = KIND_LEAF_TABLE;
     put_be_u16(out, hdr_off + 1, 0);
-    put_be_u16(out, hdr_off + 3, total as u16);
+    put_be_u16(out, hdr_off + 3, (n + 1) as u16);
     put_be_u16(out, hdr_off + 5, content_code(content));
     out[hdr_off + 7] = 0;
-    img
+    Ok(())
 }
 
 fn build_interior_image(
@@ -1143,21 +1155,14 @@ pub async fn btree_insert<S: Storage>(
         let content: usize = metas.iter().map(|m| m.cell_len).sum::<usize>() + new_cell.bytes.len();
         if hdr + 8 + 2 * (metas.len() + 1) + content <= usable {
             let idx = pager.dirty_page(leaf_page).await?;
-            let base = if leaf_page == 1 {
-                copy_bytes(pager.frame_data(idx))
-            } else {
-                AVec::new()
-            };
-            let img = build_leaf_image_inserted(
+            write_leaf_inserted::<S::Error>(
+                pager.frame_data_mut(idx),
                 leaf_page,
-                page_size,
                 leaf_snap.as_slice(),
                 metas.as_slice(),
                 insert_pos,
                 new_cell.bytes.as_slice(),
-                base.as_slice(),
-            );
-            set_page_image(pager, leaf_page, img.as_slice()).await?;
+            )?;
             return Ok(());
         }
     }
@@ -4039,10 +4044,9 @@ async fn write_index_leaf_inserted<S: Storage>(
     Ok(())
 }
 
-/// Copy the run `old[at..end]` of `write_index_leaf_inserted` to
-/// `out[dst..]`, zero past the end of `old` (a padded cell at the
-/// page end). An empty run (`end == 0`) copies nothing.
-#[cfg(feature = "indexes")]
+/// Copy the run `old[at..end]` of `write_index_leaf_inserted` or
+/// `write_leaf_inserted` to `out[dst..]`, zero past the end of `old`
+/// (a padded index cell at the page end). An empty run (`end == 0`) copies nothing.
 fn flush_run<E>(
     out: &mut [u8],
     old: &[u8],

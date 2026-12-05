@@ -21,7 +21,9 @@
 # +556 B (Bolt): a dropped statement's one-chunk arena is kept for
 # the next prepare (`HomedArena`; dhat bytes -10.2% on bolt_workload
 # at n=1000, prepare instructions -15.9%).
-ratchet = 77508
+# +56 B (Bolt): table-leaf inserts write the frame in place with run
+# copies (btree_insert instructions -11.9% on bolt_workload at n=2000).
+ratchet = 77564
 # Hard gate (SPEC §4.1): 128 KiB.
 budget = 131072
 # Engine statics (.data + .bss, minus the demo's caller-supplied heap).
@@ -167,7 +169,9 @@ justify_over = 4096
 # 499,148 -> 499,956 (Bolt): +808 B, expand_ast returns early for a
 # SELECT / INSERT with no view, CTE or subquery (`nothing_to_expand`;
 # bolt_lookup instructions -12.2% at n=2000).
-ratchet = 499956
+# +152 B (Bolt): table-leaf inserts write the frame in place with run
+# copies (btree_insert instructions -11.9% on bolt_workload at n=2000).
+ratchet = 500108
 budget = 524288
 statics_budget = 8192
 justify_over = 16384
@@ -322,7 +326,9 @@ justify_over = 16384
 # 1,003,468 -> 1,004,284 (Bolt): +816 B, expand_ast returns early for a
 # SELECT / INSERT with no view, CTE or subquery (`nothing_to_expand`;
 # bolt_lookup instructions -12.2% at n=2000).
-ratchet = 1004284
+# +56 B (Bolt): table-leaf inserts write the frame in place with run
+# copies (btree_insert instructions -11.9% on bolt_workload at n=2000).
+ratchet = 1004340
 budget = 1048576
 statics_budget = 8192
 justify_over = 32768
@@ -457,7 +463,9 @@ justify_over = 32768
 # 1,107,728 -> 1,108,560 (Bolt): +832 B, expand_ast returns early for a
 # SELECT / INSERT with no view, CTE or subquery (`nothing_to_expand`;
 # bolt_lookup instructions -12.2% at n=2000).
-ratchet = 1108560
+# +32 B (Bolt): table-leaf inserts write the frame in place with run
+# copies (btree_insert instructions -11.9% on bolt_workload at n=2000).
+ratchet = 1108592
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768
