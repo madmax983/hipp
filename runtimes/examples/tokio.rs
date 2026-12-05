@@ -356,7 +356,7 @@ async fn part2(path: PathBuf) {
         .await
         .expect_err("no such table");
     println!("error from the database thread: {err}");
-    assert!(err.contains("UnknownTable"));
+    assert_eq!(err, "no such table");
 
     // Data from part 1 is in the same file.
     assert_eq!(
