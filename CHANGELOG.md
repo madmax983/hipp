@@ -5,6 +5,24 @@ All notable changes to hipp. Versions follow the milestones in
 
 ## Unreleased (0.17)
 
+### API: result column names and declared types
+
+- `Statement::column_name(i)` and `Statement::column_decltype(i)` (feature
+  `sql`, so `full` and up) are SQLite's `sqlite3_column_name` and
+  `sqlite3_column_decltype`, as 3.54.1 gives them: an `AS` alias, else a
+  column reference's column as its table, view, subquery or CTE names it
+  (`rowid` or the INTEGER PRIMARY KEY's name for a rowid), else the
+  expression's text as written; `column1`, ... for VALUES; a PRAGMA's
+  columns; RETURNING over its table. The declared type follows a column
+  reference through views, subqueries and CTEs (a compound's rightmost
+  core, as on the pin) and is `None` for any other expression. Both
+  return `Option<&[u8]>` and are worked out on the first call, so a
+  statement that never asks pays nothing (#53).
+- The `hipp` shell's `.headers on` and its json, line and insert modes
+  take their names from the library. Its own copy of the naming rules
+  (`hipp-cli/src/names.rs`) is gone; the shell's headers are unchanged
+  on every probed query.
+
 ### Performance: no expansion pass for plain statements
 
 - A SELECT or INSERT with no view, CTE, subquery, compound or window

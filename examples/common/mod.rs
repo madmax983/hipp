@@ -163,6 +163,38 @@ where
     }
 }
 
+/// Check a statement's result column names and declared types
+/// (`Statement::column_name` / `column_decltype`, feature `sql`):
+/// `expected` holds `name decltype` per column, `-` for no type.
+#[cfg(feature = "sql")]
+pub async fn columns<S>(db: &mut Connection<S>, sql: &str, expected: &[&str])
+where
+    S: Storage,
+    S::Error: core::fmt::Debug,
+{
+    let st = db.prepare(sql).await.expect("prepare");
+    let text = |b: Option<&[u8]>| {
+        b.map_or_else(
+            || "-".to_string(),
+            |b| String::from_utf8_lossy(b).into_owned(),
+        )
+    };
+    let got: Vec<String> = (0..st.column_count())
+        .map(|i| {
+            format!(
+                "{} {}",
+                text(st.column_name(i)),
+                text(st.column_decltype(i))
+            )
+        })
+        .collect();
+    println!("sqlite> {sql}   -- column names and types");
+    for c in &got {
+        println!("{c}");
+    }
+    assert_eq!(got, expected, "unexpected columns for: {sql}");
+}
+
 /// Print a section heading.
 pub fn section(title: &str) {
     println!("\n== {title} ==");
