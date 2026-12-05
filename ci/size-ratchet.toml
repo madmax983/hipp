@@ -164,11 +164,14 @@ justify_over = 4096
 # +280 B (Bolt): an index leaf insert copies runs of adjacent cells
 # at once and zeroes only the free gap (`write_index_leaf_inserted`;
 # instructions -6.5% on bolt_workload at n=2000).
-# 499,148 -> 499,180 (v0.17 column names, #53): Statement::column_name /
+# 499,148 -> 499,956 (Bolt): +808 B, expand_ast returns early for a
+# SELECT / INSERT with no view, CTE or subquery (`nothing_to_expand`;
+# bolt_lookup instructions -12.2% at n=2000).
+# 499,956 -> 499,988 (v0.17 column names, #53): Statement::column_name /
 # column_decltype (`session::colnames`, `sql`). The demo never asks for a
 # name, so only the statement's empty `OnceCell` cache field remains:
 # +32 B.
-ratchet = 499180
+ratchet = 499988
 budget = 524288
 statics_budget = 8192
 justify_over = 16384
@@ -320,11 +323,14 @@ justify_over = 16384
 # 1,003,244 -> 1,003,468 (Bolt): +224 B, access_walk keeps a rowid
 # probe's payload so access_rows does not seek it again (join probes
 # -19.8% instructions on bolt_lookup).
-# 1,003,468 -> 1,003,456 (v0.17 column names, #53): Statement::column_name /
+# 1,003,468 -> 1,004,284 (Bolt): +816 B, expand_ast returns early for a
+# SELECT / INSERT with no view, CTE or subquery (`nothing_to_expand`;
+# bolt_lookup instructions -12.2% at n=2000).
+# 1,004,284 -> 1,004,280 (v0.17 column names, #53): Statement::column_name /
 # column_decltype (`session::colnames`, `sql`). The demo never asks for a
 # name, so only the statement's empty `OnceCell` cache field remains:
-# -12 B (layout).
-ratchet = 1003456
+# -4 B (layout).
+ratchet = 1004280
 budget = 1048576
 statics_budget = 8192
 justify_over = 32768
@@ -456,11 +462,14 @@ justify_over = 32768
 # instructions -6.5% on bolt_workload at n=2000).
 # 1,107,472 -> 1,107,728 (Bolt): +256 B, the same single-seek rowid
 # probe (join probes -19.8% instructions on bolt_lookup).
-# 1,107,728 -> 1,107,716 (v0.17 column names, #53): Statement::column_name /
+# 1,107,728 -> 1,108,560 (Bolt): +832 B, expand_ast returns early for a
+# SELECT / INSERT with no view, CTE or subquery (`nothing_to_expand`;
+# bolt_lookup instructions -12.2% at n=2000).
+# 1,108,560 -> 1,108,532 (v0.17 column names, #53): Statement::column_name /
 # column_decltype (`session::colnames`, `sql`). The demo never asks for a
 # name, so only the statement's empty `OnceCell` cache field remains:
-# -12 B (layout).
-ratchet = 1107716
+# -28 B (layout).
+ratchet = 1108532
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768

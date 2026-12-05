@@ -63,7 +63,7 @@ Evidence:
 - `examples/full.rs` checks two statements' names and types.
 
 Size: full +32 B (the statement's empty cache field; the demo never
-asks for a name), max and xl -12 B (layout), tiny unchanged (the API is
+asks for a name), max -4 B and xl -28 B (layout), tiny unchanged (the API is
 not in tiny).
 
 Honest gaps:
