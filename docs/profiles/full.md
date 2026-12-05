@@ -4,7 +4,7 @@
 hipp = { git = "https://github.com/madmax983/hipp", default-features = false, features = ["full"] }
 ```
 
-**Budget:** 512 KiB of code on thumbv7em (ratchet 505,736 B). `no_std`.
+**Budget:** 512 KiB of code on thumbv7em (ratchet 505,744 B). `no_std`.
 **Example:** [`examples/full.rs`](../../examples/full.rs).
 
 ```bash
@@ -378,6 +378,31 @@ ceo|3
 
 `Connection::views()` lists views from Rust. Views are read-only in full.
 INSTEAD OF triggers make them writable in [max](max.md#triggers-triggers).
+
+## Result column names
+
+`Statement::column_name(i)` and `Statement::column_decltype(i)` are SQLite's
+`sqlite3_column_name` and `sqlite3_column_decltype`: an alias, else the
+source column's declared name, else the expression's text; the declared type
+of a column reference, followed through views, subqueries and CTEs, and none
+for any other expression. Both return `Option<&[u8]>`. The example prints
+them as `name type`, `-` for no type:
+
+```text
+sqlite> SELECT *, cost * 2 FROM payroll   -- column names and types
+dept TEXT
+cost -
+cost * 2 -
+sqlite> SELECT e.rowid, e.name AS who, salary + 1, d.* FROM emp e JOIN dept d ON d.id = e.dept   -- column names and types
+id INTEGER
+who TEXT
+salary + 1 -
+id INTEGER
+name TEXT
+```
+
+The `hipp` shell's `.headers on` and the json, line and insert modes read
+their names from it.
 
 ## The function library
 

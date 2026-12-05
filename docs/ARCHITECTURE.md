@@ -48,6 +48,7 @@ and writes pages through the caller's `Storage`.
 | `session/stream` | streamed top-level queries, which hold no source rows | `sql` |
 | `session/pragma` | the PRAGMA statements and the integrity check | `sql` |
 | `session/pragma_lists` | `function_list`, `module_list`, `pragma_list`, `compile_options` | `pragma_lists` |
+| `session/colnames` | result column names and declared types (`Statement::column_name` / `column_decltype`) | `sql` |
 | `session/cte` | view and CTE expansion, the recursive-CTE queue | `sql` |
 | `session/maint` | savepoints, VACUUM, REINDEX, ANALYZE | `sql` |
 | `session/alter`, `session/temp` | ALTER TABLE, the TEMP database | `sql` |

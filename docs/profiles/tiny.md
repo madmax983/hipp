@@ -203,6 +203,10 @@ Error: Parse { offset: 0, kind: UnsupportedStatement }
 DELETE is in `full` too. On tiny, keep a "deleted" flag column, or rebuild
 the table.
 
+`Statement::column_name` / `column_decltype` (result column names and
+declared types) are in `full` too: a tiny build does not have them, so read
+columns by position, in the order your SELECT lists them.
+
 ### The bytes are a SQLite file
 
 ```rust
