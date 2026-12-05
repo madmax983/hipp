@@ -151,6 +151,27 @@ pub(super) fn lookup<E>(name: &[u8]) -> Result<Option<Prag>, E> {
     Ok(None)
 }
 
+/// A pragma's result column names (v0.17, `Statement::column_name`):
+/// its columns, else its own name for a value pragma; none for one
+/// that returns no column or is not known.
+pub(super) fn column_names(name: &[u8]) -> AVec<AVec<u8>> {
+    let mut out = AVec::new();
+    if let Ok(Some(p)) = lookup::<()>(name) {
+        if p.width() == 0 {
+            return out;
+        }
+        match p.columns() {
+            [] => out.push(copy_vec(p.value_name().as_bytes())),
+            cols => {
+                for c in cols {
+                    out.push(copy_vec(c.as_bytes()));
+                }
+            }
+        }
+    }
+    out
+}
+
 impl Prag {
     /// Answered without reading a page of the database (v0.16,
     /// `attach`): `PRAGMA aux.x` of one inside a transaction leaves
@@ -1007,7 +1028,12 @@ impl<S: Storage> Connection<S> {
 
     /// `table_info` / `table_xinfo` of a table, view or schema
     /// table.
-    fn table_info_rows(&self, arena: &Arena, name: &[u8], x: bool) -> Result<Rows, S::Error> {
+    pub(super) fn table_info_rows(
+        &self,
+        arena: &Arena,
+        name: &[u8],
+        x: bool,
+    ) -> Result<Rows, S::Error> {
         let ca = &self.catalog_arena;
         let mut rows = AVec::new();
         let schema_cols: [(&[u8], &[u8]); 5] = [

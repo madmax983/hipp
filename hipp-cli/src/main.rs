@@ -31,7 +31,6 @@
 
 mod help;
 mod lazy;
-mod names;
 mod render;
 mod shell;
 
@@ -1003,7 +1002,7 @@ fn eqp_render(out: &mut dyn Write, rows: &[(i64, i64, Vec<u8>)]) {
 
 /// Run one SQL statement, writing its rows in the current output mode
 /// (v0.17: `.mode`, `.headers`, `.nullvalue`, ...; `render`). `Err`
-/// carries the user-facing message (hipp's remedy-named Debug form).
+/// carries the pin shell's error text (`err_msg`).
 async fn run_statement<S: hipp::Storage>(
     db: &mut Connection<S>,
     sql: &str,
@@ -1116,14 +1115,6 @@ async fn run_statement_inner<S: hipp::Storage>(
 where
     S::Error: core::fmt::Debug,
 {
-    // The names come from the text and the catalog (`names`), read
-    // before the statement holds the connection; only the modes that
-    // show them pay for them.
-    let names = if io.set.wants_names() {
-        names::result_names(db, sql)
-    } else {
-        Vec::new()
-    };
     let mut st = db.prepare(sql).await.map_err(|e| (Phase::Prepare, e))?;
     // The oracle shell's `bind_prepared_stmt`: each parameter
     // from the `.parameter` table by name, else NULL.
@@ -1151,27 +1142,33 @@ where
     }
     // Step to completion, writing every row (a statement whose
     // planning waited for its bindings knows its columns only once
-    // stepped, so the names are fitted to its width then).
+    // stepped, so the names are read then). The names are the
+    // library's (`Statement::column_name`); only the modes that show
+    // them ask for them.
     let shell::Io { set, out, .. } = io;
     let mut emit: Option<render::Emit<'_>> = None;
-    let fit = |mut n: Vec<Vec<u8>>, w: usize| {
-        n.truncate(w);
-        while n.len() < w {
-            n.push(format!("column{}", n.len() + 1).into_bytes());
-        }
-        n
+    let wants = set.wants_names();
+    let names = |st: &hipp::Statement<'_, S>, w: usize| -> Vec<Vec<u8>> {
+        // (The renderer sizes its rows by the names: a mode that
+        // shows none still gets one per column.)
+        (0..w)
+            .map(|i| match st.column_name(i) {
+                Some(n) if wants => n.to_vec(),
+                _ => format!("column{}", i + 1).into_bytes(),
+            })
+            .collect()
     };
     while let Step::Row = st.step().await.map_err(|e| (Phase::Step, e))? {
         let w = st.column_count();
         let vals: Vec<render::Val> = (0..w)
             .map(|i| render::Val::of(st.column_value(i).unwrap_or(Value::Null)))
             .collect();
-        let e = emit.get_or_insert_with(|| render::Emit::new(set, fit(names.clone(), w)));
+        let e = emit.get_or_insert_with(|| render::Emit::new(set, names(&st, w)));
         e.row(vals, out);
     }
     let w = st.column_count();
     if w > 0 {
-        emit.unwrap_or_else(|| render::Emit::new(set, fit(names, w)))
+        emit.unwrap_or_else(|| render::Emit::new(set, names(&st, w)))
             .finish(out);
     }
     Ok(())

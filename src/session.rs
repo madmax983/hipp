@@ -104,6 +104,8 @@ mod alter;
 #[cfg(feature = "attach")]
 mod attach;
 #[cfg(feature = "sql")]
+mod colnames;
+#[cfg(feature = "sql")]
 mod cte;
 #[cfg(feature = "explain")]
 mod eqp;
@@ -1943,6 +1945,8 @@ impl<S: Storage> Connection<S> {
             conn: self,
             arena,
             sql_text,
+            #[cfg(feature = "sql")]
+            col_meta: core::cell::OnceCell::new(),
             ast,
             plan,
             phase: Phase::Fresh,
@@ -7044,6 +7048,10 @@ pub struct Statement<'c, S: Storage> {
     sql_text: crate::arena::ABytes,
     ast: Ast,
     plan: Plan,
+    /// The result columns' names and declared types (v0.17, `sql`;
+    /// `session::colnames`), worked out on the first call that asks.
+    #[cfg(feature = "sql")]
+    col_meta: core::cell::OnceCell<colnames::ColMeta>,
     phase: Phase,
     cursor: Option<ScanCursor>,
     row_buf: AVec<u8>,
@@ -7907,6 +7915,8 @@ impl<'c, S: Storage> Statement<'c, S> {
             conn,
             arena,
             sql_text,
+            #[cfg(feature = "sql")]
+            col_meta: core::cell::OnceCell::new(),
             ast,
             plan,
             phase: Phase::Fresh,
@@ -15508,6 +15518,59 @@ impl<'c, S: Storage> Statement<'c, S> {
             return 1;
         }
         0
+    }
+
+    /// The name of result column `i` (0-based), the pin's
+    /// `sqlite3_column_name` under its default `short_column_names`
+    /// (v0.17, `sql`): an `AS` alias; an unaliased column reference's
+    /// column as its table, view, subquery or CTE names it (a rowid
+    /// by the INTEGER PRIMARY KEY's name, else `rowid`); `*` expanded;
+    /// any other expression by its text as written; `column1`, ...
+    /// for VALUES; a PRAGMA's columns; RETURNING by the same rules.
+    /// `None` when `i` is not below `column_count()`.
+    ///
+    /// Worked out from the statement's text and the catalog on the
+    /// first call (a statement that never asks pays nothing). The
+    /// bytes are UTF-8 unless the database file names a column in
+    /// some other encoding.
+    #[cfg(feature = "sql")]
+    pub fn column_name(&self, i: usize) -> Option<&[u8]> {
+        self.col_meta()?
+            .names
+            .as_slice()
+            .get(i)
+            .map(|n| n.as_slice())
+    }
+
+    /// The declared type of result column `i` (0-based), the pin's
+    /// `sqlite3_column_decltype` (v0.17, `sql`): for a column
+    /// reference, its column's declared type as `PRAGMA table_info`
+    /// shows it (`varchar(10)`, `INTEGER`, ...), followed through
+    /// subqueries, views and CTEs (a compound's rightmost core); a
+    /// rowid's `INTEGER`; a scalar subquery's first column's. `None`
+    /// for any other expression (`b + 1`, `CAST(...)`, `x COLLATE
+    /// nocase`, an aggregate), for a column declared without a type,
+    /// and when `i` is not below `column_count()`.
+    #[cfg(feature = "sql")]
+    pub fn column_decltype(&self, i: usize) -> Option<&[u8]> {
+        self.col_meta()?
+            .decls
+            .as_slice()
+            .get(i)?
+            .as_ref()
+            .map(|d| d.as_slice())
+    }
+
+    /// The cached names and types; `None` while the statement has no
+    /// result column (a statement whose planning waits for its first
+    /// step has none yet, so nothing is cached before then).
+    #[cfg(feature = "sql")]
+    fn col_meta(&self) -> Option<&colnames::ColMeta> {
+        let w = self.column_count();
+        if w == 0 {
+            return None;
+        }
+        Some(self.col_meta.get_or_init(|| self.compute_col_meta(w)))
     }
 
     /// The current row's value at `i` (valid until the next `step`).

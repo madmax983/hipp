@@ -31,9 +31,27 @@ All notable changes to hipp. Versions follow the milestones in
   `unable to open database "x": unable to open database file`.
 - A nested `BEGIN` now prepares and fails when stepped, as in SQLite
   (the CLI reports it as `Error near line N:`). It failed at prepare
-  before. Size: tiny -20 B, full -40 B, max -40 B, xl -16 B.
+  before. Size: tiny -20 B, full -40 B, max -40 B, xl -8 B.
 - `hipp-runtimes`' `try_rows` / `rows` errors are the message text
   (`no such table`), not the debug text.
+
+### API: result column names and declared types
+
+- `Statement::column_name(i)` and `Statement::column_decltype(i)` (feature
+  `sql`, so `full` and up) are SQLite's `sqlite3_column_name` and
+  `sqlite3_column_decltype`, as 3.54.1 gives them: an `AS` alias, else a
+  column reference's column as its table, view, subquery or CTE names it
+  (`rowid` or the INTEGER PRIMARY KEY's name for a rowid), else the
+  expression's text as written; `column1`, ... for VALUES; a PRAGMA's
+  columns; RETURNING over its table. The declared type follows a column
+  reference through views, subqueries and CTEs (a compound's rightmost
+  core, as on the pin) and is `None` for any other expression. Both
+  return `Option<&[u8]>` and are worked out on the first call, so a
+  statement that never asks pays nothing (#53).
+- The `hipp` shell's `.headers on` and its json, line and insert modes
+  take their names from the library. Its own copy of the naming rules
+  (`hipp-cli/src/names.rs`) is gone; the shell's headers are unchanged
+  on every probed query.
 
 ### Performance: no expansion pass for plain statements
 

@@ -71,6 +71,7 @@ The API mirrors SQLite's C API in Rust form:
 | `sqlite3_prepare_v2` | `connection.prepare(sql).await`, one statement per call |
 | `sqlite3_step` | `statement.step().await` → `Step::Row` or `Step::Done` |
 | `sqlite3_column_*` | `statement.column_value(i)`, `column_i64`, `column_f64`, `column_bytes`, `column_is_null` |
+| `sqlite3_column_name`, `sqlite3_column_decltype` | `column_name(i)`, `column_decltype(i)` (feature `sql`) |
 | `sqlite3_bind_*`, `sqlite3_reset` | `bind_i64`, `bind_text`, ..., `reset()` (feature `params`) |
 | `sqlite3_finalize` | drop the `Statement` |
 | `sqlite3_close` | `connection.close().await` (or drop it) |
@@ -166,8 +167,18 @@ drop(st); // release the connection for the next statement
 - `column_i64` / `column_f64` / `column_bytes` return `None` when the value is
   not of that class. Use `column_value` to see the storage class.
   `column_is_null` tests for NULL.
-- `column_count()` gives the number of result columns. hipp has no column-name
-  API. Name columns in your SQL and index them by position.
+- `column_count()` gives the number of result columns. With feature `sql`
+  (the `full` profile and up), `column_name(i)` names column `i` as SQLite
+  does: an `AS` alias, else a column reference's column as its table, view or
+  subquery declares it (`SELECT ab FROM t` over `t(Ab)` gives `Ab`; a rowid
+  gives the INTEGER PRIMARY KEY's name, else `rowid`), else the expression's
+  text as written (`b + 1`). `column_decltype(i)` is the column's declared
+  type (`varchar(10)`, `INTEGER`) when it reads a table column, through views
+  and subqueries, and `None` for any other expression. Both return `&[u8]`
+  and `None` past the last column. They are worked out on the first call, so
+  a statement that never asks pays nothing. A statement whose planning waits
+  for its bindings has no columns, and so no names, until its first step.
+  The `tiny` profile has neither: index columns by position there.
 - `rowid()` is the rowid of the row a simple table scan is on, when there is
   one.
 
