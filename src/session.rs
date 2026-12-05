@@ -1429,6 +1429,25 @@ struct UpsertPlan {
     do_update: bool,
     sets: AVec<(Target, RExpr)>,
     filter: Option<RExpr>,
+    /// The next clause of a chained upsert (v0.17, #45), in
+    /// statement order.
+    next: Option<Box<UpsertPlan>>,
+}
+
+#[cfg(feature = "sql")]
+impl UpsertPlan {
+    /// This clause and every clause chained after it (v0.17).
+    fn chain(&self) -> impl Iterator<Item = &Self> {
+        core::iter::successors(Some(self), |u| u.next.as_deref())
+    }
+
+    /// Whether this clause targets the rowid (the pin's IPK
+    /// conflict target).
+    fn targets_rowid(&self) -> bool {
+        self.target
+            .as_ref()
+            .is_some_and(|t| t.as_slice() == [Target::Rowid])
+    }
 }
 
 /// Whether a SELECT fits the pre-v0.4 fast paths: one table,
@@ -2202,11 +2221,16 @@ impl<S: Storage> Connection<S> {
                 Ast::Insert { table, upsert, .. } => {
                     let t = handle_bytes(arena, *table);
                     self.validate_triggers(t, TrigEvent::Insert, None, arena)?;
-                    if let Some(u) = upsert
-                        && let crate::sql::UpsertAction::Update { assignments, .. } = &u.action
-                    {
-                        let n = names(assignments);
-                        self.validate_triggers(t, TrigEvent::Update, Some(n.as_slice()), arena)?;
+                    for u in upsert.iter().flat_map(|u| u.chain()) {
+                        if let crate::sql::UpsertAction::Update { assignments, .. } = &u.action {
+                            let n = names(assignments);
+                            self.validate_triggers(
+                                t,
+                                TrigEvent::Update,
+                                Some(n.as_slice()),
+                                arena,
+                            )?;
+                        }
                     }
                 }
                 Ast::Update {
@@ -2886,7 +2910,20 @@ impl<S: Storage> Connection<S> {
                 };
                 #[cfg(feature = "sql")]
                 let upsert_plan = match upsert {
-                    Some(u) => Some(self.plan_upsert(arena, t, tname, u)?),
+                    Some(u) => {
+                        // v0.17 (#45): every clause of a chained
+                        // upsert, linked in statement order.
+                        let mut plans = AVec::new();
+                        for c in u.chain() {
+                            plans.push(self.plan_upsert(arena, t, tname, c)?);
+                        }
+                        let mut head: Option<Box<UpsertPlan>> = None;
+                        while let Some(mut p) = plans.pop() {
+                            p.next = head;
+                            head = Some(Box::new(p));
+                        }
+                        head.map(|b| *b)
+                    }
                     None => None,
                 };
                 #[cfg(feature = "sql")]
@@ -4491,6 +4528,7 @@ impl<S: Storage> Connection<S> {
             do_update,
             sets,
             filter,
+            next: None,
         })
     }
 
@@ -7769,6 +7807,166 @@ fn upsert_arbitrates(up: &UpsertPlan, by_rowid: bool, keyset: &Option<KeySet>) -
     }
 }
 
+/// Whether a chained-upsert clause (v0.17, #45) arbitrates one
+/// found conflict: an untargeted clause any; a target naming an
+/// expression or partial index (`expr_index`) that index's
+/// (`root`) only; otherwise the keyset rule of `upsert_arbitrates`.
+#[cfg(feature = "sql")]
+fn upsert_clause_matches(
+    up: &UpsertPlan,
+    by_rowid: bool,
+    keyset: &Option<KeySet>,
+    root: u32,
+) -> bool {
+    #[cfg(feature = "expr_index")]
+    if let Some(t) = up.target_root {
+        return !by_rowid && root == t;
+    }
+    let _ = root;
+    upsert_arbitrates(up, by_rowid, keyset)
+}
+
+/// Whether two upsert clauses name the same conflict target
+/// (v0.17): a later one is the pin's `isDup` clause, which never
+/// fires.
+#[cfg(feature = "sql")]
+fn upsert_same_target(a: &UpsertPlan, b: &UpsertPlan) -> bool {
+    #[cfg(feature = "expr_index")]
+    if a.target_root != b.target_root {
+        return false;
+    }
+    let ta = a.target.as_ref().map(AVec::as_slice);
+    let tb = b.target.as_ref().map(AVec::as_slice);
+    ta == tb && a.target_colls.as_slice() == b.target_colls.as_slice()
+}
+
+/// The order an INSERT under an upsert checks its conflicts in
+/// (v0.17, #45; the pin's `sqlite3GenerateConstraintChecks`): the
+/// indexes the targeted clauses name, in clause order, then the
+/// others in table order. The rowid comes first when the first
+/// clause targets it or has no target; otherwise right after the
+/// index of the clause whose next distinct clause targets the rowid,
+/// has no target, or does not exist (`sqlite3UpsertNextIsIPK`).
+/// `conflicts` are in the natural order (the rowid, then each
+/// index); the result indexes them.
+#[cfg(feature = "sql")]
+fn upsert_check_order(
+    clauses: &[&UpsertPlan],
+    conflicts: &[(i64, bool, Option<KeySet>)],
+    roots: &[u32],
+) -> AVec<usize> {
+    let distinct = |k: usize| {
+        !clauses[..k]
+            .iter()
+            .any(|e| upsert_same_target(e, clauses[k]))
+    };
+    let index_clause = |u: &UpsertPlan| u.target.is_some() && !u.targets_rowid();
+    let delayed = clauses.first().is_some_and(|u| index_clause(u));
+    // The clause the rowid check follows (`upsertIpkReturn`).
+    let after = (0..clauses.len()).find(|&k| {
+        index_clause(clauses[k])
+            && distinct(k)
+            && clauses[k + 1..]
+                .iter()
+                .enumerate()
+                .find(|(j, _)| distinct(k + 1 + j))
+                .is_none_or(|(_, n)| n.target.is_none() || n.targets_rowid())
+    });
+    let rank = |i: usize| -> usize {
+        let (_, by_rowid, keyset) = &conflicts[i];
+        if *by_rowid {
+            return match (delayed, after) {
+                (false, _) => 0,
+                (true, Some(k)) => 2 * k + 2,
+                (true, None) => usize::MAX,
+            };
+        }
+        let root = roots.get(i).copied().unwrap_or(0);
+        clauses
+            .iter()
+            .position(|u| index_clause(u) && upsert_clause_matches(u, false, keyset, root))
+            .map_or(usize::MAX - 1, |k| 2 * k + 1)
+    };
+    // An insertion sort, stable: equal ranks keep the natural (table)
+    // order. (A handful of conflicts; no sort routine to link.)
+    let mut order: AVec<(usize, usize)> = AVec::new();
+    for i in 0..conflicts.len() {
+        let r = rank(i);
+        let at = order
+            .iter()
+            .position(|&(_, q)| q > r)
+            .unwrap_or(order.len());
+        order.insert(at, (i, r));
+    }
+    order.iter().map(|&(i, _)| i).collect()
+}
+
+/// An index's canonical key-target set for upsert matching
+/// (v0.17): the rowid alias and the rowid canonicalise to
+/// `Target::Rowid`; an expression or partial index's is empty (it
+/// arbitrates by identity).
+#[cfg(all(feature = "sql", feature = "indexes"))]
+fn index_keyset(ix: &IndexPlan, rowid_alias: Option<usize>) -> KeySet {
+    let mut keyset = AVec::new();
+    #[cfg(feature = "expr_index")]
+    if ix.ext.is_some() {
+        return keyset;
+    }
+    for c in ix.cols.iter() {
+        keyset.push((
+            match c.col {
+                None => Target::Rowid,
+                Some(i) if Some(i) == rowid_alias => Target::Rowid,
+                Some(i) => Target::Col(i),
+            },
+            c.coll,
+        ));
+    }
+    keyset
+}
+
+/// The DO UPDATE clauses an upsert codes, one per conflict check
+/// in the pin's bytecode order (v0.17, `explain`): the rowid check
+/// first (when the INSERT gives the rowid), then each UNIQUE index in
+/// `upsert_check_order`. A check no DO UPDATE clause arbitrates codes
+/// none.
+#[cfg(all(feature = "explain", feature = "indexes"))]
+fn upsert_update_sites<'u>(
+    up: &'u UpsertPlan,
+    indexes: &[IndexPlan],
+    rowid_alias: Option<usize>,
+    rowid_check: bool,
+) -> AVec<&'u UpsertPlan> {
+    let clauses: AVec<&UpsertPlan> = up.chain().collect();
+    let mut sites = AVec::new();
+    let pick = |by_rowid: bool, ks: &Option<KeySet>, root: u32| {
+        clauses
+            .iter()
+            .find(|u| upsert_clause_matches(u, by_rowid, ks, root))
+            .copied()
+    };
+    let pick = |by_rowid: bool, ks: &Option<KeySet>, root: u32| {
+        pick(by_rowid, ks, root).filter(|u| u.do_update)
+    };
+    if rowid_check && let Some(u) = pick(true, &None, 0) {
+        sites.push(u);
+    }
+    let mut checks = AVec::new();
+    let mut roots = AVec::new();
+    for ix in indexes.iter().filter(|ix| ix.unique) {
+        checks.push((0, false, Some(index_keyset(ix, rowid_alias))));
+        roots.push(ix.root);
+    }
+    let order = upsert_check_order(clauses.as_slice(), checks.as_slice(), roots.as_slice());
+    for &i in order.iter() {
+        let c = &checks.as_slice()[i];
+        if let Some(u) = pick(false, &c.2, roots.as_slice()[i]) {
+            sites.push(u);
+        }
+    }
+    sites
+}
+
 /// Whether an upsert target names exactly an index's key
 /// columns (v0.7), each target column written with a `COLLATE`
 /// matching that key column's collation (v0.16; the pin's
@@ -10632,22 +10830,7 @@ impl<'c, S: Storage> Statement<'c, S> {
                 )
                 .await?
             {
-                let mut keyset = AVec::new();
-                for c in ix.cols.iter() {
-                    keyset.push((
-                        match c.col {
-                            None => Target::Rowid,
-                            Some(i) if Some(i) == rowid_alias => Target::Rowid,
-                            Some(i) => Target::Col(i),
-                        },
-                        c.coll,
-                    ));
-                }
-                #[cfg(feature = "expr_index")]
-                if ix.ext.is_some() {
-                    keyset.clear();
-                }
-                conflicts.push((other, false, Some(keyset)));
+                conflicts.push((other, false, Some(index_keyset(ix, rowid_alias))));
                 acts.push(ix.act);
                 #[cfg(feature = "expr_index")]
                 conflict_roots.push(ix.root);
@@ -10665,58 +10848,68 @@ impl<'c, S: Storage> Statement<'c, S> {
             self.after_insert(row.as_slice(), rowid).await?;
             return Ok(());
         }
-        // Upsert arbitration: the first conflict the clause
-        // arbitrates, if any.
+        // Upsert arbitration (v0.17, #45: a chain of clauses): the
+        // conflicts in the pin's check order, the first one with a
+        // clause of its own (or a non-REPLACE action) decides.
         if let Some(up) = &upsert {
-            #[cfg(not(feature = "expr_index"))]
-            let arb = conflicts
-                .iter()
-                .position(|c| upsert_arbitrates(up, c.1, &c.2));
-            // v0.16 (`expr_index`): a target that names an
-            // expression or partial index arbitrates that index's
-            // conflicts only.
+            let clauses: AVec<&UpsertPlan> = up.chain().collect();
             #[cfg(feature = "expr_index")]
-            let arb = conflicts
-                .iter()
-                .zip(conflict_roots.iter())
-                .position(|(c, r)| match up.target_root {
-                    Some(t) => !c.1 && *r == t,
-                    None => upsert_arbitrates(up, c.1, &c.2),
-                });
-            if let Some(pos) = arb {
-                let crowid = conflicts.as_slice()[pos].0;
-                if !up.do_update {
-                    return Ok(()); // DO NOTHING: skip the row.
+            let roots = conflict_roots.as_slice();
+            #[cfg(not(feature = "expr_index"))]
+            let roots: &[u32] = &[];
+            let order = upsert_check_order(clauses.as_slice(), conflicts.as_slice(), roots);
+            for &i in order.iter() {
+                let c = &conflicts.as_slice()[i];
+                let croot = roots.get(i).copied().unwrap_or(0);
+                if let Some(clause) = clauses
+                    .iter()
+                    .find(|u| upsert_clause_matches(u, c.1, &c.2, croot))
+                {
+                    let crowid = c.0;
+                    if !clause.do_update {
+                        return Ok(()); // DO NOTHING: skip the row.
+                    }
+                    let r = self
+                        .exec_upsert_update(
+                            clause,
+                            row.as_slice(),
+                            rowid,
+                            crowid,
+                            root,
+                            rowid_alias,
+                            defaults.as_slice(),
+                            affs.as_slice(),
+                            not_nulls.as_slice(),
+                        )
+                        .await;
+                    // Its conflicts resolve by ABORT, whatever the OR
+                    // clause or the constraints say (the pin's nested
+                    // UPDATE runs under an explicit OE_Abort; v0.16 fix:
+                    // INSERT OR FAIL kept the rows before it).
+                    if r.is_err() {
+                        self.upsert_failed = true;
+                        self.fail_act.set(Some(ConflictAction::Abort));
+                    }
+                    return r;
                 }
-                let r = self
-                    .exec_upsert_update(
-                        up,
-                        row.as_slice(),
-                        rowid,
-                        crowid,
-                        root,
-                        rowid_alias,
-                        defaults.as_slice(),
-                        affs.as_slice(),
-                        not_nulls.as_slice(),
-                    )
-                    .await;
-                #[cfg(feature = "sql")]
-                if r.is_err() {
-                    self.upsert_failed = true;
+                // A conflict no clause arbitrates resolves by the
+                // statement's own action (Abort by default — the
+                // oracle's behaviour, probed in v0.7), in check order.
+                match acts.as_slice()[i] {
+                    ConflictAction::Replace => {}
+                    ConflictAction::Ignore => return Ok(()),
+                    a => {
+                        self.fail_act.set(Some(a));
+                        return Err(Error::Schema {
+                            kind: if c.1 {
+                                SchemaKind::DuplicateRowid
+                            } else {
+                                SchemaKind::UniqueViolation
+                            },
+                        });
+                    }
                 }
-                // Its conflicts resolve by ABORT, whatever the OR
-                // clause or the constraints say (the pin's nested
-                // UPDATE runs under an explicit OE_Abort; v0.16 fix:
-                // INSERT OR FAIL kept the rows before it).
-                if r.is_err() {
-                    self.fail_act.set(Some(ConflictAction::Abort));
-                }
-                return r;
             }
-            // A conflict the clause does not arbitrate falls back
-            // to the statement's own conflict action (Abort by
-            // default — the oracle's behaviour, probed in v0.7).
         }
         // v0.16: in the pin's order (the rowid, then the indexes with
         // every REPLACE one last), the first conflict that does not
@@ -16305,9 +16498,11 @@ fn const_or_group(e: &RExpr, group_by: &[RExpr]) -> bool {
                 && otherwise.as_deref().is_none_or(f)
         }
         RExpr::Scalar(g, args) => {
-            // sqlite_version() is a constant function there.
+            // sqlite_version() and the pin's other slow-changing
+            // functions (v0.17: sqlite_source_id(), the
+            // compile-option ones) are constant there.
             #[cfg(feature = "sql")]
-            let varies = g.nondeterministic() && *g != crate::query::ScalarFn::SqliteVersion;
+            let varies = g.nondeterministic() && !g.slow_change();
             #[cfg(not(feature = "sql"))]
             let varies = {
                 let _ = g;
