@@ -33,6 +33,18 @@ All notable changes to hipp. Versions follow the milestones in
   now writes the table's row count. An empty partial index now gets
   its `sqlite_stat1` row, as on SQLite.
 - Size: tiny unchanged, full +5,788 B, max +17,368 B, xl +13,784 B.
+### Performance: no expansion pass for plain statements
+
+- A SELECT or INSERT with no view, CTE, subquery, compound or window
+  clause, reading only tables of main, skips the view and CTE expansion
+  pass (`expand_ast`), which used to clone the statement and walk it
+  twice without changing it. A prepared statement with parameters is
+  planned again on every execution, so this cost was paid on every
+  `step` after a bind or reset. The answers are unchanged. On
+  `examples/bolt_lookup` the change runs 12.6% / 12.2% / 12.2% fewer
+  instructions at n=500 / 1000 / 2000, with 15.6% fewer allocations
+  (`docs/perf-baselines.md`). Size: full +808 B, max +816 B,
+  xl +832 B, tiny unchanged.
 
 ### Performance: one seek per rowid probe
 

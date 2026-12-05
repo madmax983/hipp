@@ -239,6 +239,9 @@ impl<S: Storage> Connection<S> {
     /// statement holds nothing to expand (it plans as written).
     /// INSERT into a view is refused here (`IsView`).
     pub(super) fn expand_ast(&self, arena: &Arena, ast: &Ast) -> Result<Option<Ast>, S::Error> {
+        if self.nothing_to_expand::<S::Error>(arena, ast)? {
+            return Ok(None);
+        }
         let mut x = self.expander(arena);
         match ast {
             Ast::Select(_)
@@ -256,6 +259,109 @@ impl<S: Storage> Connection<S> {
                 Ok(Some(out))
             }
             _ => Ok(None),
+        }
+    }
+
+    /// Whether both of `expand_ast`'s walks would leave `ast` as it is
+    /// (Bolt): a SELECT or INSERT with no WITH clause, compound,
+    /// VALUES core, WINDOW clause, subquery or function clause (whose
+    /// OVER spec `expr_any` does not enter), reading only tables of
+    /// main by unqualified name, outside a stored view or trigger body
+    /// (`fix_main`). The walks then only check `Expander::widths`,
+    /// which is checked here too, and set `flat` to false on sources
+    /// that are not FROM subqueries, where it already is. A prepared
+    /// statement is planned again on every execution, so skipping the
+    /// clone and the two walks matters there.
+    fn nothing_to_expand<E>(&self, arena: &Arena, ast: &Ast) -> Result<bool, E> {
+        #[cfg(feature = "triggers")]
+        if self.trig.fix_main.get() {
+            return Ok(false);
+        }
+        let plain = |e: &Expr| {
+            !crate::rules::expr_any(e, &mut |x| {
+                matches!(
+                    x,
+                    Expr::ScalarSubquery(_)
+                        | Expr::ExistsSubquery(_)
+                        | Expr::InSubquery(..)
+                        | Expr::Func {
+                            clause: Some(_),
+                            ..
+                        }
+                )
+            })
+        };
+        let items = |items: &[SelectItem]| {
+            items.iter().all(|it| match it {
+                SelectItem::Expr(e, ..) => plain(e),
+                _ => true,
+            })
+        };
+        let table = |h: ABytes| {
+            self.catalog
+                .find(&self.catalog_arena, handle_bytes(arena, h))
+        };
+        match ast {
+            Ast::Select(s) => {
+                #[cfg(feature = "window")]
+                if !s.windows.is_empty() {
+                    return Ok(false);
+                }
+                let from = s.from.iter().all(|f| {
+                    #[cfg(feature = "attach")]
+                    if f.schema.is_some() {
+                        return false;
+                    }
+                    f.derived.is_none()
+                        && f.args.is_none()
+                        && f.cte.is_none()
+                        && f.on.as_ref().is_none_or(plain)
+                        && table(f.table).is_some()
+                });
+                if s.with.is_some()
+                    || !s.compound.is_empty()
+                    || !s.values.is_empty()
+                    || !from
+                    || !items(s.items.as_slice())
+                    || !s.filter.as_ref().is_none_or(plain)
+                    || !s.group_by.iter().all(plain)
+                    || !s.having.as_ref().is_none_or(plain)
+                    || !s.order_by.iter().all(|(e, _)| plain(e))
+                    || !s.limit.as_deref().is_none_or(plain)
+                    || !s.offset.as_deref().is_none_or(plain)
+                {
+                    return Ok(false);
+                }
+                Expander::widths::<E>(s)?;
+                Ok(true)
+            }
+            Ast::Insert {
+                table: t,
+                rows,
+                select: None,
+                upsert,
+                returning,
+                ..
+            } => {
+                let upsert = upsert.as_deref().is_none_or(|u| {
+                    u.target_filter.as_ref().is_none_or(plain)
+                        && match &u.action {
+                            UpsertAction::Update {
+                                assignments,
+                                filter,
+                            } => {
+                                assignments.iter().all(|(_, e)| plain(e))
+                                    && filter.as_ref().is_none_or(plain)
+                            }
+                            _ => true,
+                        }
+                });
+                Ok(table(*t).is_some()
+                    && rows.iter().all(|r| r.iter().all(plain))
+                    && upsert
+                    && items(returning.as_slice()))
+            }
+            _ => Ok(false),
         }
     }
 
