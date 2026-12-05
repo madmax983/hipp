@@ -3,6 +3,14 @@
 //! Every failure in the core is a `Result` with one of these variants.
 //! The generic parameter `E` is the caller's `Storage` error type; the
 //! engine wraps it (`Error::Storage`), never replaces it.
+//!
+//! v0.17: [`Error::result_code`] and [`Error::message`] (also `Display`)
+//! give the pin's result code and message text for each variant, and
+//! [`Error::message_in`] the whole message of a parse error from its SQL
+//! text (module `sqlite`).
+
+mod sqlite;
+pub use sqlite::{MessageIn, ResultCode};
 
 /// Which arena scope ran out (SPEC §7.5.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

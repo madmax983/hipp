@@ -195,6 +195,38 @@ where
     assert_eq!(got, expected, "unexpected columns for: {sql}");
 }
 
+/// Run a statement that must fail and check the error as SQLite reports
+/// it: the extended result code (`Error::result_code`) and the message
+/// (`Error::message_in`, which names a parse error's token as SQLite
+/// does; where SQLite names an object, hipp's message stops before it).
+pub async fn fails_as<S>(db: &mut Connection<S>, sql: &str, code: i32, message: &str)
+where
+    S: Storage,
+    S::Error: core::fmt::Debug,
+{
+    let err = match db.prepare(sql).await {
+        Err(e) => Some(e),
+        Ok(mut st) => loop {
+            match st.step().await {
+                Ok(Step::Row) => {}
+                Ok(Step::Done) => break None,
+                Err(e) => break Some(e),
+            }
+        },
+    };
+    let Some(e) = err else {
+        panic!("expected an error from: {}", short(sql));
+    };
+    let (rc, msg) = (e.result_code(), e.message_in(sql).to_string());
+    println!(
+        "sqlite> {}\nError: {msg} ({} {})",
+        short(sql),
+        rc.get(),
+        rc.name()
+    );
+    assert_eq!((rc.get(), msg.as_str()), (code, message), "for: {sql}");
+}
+
 /// Print a section heading.
 pub fn section(title: &str) {
     println!("\n== {title} ==");
