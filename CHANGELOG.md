@@ -31,9 +31,22 @@ All notable changes to hipp. Versions follow the milestones in
   `unable to open database "x": unable to open database file`.
 - A nested `BEGIN` now prepares and fails when stepped, as in SQLite
   (the CLI reports it as `Error near line N:`). It failed at prepare
-  before. Size: tiny -20 B, full -40 B, max -48 B.
+  before. Size: tiny -20 B, full -40 B, max -40 B, xl -16 B.
 - `hipp-runtimes`' `try_rows` / `rows` errors are the message text
   (`no such table`), not the debug text.
+
+### Performance: no expansion pass for plain statements
+
+- A SELECT or INSERT with no view, CTE, subquery, compound or window
+  clause, reading only tables of main, skips the view and CTE expansion
+  pass (`expand_ast`), which used to clone the statement and walk it
+  twice without changing it. A prepared statement with parameters is
+  planned again on every execution, so this cost was paid on every
+  `step` after a bind or reset. The answers are unchanged. On
+  `examples/bolt_lookup` the change runs 12.6% / 12.2% / 12.2% fewer
+  instructions at n=500 / 1000 / 2000, with 15.6% fewer allocations
+  (`docs/perf-baselines.md`). Size: full +808 B, max +816 B,
+  xl +832 B, tiny unchanged.
 
 ### Performance: one seek per rowid probe
 

@@ -60,7 +60,7 @@ messages against the pin's; parse messages and offsets exactly),
 them, and the same lines diffed against the live pin: exact where hipp
 has the whole message, `: NAME` inserted where not), unit tests in
 `src/error/sqlite.rs`, `examples/full.rs` (`fails_as`). Size: tiny
--20 B, full -40 B, max -48 B, xl unchanged (the prepare-time BEGIN check
+-20 B, full -40 B, max -40 B, xl -16 B after merging #51 (the prepare-time BEGIN check
 went).
 
 **Honest gaps.**
