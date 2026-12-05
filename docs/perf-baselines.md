@@ -1086,3 +1086,67 @@ two outputs are identical.
 
 Size gates: tiny unchanged (no `sql`), full +808 B, max +816 B,
 xl +832 B.
+
+## Table leaf insert rebuilds the page one cell at a time (baseline at 1027504)
+
+`btree_insert`'s fast path (the new cell fits on the leaf) builds a
+fresh zeroed page image (`vec_zeroed`, a 4 KiB `calloc`), copies every
+old cell into it with its own `copy_from_slice`, and then copies the
+whole image into the frame (`set_page_image`). bolt_workload inserts
+rowids in ascending order, so every insert lands on the rightmost leaf
+and every old cell already sits back to back in key order: the page
+could be written with one run copy, as `write_index_leaf_inserted`
+does for index leaves.
+
+| n    | total Ir    | btree_insert Ir      | build_leaf_image_inserted Ir | leaf_cells_meta Ir (insert) |
+|------|-------------|----------------------|------------------------------|-----------------------------|
+| 500  | 146,470,919 | 31,759,102 (21.68%)  | 10,764,259 (7.35%)           | 13,306,177 (9.08%)          |
+| 1000 | 330,198,889 | 68,809,486 (20.84%)  | 22,501,212 (6.81%)           | 29,311,083 (8.88%)          |
+| 2000 | 771,520,815 | 144,382,728 (18.71%) | 45,101,882 (5.85%)           | 59,421,825 (7.70%)          |
+
+dhat (valgrind --tool=dhat), n=2000: 214,147,360 B in 595,316 blocks,
+peak 1,630,695 B. Workload checksums 176089 / 657610 / 4083309.
+
+### After: write the leaf frame in place, copying runs of adjacent cells
+
+`write_leaf_inserted` writes the new leaf straight into the dirty
+frame from the page snapshot the descent already took: cells land
+back to back from the page end in key order, old cells that already
+sit back to back are copied as one run (`flush_run`, shared with the
+index leaf path), the gap between the pointer array and the cells is
+zeroed, and page 1 keeps its first 100 bytes. These are the bytes
+`build_leaf_image_inserted` built, without the zeroed 4 KiB image, the
+per-cell copies or the second full-page copy. `leaf_cells_meta` is
+unchanged (it validates every cell, and the run copy needs each
+cell's offset and length).
+
+| workload      | n    | total Ir before | total Ir after | Δ total | btree_insert before | btree_insert after | Δ btree_insert |
+|---------------|------|-----------------|----------------|---------|---------------------|--------------------|----------------|
+| bolt_workload | 500  | 146,470,919     | 142,512,450    | -2.70%  | 31,759,102          | 27,845,703         | **-12.32%**    |
+| bolt_workload | 1000 | 330,198,889     | 321,661,359    | -2.59%  | 68,809,486          | 60,376,405         | **-12.26%**    |
+| bolt_workload | 2000 | 771,520,815     | 754,229,855    | -2.24%  | 144,382,728         | 127,261,452        | **-11.86%**    |
+| bolt_lookup   | 2000 | 391,258,354     | 373,931,113    | -4.43%  | 142,114,830         | 124,827,614        | **-12.16%**    |
+
+At n=2000 the fast path's page build goes from 45,101,882 Ir
+(`build_leaf_image_inserted`) to 31,212,041 (`write_leaf_inserted`);
+what remains is one pointer per cell, the run copy and zeroing the
+free gap. The rest of the saving is the `set_page_image` copy and
+the `calloc` of the image.
+
+dhat, bolt_workload n=2000: 214,147,360 → 197,804,320 B (-7.63%),
+595,316 → 591,326 blocks (-0.67%), peak unchanged (1,630,695 B).
+Workload checksums are identical before and after.
+
+Equivalence: a script of 8,013 statements (3,000 shuffled-rowid
+inserts with 0 B to 5,000 B blobs, so overflow cells and inserts
+in the middle of a leaf; then rounds of DELETE, INSERT OR REPLACE
+and INSERT ... SELECT, so cells that are not back to back) run
+through the `hipp` CLI built at the baseline and after the change
+gives byte-identical 4,632,576 B database files (Python's sqlite3
+reports `integrity_check` ok). `cargo test --workspace
+--no-fail-fast` with `HIPP_ORACLE` pointing at the baseline CLI gives
+1,136 passed and 213 failed after the change, the same as the
+baseline tree run the same way (the failures are tests where hipp's
+own shell differs from the pin, which was not reachable).
+
+Size gates: tiny +56 B, full +152 B, max +56 B, xl +32 B.
