@@ -89,9 +89,10 @@ shell's `sha3()` as the function hipp lacks (it used `unistr_quote()`);
 unknown. Full `cargo test --workspace` against the 3.54.1 build: green.
 
 **Size.** tiny unchanged (77,508: the `next` field is `sql`-only, so
-tiny's AST drop glue and walkers are as before); full 499,148 ->
-502,732 (+3,584); max 1,003,468 -> 1,008,140 (+4,672); xl 1,107,728 ->
-1,112,760 (+5,032). The check order uses an insertion sort, not the
+tiny's AST drop glue and walkers are as before); full 499,956 ->
+503,660 (+3,704); max 1,004,284 -> 1,009,068 (+4,784); xl 1,108,560 ->
+1,113,712 (+5,152), measured after merging main's #51 (its
+`nothing_to_expand` now checks every clause of a chain). The check order uses an insertion sort, not the
 slice sort (which cost 3,160 B in full).
 
 **Honest gaps:**

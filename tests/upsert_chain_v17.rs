@@ -201,6 +201,9 @@ fn chained_upsert_clause_choice() {
             "INSERT INTO u VALUES (6, 6, 6, 6), (1, 6, 9, 0), (7, 1, 7, 0), (8, 2, 1, 0) ON CONFLICT (m) DO UPDATE SET v = v + 10 ON CONFLICT (j) DO UPDATE SET v = v + 100 ON CONFLICT DO NOTHING RETURNING k, v",
             "INSERT INTO u VALUES (3, 1, 3, 9), (4, 2, 4, 9) ON CONFLICT (k) DO NOTHING ON CONFLICT (j) DO UPDATE SET v = excluded.v * 2 WHERE excluded.k > 3 RETURNING *",
             "INSERT INTO u SELECT 1, 2, 1, 5 WHERE 1 ON CONFLICT (j) DO UPDATE SET v = 30 ON CONFLICT (m) DO UPDATE SET v = 10",
+            // A subquery in a later clause only (expanded like the
+            // first clause's).
+            "INSERT INTO u VALUES (1, 7, 1, 5) ON CONFLICT (j) DO NOTHING ON CONFLICT (m) DO UPDATE SET v = (SELECT max(k) + 40 FROM u) WHERE EXISTS (SELECT 1 FROM u WHERE k = 2)",
             // OR IGNORE / OR REPLACE for the unarbitrated conflicts.
             "INSERT OR IGNORE INTO u VALUES (1, 7, 2, 5) ON CONFLICT (j) DO UPDATE SET v = 30 ON CONFLICT (m) DO UPDATE SET v = 10",
             "INSERT OR REPLACE INTO u VALUES (1, 7, 7, 5) ON CONFLICT (j) DO UPDATE SET v = 30 ON CONFLICT (m) DO UPDATE SET v = 10",
