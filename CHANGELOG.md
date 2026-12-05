@@ -28,8 +28,27 @@ All notable changes to hipp. Versions follow the milestones in
   claims (`THREADSAFE=0`, `ENABLE_PERCENTILE`, and per Cargo feature
   `ENABLE_*` / `OMIT_*`). `sqlite_offset()` stays unknown, as on the
   pin, whose build leaves it out.
-- Size: full +3,704 B, max +4,784 B, xl +5,152 B, tiny unchanged
+- Size: full +3,728 B, max +4,752 B, xl +5,056 B, tiny unchanged
   (`STATUS.md`, upsert_chain).
+
+### API: result column names and declared types
+
+- `Statement::column_name(i)` and `Statement::column_decltype(i)` (feature
+  `sql`, so `full` and up) are SQLite's `sqlite3_column_name` and
+  `sqlite3_column_decltype`, as 3.54.1 gives them: an `AS` alias, else a
+  column reference's column as its table, view, subquery or CTE names it
+  (`rowid` or the INTEGER PRIMARY KEY's name for a rowid), else the
+  expression's text as written; `column1`, ... for VALUES; a PRAGMA's
+  columns; RETURNING over its table. The declared type follows a column
+  reference through views, subqueries and CTEs (a compound's rightmost
+  core, as on the pin) and is `None` for any other expression. Both
+  return `Option<&[u8]>` and are worked out on the first call, so a
+  statement that never asks pays nothing (#53).
+- The `hipp` shell's `.headers on` and its json, line and insert modes
+  take their names from the library. Its own copy of the naming rules
+  (`hipp-cli/src/names.rs`) is gone; the shell's headers are unchanged
+  on every probed query.
+
 ### Performance: no expansion pass for plain statements
 
 - A SELECT or INSERT with no view, CTE, subquery, compound or window

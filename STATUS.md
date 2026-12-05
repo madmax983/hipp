@@ -89,10 +89,10 @@ shell's `sha3()` as the function hipp lacks (it used `unistr_quote()`);
 unknown. Full `cargo test --workspace` against the 3.54.1 build: green.
 
 **Size.** tiny unchanged (77,508: the `next` field is `sql`-only, so
-tiny's AST drop glue and walkers are as before); full 499,956 ->
-503,660 (+3,704); max 1,004,284 -> 1,009,068 (+4,784); xl 1,108,560 ->
-1,113,712 (+5,152), measured after merging main's #51 (its
-`nothing_to_expand` now checks every clause of a chain). The check order uses an insertion sort, not the
+tiny's AST drop glue and walkers are as before); full 499,988 ->
+503,716 (+3,728); max 1,004,280 -> 1,009,032 (+4,752); xl 1,108,532 ->
+1,113,588 (+5,056), measured after merging main's #51 (its
+`nothing_to_expand` now checks every clause of a chain) and #69. The check order uses an insertion sort, not the
 slice sort (which cost 3,160 B in full).
 
 **Honest gaps:**
@@ -112,6 +112,68 @@ slice sort (which cost 3,160 B in full).
   `CORRELATED` on the pin's EXPLAIN QUERY PLAN (plain INSERT too);
   hipp shows it uncorrelated. Pre-existing, not chained-upsert
   specific.
+
+### API: result column names and declared types (2026-12-04, #53)
+
+`Statement::column_name(i)` / `Statement::column_decltype(i)` (feature
+`sql`, `session::colnames`): the pin's `sqlite3_column_name` (default
+`short_column_names`) and `sqlite3_column_decltype`. The rules are the
+ones `hipp-cli/src/names.rs` carried since the `shell` unit, moved into
+the library, reading the catalog directly (`table_info_rows`, the
+planner's `view_columns`) instead of preparing PRAGMA statements, and
+extended with the declared types:
+
+- a column reference's type as `PRAGMA table_info` shows it (dequoted,
+  standard names upper-cased), a rowid's `INTEGER`, none for a column
+  declared without one; a virtual table's HIDDEN column has the empty
+  type (the pin strips `HIDDEN`), its other columns none;
+- followed through FROM subqueries, views (re-parsed from their text)
+  and CTEs; a compound subquery's type is its rightmost core's, a
+  top-level compound's its first core's (both probed); a scalar
+  subquery's is its first column's; anything else, COLLATE included,
+  has none.
+
+Computed on the first call and cached in the statement (`OnceCell`);
+nothing is cached while `column_count()` is 0, so a statement whose
+planning waits for its bindings names its columns after its first
+step. The statement's text is parsed again (a routed TEMP / attached
+statement keeps no tree of its own); EXPLAIN and EXPLAIN QUERY PLAN
+name their fixed columns. The shell now reads its names from the
+library and `names.rs` is deleted.
+
+Evidence:
+- `tests/colnames_v17.rs`: 40 statements (sql) + 12 more across fts5,
+  rtree, json, attach, window and explain, every name and declared type
+  as SQLite 3.54.1 gives them. The expectations were read from the pin
+  itself: the `apsw` 3.54.1.0 package bundles the 3.54.1 amalgamation,
+  and its `getdescription()` is `sqlite3_column_name` /
+  `sqlite3_column_decltype` (the oracle binary cannot be downloaded in
+  the cloud containers). With the oracle present, the names are also
+  checked against the pin shell's `.headers on` line.
+- The whole `hipp-cli/tests/cli_v17_shell.rs` suite (22 tests, the
+  names corpus in three modes included) gives output identical to the
+  previous shell binary (run with `HIPP_ORACLE` pointed at it); the
+  rest of the hipp-cli suite agrees too, except four tests whose setup
+  needs the real pin (its WAL log, `.dbconfig`, FTS4, byte-exact dump).
+- 78 ad-hoc queries (views over table-valued functions, CTEs shadowing
+  views inside subqueries, TEMP / attached objects, USING / NATURAL,
+  RETURNING) name their columns as the pin does.
+- `examples/full.rs` checks two statements' names and types.
+
+Size: full +32 B (the statement's empty cache field; the demo never
+asks for a name), max -4 B and xl -28 B (layout), tiny unchanged (the API is
+not in tiny).
+
+Honest gaps:
+- `sqlite3_column_database_name` / `table_name` / `origin_name`
+  (SQLITE_ENABLE_COLUMN_METADATA) are not built.
+- The names are still a reading of the text beside the planner, not
+  the planner's own: a shape neither corpus covers may name a column
+  differently, and a statement that does not parse names its columns
+  `column1`, ... (it fails to prepare anyway).
+- A double-quoted string used as a value (`SELECT "hello"`) would be
+  named `"hello"` by the pin; hipp refuses that statement (no DQS), so
+  there is nothing to name.
 
 ### Parity: order_eqp — review fixes (2026-11-22)
 

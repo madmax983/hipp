@@ -167,12 +167,16 @@ justify_over = 4096
 # 499,148 -> 499,956 (Bolt): +808 B, expand_ast returns early for a
 # SELECT / INSERT with no view, CTE or subquery (`nothing_to_expand`;
 # bolt_lookup instructions -12.2% at n=2000).
-# 499,956 -> 503,660 (v0.17 upsert_chain, #45 / #56): +3,704 B. The
+# 499,956 -> 499,988 (v0.17 column names, #53): Statement::column_name /
+# column_decltype (`session::colnames`, `sql`). The demo never asks for a
+# name, so only the statement's empty `OnceCell` cache field remains:
+# +32 B.
+# 499,988 -> 503,716 (v0.17 upsert_chain, #45 / #56): +3,728 B. The
 # chained upsert (one ON CONFLICT clause per constraint, conflicts
 # checked in the pin's order) and the
 # functions unistr / unistr_quote / sqlite_source_id /
 # sqlite_compileoption_used / _get, all behind `sql`. STATUS.md.
-ratchet = 503660
+ratchet = 503716
 budget = 524288
 statics_budget = 8192
 justify_over = 16384
@@ -327,10 +331,14 @@ justify_over = 16384
 # 1,003,468 -> 1,004,284 (Bolt): +816 B, expand_ast returns early for a
 # SELECT / INSERT with no view, CTE or subquery (`nothing_to_expand`;
 # bolt_lookup instructions -12.2% at n=2000).
-# 1,004,284 -> 1,009,068 (v0.17 upsert_chain): +4,784 B, the `full`
+# 1,004,284 -> 1,004,280 (v0.17 column names, #53): Statement::column_name /
+# column_decltype (`session::colnames`, `sql`). The demo never asks for a
+# name, so only the statement's empty `OnceCell` cache field remains:
+# -4 B (layout).
+# 1,004,280 -> 1,009,032 (v0.17 upsert_chain): +4,752 B, the `full`
 # growth plus EXPLAIN QUERY PLAN's DO UPDATE per conflict check and
 # the per-clause FK / expression-index matching. STATUS.md.
-ratchet = 1009068
+ratchet = 1009032
 budget = 1048576
 statics_budget = 8192
 justify_over = 32768
@@ -465,8 +473,12 @@ justify_over = 32768
 # 1,107,728 -> 1,108,560 (Bolt): +832 B, expand_ast returns early for a
 # SELECT / INSERT with no view, CTE or subquery (`nothing_to_expand`;
 # bolt_lookup instructions -12.2% at n=2000).
-# 1,108,560 -> 1,113,712 (v0.17 upsert_chain): +5,152 B, as max.
-ratchet = 1113712
+# 1,108,560 -> 1,108,532 (v0.17 column names, #53): Statement::column_name /
+# column_decltype (`session::colnames`, `sql`). The demo never asks for a
+# name, so only the statement's empty `OnceCell` cache field remains:
+# -28 B (layout).
+# 1,108,532 -> 1,113,588 (v0.17 upsert_chain): +5,056 B, as max.
+ratchet = 1113588
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768
