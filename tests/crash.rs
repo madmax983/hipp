@@ -1988,3 +1988,93 @@ fn v17_crash_fts5_delete_writes() {
     ]);
     crash_matrix("fts5-secure-optimize", Config::default(), &setup, &txn);
 }
+
+/// A PERSIST journal keeps the last transaction's records behind a
+/// zeroed header (v0.17, `journal_modes`). A smaller transaction
+/// then writes over its start: every crash point of that one must
+/// roll back to the pre-image or keep the post-image, and never
+/// replay the stale tail (the pin's end-of-journal marker and
+/// record count).
+#[cfg(feature = "journal_modes")]
+#[test]
+fn v17_crash_persist_journal_with_stale_tail() {
+    let persist = strs(&["PRAGMA journal_mode = persist"]);
+    let mut setup = strs(&["CREATE TABLE t (id INTEGER PRIMARY KEY, x TEXT)"]);
+    setup.push(rows_sql("t", 1, 400, 40));
+    setup.extend(persist.clone());
+    // Journals every page: a long stale tail.
+    setup.push("UPDATE t SET x = upper(x) || 'y'".into());
+    let mut txn = persist.clone();
+    txn.push("UPDATE t SET x = 'small' WHERE id = 1".into());
+    block_on(async {
+        let mem_pre = MemStorage::new();
+        {
+            let mut db = Connection::open(mem_pre.clone(), Config::default())
+                .await
+                .expect("open");
+            run_all(&mut db, &setup).await;
+        }
+        let pre_bytes = mem_pre.snapshot();
+        let stale = mem_pre.journal_snapshot().expect("a persisted journal");
+        assert!(stale.len() > 400 * 4, "a long stale tail: {}", stale.len());
+        assert_eq!(&stale[..28], &[0u8; 28][..], "a zeroed header");
+        let fresh = |j: &Option<Vec<u8>>| {
+            let m = MemStorage::new();
+            m.set_snapshot(pre_bytes.clone());
+            m.set_journal(j.clone());
+            m
+        };
+        let stale = Some(stale);
+        let post = fresh(&stale);
+        {
+            let mut db = Connection::open(post.clone(), Config::default())
+                .await
+                .expect("open");
+            run_all(&mut db, &txn).await;
+        }
+        let post_bytes = post.snapshot();
+        assert_ne!(pre_bytes, post_bytes);
+        let total_ops = {
+            let cs = crash_storage(fresh(&stale));
+            let mut db = Connection::open(cs.clone(), Config::default())
+                .await
+                .expect("open");
+            let before = cs.ops();
+            run_all(&mut db, &txn).await;
+            drop(db);
+            cs.ops() - before
+        };
+        assert!(total_ops >= 4, "ops {total_ops}");
+        let (mut saw_pre, mut saw_post) = (false, false);
+        for k in 0..total_ops {
+            let mem = fresh(&stale);
+            let cs = crash_storage(mem.clone());
+            {
+                let mut db = Connection::open(cs.clone(), Config::default())
+                    .await
+                    .expect("open");
+                cs.st.borrow_mut().kill_at = Some(cs.ops() + k);
+                run_all(&mut db, &txn).await;
+            }
+            let mut db = Connection::open(mem.clone(), Config::default())
+                .await
+                .unwrap_or_else(|e| panic!("k={k}: reopen failed: {e:?}"));
+            let mut q = db.prepare("PRAGMA integrity_check").await.expect("prep");
+            assert_eq!(q.step().await.expect("check"), Step::Row, "k={k}");
+            assert_eq!(q.column_bytes(0), Some(&b"ok"[..]), "k={k}");
+            drop(q);
+            drop(db);
+            let bytes = mem.snapshot();
+            if bytes == pre_bytes {
+                saw_pre = true;
+            } else {
+                assert!(
+                    bytes == post_bytes,
+                    "k={k}/{total_ops}: torn or stale replay"
+                );
+                saw_post = true;
+            }
+        }
+        assert!(saw_pre && saw_post, "both images seen");
+    });
+}

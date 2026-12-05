@@ -15,8 +15,9 @@
 //!   `page_size` changes only a pristine database; `page_count`
 //!   is 0 there; `schema_version` writes are no-ops (the pin's
 //!   shell is defensive); `encoding`, `auto_vacuum`,
-//!   `journal_mode`, `synchronous`, `cache_size` report what hipp
-//!   does and refuse what it cannot honour.
+//!   `journal_mode`, `synchronous` report what hipp does and
+//!   refuse what it cannot honour; `cache_size` is a stored value
+//!   (v0.17).
 //! - Flags: `foreign_keys` (a no-op inside a transaction),
 //!   `recursive_triggers`, `ignore_check_constraints` (skips
 //!   CHECK on writes and in the integrity check),
@@ -244,36 +245,37 @@ fn grammar_and_unknown_names() {
 
 #[test]
 fn known_but_unimplemented_pragmas_are_refused() {
+    // data_version, max_page_count, temp_store, secure_delete,
+    // mmap_size, query_only and optimize are implemented since
+    // v0.17 (tests/pragmas_v17.rs); locking_mode and the list
+    // pragmas with their leaves.
     for (i, name) in [
-        "data_version",
-        "max_page_count",
+        "default_cache_size",
+        "read_uncommitted",
+        "trusted_schema",
+        #[cfg(not(feature = "journal_modes"))]
         "locking_mode",
-        "temp_store",
-        "secure_delete",
-        "mmap_size",
+        #[cfg(not(feature = "pragma_lists"))]
         "function_list",
+        #[cfg(not(feature = "pragma_lists"))]
         "compile_options",
+        #[cfg(not(feature = "pragma_lists"))]
         "pragma_list",
         // Implemented by the `foreign_keys` leaf.
-        if cfg!(feature = "foreign_keys") {
-            "optimize"
-        } else {
-            "foreign_key_check"
-        },
+        #[cfg(not(feature = "foreign_keys"))]
+        "foreign_key_check",
         // Implemented by the `wal` leaf.
         if cfg!(feature = "wal") {
             "cache_spill"
         } else {
             "wal_checkpoint"
         },
-        "query_only",
         // Implemented by the `vtab` leaf (a `.dump` replay).
         if cfg!(feature = "vtab") {
             "threads"
         } else {
             "writable_schema"
         },
-        "optimize",
     ]
     .iter()
     .enumerate()
@@ -420,7 +422,7 @@ fn page_size_encoding_and_auto_vacuum_on_a_fresh_database() {
     );
     // What hipp cannot honour is refused, never pretended (a UTF-16
     // encoding is honoured with the `utf16` leaf: tests/utf16_v16.rs).
-    for (i, s) in [
+    let unhonoured: &[&str] = &[
         #[cfg(not(feature = "utf16"))]
         "PRAGMA encoding = 'UTF-16le'",
         // Honoured with the `autovacuum` leaf (tests/autovacuum_v16.rs).
@@ -432,8 +434,13 @@ fn page_size_encoding_and_auto_vacuum_on_a_fresh_database() {
         // leaf (tests/wal_v16.rs).
         #[cfg(not(feature = "wal"))]
         "PRAGMA journal_mode = wal",
+        // The other journal modes are honoured with the
+        // `journal_modes` leaf (tests/pragmas_v17.rs).
+        #[cfg(not(feature = "journal_modes"))]
         "PRAGMA journal_mode = memory",
+        #[cfg(not(feature = "journal_modes"))]
         "PRAGMA journal_mode = off",
+        #[cfg(not(feature = "journal_modes"))]
         "PRAGMA journal_mode = truncate",
         #[cfg(not(feature = "wal"))]
         "PRAGMA synchronous = OFF",
@@ -441,11 +448,8 @@ fn page_size_encoding_and_auto_vacuum_on_a_fresh_database() {
         "PRAGMA synchronous = normal",
         #[cfg(not(feature = "wal"))]
         "PRAGMA synchronous = extra",
-        "PRAGMA cache_size = -8000",
-    ]
-    .iter()
-    .enumerate()
-    {
+    ];
+    for (i, s) in unhonoured.iter().enumerate() {
         let h = common::temp_db(&format!("v16pr-hon{i}-h"));
         let (ok, _, e) = hipp_script(&h, s);
         assert!(!ok, "hipp pretended: {s}");

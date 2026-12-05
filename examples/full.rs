@@ -724,6 +724,20 @@ async fn pragmas_and_maintenance(db: &mut Db) {
     check(db, "PRAGMA user_version", &["7"]).await;
     check(db, "PRAGMA integrity_check", &["ok"]).await;
     check(db, "PRAGMA quick_check", &["ok"]).await;
+    // Settings that read back as SQLite's (v0.17). cache_size,
+    // temp_store, mmap_size and cell_size_check are stored only;
+    // secure_delete, query_only and max_page_count take effect.
+    check(db, "PRAGMA cache_size", &["-2000"]).await;
+    exec(db, "PRAGMA cache_size = 500").await;
+    check(db, "PRAGMA cache_size", &["500"]).await;
+    check(db, "PRAGMA secure_delete = fast", &["2"]).await;
+    check(db, "PRAGMA max_page_count", &["4294967294"]).await;
+    exec(db, "PRAGMA query_only = 1").await;
+    assert_eq!(
+        fails(db, "INSERT INTO dept (name) VALUES ('ro')").await,
+        "Schema { kind: ReadOnlyDatabase }"
+    );
+    exec(db, "PRAGMA query_only = 0").await;
     exec(db, "REINDEX").await;
     exec(db, "ANALYZE").await;
     check(

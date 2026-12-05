@@ -1346,6 +1346,9 @@ impl<S: Storage> Connection<S> {
             c.prag.busy_timeout = p.busy_timeout;
             c.prag.like_redefined = p.like_redefined;
             c.env.case_like.set(like);
+            // (v0.17) `query_only` holds there too.
+            c.prag.query_only = p.query_only;
+            c.pager.query_only = p.query_only;
             // The encoding is the connection's: main's, chosen while
             // the TEMP schema is still unwritten (v0.16, `utf16`).
             #[cfg(feature = "utf16")]

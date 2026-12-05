@@ -35,7 +35,7 @@ and writes pages through the caller's `Storage`.
 |---|---|---|
 | `arena` | scoped bump arenas with hard maxima. Exhaustion is an error, not an abort. The only `unsafe` in the engine (a bounded exception, SPEC §6). | core |
 | `storage` | the async `Storage` / `SidecarFile` traits, `MemStorage`, `FileStorage`, `block_on` | core (`FileStorage`: `std`) |
-| `pager` | the page pool, the rollback-journal protocol, the resumable commit machine, hot-journal recovery | core |
+| `pager` | the page pool, the rollback-journal protocol, the resumable commit machine, hot-journal recovery | core (the MEMORY / OFF / TRUNCATE / PERSIST journal modes: `journal_modes`) |
 | `wal` | the write-ahead log: frames, checksums, the heap wal-index, checkpoints | `wal` |
 | `btree` | table and index B-trees: search, insert, delete, balance, overflow chains, the freelist, cursors | core |
 | `wr` | WITHOUT ROWID tables, as clustered index B-trees behind the rowid-shaped B-tree interface | `without_rowid` |
@@ -47,6 +47,7 @@ and writes pages through the caller's `Storage`.
 | `session` | `Connection` / `Statement`, planning and the tree-walking executor | core |
 | `session/stream` | streamed top-level queries, which hold no source rows | `sql` |
 | `session/pragma` | the PRAGMA statements and the integrity check | `sql` |
+| `session/pragma_lists` | `function_list`, `module_list`, `pragma_list`, `compile_options` | `pragma_lists` |
 | `session/colnames` | result column names and declared types (`Statement::column_name` / `column_decltype`) | `sql` |
 | `session/cte` | view and CTE expansion, the recursive-CTE queue | `sql` |
 | `session/maint` | savepoints, VACUUM, REINDEX, ANALYZE | `sql` |

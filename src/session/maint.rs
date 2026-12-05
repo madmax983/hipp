@@ -287,6 +287,18 @@ impl<S: Storage> Connection<S> {
 }
 
 impl<S: Storage> Statement<'_, S> {
+    /// A statement `PRAGMA query_only` lets run (v0.17): a savepoint
+    /// statement, or one with nothing to do; any other maintenance
+    /// statement, VACUUM INTO included, is refused, as on the pin.
+    pub(super) fn query_only_ok(&self) -> bool {
+        matches!(
+            &self.plan,
+            Plan::Maint(
+                Maint::Savepoint(_) | Maint::Release(_) | Maint::RollbackTo(_) | Maint::Nothing
+            )
+        )
+    }
+
     /// Open this statement's savepoint before its first step, when
     /// it may write inside a transaction (see the `abort_write` macro).
     pub(super) fn open_stmt(&mut self) {
@@ -518,7 +530,7 @@ impl<S: Storage> Statement<'_, S> {
     }
 
     /// Commit a successful autocommit write, or undo a failed one.
-    async fn finish_write(&mut self, r: Result<(), S::Error>) -> Result<(), S::Error> {
+    pub(super) async fn finish_write(&mut self, r: Result<(), S::Error>) -> Result<(), S::Error> {
         let r = match r {
             Ok(()) if !self.conn.explicit_txn => auto_commit!(self.conn),
             r => r,
@@ -1106,7 +1118,7 @@ impl<S: Storage> Statement<'_, S> {
 
     // --------------------------------------------------- ANALYZE
 
-    async fn analyze(&mut self, target: &Analyze) -> Result<(), S::Error> {
+    pub(super) async fn analyze(&mut self, target: &Analyze) -> Result<(), S::Error> {
         // Measure first: a refusal leaves nothing written.
         let ca = &self.conn.catalog_arena;
         let mut jobs: AVec<(AVec<u8>, Option<AVec<u8>>)> = AVec::new();
@@ -1141,15 +1153,19 @@ impl<S: Storage> Statement<'_, S> {
             if system_name(tn) {
                 continue;
             }
+            // The table's own row count is written unless an index
+            // covers every row (v0.17 fix, ungated: a table whose
+            // indexes are all partial got no `tbl|NULL|N` row, the
+            // pin's `needTableCnt`).
             let mut any = false;
-            let idx: AVec<AVec<u8>> = self
+            let idx: AVec<(AVec<u8>, bool)> = self
                 .conn
                 .catalog
                 .indexes_for(ca, tn)
-                .map(|ix| copy_vec(handle_bytes(ca, ix.name)))
+                .map(|ix| (copy_vec(handle_bytes(ca, ix.name)), index_is_partial(ix)))
                 .collect_avec();
-            for n in idx.iter().rev() {
-                any = true;
+            for (n, partial) in idx.iter().rev() {
+                any |= !partial;
                 jobs.push((copy_vec(tn), Some(n.clone())));
             }
             if !any {
@@ -1282,6 +1298,7 @@ impl<S: Storage> Statement<'_, S> {
         if ix.opaque {
             return Err(Error::Unsupported);
         }
+        let partial = index_is_partial(ix);
         let root = ix.root;
         let mut desc = AVec::new();
         for c in ix.columns.iter() {
@@ -1297,9 +1314,18 @@ impl<S: Storage> Statement<'_, S> {
         }
         let mut n = 0u64;
         let mut prev: Option<AVec<OwnedValue>> = None;
+        // `PRAGMA analysis_limit` (v0.17): as on the pin, the distinct
+        // counts come from the first `limit + 1` entries only (its
+        // `statPush` stops there), the row count from them all.
+        let limit = u64::try_from(self.conn.prag.analysis_limit).unwrap_or(0);
+        let mut sampled = 0u64;
         let mut cur = btree::IndexCursor::new(root, desc.as_slice());
         while let Some(e) = cur.next_entry(&mut self.conn.pager).await? {
             n = n.saturating_add(1);
+            if limit > 0 && n > limit.saturating_add(1) {
+                continue;
+            }
+            sampled = n;
             // The first key column whose value differs from the
             // previous entry's: every prefix from there is new.
             let first_new = match &prev {
@@ -1322,15 +1348,24 @@ impl<S: Storage> Statement<'_, S> {
             }
             prev = Some(e.values);
         }
-        if n == 0 {
+        // An empty partial index still gets its row, all zeros (v0.17
+        // fix, ungated: the pin's `statGet` writes one for an index
+        // with a WHERE clause whatever it holds).
+        if n == 0 && !partial {
             return Ok(None);
         }
         let mut s = AVec::new();
         push_u64(&mut s, n);
+        if n == 0 {
+            for _ in 0..k {
+                s.extend_from_slice(b" 0");
+            }
+            return Ok(Some(s));
+        }
         for &d in distinct.iter() {
             let d = d.max(1);
-            let mut v = n.saturating_add(d - 1) / d;
-            if v == 2 && n.saturating_mul(10) <= d.saturating_mul(11) {
+            let mut v = sampled.saturating_add(d - 1) / d;
+            if v == 2 && sampled.saturating_mul(10) <= d.saturating_mul(11) {
                 v = 1;
             }
             s.push(b' ');
@@ -1345,6 +1380,17 @@ impl<S: Storage> Statement<'_, S> {
     #[cfg(not(feature = "indexes"))]
     async fn index_stat(&mut self, _name: &[u8]) -> Result<Option<AVec<u8>>, S::Error> {
         Err(Error::Unsupported)
+    }
+}
+
+/// A partial index (`expr_index`).
+fn index_is_partial(ix: &crate::schema::IndexDef) -> bool {
+    #[cfg(feature = "expr_index")]
+    return ix.ext.as_ref().is_some_and(|e| e.filter.is_some());
+    #[cfg(not(feature = "expr_index"))]
+    {
+        let _ = ix;
+        false
     }
 }
 
