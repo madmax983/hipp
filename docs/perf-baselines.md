@@ -1086,3 +1086,23 @@ two outputs are identical.
 
 Size gates: tiny unchanged (no `sql`), full +808 B, max +816 B,
 xl +832 B.
+
+## Table leaf insert rebuilds the page one cell at a time (baseline at 1027504)
+
+`btree_insert`'s fast path (the new cell fits on the leaf) builds a
+fresh zeroed page image (`vec_zeroed`, a 4 KiB `calloc`), copies every
+old cell into it with its own `copy_from_slice`, and then copies the
+whole image into the frame (`set_page_image`). bolt_workload inserts
+rowids in ascending order, so every insert lands on the rightmost leaf
+and every old cell already sits back to back in key order: the page
+could be written with one run copy, as `write_index_leaf_inserted`
+does for index leaves.
+
+| n    | total Ir    | btree_insert Ir      | build_leaf_image_inserted Ir | leaf_cells_meta Ir (insert) |
+|------|-------------|----------------------|------------------------------|-----------------------------|
+| 500  | 146,470,919 | 31,759,102 (21.68%)  | 10,764,259 (7.35%)           | 13,306,177 (9.08%)          |
+| 1000 | 330,198,889 | 68,809,486 (20.84%)  | 22,501,212 (6.81%)           | 29,311,083 (8.88%)          |
+| 2000 | 771,520,815 | 144,382,728 (18.71%) | 45,101,882 (5.85%)           | 59,421,825 (7.70%)          |
+
+dhat (valgrind --tool=dhat), n=2000: 214,147,360 B in 595,316 blocks,
+peak 1,630,695 B. Workload checksums 176089 / 657610 / 4083309.
