@@ -13,7 +13,7 @@
 
 mod common;
 
-use common::{check, columns, exec, exec_all, fails, rows, section};
+use common::{check, columns, exec, exec_all, fails, fails_as, rows, section};
 use hipp::storage::block_on;
 use hipp::{Config, Connection, MemStorage, Step, Value};
 
@@ -86,6 +86,30 @@ async fn schema(db: &mut Db) {
     fails(db, "INSERT INTO emp (name, salary) VALUES ('neg', -1)").await;
     fails(db, "INSERT INTO dept (name) VALUES ('eng')").await;
     fails(db, "UPDATE emp SET total = 0").await;
+    // Every error also carries SQLite's result code and message text.
+    fails_as(
+        db,
+        "INSERT INTO emp (name, salary) VALUES ('neg', -1)",
+        275,
+        "CHECK constraint failed",
+    )
+    .await;
+    fails_as(
+        db,
+        "INSERT INTO dept (name) VALUES ('eng')",
+        2067,
+        "UNIQUE constraint failed",
+    )
+    .await;
+    fails_as(db, "SELECT * FROM nowhere", 1, "no such table").await;
+    fails_as(db, "SELECT name FROM emp WHERE", 1, "incomplete input").await;
+    fails_as(
+        db,
+        "SELECT name FROM emp WHERE id = ;",
+        1,
+        "near \";\": syntax error",
+    )
+    .await;
     // STRICT tables refuse values that do not fit the column type.
     exec(
         db,

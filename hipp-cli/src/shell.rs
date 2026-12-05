@@ -106,6 +106,57 @@ pub enum Ctx {
     Line(Option<String>, usize),
 }
 
+/// Where an SQL statement came from, as the pin names it in an SQL
+/// error (`runOneSqlLine`): `Parse error in 2nd command line argument:`,
+/// `Error near line 3:` (standard input), `... near line 3 of
+/// FILE:` (a `.read` file, also under a command-line argument).
+#[derive(Clone, Debug)]
+pub enum SqlAt {
+    /// The N-th command-line argument (one-shot SQL or `-cmd`).
+    Arg(usize),
+    /// The chunk starting on line N of standard input (`None`) or of a
+    /// `.read` source.
+    Line(Option<String>, usize),
+}
+
+impl SqlAt {
+    /// The pin's prefix for an error of `kind` (`Parse error`,
+    /// `Runtime error`, `Error`).
+    fn prefix(&self, kind: &str) -> String {
+        match self {
+            SqlAt::Arg(n) => format!("{kind} in {} command line argument:", ordinal(*n)),
+            SqlAt::Line(None, n) => format!("{kind} near line {n}:"),
+            SqlAt::Line(Some(f), n) => format!("{kind} near line {n} of {f}:"),
+        }
+    }
+}
+
+/// SQLite's `%r` format: `1st`, `2nd`, `3rd`, `4th`, `11th`, `21st`.
+pub fn ordinal(n: usize) -> String {
+    let x = n % 10;
+    let suffix = if x >= 4 || x == 0 || (n / 10) % 10 == 1 {
+        "th"
+    } else {
+        ["", "st", "nd", "rd"][x]
+    };
+    format!("{n}{suffix}")
+}
+
+/// The pin's error line for a statement's error message `m` (as
+/// `run_statement` words it: `in prepare, ...` for a prepare error, the
+/// bare message for a step error; `stepping, ...` is the pin's when a
+/// finalize fails unreported, which hipp never has).
+pub fn sql_error_line(at: &SqlAt, m: &str) -> String {
+    let (kind, tail) = if let Some(t) = m.strip_prefix("in prepare, ") {
+        ("Parse error", t)
+    } else if let Some(t) = m.strip_prefix("stepping, ") {
+        ("Runtime error", t)
+    } else {
+        ("Error", m)
+    };
+    format!("{} {tail}", at.prefix(kind))
+}
+
 impl Ctx {
     fn prefix(&self) -> String {
         match self {
@@ -119,7 +170,9 @@ impl Ctx {
 /// Whether an open error says the file is not a database (the pin's
 /// `SQLITE_NOTADB`, which it reports only once a page is read).
 fn not_a_database(e: &str) -> bool {
-    matches!(e, "BadMagic" | "TruncatedHeader" | "UnsupportedPageSize")
+    // (`open_db` reports the error's message: `BadMagic`,
+    // `TruncatedHeader` and `UnsupportedPageSize` all read so.)
+    e == "file is not a database"
 }
 
 /// What the input loop does after a dot-command.
@@ -489,6 +542,12 @@ pub struct Shell {
     /// The line of the input being read (kept under a command-line
     /// argument too, whose errors are named by the argument).
     line: usize,
+    /// Where the SQL being run came from, for its error line.
+    pub sql_at: SqlAt,
+    /// The input being read: `None` for standard input, else the
+    /// `.read` source's name (SQL errors name it, also under a
+    /// command-line argument).
+    src: Option<String>,
 }
 
 impl Shell {
@@ -514,6 +573,8 @@ impl Shell {
             fail_code: None,
             wtx: Vec::new(),
             line: 0,
+            sql_at: SqlAt::Line(None, 0),
+            src: None,
         }
     }
 
@@ -631,20 +692,27 @@ impl Shell {
         }
         let t0 = (self.io.timer != Timer::Off).then(|| (std::time::Instant::now(), cpu_times()));
         let mut res = Ok(());
+        // (Each statement's place in the chunk: the pin shows the text
+        // from the statement on in an error's context lines.)
+        let mut cursor = 0usize;
         for s in &stmts {
+            let at = chunk[cursor..]
+                .find(s.as_str())
+                .map_or(cursor, |p| cursor + p);
+            cursor = at + s.len();
             if crate::no_sql(s) {
                 continue;
             }
+            let sql = s.trim_start();
+            let rest = chunk.get(at + (s.len() - sql.len())..).unwrap_or(sql);
             let r = match self.db.as_mut() {
-                Some(Db::File(c)) => {
-                    block_on(crate::run_statement(c, s.trim_start(), &mut self.io))
-                }
-                Some(Db::Mem(c)) => block_on(crate::run_statement(c, s.trim_start(), &mut self.io)),
+                Some(Db::File(c)) => block_on(crate::run_statement(c, sql, rest, &mut self.io)),
+                Some(Db::Mem(c)) => block_on(crate::run_statement(c, sql, rest, &mut self.io)),
                 None => Ok(()),
             };
-            self.track_txn(s.trim_start(), r.is_ok());
+            self.track_txn(sql, r.is_ok());
             if let Err(e) = r {
-                eprintln!("Error: {e}");
+                eprintln!("{}", sql_error_line(&self.sql_at, &e));
                 res = Err(Failed);
                 break;
             }
@@ -1191,6 +1259,12 @@ impl Shell {
         }
         let saved = self.ctx.clone();
         let saved_line = self.line;
+        let saved_src = self.src.replace(if name.starts_with('|') {
+            "<pipe>".to_string()
+        } else {
+            name.to_string()
+        });
+        let saved_at = self.sql_at.clone();
         self.depth += 1;
         let file_ctx = match &saved {
             Ctx::Argv(_) => None,
@@ -1200,6 +1274,8 @@ impl Shell {
         self.depth -= 1;
         self.ctx = saved;
         self.line = saved_line;
+        self.src = saved_src;
+        self.sql_at = saved_at;
         match flow {
             Flow::Exit | Flow::ExitWith(_) => Ok(flow),
             _ if errs > 0 => Err(Failed),
@@ -1282,6 +1358,7 @@ impl Shell {
                 if !argv {
                     self.ctx = Ctx::Line(file.clone(), start);
                 }
+                self.sql_at = SqlAt::Line(self.src.clone(), start);
                 self.echo(&chunk);
                 if self.sql(&chunk).is_err() {
                     errs += 1;
@@ -1293,6 +1370,7 @@ impl Shell {
             }
         }
         if !sql.is_empty() && !(errs > 0 && self.io.bail) {
+            self.sql_at = SqlAt::Line(self.src.clone(), start);
             self.echo(&sql);
             if self.sql(&sql).is_err() {
                 errs += 1;
