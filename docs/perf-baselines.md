@@ -1134,3 +1134,35 @@ bolt_workload's. In callgrind (bolt_lookup n=2000),
 
 Workload checksums: bolt_lookup 632644 / 2513377 / 10066877,
 bolt_workload 176089 / 657610 / 4083309.
+
+### After: size the copy once
+
+`copy_vec` and `OwnedValue::from_value` allocate the slice's length
+and copy it with `extend_from_slice`. `assemble_payload_into` copies
+the local bytes and each overflow chunk with `extend_from_slice`
+(the chunk no longer goes through an intermediate `copy_bytes`
+buffer). `encode_with` sums the body lengths of the serial types it
+has already computed and reserves header + body once (`try_reserve`;
+if that is refused, the pushes grow the buffer as before), and writes
+REAL / TEXT / BLOB bodies with `extend_from_slice`. The new cell built
+by `btree_insert` and `index_insert_core` is allocated at its bounded
+size (varints + local bytes + overflow pointer, at most one page)
+before it is filled. The bytes produced are the same. Workload
+checksums are identical before and after.
+
+| workload      | n    | Ir before   | Ir after    | Δ Ir       | blocks before | blocks after | Δ blocks    |
+|---------------|------|-------------|-------------|------------|---------------|--------------|-------------|
+| bolt_lookup   | 500  | 94,503,584  | 89,223,650  | **-5.59%** | 94,540        | 83,573       | **-11.60%** |
+| bolt_lookup   | 1000 | 192,957,093 | 181,970,351 | **-5.69%** | 190,079       | 168,098      | **-11.56%** |
+| bolt_lookup   | 2000 | 390,152,863 | 367,285,218 | **-5.86%** | 390,184       | 339,708      | **-12.94%** |
+| bolt_workload | 500  | 146,610,251 | 142,036,912 | -3.12%     | 119,640       | 111,922      | -6.45%      |
+| bolt_workload | 1000 | 330,577,880 | 321,666,012 | -2.70%     | 258,375       | 242,895      | -5.99%      |
+| bolt_workload | 2000 | 772,756,713 | 755,215,001 | -2.27%     | 595,316       | 561,132      | -5.74%      |
+
+dhat bytes fall slightly (bolt_lookup n=2000 109,114,102 ->
+108,031,149, -0.99%); peak (t-gmax) is unchanged to within 15 B.
+bolt_lookup n=2000 callgrind: `RawVec<u8>::grow_one` 19,611,495 ->
+25,916 Ir inclusive, `assemble_payload_into` 11,512,726 -> 2,824,751.
+
+Size gates: tiny -279 B, full -456 B, max -424 B, xl -448 B;
+ratchets lowered by those amounts.

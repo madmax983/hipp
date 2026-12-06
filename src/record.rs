@@ -46,17 +46,13 @@ impl OwnedValue {
             Value::Integer(i) => OwnedValue::Integer(i),
             Value::Real(r) => OwnedValue::Real(r),
             Value::Text(t) => {
-                let mut a = AVec::new();
-                for b in t {
-                    a.push(*b);
-                }
+                let mut a = AVec::with_capacity(t.len());
+                a.extend_from_slice(t);
                 OwnedValue::Text(a)
             }
             Value::Blob(t) => {
-                let mut a = AVec::new();
-                for b in t {
-                    a.push(*b);
-                }
+                let mut a = AVec::with_capacity(t.len());
+                a.extend_from_slice(t);
                 OwnedValue::Blob(a)
             }
         }
@@ -192,6 +188,14 @@ fn encode_with<F: Fn(i64) -> u64>(values: &[Value<'_>], out: &mut AVec<u8>, int_
         }
         hlen = need;
     }
+    // One reservation for the whole record instead of regrowing per
+    // pushed byte; a refused reservation leaves the pushes below to
+    // grow as before.
+    let body: usize = serials
+        .iter()
+        .map(|s| serial_body_len::<()>(*s).unwrap_or(0))
+        .sum();
+    let _ = out.try_reserve(hlen.saturating_add(body));
     encode_varint(hlen as u64, out);
     for s in serials.iter() {
         encode_varint(*s, out);
@@ -209,21 +213,9 @@ fn encode_with<F: Fn(i64) -> u64>(values: &[Value<'_>], out: &mut AVec<u8>, int_
                     out.push((bits >> shift) as u8);
                 }
             }
-            Value::Real(r) => {
-                for b in r.to_be_bytes() {
-                    out.push(b);
-                }
-            }
-            Value::Text(t) => {
-                for b in t.iter() {
-                    out.push(*b);
-                }
-            }
-            Value::Blob(b) => {
-                for x in b.iter() {
-                    out.push(*x);
-                }
-            }
+            Value::Real(r) => out.extend_from_slice(&r.to_be_bytes()),
+            Value::Text(t) => out.extend_from_slice(t),
+            Value::Blob(b) => out.extend_from_slice(b),
         }
     }
 }

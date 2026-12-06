@@ -424,9 +424,7 @@ pub async fn assemble_payload_into<S: Storage>(
     out: &mut AVec<u8>,
 ) -> Result<(), S::Error> {
     out.clear();
-    for b in local {
-        out.push(*b);
-    }
+    out.extend_from_slice(local);
     let usable = pager.usable() as usize;
     let per_page = usable - 4;
     let mut next = first_overflow;
@@ -440,22 +438,17 @@ pub async fn assemble_payload_into<S: Storage>(
             return Err(Error::OverflowChainCycle);
         }
         let idx = pager.load(next).await?;
-        let (following, chunk) = {
-            let d = pager.frame_data(idx);
-            if d.len() < 4 {
-                return Err(Error::CorruptPage { page: next });
-            }
-            let following = be_u32(d, 0);
-            let want = total_len - out.len();
-            let take = want.min(per_page);
-            if 4 + take > d.len() {
-                return Err(Error::CorruptPage { page: next });
-            }
-            (following, copy_bytes(&d[4..4 + take]))
-        };
-        for b in chunk.iter() {
-            out.push(*b);
+        let d = pager.frame_data(idx);
+        if d.len() < 4 {
+            return Err(Error::CorruptPage { page: next });
         }
+        let following = be_u32(d, 0);
+        let want = total_len - out.len();
+        let take = want.min(per_page);
+        if 4 + take > d.len() {
+            return Err(Error::CorruptPage { page: next });
+        }
+        out.extend_from_slice(&d[4..4 + take]);
         next = following;
     }
     // A UTF-16 database's record reads as UTF-8 above this layer
@@ -1118,16 +1111,12 @@ pub async fn btree_insert<S: Storage>(
     // descent do not move when new pages are allocated) ----
     let local_len = table_leaf_local(usable, payload.len());
     let overflow_head = write_overflow(pager, payload, local_len).await?;
-    let mut cell_bytes = AVec::new();
+    let mut cell_bytes = AVec::with_capacity(9 + 9 + local_len + 4);
     encode_varint(payload.len() as u64, &mut cell_bytes);
     encode_varint(rowid as u64, &mut cell_bytes);
-    for b in &payload[..local_len] {
-        cell_bytes.push(*b);
-    }
+    cell_bytes.extend_from_slice(&payload[..local_len]);
     if overflow_head != 0 {
-        for b in overflow_head.to_be_bytes() {
-            cell_bytes.push(b);
-        }
+        cell_bytes.extend_from_slice(&overflow_head.to_be_bytes());
     }
     let new_cell = LeafCell {
         rowid,
@@ -4169,15 +4158,11 @@ pub async fn index_insert_core<S: Storage>(
     let payload = conv.as_ref().map_or(payload, |c| c.as_slice());
     let local_len = index_local(usable, payload.len());
     let overflow_head = write_overflow(pager, payload, local_len).await?;
-    let mut cell_bytes = AVec::new();
+    let mut cell_bytes = AVec::with_capacity(9 + local_len + 4);
     encode_varint(payload.len() as u64, &mut cell_bytes);
-    for b in &payload[..local_len] {
-        cell_bytes.push(*b);
-    }
+    cell_bytes.extend_from_slice(&payload[..local_len]);
     if overflow_head != 0 {
-        for b in overflow_head.to_be_bytes() {
-            cell_bytes.push(b);
-        }
+        cell_bytes.extend_from_slice(&overflow_head.to_be_bytes());
     }
     let payload_off = cell_bytes.len() - local_len - if overflow_head != 0 { 4 } else { 0 };
     pad_cell(&mut cell_bytes, &[]);

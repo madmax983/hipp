@@ -5,6 +5,16 @@ All notable changes to hipp. Versions follow the milestones in
 
 ## Unreleased (0.17)
 
+### Performance: byte copies allocate once
+
+- Copying a byte string into an owned buffer (row values, record
+  payloads read from a table, encoded records, new B-tree cells) sizes
+  the buffer once instead of regrowing it as each byte is pushed. On
+  `examples/bolt_lookup` this makes 11.6% / 11.6% / 12.9% fewer heap
+  allocations and runs 5.6% / 5.7% / 5.9% fewer instructions at
+  n=500 / 1000 / 2000 (`docs/perf-baselines.md`). No behaviour
+  change. Size: tiny -279 B, full -456 B, max -424 B, xl -448 B.
+
 ### Pragmas and journal modes (issue #55)
 
 - `PRAGMA journal_mode` takes `MEMORY`, `TRUNCATE` and `PERSIST`, and `PRAGMA locking_mode` takes `EXCLUSIVE`, with
