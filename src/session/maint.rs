@@ -279,9 +279,12 @@ impl<S: Storage> Connection<S> {
         } else if Catalog::is_schema_name(n) {
             Ok(Analyze::Table(copy_vec(b"sqlite_master")))
         } else {
-            Err(Error::Schema {
-                kind: SchemaKind::UnknownTable,
-            })
+            Err(crate::error::named_err!(
+                arena,
+                UnknownTable,
+                b"no such table: ",
+                n
+            ))
         }
     }
 }

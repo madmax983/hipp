@@ -107,6 +107,12 @@ pub struct Arena {
     high: Cell<usize>,
     max: usize,
     scope: Scope,
+    /// Where an error raised over this arena records the object it
+    /// names (v0.17, #54, `sql`; `crate::error::Notes`): the
+    /// connection's last-error message. `None` for an arena of no
+    /// connection's.
+    #[cfg(feature = "sql")]
+    notes: Option<alloc::rc::Rc<crate::error::Notes>>,
 }
 
 const ALIGN: usize = 8;
@@ -154,6 +160,26 @@ impl Arena {
             high: Cell::new(0),
             max,
             scope,
+            #[cfg(feature = "sql")]
+            notes: None,
+        }
+    }
+
+    /// This arena, recording the names its errors carry in `notes`
+    /// (v0.17, #54, `sql`).
+    #[cfg(all(feature = "sql", any(feature = "triggers", feature = "foreign_keys")))]
+    pub(crate) fn with_notes(mut self, notes: &alloc::rc::Rc<crate::error::Notes>) -> Arena {
+        self.notes = Some(notes.clone());
+        self
+    }
+
+    /// Record that the error of `kind` about to be returned reads, in
+    /// full, as the concatenation of `parts` (v0.17, #54, `sql`;
+    /// `crate::error::named`). Nothing when the arena has no notes.
+    #[cfg(feature = "sql")]
+    pub(crate) fn note(&self, kind: crate::error::SchemaKind, parts: &[&[u8]]) {
+        if let Some(n) = &self.notes {
+            n.note(kind, parts);
         }
     }
 
@@ -450,6 +476,13 @@ impl HomedArena {
             .and_then(|a| a.renew(max, first))
             .unwrap_or_else(|| Arena::new(scope, initial, max));
         HomedArena::home(arena, slot)
+    }
+
+    /// Record this arena's errors' names in `notes` (v0.17, #54,
+    /// `sql`).
+    #[cfg(feature = "sql")]
+    pub(crate) fn set_notes(&mut self, notes: &alloc::rc::Rc<crate::error::Notes>) {
+        self.arena.notes = Some(notes.clone());
     }
 
     /// `arena`, parked in `slot` when it drops.

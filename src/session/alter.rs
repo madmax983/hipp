@@ -563,7 +563,11 @@ impl<S: Storage> Connection<S> {
             } else if self.catalog.find_view(&self.catalog_arena, table).is_some() {
                 err(SchemaKind::IsView)
             } else {
-                err(SchemaKind::UnknownTable)
+                crate::error::named(
+                    arena,
+                    SchemaKind::UnknownTable,
+                    &[b"no such table: ", table],
+                )
             });
         };
         if table.get(..7).is_some_and(|p| eq_ci(p, b"sqlite_")) {
@@ -575,7 +579,13 @@ impl<S: Storage> Connection<S> {
             t.columns
                 .iter()
                 .position(|c| eq_ci(handle_bytes(ca, c.name), n))
-                .ok_or(err::<S::Error>(SchemaKind::UnknownColumn))
+                .ok_or_else(|| {
+                    crate::error::named::<S::Error>(
+                        arena,
+                        SchemaKind::UnknownColumn,
+                        &[b"no such column: \"", n, b"\""],
+                    )
+                })
         };
         let op = match ast {
             Ast::AlterRename { to, .. } => {
@@ -584,7 +594,14 @@ impl<S: Storage> Connection<S> {
                 #[cfg(feature = "vtab")]
                 self.shadow_name_free(new)?;
                 if self.catalog.taken(ca, new).is_some() {
-                    return Err(err(SchemaKind::DuplicateTable));
+                    return Err(crate::error::named(
+                        arena,
+                        SchemaKind::DuplicateTable,
+                        &[
+                            b"there is already another table or index with this name: ",
+                            new,
+                        ],
+                    ));
                 }
                 AlterOp::Rename { new: copy_vec(new) }
             }

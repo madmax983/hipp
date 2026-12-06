@@ -86,22 +86,30 @@ async fn schema(db: &mut Db) {
     fails(db, "INSERT INTO emp (name, salary) VALUES ('neg', -1)").await;
     fails(db, "INSERT INTO dept (name) VALUES ('eng')").await;
     fails(db, "UPDATE emp SET total = 0").await;
-    // Every error also carries SQLite's result code and message text.
+    // Every error also carries SQLite's result code, and the connection
+    // keeps its full message, object names included.
     fails_as(
         db,
         "INSERT INTO emp (name, salary) VALUES ('neg', -1)",
         275,
-        "CHECK constraint failed",
+        "CHECK constraint failed: salary >= 0",
     )
     .await;
     fails_as(
         db,
         "INSERT INTO dept (name) VALUES ('eng')",
         2067,
-        "UNIQUE constraint failed",
+        "UNIQUE constraint failed: dept.name",
     )
     .await;
-    fails_as(db, "SELECT * FROM nowhere", 1, "no such table").await;
+    fails_as(db, "SELECT * FROM nowhere", 1, "no such table: nowhere").await;
+    fails_as(
+        db,
+        "INSERT INTO emp (salary) VALUES (1)",
+        1299,
+        "NOT NULL constraint failed: emp.name",
+    )
+    .await;
     fails_as(db, "SELECT name FROM emp WHERE", 1, "incomplete input").await;
     fails_as(
         db,

@@ -49,6 +49,7 @@ and writes pages through the caller's `Storage`.
 | `session/pragma` | the PRAGMA statements and the integrity check | `sql` |
 | `session/pragma_lists` | `function_list`, `module_list`, `pragma_list`, `compile_options` | `pragma_lists` |
 | `session/colnames` | result column names and declared types (`Statement::column_name` / `column_decltype`) | `sql` |
+| `session/errname` | constraint-failure messages that name the object (`UNIQUE constraint failed: t.a`), CHECK labels (ADR 0008) | `sql` |
 | `session/cte` | view and CTE expansion, the recursive-CTE queue | `sql` |
 | `session/maint` | savepoints, VACUUM, REINDEX, ANALYZE | `sql` |
 | `session/alter`, `session/temp` | ALTER TABLE, the TEMP database | `sql` |
@@ -71,7 +72,7 @@ and writes pages through the caller's `Storage`.
 | `datetime` | a model of SQLite's `date.c` | `datetime` |
 | `rules` | CHECK, generated-column, STRICT and DEFAULT rules | `query` |
 | `systime` | the host clock and time zone | `std` |
-| `error` | the remedy-named error enums; `error::sqlite` maps each to SQLite's result code and message text | core |
+| `error` | the remedy-named error enums; `error::sqlite` maps each to SQLite's result code and message text; `error::note` keeps the connection's last full message, object names included (`sql`, ADR 0008) | core |
 | `vm` | an experimental register VM (ADR 0005 / 0007). It is hidden, in no profile, and frozen: it measured larger than the tree executor in every profile. | `vm` (hidden) |
 | `bin/hipp_thumb_demo` | the bare-metal program the size gates measure | — |
 

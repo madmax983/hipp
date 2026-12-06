@@ -1993,6 +1993,8 @@ impl<S: Storage> Connection<S> {
             Box::pin(Connection::open(storage, self.cfg.clone()));
         let mut c = open.await?;
         c.alias = Some(copy_vec(name));
+        // Its errors surface as this connection's (v0.17, #54).
+        c.env.notes = self.env.notes.clone();
         // v0.17: `query_only` holds there; it takes the default
         // locking mode (`journal_modes`).
         c.set_query_only(self.prag.query_only);
@@ -2052,6 +2054,13 @@ impl<S: Storage> Connection<S> {
     async fn detach_db(&mut self, name: &[u8]) -> Result<(), S::Error> {
         let Some(i) = self.att_index(name) else {
             let fixed = eq_ci(name, b"main") || (eq_ci(name, b"temp") && self.temp.is_some());
+            // The pin's message names the database (v0.17, #54).
+            let (what, kind): (&[u8], _) = if fixed {
+                (b"cannot detach database ", SchemaKind::CannotDetach)
+            } else {
+                (b"no such database: ", SchemaKind::NoSuchDatabase)
+            };
+            self.env.notes.note(kind, &[what, name]);
             return Err(Error::Schema {
                 kind: if fixed {
                     SchemaKind::CannotDetach

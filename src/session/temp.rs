@@ -1303,6 +1303,8 @@ impl<S: Storage> Connection<S> {
                 Box::pin(Connection::open(MemStorage::new(), cfg));
             let mut c = open.await.map_err(mem_err)?;
             c.is_temp = true;
+            // Its errors surface as this connection's (v0.17, #54).
+            c.env.notes = self.env.notes.clone();
             // The TEMP database stores text as main does (v0.16,
             // `utf16`).
             #[cfg(feature = "utf16")]

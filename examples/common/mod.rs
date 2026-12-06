@@ -196,9 +196,11 @@ where
 }
 
 /// Run a statement that must fail and check the error as SQLite reports
-/// it: the extended result code (`Error::result_code`) and the message
-/// (`Error::message_in`, which names a parse error's token as SQLite
-/// does; where SQLite names an object, hipp's message stops before it).
+/// it: the extended result code (`Error::result_code`) and the message.
+/// With `sql` that is the connection's (`Connection::error_message`,
+/// SQLite's `sqlite3_errmsg()`, object names included); without it the
+/// error's own (`Error::message_in`, which names a parse error's token
+/// as SQLite does but stops before an object's name).
 pub async fn fails_as<S>(db: &mut Connection<S>, sql: &str, code: i32, message: &str)
 where
     S: Storage,
@@ -217,7 +219,11 @@ where
     let Some(e) = err else {
         panic!("expected an error from: {}", short(sql));
     };
-    let (rc, msg) = (e.result_code(), e.message_in(sql).to_string());
+    #[cfg(feature = "sql")]
+    let msg = db.error_message();
+    #[cfg(not(feature = "sql"))]
+    let msg = e.message_in(sql).to_string();
+    let rc = e.result_code();
     println!(
         "sqlite> {}\nError: {msg} ({} {})",
         short(sql),

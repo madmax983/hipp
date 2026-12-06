@@ -2368,7 +2368,25 @@ fn resolve_col_ref<E>(
         handle_bytes(arena, name),
         #[cfg(feature = "sql")]
         db,
-    )?;
+    );
+    // The pin's message names the column as written (v0.17, #54).
+    #[cfg(feature = "sql")]
+    if let Err(Error::Schema {
+        kind: k @ (SchemaKind::UnknownColumn | SchemaKind::AmbiguousColumn),
+    }) = r
+    {
+        let what: &[u8] = if k == SchemaKind::UnknownColumn {
+            b"no such column: "
+        } else {
+            b"ambiguous column name: "
+        };
+        let col = handle_bytes(arena, name);
+        return Err(match table {
+            Some(t) => crate::error::named(arena, k, &[what, handle_bytes(arena, t), b".", col]),
+            None => crate::error::named(arena, k, &[what, col]),
+        });
+    }
+    let r = r?;
     #[cfg(feature = "sql")]
     if core::iter::once(cur)
         .chain(enclosing.iter())
@@ -3518,9 +3536,13 @@ fn resolve_call_body<E>(
             return Err(Error::Unsupported);
         }
         if !star && (args.len() < want.0 || args.len() > want.1) {
-            return Err(Error::Schema {
-                kind: SchemaKind::WrongArgumentCount,
-            });
+            return Err(crate::error::named_err!(
+                arena,
+                WrongArgumentCount,
+                b"wrong number of arguments to function ",
+                name,
+                b"()"
+            ));
         }
         // The pin's "DISTINCT aggregates must have exactly one
         // argument" (v0.16, ungated: `group_concat(DISTINCT x,
@@ -3629,9 +3651,12 @@ fn resolve_call_body<E>(
         });
     }
     let Some(f) = scalar_fn(name) else {
-        return Err(Error::Schema {
-            kind: SchemaKind::UnknownFunction,
-        });
+        return Err(crate::error::named_err!(
+            arena,
+            UnknownFunction,
+            b"no such function: ",
+            name
+        ));
     };
     #[cfg(feature = "sql")]
     let want = if f == ScalarFn::Likely {
@@ -3659,9 +3684,13 @@ fn resolve_call_body<E>(
         return Err(Error::Unsupported);
     }
     if args.len() < want.0 || args.len() > want.1 {
-        return Err(Error::Schema {
-            kind: SchemaKind::WrongArgumentCount,
-        });
+        return Err(crate::error::named_err!(
+            arena,
+            WrongArgumentCount,
+            b"wrong number of arguments to function ",
+            name,
+            b"()"
+        ));
     }
     // likelihood(X, P): P must be a REAL literal in 0.0 ..= 1.0
     // (the pin's `TK_FLOAT` test; `-0.0` and integers fail).
@@ -5542,6 +5571,11 @@ pub fn cast_value(v: &OwnedValue, aff: Affinity) -> OwnedValue {
 /// state. Without `sql` it is empty.
 #[derive(Debug)]
 pub struct Env {
+    /// The connection's last-error notes (v0.17, #54, `sql`;
+    /// `crate::error::Notes`): shared with its TEMP and attached
+    /// databases' connections, whose errors surface as its own.
+    #[cfg(feature = "sql")]
+    pub(crate) notes: alloc::rc::Rc<crate::error::Notes>,
     #[cfg(feature = "sql")]
     pub last_rowid: core::cell::Cell<i64>,
     #[cfg(feature = "sql")]
@@ -5608,6 +5642,8 @@ impl Env {
     pub fn new(seed: u64) -> Env {
         let _ = seed;
         Env {
+            #[cfg(feature = "sql")]
+            notes: alloc::rc::Rc::default(),
             #[cfg(feature = "sql")]
             last_rowid: core::cell::Cell::new(0),
             #[cfg(feature = "sql")]

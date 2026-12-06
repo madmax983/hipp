@@ -1111,6 +1111,14 @@ fn lex_inner<E>(
                         i += 1;
                     }
                 }
+                // (Without an escape the name is its own text, so the
+                // pin's `%T` can quote it as written; v0.17, #54.)
+                #[cfg(feature = "query")]
+                let h = match sql.get(off.saturating_add(1)..i.saturating_sub(1)) {
+                    Some(raw) if raw == buf.as_slice() => arena.handle_or_copy(raw)?,
+                    _ => arena.alloc_copy_handle(buf.as_slice())?,
+                };
+                #[cfg(not(feature = "query"))]
                 let h = arena.alloc_copy_handle(buf.as_slice())?;
                 toks.push(Token {
                     tok: Tok::Ident(h, true),

@@ -344,10 +344,19 @@ sees the same thing:
   `.primary()` the primary code (19, `SQLITE_CONSTRAINT`), `.name()` the
   symbol (`SQLITE_CONSTRAINT_UNIQUE`) and `.description()` SQLite's
   `sqlite3_errstr()` text.
-- `e.message()`, and `Display` (`{e}`), are SQLite's `sqlite3_errmsg()`
-  text, as far as hipp knows it: the errors carry no strings, so where
-  SQLite names an object (`no such table: t`, `UNIQUE constraint failed:
-  t.a`) hipp gives the text without the name (`no such table`).
+- `db.error_message()` (`full` and up) is SQLite's `sqlite3_errmsg()`:
+  the full message of the error the connection's last `prepare` or
+  `step` returned, object names included (`no such table: t`, `UNIQUE
+  constraint failed: t.a`, `CHECK constraint failed: a > 0`, `table t
+  already exists`), or `not an error` after a call that succeeded.
+  `Statement::error_message()` is the same text while the statement
+  still borrows the connection. Where hipp does not know a name (a
+  schema qualifier it dropped, `main.t`), the message is the error's own
+  text, never another object's name.
+- `e.message()`, and `Display` (`{e}`), are the error's own text: the
+  errors carry no strings (they are plain values, in every profile), so
+  where SQLite names an object they stop before the name (`no such
+  table`).
 - `e.message_in(sql)` renders the message with the SQL that was prepared.
   A parse error then reads exactly as SQLite's: `near "FROM": syntax
   error`, `unrecognized token: "'abc"`, `incomplete input`.
@@ -361,6 +370,7 @@ match db.prepare(sql).await {
     Err(e) => {
         assert_eq!(e.result_code(), hipp::ResultCode::ERROR);
         assert_eq!(e.to_string(), "no such table");
+        assert_eq!(db.error_message(), "no such table: missing");
     }
     Ok(_) => unreachable!(),
 }

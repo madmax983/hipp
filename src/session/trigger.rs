@@ -437,7 +437,11 @@ impl<S: Storage> Connection<S> {
             if Catalog::is_schema_name(table) {
                 return Err(err(SchemaKind::SystemTable));
             }
-            return Err(err(SchemaKind::UnknownTable));
+            return Err(crate::error::named(
+                arena,
+                SchemaKind::UnknownTable,
+                &[b"no such table: main.", table],
+            ));
         }
         if table.get(..7).is_some_and(|p| eq_ci(p, b"sqlite_")) {
             return Err(err(SchemaKind::SystemTable));
@@ -451,7 +455,11 @@ impl<S: Storage> Connection<S> {
                     skip: true,
                 });
             }
-            return Err(err(SchemaKind::DuplicateTrigger));
+            return Err(crate::error::named(
+                arena,
+                SchemaKind::DuplicateTrigger,
+                &[b"trigger ", name, b" already exists"],
+            ));
         }
         reserved_name::<S::Error>(name)?;
         #[cfg(feature = "vtab")]
@@ -670,7 +678,11 @@ impl<S: Storage> Connection<S> {
                 name: Some(copy_vec(handle_bytes(&self.catalog_arena, t.name))),
             }),
             None if if_exists => Ok(Plan::DropTrigger { name: None }),
-            None => Err(err(SchemaKind::UnknownTrigger)),
+            None => Err(crate::error::named(
+                arena,
+                SchemaKind::UnknownTrigger,
+                &[b"no such trigger: ", n],
+            )),
         }
     }
 
@@ -1044,7 +1056,8 @@ impl<S: Storage> Connection<S> {
         bind: &crate::sql::trig::Binding<'_>,
         orconf: Option<ConflictAction>,
     ) -> Result<Option<OwnedValue>, S::Error> {
-        let arena = Arena::new(Scope::Statement, self.cfg.stmt_init, self.cfg.stmt_max);
+        let arena = Arena::new(Scope::Statement, self.cfg.stmt_init, self.cfg.stmt_max)
+            .with_notes(&self.env.notes);
         let planned = self.plan_step(sql, when, a, b, bind, orconf, &arena);
         let (ast, plan) = match planned {
             Ok(x) => x,

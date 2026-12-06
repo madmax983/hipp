@@ -61,18 +61,21 @@ sqlite> UPDATE emp SET total = 0
 Error: Schema { kind: GeneratedColumnWrite }
 ```
 
-Each error also carries SQLite's result code and message
-(`Error::result_code`, `Error::message_in`; every profile). Where SQLite's
-message names an object (`no such table: nowhere`), hipp's stops before the
-name:
+Each error also carries SQLite's result code (`Error::result_code`; every
+profile), and the connection keeps the last error's full message, object
+names included, as SQLite's `sqlite3_errmsg()` does
+(`Connection::error_message`; `full` and up). Without `full` the error's
+own message (`Error::message_in`) stops before the name (`no such table`).
 
 ```text
 sqlite> INSERT INTO emp (name, salary) VALUES ('neg', -1)
-Error: CHECK constraint failed (275 SQLITE_CONSTRAINT_CHECK)
+Error: CHECK constraint failed: salary >= 0 (275 SQLITE_CONSTRAINT_CHECK)
 sqlite> INSERT INTO dept (name) VALUES ('eng')
-Error: UNIQUE constraint failed (2067 SQLITE_CONSTRAINT_UNIQUE)
+Error: UNIQUE constraint failed: dept.name (2067 SQLITE_CONSTRAINT_UNIQUE)
 sqlite> SELECT * FROM nowhere
-Error: no such table (1 SQLITE_ERROR)
+Error: no such table: nowhere (1 SQLITE_ERROR)
+sqlite> INSERT INTO emp (salary) VALUES (1)
+Error: NOT NULL constraint failed: emp.name (1299 SQLITE_CONSTRAINT_NOTNULL)
 sqlite> SELECT name FROM emp WHERE
 Error: incomplete input (1 SQLITE_ERROR)
 sqlite> SELECT name FROM emp WHERE id = ;

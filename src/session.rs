@@ -109,6 +109,8 @@ mod colnames;
 mod cte;
 #[cfg(feature = "explain")]
 mod eqp;
+#[cfg(feature = "sql")]
+mod errname;
 
 /// A boxed `Connection::prepare` future (v0.16, `explain`: the
 /// EXPLAIN QUERY PLAN prepare recurses).
@@ -1763,6 +1765,19 @@ impl<S: Storage> Connection<S> {
         Ok(())
     }
 
+    /// The pin's `sqlite3_errmsg()` (v0.17, #54, `sql`): the full
+    /// message of the error the last [`prepare`](Self::prepare) or
+    /// [`Statement::step`] on this connection returned, with the
+    /// object it names where the pin's does (`no such table: t`,
+    /// `UNIQUE constraint failed: t.a`, `table t already exists`), or
+    /// `not an error` when that call succeeded. Where hipp does not
+    /// know the name it is the error's own message
+    /// ([`Error::message_in`] over the statement's text).
+    #[cfg(feature = "sql")]
+    pub fn error_message(&self) -> alloc::string::String {
+        self.env.notes.message()
+    }
+
     /// Prepare one statement (§5.6 grammar). A stale schema
     /// cookie forces a catalog rebuild first (§5.5); a commit left
     /// mid-flight by a dropped future must be resumed or rolled
@@ -1775,8 +1790,31 @@ impl<S: Storage> Connection<S> {
     /// value error of a constant row, say) is deferred to the
     /// first `step`, which plans with the values bound by then.
     pub async fn prepare(&mut self, sql: &str) -> Result<Statement<'_, S>, S::Error> {
+        // The connection keeps what this call fails with (v0.17, #54):
+        // `kept!` records an error on its way out. (Inline rather than
+        // a wrapper future, which costs the profiles without `sql`.)
+        #[cfg(feature = "sql")]
+        let notes = self.env.notes.clone();
+        #[cfg(feature = "sql")]
+        notes.begin();
+        #[cfg(feature = "sql")]
+        macro_rules! kept {
+            ($r:expr) => {{
+                let r = $r;
+                if let Err(e) = &r {
+                    notes.fail(e, sql.as_bytes());
+                }
+                r
+            }};
+        }
+        #[cfg(not(feature = "sql"))]
+        macro_rules! kept {
+            ($r:expr) => {
+                $r
+            };
+        }
         if self.pager.in_commit() {
-            return Err(Error::OperationInFlight);
+            return kept!(Err(Error::OperationInFlight));
         }
         // Plain `EXPLAIN <statement>` (unit `vm_rest`): the program's
         // listing.
@@ -1787,19 +1825,19 @@ impl<S: Storage> Connection<S> {
         }) = eqp::query_plan_prefix::<S::Error>(sql.as_bytes())
         {
             let p: Prep<'_, '_, S> = Box::pin(self.prepare_bytecode(sql, offset.saturating_add(7)));
-            return p.await;
+            return kept!(p.await);
         }
         // `EXPLAIN QUERY PLAN <statement>` (v0.16, `explain`).
         #[cfg(feature = "explain")]
-        if let Some(at) = eqp::query_plan_prefix::<S::Error>(sql.as_bytes())? {
+        if let Some(at) = kept!(eqp::query_plan_prefix::<S::Error>(sql.as_bytes()))? {
             let eqp: Prep<'_, '_, S> = Box::pin(self.prepare_eqp(sql, at));
-            return eqp.await;
+            return kept!(eqp.await);
         }
         // A new statement reads the clock afresh (v0.16, `datetime`).
         #[cfg(feature = "datetime")]
         let clock_id = self.env.claim_clock();
         if self.pager.schema_cookie() != self.catalog.cookie {
-            self.rebuild_catalog().await?;
+            kept!(self.rebuild_catalog().await)?;
         }
         // A new statement's rows take new handles (v0.16).
         #[cfg(feature = "without_rowid")]
@@ -1815,16 +1853,19 @@ impl<S: Storage> Connection<S> {
                 a.conn.pager.wr.clear_handles();
             }
         }
-        let arena = crate::arena::HomedArena::take_or_new(
+        #[cfg_attr(not(feature = "sql"), allow(unused_mut))]
+        let mut arena = crate::arena::HomedArena::take_or_new(
             &self.spare_arena,
             Scope::Statement,
             self.cfg.stmt_init,
             self.cfg.stmt_max,
             sql.len(),
         );
+        #[cfg(feature = "sql")]
+        arena.set_notes(&self.env.notes);
         // The original statement text, retained for CREATE TABLE:
         // it is what lands in `sqlite_schema.sql` (§5.5).
-        let sql_text = arena.alloc_copy_handle(sql.as_bytes())?;
+        let sql_text = kept!(arena.alloc_copy_handle(sql.as_bytes()).map_err(Error::from))?;
         // Every lexer reads that copy, so a name or string literal is a
         // handle into it, not a copy of its own (v0.17 review fix,
         // `Arena::handle_or_copy`).
@@ -1866,22 +1907,22 @@ impl<S: Storage> Connection<S> {
             self.ext.borrow_mut().clear();
         }
         #[cfg(feature = "attach")]
-        let (att_plan, temp_route) = match self.route_attach(text, pre_toks, &arena)? {
+        let (att_plan, temp_route) = match kept!(self.route_attach(text, pre_toks, &arena))? {
             None => {
                 arena.rewind(mark);
-                (None, self.route_lexed(text, pre_toks, &arena)?)
+                (None, kept!(self.route_lexed(text, pre_toks, &arena))?)
             }
             Some(attach::AttRoute::Main) => (None, temp::Route::Main),
             Some(attach::AttRoute::Temp(r)) => (None, r),
             Some(attach::AttRoute::On(on)) => {
-                (Some(self.prepare_att(*on).await?), temp::Route::Main)
+                (Some(kept!(self.prepare_att(*on).await)?), temp::Route::Main)
             }
             Some(attach::AttRoute::Nothing) => {
                 (Some(Plan::Maint(maint::Maint::Nothing)), temp::Route::Main)
             }
         };
         #[cfg(all(feature = "sql", not(feature = "attach")))]
-        let temp_route = self.route_lexed(text, pre_toks, &arena)?;
+        let temp_route = kept!(self.route_lexed(text, pre_toks, &arena))?;
         #[cfg(feature = "sql")]
         let routed = match temp_route {
             #[cfg(feature = "attach")]
@@ -1891,8 +1932,8 @@ impl<S: Storage> Connection<S> {
                 main_as = Some(text);
                 None
             }
-            temp::Route::Temp(text) => Some(self.prepare_temp(text, &arena).await?),
-            temp::Route::TempFed(f) => Some(self.prepare_temp_fed(*f, &arena).await?),
+            temp::Route::Temp(text) => Some(kept!(self.prepare_temp(text, &arena).await)?),
+            temp::Route::TempFed(f) => Some(kept!(self.prepare_temp_fed(*f, &arena).await)?),
         };
         #[cfg(feature = "sql")]
         if routed.is_none() {
@@ -1909,8 +1950,12 @@ impl<S: Storage> Connection<S> {
             #[cfg(feature = "sql")]
             Some(p) => (Ast::Begin, p),
             _ => {
-                let ast = crate::sql::parse::<S::Error>(main_text, &arena, self.cfg.limits())?;
-                let plan = self.plan(&arena, &ast)?;
+                let ast = kept!(crate::sql::parse::<S::Error>(
+                    main_text,
+                    &arena,
+                    self.cfg.limits()
+                ))?;
+                let plan = kept!(self.plan(&arena, &ast))?;
                 (ast, plan)
             }
         };
@@ -1924,10 +1969,13 @@ impl<S: Storage> Connection<S> {
                     Plan::Att(a) => a.sql.as_slice(),
                     #[cfg(feature = "attach")]
                     Plan::Maint(_) => &b"SELECT 1"[..],
-                    _ => return Err(Error::Unsupported),
+                    _ => return kept!(Err(Error::Unsupported)),
                 };
-                let (_, table) =
-                    crate::sql::parse_params::<S::Error>(t, &arena, self.cfg.limits())?;
+                let (_, table) = kept!(crate::sql::parse_params::<S::Error>(
+                    t,
+                    &arena,
+                    self.cfg.limits()
+                ))?;
                 let mut values = AVec::new();
                 for _ in 0..table.count {
                     values.push(OwnedValue::Null);
@@ -1952,7 +2000,7 @@ impl<S: Storage> Connection<S> {
                 };
                 #[cfg(not(feature = "sql"))]
                 let lexed = None;
-                self.prepare_params(main_text, lexed, &arena)?
+                kept!(self.prepare_params(main_text, lexed, &arena))?
             }
         };
         let row_ckpt = arena.checkpoint();
@@ -2286,6 +2334,26 @@ impl<S: Storage> Connection<S> {
             Ast::CreateView { name, .. } => Some(*name),
             _ => None,
         };
+        // A column name used twice (v0.17 fix, ungated: hipp stored
+        // a table the pin refuses to load), the pin's "duplicate
+        // column name: a".
+        if let Ast::CreateTable { columns, .. } = ast {
+            let cols = columns.as_slice();
+            for (i, c) in cols.iter().enumerate() {
+                let n = handle_bytes(arena, c.name);
+                if cols[..i]
+                    .iter()
+                    .any(|d| eq_ci(handle_bytes(arena, d.name), n))
+                {
+                    return Err(crate::error::named_err!(
+                        arena,
+                        DuplicateColumn,
+                        b"duplicate column name: ",
+                        n
+                    ));
+                }
+            }
+        }
         if let Some(n) = created {
             reserved_name::<S::Error>(handle_bytes(arena, n))?;
             #[cfg(feature = "vtab")]
@@ -2507,8 +2575,13 @@ impl<S: Storage> Connection<S> {
                 let t = self
                     .catalog
                     .find(&self.catalog_arena, tname)
-                    .ok_or(Error::Schema {
-                        kind: SchemaKind::UnknownTable,
+                    .ok_or_else(|| {
+                        crate::error::named_err!(
+                            arena,
+                            UnknownTable,
+                            b"no such table: main.",
+                            tname
+                        )
                     })?
                     .usable()?;
                 let mut cols = AVec::new();
@@ -2531,7 +2604,7 @@ impl<S: Storage> Connection<S> {
                         }
                     }
                     let nb = handle_bytes(arena, cd.name);
-                    let col = match self.resolve_target(t, nb)? {
+                    let col = match self.resolve_target(arena, t, nb)? {
                         // `rowid` / `oid` / `_rowid_` name no column
                         // an index can hold (v0.16 fix, ungated: hipp
                         // built the index the pin refuses with "no
@@ -2605,9 +2678,12 @@ impl<S: Storage> Connection<S> {
                         if *if_exists {
                             Ok(Plan::DropIndex { root: None })
                         } else {
-                            Err(Error::Schema {
-                                kind: SchemaKind::UnknownIndex,
-                            })
+                            Err(crate::error::named_err!(
+                                arena,
+                                UnknownIndex,
+                                b"no such index: ",
+                                nb
+                            ))
                         }
                     }
                     Some(ix) => {
@@ -2637,8 +2713,8 @@ impl<S: Storage> Connection<S> {
                 let t = self
                     .catalog
                     .find(&self.catalog_arena, tname)
-                    .ok_or(Error::Schema {
-                        kind: SchemaKind::UnknownTable,
+                    .ok_or_else(|| {
+                        crate::error::named_err!(arena, UnknownTable, b"no such table: ", tname)
                     })?
                     .usable()?;
                 // v0.16, every profile: a table whose triggers this
@@ -2686,7 +2762,21 @@ impl<S: Storage> Connection<S> {
                     Some(names) => {
                         for n in names.iter() {
                             let nb = handle_bytes(arena, *n);
-                            let tg = self.resolve_target(t, nb)?;
+                            let tg = self.resolve_target(arena, t, nb);
+                            // (The pin's "table t has no column named b",
+                            // v0.17, #54.)
+                            #[cfg(feature = "sql")]
+                            let tg = tg.map_err(|e| match e {
+                                Error::Schema {
+                                    kind: SchemaKind::UnknownColumn,
+                                } => crate::error::named(
+                                    arena,
+                                    SchemaKind::UnknownColumn,
+                                    &[b"table ", tname, b" has no column named ", nb],
+                                ),
+                                e => e,
+                            });
+                            let tg = tg?;
                             if matches!(tg, Target::Col(i) if is_gen(i)) {
                                 return Err(Error::Schema {
                                     kind: SchemaKind::GeneratedColumnWrite,
@@ -2986,9 +3076,12 @@ impl<S: Storage> Connection<S> {
                         if self.catalog.find_view(&self.catalog_arena, tname).is_some() {
                             return Err(Error::Unsupported);
                         }
-                        return Err(Error::Schema {
-                            kind: SchemaKind::UnknownTable,
-                        });
+                        return Err(crate::error::named_err!(
+                            arena,
+                            UnknownTable,
+                            b"no such table: ",
+                            tname
+                        ));
                     }
                 };
                 // The pin's "too many columns on t" (v0.16 fix,
@@ -3004,9 +3097,12 @@ impl<S: Storage> Connection<S> {
                     .iter()
                     .any(|c| eq_ci(handle_bytes(&self.catalog_arena, c.name), cname))
                 {
-                    return Err(Error::Schema {
-                        kind: SchemaKind::DuplicateColumn,
-                    });
+                    return Err(crate::error::named_err!(
+                        arena,
+                        DuplicateColumn,
+                        b"duplicate column name: ",
+                        cname
+                    ));
                 }
                 // v0.16: a VIRTUAL generated column may be added
                 // (it occupies no record field); a STORED one may
@@ -3214,9 +3310,12 @@ impl<S: Storage> Connection<S> {
                         if *if_exists {
                             Ok(Plan::DropView { exists: false })
                         } else {
-                            Err(Error::Schema {
-                                kind: SchemaKind::UnknownView,
-                            })
+                            Err(crate::error::named_err!(
+                                arena,
+                                UnknownView,
+                                b"no such view: ",
+                                nb
+                            ))
                         }
                     }
                     Some(_) => Ok(Plan::DropView { exists: true }),
@@ -3283,9 +3382,12 @@ impl<S: Storage> Connection<S> {
                                 seq: None,
                             })
                         } else {
-                            Err(Error::Schema {
-                                kind: SchemaKind::UnknownTable,
-                            })
+                            Err(crate::error::named_err!(
+                                arena,
+                                UnknownTable,
+                                b"no such table: ",
+                                nb
+                            ))
                         }
                     }
                     Some(t) => {
@@ -3340,9 +3442,12 @@ impl<S: Storage> Connection<S> {
                         kind: SchemaKind::IsView,
                     });
                 }
-                Err(Error::Schema {
-                    kind: SchemaKind::UnknownTable,
-                })
+                Err(crate::error::named_err!(
+                    arena,
+                    UnknownTable,
+                    b"no such table: ",
+                    tname
+                ))
             }
         }
     }
@@ -3576,6 +3681,11 @@ impl<S: Storage> Connection<S> {
         #[cfg(feature = "sql")]
         if let Some(g) = rules.gcols.as_mut() {
             g.case_like = self.env.case_like.get();
+        }
+        // What a failed CHECK's message names (v0.17, #54).
+        #[cfg(feature = "sql")]
+        if !rules.checks.is_empty() {
+            rules.labels = errname::check_labels::<S::Error>(handle_bytes(ca, t.sql), arena);
         }
         Ok(Some(Box::new(rules)))
     }
@@ -4381,7 +4491,7 @@ impl<S: Storage> Connection<S> {
         // Canonical target set: the rowid-alias column and the
         // rowid names all canonicalise to Target::Rowid.
         let canon = |this: &Self, name: &[u8]| -> Result<Target, S::Error> {
-            match this.resolve_target(t, name)? {
+            match this.resolve_target(arena, t, name)? {
                 Target::Col(i) if Some(i) == t.rowid_alias => Ok(Target::Rowid),
                 other => Ok(other),
             }
@@ -4621,7 +4731,7 @@ impl<S: Storage> Connection<S> {
         let cur = crate::query::ScopeGroup::new(sources, offsets, 0);
         let mut sets = AVec::new();
         for (colname, e) in assignments.iter() {
-            let target = self.resolve_target(t, handle_bytes(arena, *colname))?;
+            let target = self.resolve_target(arena, t, handle_bytes(arena, *colname))?;
             // v0.16: a generated column is never assigned.
             if matches!(target, Target::Col(i) if t.columns.as_slice()[i].gen_expr.is_some()) {
                 return Err(Error::Schema {
@@ -4911,9 +5021,12 @@ impl<S: Storage> Connection<S> {
                     .indexes_for(ca, handle_bytes(ca, t.name))
                     .find(|i| eq_ci(handle_bytes(ca, i.name), name))
                 else {
-                    return Err(Error::Schema {
-                        kind: SchemaKind::UnknownIndex,
-                    });
+                    return Err(crate::error::named_err!(
+                        arena,
+                        UnknownIndex,
+                        b"no such index: ",
+                        name
+                    ));
                 };
                 if ix.opaque {
                     return Err(Error::Unsupported);
@@ -5086,6 +5199,9 @@ impl<S: Storage> Connection<S> {
                     // Views are inert in v0.4 (SPEC §2).
                     return Err(Error::Unsupported);
                 }
+                #[cfg(feature = "sql")]
+                return Err(no_such_source(arena, &stmt.from.as_slice()[0]));
+                #[cfg(not(feature = "sql"))]
                 return Err(Error::Schema {
                     kind: SchemaKind::UnknownTable,
                 });
@@ -5123,7 +5239,7 @@ impl<S: Storage> Connection<S> {
             None => Access::FullScan,
             Some((colname, lit)) => {
                 let nb = handle_bytes(arena, colname);
-                match self.resolve_target(t, nb)? {
+                match self.resolve_target(arena, t, nb)? {
                     Target::Rowid => literal_rowid(arena, lit),
                     Target::Col(i) if Some(i) == t.rowid_alias => literal_rowid(arena, lit),
                     // v0.16 (`expr_index`): the general planner
@@ -5164,7 +5280,7 @@ impl<S: Storage> Connection<S> {
                     return Err(Error::Unsupported);
                 };
                 let nb = handle_bytes(arena, *name);
-                match self.resolve_target(t, nb)? {
+                match self.resolve_target(arena, t, nb)? {
                     Target::Col(i) => {
                         out.push(i);
                         aff.push(t.columns.as_slice()[i].affinity);
@@ -6460,11 +6576,7 @@ impl<S: Storage> Connection<S> {
                         total += self.plan_temp_source(s, tc, tt, arena, descs, plans)?;
                         continue;
                     }
-                    _ if s.in_temp => {
-                        return Err(Error::Schema {
-                            kind: SchemaKind::UnknownTable,
-                        });
-                    }
+                    _ if s.in_temp => return Err(no_such_source(arena, s)),
                     _ => {}
                 }
             }
@@ -6480,6 +6592,9 @@ impl<S: Storage> Connection<S> {
                         // never executed.
                         return Err(Error::Unsupported);
                     }
+                    #[cfg(feature = "sql")]
+                    return Err(no_such_source(arena, s));
+                    #[cfg(not(feature = "sql"))]
                     return Err(Error::Schema {
                         kind: SchemaKind::UnknownTable,
                     });
@@ -6741,7 +6856,12 @@ impl<S: Storage> Connection<S> {
         Some(Access::Index { root, desc, probe })
     }
 
-    fn resolve_target(&self, t: &crate::schema::TableDef, name: &[u8]) -> Result<Target, S::Error> {
+    fn resolve_target(
+        &self,
+        arena: &Arena,
+        t: &crate::schema::TableDef,
+        name: &[u8],
+    ) -> Result<Target, S::Error> {
         for (i, c) in t.columns.iter().enumerate() {
             if eq_ci(handle_bytes(&self.catalog_arena, c.name), name) {
                 return Ok(Target::Col(i));
@@ -6752,9 +6872,12 @@ impl<S: Storage> Connection<S> {
         {
             return Ok(Target::Rowid);
         }
-        Err(Error::Schema {
-            kind: SchemaKind::UnknownColumn,
-        })
+        Err(crate::error::named_err!(
+            arena,
+            UnknownColumn,
+            b"no such column: ",
+            name
+        ))
     }
 
     /// One row inserted into the table rooted at `root` (v0.16):
@@ -7078,6 +7201,57 @@ fn binding_dependent<E>(e: &Error<E>) -> bool {
                 | SchemaKind::EscapeNotSingleChar
                 | SchemaKind::PatternTooComplex
         }
+    )
+}
+
+/// The name `h` as the statement `sql` spells it (v0.17, #54; the
+/// pin's `%T`): with its quotes when the text has them around it.
+#[cfg(feature = "sql")]
+pub(crate) fn as_written(
+    arena: &Arena,
+    sql: crate::arena::ABytes,
+    h: crate::arena::ABytes,
+) -> &[u8] {
+    let (p, n) = (h.pos as usize, h.len as usize);
+    let (s0, s1) = (sql.pos as usize, sql.pos as usize + sql.len as usize);
+    if p > s0
+        && p + n < s1
+        && let Some(w) = arena.slice_at(p - 1, n + 2)
+        && let (Some(&a), Some(&b)) = (w.first(), w.last())
+        && matches!(
+            (a, b),
+            (b'"', b'"') | (b'`', b'`') | (b'[', b']') | (b'\'', b'\'')
+        )
+    {
+        return w;
+    }
+    handle_bytes(arena, h)
+}
+
+/// The pin's `no such table: [db.]name` for FROM source `s` (v0.17,
+/// #54): the qualifier as written, or the one the router cut.
+#[cfg(feature = "sql")]
+pub(crate) fn no_such_source<E>(arena: &Arena, s: &crate::sql::FromSource) -> Error<E> {
+    let name = handle_bytes(arena, s.table);
+    #[cfg(feature = "attach")]
+    if let Some(db) = s.schema {
+        return crate::error::named(
+            arena,
+            SchemaKind::UnknownTable,
+            &[b"no such table: ", handle_bytes(arena, db), b".", name],
+        );
+    }
+    let db: &[u8] = if s.in_temp {
+        b"temp."
+    } else if s.qualified {
+        b"main."
+    } else {
+        b""
+    };
+    crate::error::named(
+        arena,
+        SchemaKind::UnknownTable,
+        &[b"no such table: ", db, name],
     )
 }
 
@@ -8110,7 +8284,11 @@ impl<'c, S: Storage> Statement<'c, S> {
         #[cfg(feature = "params")] binds: Binds,
     ) -> Statement<'c, S> {
         let row_ckpt = arena.checkpoint();
+        #[cfg(not(feature = "sql"))]
         let arena = crate::arena::HomedArena::home(arena, &conn.spare_arena);
+        #[cfg(feature = "sql")]
+        let arena =
+            crate::arena::HomedArena::home(arena.with_notes(&conn.env.notes), &conn.spare_arena);
         Statement {
             // A program's statements share their trigger's instant.
             #[cfg(feature = "datetime")]
@@ -8204,6 +8382,23 @@ impl<'c, S: Storage> Statement<'c, S> {
         }
     }
 
+    /// The connection's [`Connection::error_message`] (v0.17, #54,
+    /// `sql`): the full message of this statement's failed `step`.
+    #[cfg(feature = "sql")]
+    pub fn error_message(&self) -> alloc::string::String {
+        self.conn.error_message()
+    }
+
+    /// Keep `e` as what this statement's `step` failed with (v0.17,
+    /// #54; `Connection::error_message`).
+    #[cfg(feature = "sql")]
+    fn note_fail(&self, e: &Error<S::Error>) {
+        self.conn
+            .env
+            .notes
+            .fail(e, handle_bytes(&self.arena, self.sql_text));
+    }
+
     /// Execute/advance the statement by one step.
     ///
     /// With feature `params`, the first step of an execution
@@ -8211,16 +8406,38 @@ impl<'c, S: Storage> Statement<'c, S> {
     /// again, so the plan reflects the values bound, the schema
     /// and the clock at the time.
     pub async fn step(&mut self) -> Result<Step, S::Error> {
+        // The connection keeps what this call fails with (v0.17, #54):
+        // `kept!` records an error on its way out. (Inline rather than
+        // a wrapper future: one more level of future nesting overflows
+        // the layout depth of an embassy task that steps a statement.)
+        #[cfg(feature = "sql")]
+        self.conn.env.notes.begin();
+        #[cfg(feature = "sql")]
+        macro_rules! kept {
+            ($r:expr) => {{
+                let r = $r;
+                if let Err(e) = &r {
+                    self.note_fail(e);
+                }
+                r
+            }};
+        }
+        #[cfg(not(feature = "sql"))]
+        macro_rules! kept {
+            ($r:expr) => {
+                $r
+            };
+        }
         // An EXPLAIN QUERY PLAN returns its rows and nothing else.
         #[cfg(feature = "explain")]
         if matches!(self.plan, Plan::Explain(_)) {
-            return self.step_explain().await;
+            return kept!(self.step_explain().await);
         }
         // (Boxed: the step future, which every statement's step
         // polls, stays as it was.)
         #[cfg(all(feature = "explain", feature = "vm"))]
         if matches!(self.plan, Plan::Bytecode(_)) {
-            return Box::pin(self.step_bytecode()).await;
+            return kept!(Box::pin(self.step_bytecode()).await);
         }
         // What a streamed query dropped part-way kept (v0.17).
         #[cfg(feature = "sql")]
@@ -8253,7 +8470,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         self.conn.env.own_clock(self.clock_id);
         #[cfg(feature = "params")]
         if !self.binds.started {
-            self.replan().await?;
+            kept!(self.replan().await)?;
             self.binds.started = true;
         }
         // A fresh execution starts with an empty hoist cache
@@ -8292,9 +8509,9 @@ impl<'c, S: Storage> Statement<'c, S> {
                 }
                 && !self.query_only_ok()
             {
-                return Err(Error::Schema {
+                return kept!(Err(Error::Schema {
                     kind: SchemaKind::ReadOnlyDatabase,
-                });
+                }));
             }
         }
         #[cfg(feature = "sql")]
@@ -8401,7 +8618,7 @@ impl<'c, S: Storage> Statement<'c, S> {
             && self.fts_journal()
         {
             let level = self.conn.pager.sp_depth();
-            self.conn.fts_savepoint(level).await?;
+            kept!(self.conn.fts_savepoint(level).await)?;
             Some(self.conn.fts.clone())
         } else {
             None
@@ -8476,7 +8693,7 @@ impl<'c, S: Storage> Statement<'c, S> {
             Plan::Begin => self.step_begin().await,
             #[cfg(feature = "sql")]
             Plan::BeginImmediate => {
-                let s = self.step_begin().await?;
+                let s = kept!(self.step_begin().await)?;
                 self.conn.pager.fix_layout();
                 self.conn.pager.begin_unborn();
                 Ok(s)
@@ -8490,6 +8707,8 @@ impl<'c, S: Storage> Statement<'c, S> {
             Plan::Instead(_) => cold_step!(self.step_instead()),
             Plan::Rollback => self.step_rollback().await,
         };
+        #[cfg(feature = "sql")]
+        let r = kept!(r);
         #[cfg(all(feature = "json", not(feature = "vm")))]
         if self.stream.is_none()
             && let Ok(mut d) = self.conn.env.json_docs.try_borrow_mut()
@@ -8597,7 +8816,7 @@ impl<'c, S: Storage> Statement<'c, S> {
                     )
                 );
             }
-            self.conn.rebuild_catalog().await?;
+            kept!(self.conn.rebuild_catalog().await)?;
         }
         // A UTF-16 database's result text is what the pin's
         // `sqlite3_column_text` shows (v0.16, `utf16`): an unpaired
@@ -8931,18 +9150,34 @@ impl<'c, S: Storage> Statement<'c, S> {
             .catalog
             .taken(&self.conn.catalog_arena, name_b.as_slice());
         if taken == Some(true) {
-            return Err(Error::Schema {
-                kind: SchemaKind::DuplicateIndex,
-            });
+            return Err(crate::error::named_err!(
+                &self.arena,
+                DuplicateIndex,
+                b"there is already an index named ",
+                name_b.as_slice()
+            ));
         }
         if taken.is_some() {
             if *if_not_exists {
                 self.phase = Phase::Done;
                 return Ok(Step::Done);
             }
-            return Err(Error::Schema {
-                kind: SchemaKind::DuplicateTable,
-            });
+            return Err(crate::error::named_err!(
+                &self.arena,
+                DuplicateTable,
+                if self
+                    .conn
+                    .catalog
+                    .find_view(&self.conn.catalog_arena, name_b.as_slice())
+                    .is_some()
+                {
+                    b"view "
+                } else {
+                    b"table "
+                },
+                as_written(&self.arena, self.sql_text, *name),
+                b" already exists"
+            ));
         }
         let _ = columns;
         // Stored schema text: the statement as issued, minus any
@@ -9289,17 +9524,24 @@ impl<'c, S: Storage> Statement<'c, S> {
             .catalog
             .taken(&self.conn.catalog_arena, name_b.as_slice());
         if taken == Some(false) {
-            return Err(Error::Schema {
-                kind: SchemaKind::DuplicateTable,
-            });
+            return Err(crate::error::named_err!(
+                &self.arena,
+                DuplicateTable,
+                b"there is already a table named ",
+                name_b.as_slice()
+            ));
         }
         if taken == Some(true) {
             if *if_not_exists {
                 return Ok(());
             }
-            return Err(Error::Schema {
-                kind: SchemaKind::DuplicateIndex,
-            });
+            return Err(crate::error::named_err!(
+                &self.arena,
+                DuplicateIndex,
+                b"index ",
+                name_b.as_slice(),
+                b" already exists"
+            ));
         }
         let raw = handle_bytes(&self.arena, self.sql_text);
         let sql_text = trimmed_sql_text::<S::Error>(raw, &self.arena)?;
@@ -9387,6 +9629,21 @@ impl<'c, S: Storage> Statement<'c, S> {
                 .await?
                 .is_some()
                 {
+                    // The pin's message names the key (v0.17, #54).
+                    #[cfg(feature = "sql")]
+                    {
+                        let mut kc = AVec::new();
+                        for c in cols.iter() {
+                            kc.push(c.col);
+                        }
+                        return Err(self.conn.new_index_failed(
+                            &self.arena,
+                            table_root,
+                            name_b.as_slice(),
+                            kc.as_slice(),
+                        ));
+                    }
+                    #[cfg(not(feature = "sql"))]
                     return Err(Error::Schema {
                         kind: SchemaKind::UniqueViolation,
                     });
@@ -10297,7 +10554,7 @@ impl<'c, S: Storage> Statement<'c, S> {
                     nn,
                     None,
                     Some(&self.conn.env),
-                )?,
+                ),
                 _ => resolve_not_null::<S::Error>(
                     row.as_mut_slice(),
                     nn_flags.as_slice(),
@@ -10307,8 +10564,34 @@ impl<'c, S: Storage> Statement<'c, S> {
                     action,
                     #[cfg(feature = "sql")]
                     nn,
-                )?,
+                ),
             };
+            // The pin's message names the column (v0.17, #54).
+            #[cfg(feature = "sql")]
+            let proceed = match proceed {
+                Err(Error::Schema {
+                    kind: SchemaKind::NotNullViolation,
+                }) => {
+                    return Err(
+                        match errname::not_null_column(
+                            row.as_slice(),
+                            nn_flags.as_slice(),
+                            nn_defaults.as_slice(),
+                            *rowid_alias,
+                            acts.as_slice(),
+                            action,
+                        ) {
+                            Some(i) => self.conn.not_null_failed(&self.arena, *root, i),
+                            None => Error::Schema {
+                                kind: SchemaKind::NotNullViolation,
+                            },
+                        },
+                    );
+                }
+                r => r?,
+            };
+            #[cfg(all(feature = "query", not(feature = "sql")))]
+            let proceed = proceed?;
             #[cfg(not(feature = "query"))]
             let proceed = resolve_not_null::<S::Error>(
                 row.as_mut_slice(),
@@ -10411,6 +10694,13 @@ impl<'c, S: Storage> Statement<'c, S> {
                 .await?
                 .is_some()
             {
+                #[cfg(feature = "sql")]
+                return Err(self.conn.unique_failed(
+                    &self.arena,
+                    ix.root,
+                    SchemaKind::UniqueViolation,
+                ));
+                #[cfg(not(feature = "sql"))]
                 return Err(Error::Schema {
                     kind: SchemaKind::UniqueViolation,
                 });
@@ -10435,9 +10725,7 @@ impl<'c, S: Storage> Statement<'c, S> {
                     .await?
                     .is_some()
                 {
-                    return Err(Error::Schema {
-                        kind: SchemaKind::DuplicateRowid,
-                    });
+                    return Err(self.conn.rowid_failed(&self.arena, root));
                 }
                 let lrow = self.fk_row(row.as_slice(), rowid, fk_affs.as_slice());
                 self.fk_new_row(lrow.as_slice(), rowid, None, None).await?;
@@ -10445,9 +10733,23 @@ impl<'c, S: Storage> Statement<'c, S> {
             (&mut self.conn.pager, root)
         };
         #[cfg(feature = "foreign_keys")]
-        btree::btree_insert(pager, root, rowid, rec.as_slice()).await?;
+        let ins = btree::btree_insert(pager, root, rowid, rec.as_slice()).await;
         #[cfg(not(feature = "foreign_keys"))]
-        btree::btree_insert(pager, *root, rowid, rec.as_slice()).await?;
+        let ins = btree::btree_insert(pager, *root, rowid, rec.as_slice()).await;
+        // The pin's message names the rowid's column (v0.17, #54).
+        #[cfg(feature = "sql")]
+        if let Err(Error::Schema {
+            kind: SchemaKind::DuplicateRowid,
+        }) = ins
+        {
+            #[cfg(feature = "foreign_keys")]
+            return Err(self.conn.rowid_failed(&self.arena, root));
+            #[cfg(not(feature = "foreign_keys"))]
+            return Err(self.conn.rowid_failed(&self.arena, *root));
+        }
+        ins?;
+        #[cfg(all(feature = "indexes", any(feature = "foreign_keys", feature = "sql")))]
+        let pager = &mut self.conn.pager;
         // v0.3 index work, part 2: maintain every index.
         #[cfg(feature = "indexes")]
         for (ix_root, desc, key) in pending_keys.iter() {
@@ -12054,7 +12356,7 @@ impl<'c, S: Storage> Statement<'c, S> {
                         },
                         Some((assigned.as_slice(), rowid_set)),
                         Some(&self.conn.env),
-                    )?,
+                    ),
                     None => resolve_not_null::<S::Error>(
                         new_rec.as_mut_slice(),
                         nn_assigned.as_slice(),
@@ -12067,8 +12369,39 @@ impl<'c, S: Storage> Statement<'c, S> {
                             acts: nn_acts.as_slice(),
                             failed: &self.fail_act,
                         },
-                    )?,
+                    ),
                 };
+                // The pin's message names the column (v0.17, #54).
+                #[cfg(feature = "sql")]
+                let proceed = match proceed {
+                    Err(Error::Schema {
+                        kind: SchemaKind::NotNullViolation,
+                    }) => {
+                        let flags = if rules.is_some() {
+                            not_null.as_slice()
+                        } else {
+                            nn_assigned.as_slice()
+                        };
+                        return Err(
+                            match errname::not_null_column(
+                                new_rec.as_slice(),
+                                flags,
+                                defaults.as_slice(),
+                                rowid_alias,
+                                nn_acts.as_slice(),
+                                conflict_action,
+                            ) {
+                                Some(i) => self.conn.not_null_failed(&self.arena, root, i),
+                                None => Error::Schema {
+                                    kind: SchemaKind::NotNullViolation,
+                                },
+                            },
+                        );
+                    }
+                    r => r?,
+                };
+                #[cfg(not(feature = "sql"))]
+                let proceed = proceed?;
                 if !proceed {
                     continue;
                 }
@@ -12079,7 +12412,7 @@ impl<'c, S: Storage> Statement<'c, S> {
                 let mut conflict_rows: AVec<i64> = AVec::new();
                 // Every violated constraint in the pin's order, with
                 // its action (v0.16): (is the rowid, action).
-                let mut violated: AVec<(bool, ConflictAction)> = AVec::new();
+                let mut violated: AVec<(bool, ConflictAction, u32)> = AVec::new();
                 // A rowid REPLACE runs after the index checks unless
                 // the statement itself says REPLACE (as for INSERT).
                 #[cfg(feature = "indexes")]
@@ -12099,7 +12432,7 @@ impl<'c, S: Storage> Statement<'c, S> {
                     } else {
                         conflict_rows.push(new_rowid);
                     }
-                    violated.push((true, ipk_act));
+                    violated.push((true, ipk_act, root));
                 }
                 #[cfg(feature = "indexes")]
                 for ix in indexes.iter() {
@@ -12126,9 +12459,9 @@ impl<'c, S: Storage> Statement<'c, S> {
                         && other != cur_rowid
                     {
                         #[cfg(feature = "sql")]
-                        violated.push((false, ix.act));
+                        violated.push((false, ix.act, ix.root));
                         #[cfg(not(feature = "sql"))]
-                        violated.push((false, conflict_action));
+                        violated.push((false, conflict_action, ix.root));
                         if !conflict_rows.iter().any(|r| *r == other) {
                             conflict_rows.push(other);
                         }
@@ -12139,7 +12472,7 @@ impl<'c, S: Storage> Statement<'c, S> {
                 {
                     conflict_rows.push(v);
                 }
-                let first_err = violated.as_slice().first().map(|(r, _)| {
+                let first_err = violated.as_slice().first().map(|(r, _, _)| {
                     if *r {
                         SchemaKind::DuplicateRowid
                     } else {
@@ -12150,7 +12483,7 @@ impl<'c, S: Storage> Statement<'c, S> {
                 // by REPLACE decides (v0.16; see `exec_insert_row_v07`).
                 let decides = violated
                     .iter()
-                    .find(|(_, a)| *a != ConflictAction::Replace)
+                    .find(|(_, a, _)| *a != ConflictAction::Replace)
                     .copied();
                 let _ = first_err;
                 if !conflict_rows.is_empty() {
@@ -12211,11 +12544,27 @@ impl<'c, S: Storage> Statement<'c, S> {
                             #[cfg(feature = "sql")]
                             self.fail_act.set(Some(a));
                             let _ = a;
-                            let kind = match decides {
-                                Some((true, _)) => SchemaKind::DuplicateRowid,
-                                _ => SchemaKind::UniqueViolation,
-                            };
-                            return Err(Error::Schema { kind });
+                            // The pin's message names the key (v0.17, #54).
+                            #[cfg(feature = "sql")]
+                            return Err(match decides {
+                                Some((true, _, _)) => self.conn.rowid_failed(&self.arena, root),
+                                Some((false, _, r)) => self.conn.unique_failed(
+                                    &self.arena,
+                                    r,
+                                    SchemaKind::UniqueViolation,
+                                ),
+                                None => Error::Schema {
+                                    kind: SchemaKind::UniqueViolation,
+                                },
+                            });
+                            #[cfg(not(feature = "sql"))]
+                            {
+                                let kind = match decides {
+                                    Some((true, _, _)) => SchemaKind::DuplicateRowid,
+                                    _ => SchemaKind::UniqueViolation,
+                                };
+                                return Err(Error::Schema { kind });
+                            }
                         }
                     }
                 }
@@ -15592,18 +15941,34 @@ impl<'c, S: Storage> Statement<'c, S> {
             .taken(&self.conn.catalog_arena, name_b.as_slice())
         {
             Some(true) => {
-                return Err(Error::Schema {
-                    kind: SchemaKind::DuplicateIndex,
-                });
+                return Err(crate::error::named_err!(
+                    &self.arena,
+                    DuplicateIndex,
+                    b"there is already an index named ",
+                    name_b.as_slice()
+                ));
             }
             Some(false) if *if_not_exists => {
                 self.phase = Phase::Done;
                 return Ok(());
             }
             Some(false) => {
-                return Err(Error::Schema {
-                    kind: SchemaKind::DuplicateView,
-                });
+                return Err(crate::error::named_err!(
+                    &self.arena,
+                    DuplicateView,
+                    if self
+                        .conn
+                        .catalog
+                        .find_view(&self.conn.catalog_arena, name_b.as_slice())
+                        .is_some()
+                    {
+                        b"view "
+                    } else {
+                        b"table "
+                    },
+                    as_written(&self.arena, self.sql_text, *name),
+                    b" already exists"
+                ));
             }
             None => {}
         }

@@ -1049,9 +1049,9 @@ fn err_msg<S: hipp::Storage>(
         hipp::Error::Schema {
             kind: SchemaKind::RaiseAbort | SchemaKind::RaiseRollback | SchemaKind::RaiseFail,
         } => m.push_str(&String::from_utf8_lossy(db.raise_message().as_slice())),
-        _ => {
-            let _ = write!(m, "{}", e.message_in(sql));
-        }
+        // The connection's message names the object (v0.17, #54):
+        // `no such table: t`, `UNIQUE constraint failed: t.a`.
+        _ => m.push_str(&db.error_message()),
     }
     let rc = e.result_code().primary().get();
     if rc > 1 && matches!(phase, Phase::Prepare) {
