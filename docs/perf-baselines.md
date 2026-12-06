@@ -1086,3 +1086,51 @@ two outputs are identical.
 
 Size gates: tiny unchanged (no `sql`), full +808 B, max +816 B,
 xl +832 B.
+
+## Byte copies grow their buffer one push at a time (baseline at f9c7d29)
+
+Four helpers copy a byte slice they already hold in full by pushing
+one byte at a time into an empty `AVec<u8>`, so the buffer regrows
+(8 -> 16 -> 32 -> ... bytes) several times per copy: `session::copy_vec`
+(277 call sites: row values, keys, names), `OwnedValue::from_value`
+(every text / blob value turned owned), `btree::assemble_payload_into`
+(every record read through a table cursor) and the record encoder
+`encode_with` (header varints and body bytes of every record
+written). Each regrowth is a separate heap block.
+
+Workloads: `examples/bolt_lookup.rs` and `examples/bolt_workload.rs`
+(unchanged), `MemStorage`, release with debuginfo:
+
+```
+CARGO_PROFILE_RELEASE_DEBUG=true cargo build --release --example bolt_lookup --example bolt_workload
+valgrind --tool=dhat target/release/examples/bolt_lookup 2000
+valgrind --tool=callgrind --callgrind-out-file=cg.out target/release/examples/bolt_lookup 2000
+```
+
+| workload      | n    | Ir          | dhat blocks | dhat bytes  |
+|---------------|------|-------------|-------------|-------------|
+| bolt_lookup   | 500  | 94,503,584  | 94,540      | 25,291,359  |
+| bolt_lookup   | 1000 | 192,957,093 | 190,079     | 53,297,113  |
+| bolt_lookup   | 2000 | 390,152,863 | 390,184     | 109,114,102 |
+| bolt_workload | 500  | 146,610,251 | 119,640     | 37,080,997  |
+| bolt_workload | 1000 | 330,577,880 | 258,375     | 86,963,395  |
+| bolt_workload | 2000 | 772,756,713 | 595,316     | 214,147,344 |
+
+dhat at n=2000, blocks allocated by `AVec::push` (arena.rs:528), by
+the function doing the pushing:
+
+| site                          | bolt_lookup     | bolt_workload  |
+|-------------------------------|-----------------|----------------|
+| `copy_vec`                    | 46,043 (11.80%) | 50,048 (8.41%) |
+| `assemble_payload_into`       | 33,014 (8.46%)  | 13,375 (2.25%) |
+| `OwnedValue::from_value`      | 19,506 (5.00%)  | 9,663 (1.62%)  |
+| `encode_varint` (all callers) | 17,961 (4.60%)  | 26,137 (4.39%) |
+
+Together that is 29.9% of bolt_lookup's blocks and 16.7% of
+bolt_workload's. In callgrind (bolt_lookup n=2000),
+`RawVec<u8>::grow_one` is 19,611,495 Ir inclusive (5.03%), of which
+7,359,691 from `copy_vec` and 6,848,747 from `assemble_payload_into`;
+`assemble_payload_into` is 11,512,726 Ir inclusive (2.95%).
+
+Workload checksums: bolt_lookup 632644 / 2513377 / 10066877,
+bolt_workload 176089 / 657610 / 4083309.
