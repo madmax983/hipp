@@ -15,6 +15,42 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### Parity: file bytes — change counter and schema hash order (2026-12-06, issue #66)
+
+**Built (ungated).**
+- A new file's page 1 starts with change counter and version-valid-for
+  0 (`initial_page1`), so its first commit writes 1, as the pin's (whose
+  new file has no page 1 until then). `Pager::pristine` reads 0. A
+  `BEGIN IMMEDIATE` / `EXCLUSIVE` on such a file makes its COMMIT write
+  page 1 even with nothing changed, as the pin's (`begin_unborn`).
+- `Connection::hash_order` replays the pin's schema `Hash` (hash.c,
+  3.54.1; `pragma::pin_hash_walk`): `strHash` (bytes `& 0xdf`, times
+  0x9e3779b1), inserts at the front of the walk or before their
+  bucket's chain head, and a rehash to three buckets per key (at most
+  64, `SQLITE_MALLOC_SOFT_LIMIT` 1024 / 16-byte buckets) once there are
+  five keys and more than two per bucket. Keys go in as the pin loads
+  them: `sqlite_master` (`sqlite_temp_master`), then `catalog.objects`
+  (`sqlite_schema` rowid order). `PRAGMA table_list`, `integrity_check`,
+  `foreign_key_check`, `optimize` and now a whole-database `ANALYZE`
+  (whose `sqlite_stat1` rows `.dump` shows) walk it. hipp used newest
+  first, which is that walk only below five keys.
+
+**Evidence.** `tests/hash_order_v17.rs`: the counter bytes after two
+commits (the whole file when the oracle is the pin), and `sqlite_stat1`
+rows and `table_list` for 4, 12, 40 and 150 objects (tables with
+indexes, every seventh a view) and after a reopen, against the oracle.
+Checked locally against Python's sqlite3 3.53.1, whose hash.c is the
+pin's (apt's 3.45.1 still has the older `count>=10`, `*2` rule).
+`cli_v17_shell`'s fresh-file test checks the page an empty `BEGIN
+IMMEDIATE; COMMIT` writes (`Pager::begin_unborn`: the commit takes page
+1, as the pin's `newDatabase` does). Size vs main: tiny -24 B, full
++656 B, max -32 B, xl +1,176 B (the hash replay).
+
+**Honest gaps.** The walk is the one a fresh schema load gives. A pin
+connection that dropped or renamed objects keeps its larger table and
+the renamed key's new place, so its walk can differ until it reloads
+the schema.
+
 ### Parity: reserved keywords are never names (2026-12-06, issue #71)
 
 **Built (ungated, every profile with the expression grammar).** The
@@ -74,7 +110,7 @@ None other known.
 
 **Honest gaps.**
 
-- `optimize` does not track the pin's TF_MaybeReanalyze or visit attached databases. With 4 or more tables, its visit order is hipp's hash order (as `table_list`).
+- `optimize` does not track the pin's TF_MaybeReanalyze or visit attached databases. It visits tables in the pin's hash order (as `table_list`, exact since #66).
 - The lists hold the library's functions and modules, not the pin's CLI and lazily registered extras (`pragma_*`, `json_*` eponymous modules, CLI-only functions). They are taken from 3.53.1's list.
 - A rolled-back replay deletes the journal even in PERSIST mode. The pin keeps it zeroed. Recovery is the same.
 - In-page cell deletion leaves no residue even with `secure_delete` OFF. The pin's bytes keep the old cell content there.
@@ -1167,7 +1203,7 @@ Size Δ: none — no library file changed. tiny 0, full 0, max 0, xl 0.
   a change counter one higher than the pin's (the pager writes page 1
   with counter 1 at open, then increments it at the first commit; the
   pin's first commit writes 1), so the files' bytes 24-27 and 92-95
-  differ (sizes and contents otherwise match).
+  differ (sizes and contents otherwise match). (Closed in v0.17, #66.)
 - On a file that is not a database, `.schema`, `.dump`, `.parameter`
   and SQL still fail with hipp's open error text (the pin's `Error: in
   prepare, file is not a database (26)` and friends), and `.dump
@@ -10853,7 +10889,8 @@ table-valued arity rules, and the generated-column LIKE plumbing.
 
 - Schema hash order (`table_list`, the integrity check's table
   order) is reproduced for up to three tables and views only;
-  beyond that hipp stays newest first (rows equal as sets).
+  beyond that hipp stays newest first (rows equal as sets). (Closed in
+  v0.17, #66: hipp replays the pin's hash table.)
 - `collation_list` matches the pin's library (three built-ins),
   not its shell, whose `decimal` / `uint` collations hipp-cli
   lacks. `function_list` and the other 38 refused names have no
@@ -11406,6 +11443,7 @@ holds fewer than five entries (`sqlite_schema` and `sqlite_stat1`
 count), a scrambled order beyond that (`a b c d` → `a d b c`);
 probed and modelled against the hash shapes that fit SQLite's
 documented design — none matched, so hipp does not reproduce it.
+(Closed in v0.17, #66: hipp replays the pin's hash.c.)
 
 **Gates:** `cargo fmt --all` and the full `ci/local-gates.sh` run
 end with "==> all gates passed". New suites:
@@ -12903,7 +12941,7 @@ programs, the write-path hooks, DROP TABLE's DELETE,
 
 - The whole-database `foreign_key_check` lists tables in hipp's
   approximation of the pin's hash order (exact up to three tables
-  and views); `foreign_key_check(t)` is exact. `pragma_foreign_key_
+  and views; closed in v0.17, #66); `foreign_key_check(t)` is exact. `pragma_foreign_key_
   check(...)` as a table-valued function is refused.
 - `isSetNullAction`: see the review fixes below (now replayed over
   the whole compile order; its remaining approximations are listed
@@ -13844,7 +13882,8 @@ VACUUM support (~5 KB) and the planner model (~5 KB).
   derived.
 - `PRAGMA table_list`'s row order (the pin's hash order) differs
   from the pin's once there are more than ~8 tables — pre-existing,
-  for rowid tables too; the suites list tables by name.
+  for rowid tables too; the suites list tables by name. (Closed in
+  v0.17, #66.)
 - ~~Constraint-level `ON CONFLICT` clauses are still ignored for every
   table (pre-existing).~~ (closed by the honest-gap sweep, below)
 

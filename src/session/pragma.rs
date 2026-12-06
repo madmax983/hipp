@@ -809,6 +809,67 @@ fn action_name(a: u8) -> &'static [u8] {
     }
 }
 
+/// The pin's `strHash` (hash.c): ASCII case folded by `& 0xdf`, then
+/// Knuth's multiplicative step per byte.
+fn pin_str_hash(key: &[u8]) -> u32 {
+    key.iter().fold(0u32, |h, &c| {
+        h.wrapping_add(u32::from(c & 0xdf))
+            .wrapping_mul(0x9e37_79b1)
+    })
+}
+
+/// The order the pin's `Hash` (hash.c, 3.54.1) walks `keys` inserted
+/// in slice order (#66): indexes into `keys`. Each insert goes to the
+/// front of the walk, or before the head of its bucket's chain; at
+/// five or more keys and more than two per bucket the table grows to
+/// three buckets per key, at most `SQLITE_MALLOC_SOFT_LIMIT` (1024)
+/// bytes of 16-byte buckets, re-inserting the walk in order.
+pub(super) fn pin_hash_walk(keys: &[&[u8]]) -> AVec<usize> {
+    const MAX_BUCKETS: usize = 1024 / 16;
+    let mut hashes: AVec<u32> = AVec::new();
+    for k in keys {
+        hashes.push(pin_str_hash(k));
+    }
+    // Per bucket: (count, the chain's first key).
+    let mut buckets: AVec<(usize, usize)> = AVec::new();
+    let mut walk: AVec<usize> = AVec::new();
+    let place = |walk: &mut AVec<usize>, buckets: &mut AVec<(usize, usize)>, e: usize| {
+        let n = buckets.len();
+        let head = if n == 0 {
+            None
+        } else {
+            let b = hashes.as_slice().get(e).map_or(0, |h| *h as usize % n);
+            buckets.as_mut_slice().get_mut(b).and_then(|slot| {
+                let head = (slot.0 > 0).then_some(slot.1);
+                *slot = (slot.0 + 1, e);
+                head
+            })
+        };
+        let at = head
+            .and_then(|h| walk.iter().position(|x| *x == h))
+            .unwrap_or(0);
+        walk.insert(at, e);
+    };
+    for e in 0..keys.len() {
+        let count = e + 1;
+        if count >= 5 && count > 2 * buckets.len() {
+            let size = (count * 3).min(MAX_BUCKETS);
+            if size != buckets.len() {
+                let old = core::mem::take(&mut walk);
+                buckets = AVec::new();
+                for _ in 0..size {
+                    buckets.push((0, 0));
+                }
+                for x in old.iter() {
+                    place(&mut walk, &mut buckets, *x);
+                }
+            }
+        }
+        place(&mut walk, &mut buckets, e);
+    }
+    walk
+}
+
 /// A scratch arena for re-parsing stored schema text (the
 /// catalog builder's bound).
 fn scratch() -> Arena {
@@ -818,7 +879,7 @@ fn scratch() -> Arena {
 /// One object of the schema in the order the pin's schema hash
 /// table walks it (see `Connection::hash_order`).
 #[derive(Clone, Copy)]
-enum Obj<'x> {
+pub(super) enum Obj<'x> {
     Table(&'x crate::schema::TableDef),
     View(&'x crate::schema::ViewDef),
     /// A virtual table (v0.16, `vtab`).
@@ -918,18 +979,33 @@ impl<S: Storage> Connection<S> {
         })))
     }
 
-    /// The schema's tables and views in the pin's hash-table
-    /// order, `sqlite_schema` included. The pin walks its schema
-    /// hash table, whose order for up to three tables and views
-    /// is newest first, then `sqlite_schema`; hipp uses that
-    /// order for any size (its hash function is not reproduced —
-    /// an honest gap for larger schemas).
-    fn hash_order(&self) -> AVec<Obj<'_>> {
+    /// The schema's tables, views and virtual tables in the order the
+    /// pin's schema hash table walks them, `sqlite_schema` included
+    /// (#66): the pin inserts `sqlite_master` (`sqlite_temp_master`)
+    /// first, then each object in `sqlite_schema` rowid order, which
+    /// is `catalog.objects`' order; `pin_hash_walk` replays its
+    /// `Hash`. (A connection that dropped objects may hold a larger
+    /// table than a fresh load: an honest gap, STATUS.md.)
+    pub(super) fn hash_order(&self) -> AVec<Obj<'_>> {
         let ca = &self.catalog_arena;
+        let schema: &[u8] = if self.is_temp {
+            b"sqlite_temp_master"
+        } else {
+            b"sqlite_master"
+        };
+        let mut keys: AVec<&[u8]> = AVec::new();
+        keys.push(schema);
+        for h in self.catalog.objects.iter() {
+            keys.push(handle_bytes(ca, *h));
+        }
         let mut out = AVec::new();
-        for h in self.catalog.objects.iter().rev() {
-            let n = handle_bytes(ca, *h);
-            if let Some(t) = self.catalog.find(ca, n) {
+        for k in pin_hash_walk(keys.as_slice()).iter() {
+            let Some(n) = keys.as_slice().get(*k) else {
+                continue;
+            };
+            if *k == 0 {
+                out.push(Obj::Schema);
+            } else if let Some(t) = self.catalog.find(ca, n) {
                 out.push(Obj::Table(t));
             } else if let Some(v) = self.catalog.find_view(ca, n) {
                 out.push(Obj::View(v));
@@ -940,7 +1016,6 @@ impl<S: Storage> Connection<S> {
                 }
             }
         }
-        out.push(Obj::Schema);
         out
     }
 

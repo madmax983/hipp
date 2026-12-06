@@ -23,7 +23,9 @@
 # at n=1000, prepare instructions -15.9%).
 # -20 B (v0.17 errors): a nested BEGIN fails when stepped, not
 # also at prepare.
-ratchet = 77488
+# -24 B (v0.17, #66): the schema hash replay (`hash_order`) for
+# ANALYZE / table_list / integrity_check order, change counter 1.
+ratchet = 77464
 # Hard gate (SPEC §4.1): 128 KiB.
 budget = 131072
 # Engine statics (.data + .bss, minus the demo's caller-supplied heap).
@@ -192,7 +194,10 @@ justify_over = 4096
 # Merged with main (upsert / functions, PR #72): measured 509,472 (both raises +8 B).
 # +264 B (v0.17, #71): a reserved keyword is never a name (the
 # `reserved()` guard on every `nm` / `id` the grammar reads).
-ratchet = 509736
+# +656 B (v0.17, #66): the schema hash replay (`hash_order`) for
+# ANALYZE / table_list / integrity_check order, change counter 1
+# (an empty BEGIN IMMEDIATE commit takes page 1: `begin_unborn`).
+ratchet = 510392
 budget = 524288
 statics_budget = 8192
 justify_over = 16384
@@ -370,7 +375,10 @@ justify_over = 16384
 # func::COMPILE_OPTIONS, and the new functions join function_list).
 # +232 B (v0.17, #71): a reserved keyword is never a name (the
 # `reserved()` guard on every `nm` / `id` the grammar reads).
-ratchet = 1025792
+# -32 B (v0.17, #66): the schema hash replay (`hash_order`) for
+# ANALYZE / table_list / integrity_check order, change counter 1
+# (an empty BEGIN IMMEDIATE commit takes page 1: `begin_unborn`).
+ratchet = 1025760
 budget = 1048576
 statics_budget = 8192
 justify_over = 32768
@@ -523,7 +531,10 @@ justify_over = 32768
 # compile-options list).
 # +232 B (v0.17, #71): a reserved keyword is never a name (the
 # `reserved()` guard on every `nm` / `id` the grammar reads).
-ratchet = 1126740
+# +1,176 B (v0.17, #66): the schema hash replay (`hash_order`) for
+# ANALYZE / table_list / integrity_check order, change counter 1
+# (an empty BEGIN IMMEDIATE commit takes page 1: `begin_unborn`).
+ratchet = 1127916
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768
