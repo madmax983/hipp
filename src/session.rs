@@ -8478,6 +8478,7 @@ impl<'c, S: Storage> Statement<'c, S> {
             Plan::BeginImmediate => {
                 let s = self.step_begin().await?;
                 self.conn.pager.fix_layout();
+                self.conn.pager.begin_unborn();
                 Ok(s)
             }
             Plan::Commit => self.step_commit().await,

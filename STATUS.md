@@ -20,7 +20,9 @@ below.
 **Built (ungated).**
 - A new file's page 1 starts with change counter and version-valid-for
   0 (`initial_page1`), so its first commit writes 1, as the pin's (whose
-  new file has no page 1 until then). `Pager::pristine` reads 0.
+  new file has no page 1 until then). `Pager::pristine` reads 0. A
+  `BEGIN IMMEDIATE` / `EXCLUSIVE` on such a file makes its COMMIT write
+  page 1 even with nothing changed, as the pin's (`begin_unborn`).
 - `Connection::hash_order` replays the pin's schema `Hash` (hash.c,
   3.54.1; `pragma::pin_hash_walk`): `strHash` (bytes `& 0xdf`, times
   0x9e3779b1), inserts at the front of the walk or before their
@@ -39,8 +41,10 @@ rows and `table_list` for 4, 12, 40 and 150 objects (tables with
 indexes, every seventh a view) and after a reopen, against the oracle.
 Checked locally against Python's sqlite3 3.53.1, whose hash.c is the
 pin's (apt's 3.45.1 still has the older `count>=10`, `*2` rule).
-Size vs main: tiny -24 B, full +576 B, max +568 B, xl +544 B (the
-hash replay).
+`cli_v17_shell`'s fresh-file test checks the page an empty `BEGIN
+IMMEDIATE; COMMIT` writes (`Pager::begin_unborn`: the commit takes page
+1, as the pin's `newDatabase` does). Size vs main: tiny -24 B, full
++656 B, max -32 B, xl +1,176 B (the hash replay).
 
 **Honest gaps.** The walk is the one a fresh schema load gives. A pin
 connection that dropped or renamed objects keeps its larger table and
