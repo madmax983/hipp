@@ -217,7 +217,9 @@ pub fn initial_page1(page_size: u32) -> Vec<u8> {
     p[21] = 64;
     p[22] = 32;
     p[23] = 32;
-    put_be_u32(&mut p, 24, 1); // change counter
+    // Change counter (24) and version-valid-for (92) stay 0: the
+    // pin's new file has no page 1 until its first commit, which
+    // writes counter 1 (`finalise_page1` increments; #66).
     put_be_u32(&mut p, 28, 1); // size in pages
     put_be_u32(&mut p, 40, 0); // schema cookie
     // Schema format 4, UTF-8. With `utf16` (v0.16) both stay 0 as
@@ -229,7 +231,6 @@ pub fn initial_page1(page_size: u32) -> Vec<u8> {
         put_be_u32(&mut p, 44, 4);
         put_be_u32(&mut p, 56, 1);
     }
-    put_be_u32(&mut p, 92, 1); // version-valid-for = change counter
     put_be_u32(&mut p, 96, PIN_VERSION_NUMBER);
     // B-tree leaf header at offset 100.
     p[100] = 0x0D;
@@ -649,6 +650,10 @@ pub struct Pager<S: Storage> {
     /// empty database are fixed from then on.
     #[cfg(feature = "sql")]
     layout_fixed: bool,
+    /// A `BEGIN IMMEDIATE` on a never-committed file is open (v0.17,
+    /// #66, `begin_unborn`).
+    #[cfg(feature = "sql")]
+    unborn: bool,
     /// A schema change has been made since the open (v0.16, `utf16`;
     /// a ROLLBACK does not clear it): as on the pin, the text
     /// encoding is fixed from then on, though a file that only got
@@ -934,6 +939,8 @@ impl<S: Storage> Pager<S> {
                 created: is_new,
                 #[cfg(feature = "sql")]
                 layout_fixed: false,
+                #[cfg(feature = "sql")]
+                unborn: false,
                 #[cfg(feature = "utf16")]
                 schema_changed: false,
                 #[cfg(feature = "sql")]
@@ -1687,7 +1694,7 @@ impl<S: Storage> Pager<S> {
     #[cfg(feature = "sql")]
     pub fn pristine(&self) -> bool {
         self.created
-            && self.header.change_counter == 1
+            && self.header.change_counter == 0
             && self.header.page_count == 1
             && self.stage == CommitStage::Idle
     }
@@ -1707,6 +1714,16 @@ impl<S: Storage> Pager<S> {
     #[cfg(feature = "sql")]
     pub fn fix_layout(&mut self) {
         self.layout_fixed = true;
+    }
+
+    /// `BEGIN IMMEDIATE` / `EXCLUSIVE` (v0.17, #66): on a file no
+    /// commit has written (change counter 0, one page) the pin's write
+    /// transaction creates page 1 (`newDatabase`), so even an empty
+    /// COMMIT writes it, with counter 1. The commit takes page 1 into
+    /// the transaction (`drive_commit`); a rollback forgets this.
+    #[cfg(feature = "sql")]
+    pub fn begin_unborn(&mut self) {
+        self.unborn = self.header.change_counter == 0 && self.header.page_count == 1;
     }
 
     /// Write a 32-bit header field of page 1 inside the current
@@ -1799,6 +1816,10 @@ impl<S: Storage> Pager<S> {
     /// the pager — dropping the driving future anywhere loses
     /// nothing (SPEC §5.1.1/§5.3). Also callable as `resume_txn`.
     pub async fn drive_commit(&mut self) -> Result<(), S::Error> {
+        #[cfg(feature = "sql")]
+        if core::mem::take(&mut self.unborn) && self.stage == CommitStage::Idle {
+            self.dirty_page(1).await?;
+        }
         match self.stage {
             CommitStage::Idle => return Ok(()),
             CommitStage::Writing => {
@@ -2227,6 +2248,10 @@ impl<S: Storage> Pager<S> {
         }
         #[cfg(feature = "sql")]
         self.sp_clear();
+        #[cfg(feature = "sql")]
+        {
+            self.unborn = false;
+        }
         match self.stage {
             CommitStage::Idle => return Ok(()),
             // WAL mode (v0.16, `wal`): nothing reached the database

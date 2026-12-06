@@ -5,6 +5,30 @@ All notable changes to hipp. Versions follow the milestones in
 
 ## Unreleased (0.17)
 
+### File bytes: change counter and schema order (issue #66)
+
+- Fix (ungated): a new file's first commit writes file change counter
+  1, as SQLite does (hipp wrote 2, so bytes 24-27 and 92-95 differed
+  from SQLite's file for ever after).
+- Fix (ungated): a whole-database `ANALYZE` writes its `sqlite_stat1`
+  rows in SQLite's order, and `PRAGMA table_list`, `integrity_check`,
+  `foreign_key_check` and `optimize` list tables in SQLite's order, for
+  any number of tables. hipp now replays SQLite's schema hash table; it
+  used newest first, which matches only up to four tables.
+
+### Reserved keywords are never names (issue #71)
+
+- Fix (ungated): a reserved keyword where a name goes is a syntax error
+  at that word, as on SQLite. `SELECT FROM t` is
+  `near "FROM": syntax error`; it used to fail later with
+  `no such column`, and `SELECT t.from FROM t` read a column named
+  `from`. This covers result columns, qualifiers (`t.from`, `from.*`),
+  INSERT and UPDATE column lists, `USING (...)`, CTE names and their
+  columns, and table names. SQLite's fallback keywords (`key`,
+  `replace`, `abort`, ...), the join keywords and `indexed` stay names,
+  and quoting makes any word a name. A bare `cast` or `raise` fails at
+  the token after it, as on SQLite.
+
 ### Performance: byte copies allocate once
 
 - Copying a byte string into an owned buffer (row values, record
@@ -13,7 +37,7 @@ All notable changes to hipp. Versions follow the milestones in
   `examples/bolt_lookup` this makes 11.6% / 11.6% / 12.9% fewer heap
   allocations and runs 5.6% / 5.7% / 5.9% fewer instructions at
   n=500 / 1000 / 2000 (`docs/perf-baselines.md`). No behaviour
-  change. Size: tiny -279 B, full -456 B, max -424 B, xl -448 B.
+  change. Size: tiny -279 B, full -472 B, max -432 B, xl -432 B.
 
 ### Pragmas and journal modes (issue #55)
 
