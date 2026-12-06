@@ -4,7 +4,7 @@
 hipp = { git = "https://github.com/madmax983/hipp", default-features = false, features = ["max"] }
 ```
 
-**Budget:** 1 MiB of code on thumbv7em (ratchet 1,020,496 B). `no_std`.
+**Budget:** 1 MiB of code on thumbv7em (ratchet 1,025,560 B). `no_std`.
 **Example:** [`examples/max.rs`](../../examples/max.rs).
 
 ```bash
@@ -475,9 +475,10 @@ out. Without `journal_modes`, the other modes and `locking_mode` are refused
 `pragma_lists` adds `function_list`, `module_list`, `pragma_list` and
 `compile_options`. They describe this build, in SQLite's names and rows:
 only the functions, modules and pragmas compiled in, and `compile_options`
-names hipp's build in SQLite's option words (`THREADSAFE=0`,
-`OMIT_LOAD_EXTENSION`, `ENABLE_FTS5`, ...). Without `pragma_lists`, they
-are refused.
+names hipp's build in SQLite's option words (`ENABLE_FTS5`,
+`OMIT_WAL`, `THREADSAFE=0`, ...): the same list
+`sqlite_compileoption_get()` reads. Without `pragma_lists`, they are
+refused.
 
 ## UTF-16 databases (`utf16`)
 

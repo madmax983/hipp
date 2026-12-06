@@ -500,6 +500,24 @@ async fn conflicts(db: &mut Db) {
     fails(db, "INSERT OR ABORT INTO kv (k, v) VALUES ('c', 0)").await;
     exec(db, "UPDATE OR IGNORE kv SET k = 'a' WHERE k = 'c'").await;
     check(db, "SELECT count(*) FROM kv WHERE k = 'c'", &["1"]).await;
+    // Chained UPSERT: one ON CONFLICT clause per constraint; the
+    // conflict SQLite checks first picks its clause.
+    exec(
+        db,
+        "CREATE TABLE acct (id INTEGER PRIMARY KEY, email TEXT UNIQUE, n INTEGER)",
+    )
+    .await;
+    exec(db, "INSERT INTO acct VALUES (1, 'a@x', 1)").await;
+    for row in ["(2, 'a@x', 1)", "(1, 'b@x', 1)"] {
+        exec(
+            db,
+            &format!(
+                "INSERT INTO acct VALUES {row} ON CONFLICT (id) DO UPDATE SET n = n + 10 ON CONFLICT (email) DO UPDATE SET n = n + 100"
+            ),
+        )
+        .await;
+    }
+    check(db, "SELECT * FROM acct", &["1|a@x|111"]).await;
 }
 
 async fn views_and_ctes(db: &mut Db) {
@@ -606,6 +624,18 @@ async fn functions(db: &mut Db) {
     ])
     .await;
     check(db, "SELECT sqlite_version()", &["3.54.1"]).await;
+    check(
+        db,
+        r"SELECT unistr('caf\u00e9 \+01F600'), unistr_quote(char(65, 10))",
+        &["café 😀|unistr('A\\u000a')"],
+    )
+    .await;
+    check(
+        db,
+        "SELECT substr(sqlite_source_id(), 1, 19), sqlite_compileoption_used('THREADSAFE')",
+        &["2026-10-16 14:45:20|1"],
+    )
+    .await;
 }
 
 async fn math(db: &mut Db) {

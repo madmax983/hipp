@@ -115,44 +115,11 @@ impl<S: Storage> Connection<S> {
                     rows.push(row(text(n.as_bytes())));
                 }
             }
+            // The same list `sqlite_compileoption_get()` walks, as
+            // the pin's pragma reads `sqlite3_compileoption_get`.
             Prag::CompileOptions => {
-                let mut opts: AVec<AVec<u8>> = AVec::new();
-                let mut add = |s: &[u8]| opts.push(copy_vec(s));
-                add(b"DEFAULT_CACHE_SIZE=-2000");
-                add(b"DEFAULT_FILE_FORMAT=4");
-                add(b"DEFAULT_JOURNAL_SIZE_LIMIT=-1");
-                add(b"DEFAULT_MMAP_SIZE=0");
-                let mut ps = copy_vec(b"DEFAULT_PAGE_SIZE=");
-                dec(i64::from(self.cfg.create_page_size), &mut ps);
-                opts.push(ps);
-                let mut add = |s: &[u8]| opts.push(copy_vec(s));
-                add(b"DEFAULT_SYNCHRONOUS=2");
-                #[cfg(feature = "wal")]
-                {
-                    add(b"DEFAULT_WAL_AUTOCHECKPOINT=1000");
-                    add(b"DEFAULT_WAL_SYNCHRONOUS=2");
-                }
-                #[cfg(feature = "fts5")]
-                add(b"ENABLE_FTS5");
-                #[cfg(feature = "math")]
-                add(b"ENABLE_MATH_FUNCTIONS");
-                add(b"ENABLE_PERCENTILE");
-                #[cfg(feature = "rtree")]
-                add(b"ENABLE_RTREE");
-                #[cfg(feature = "attach")]
-                add(b"MAX_ATTACHED=10");
-                add(b"MAX_MMAP_SIZE=0x7fff0000");
-                add(b"MAX_PAGE_COUNT=0xfffffffe");
-                add(b"MAX_PAGE_SIZE=65536");
-                #[cfg(feature = "triggers")]
-                add(b"MAX_TRIGGER_DEPTH=1000");
-                add(b"OMIT_LOAD_EXTENSION");
-                #[cfg(not(feature = "wal"))]
-                add(b"OMIT_WAL");
-                add(b"TEMP_STORE=1");
-                add(b"THREADSAFE=0");
-                for o in opts.iter() {
-                    rows.push(row(text(o.as_slice())));
+                for o in crate::func::compile_options() {
+                    rows.push(row(text(o)));
                 }
             }
             _ => {}

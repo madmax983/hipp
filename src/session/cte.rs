@@ -343,7 +343,8 @@ impl<S: Storage> Connection<S> {
                 returning,
                 ..
             } => {
-                let upsert = upsert.as_deref().is_none_or(|u| {
+                // Every clause of a chained upsert (v0.17).
+                let upsert = upsert.iter().flat_map(|u| u.chain()).all(|u| {
                     u.target_filter.as_ref().is_none_or(plain)
                         && match &u.action {
                             UpsertAction::Update {
@@ -548,7 +549,8 @@ impl Expander<'_> {
                 if let Some(s) = select {
                     self.select::<E>(s)?;
                 }
-                if let Some(u) = upsert {
+                let mut cur = upsert.as_deref_mut();
+                while let Some(u) = cur {
                     if let Some(f) = &mut u.target_filter {
                         self.expr::<E>(f)?;
                     }
@@ -564,6 +566,7 @@ impl Expander<'_> {
                             self.expr::<E>(f)?;
                         }
                     }
+                    cur = u.next_mut();
                 }
                 self.returning_items::<E>(returning.as_mut_slice())?;
             }

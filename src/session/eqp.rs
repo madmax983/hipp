@@ -2279,7 +2279,6 @@ pub(super) fn describe<S: Storage>(
             select,
             rows_r,
             rows_v,
-            upsert,
             returning,
             #[cfg(feature = "planner")]
             root,
@@ -2303,14 +2302,16 @@ pub(super) fn describe<S: Storage>(
             // WHERE, its SET, and the RETURNING it fires (the pin
             // codes the RETURNING again for the update) — v0.16
             // review fix: none of these were shown.
-            if let Some(up) = upsert.as_ref().filter(|u| u.do_update) {
+            // v0.17 (#45): once per conflict check its clause
+            // arbitrates, in the pin's code order.
+            for up in upsert_sites(plan).iter() {
+                let n = w.seen.len();
                 if let Some(f) = &up.filter {
                     w.exprs(core::slice::from_ref(f), 0, &[]);
                 }
                 for (_, e) in up.sets.iter() {
                     w.exprs(core::slice::from_ref(e), 0, &[]);
                 }
-                let n = w.seen.len();
                 w.exprs(returning.as_slice(), 0, &[]);
                 w.seen.truncate(n);
             }
@@ -2416,9 +2417,15 @@ fn fk_insert_lines<S: Storage>(
             .filter(|ix| ix.unique && ix.act == super::ConflictAction::Replace)
             .count();
     let mut upd: AVec<super::fkey::FkScan> = AVec::new();
-    if let Some(up) = upsert.as_ref().filter(|u| u.do_update) {
+    for up in upsert
+        .iter()
+        .flat_map(|u| u.chain())
+        .filter(|u| u.do_update)
+    {
         let (a, r) = super::assigned_columns(up.sets.as_slice(), cols.len(), *rowid_alias);
-        upd = conn.fk_scans(name, Event::Update(a.as_slice(), r), true, arena);
+        for x in conn.fk_scans(name, Event::Update(a.as_slice(), r), true, arena) {
+            upd.push(x);
+        }
     }
     #[cfg(feature = "triggers")]
     let trig = conn.catalog.triggers_on(ca, name).any(|x| {
@@ -2799,5 +2806,38 @@ pub(super) fn requalify<E>(
         out.extend_from_slice(pin.as_slice());
         out.extend_from_slice(rest.get(shown.len()..).unwrap_or(&[]));
         *d = out;
+    }
+}
+
+/// The DO UPDATE clauses an INSERT's upsert codes, one per conflict
+/// check it arbitrates, in the pin's code order (v0.17, #45; see
+/// `upsert_update_sites`).
+fn upsert_sites(plan: &super::Plan) -> AVec<&super::UpsertPlan> {
+    let super::Plan::Insert {
+        upsert: Some(up),
+        targets,
+        rowid_alias,
+        #[cfg(feature = "indexes")]
+        indexes,
+        ..
+    } = plan
+    else {
+        return AVec::new();
+    };
+    let rowid_given = targets.iter().any(|x| {
+        matches!(x, super::Target::Rowid)
+            || matches!(x, super::Target::Col(c) if Some(*c) == *rowid_alias)
+    });
+    #[cfg(feature = "indexes")]
+    {
+        super::upsert_update_sites(up, indexes.as_slice(), *rowid_alias, rowid_given)
+    }
+    #[cfg(not(feature = "indexes"))]
+    {
+        up.chain()
+            .find(|u| u.target.is_none() || u.targets_rowid())
+            .filter(|u| rowid_given && u.do_update)
+            .into_iter()
+            .collect()
     }
 }

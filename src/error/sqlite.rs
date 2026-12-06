@@ -429,6 +429,8 @@ impl SchemaKind {
             Self::TriggerDepth => (C::ERROR, "too many levels of trigger recursion"),
             #[cfg(feature = "triggers")]
             Self::UpsertView => (C::ERROR, "cannot UPSERT a view"),
+            #[cfg(feature = "sql")]
+            Self::UnicodeEscape => (C::ERROR, "invalid Unicode escape"),
             #[cfg(feature = "json")]
             Self::JsonMalformed => (C::ERROR, "malformed JSON"),
             #[cfg(feature = "json")]
