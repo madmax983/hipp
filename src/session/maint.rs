@@ -1123,13 +1123,17 @@ impl<S: Storage> Statement<'_, S> {
         let ca = &self.conn.catalog_arena;
         let mut jobs: AVec<(AVec<u8>, Option<AVec<u8>>)> = AVec::new();
         let tables: AVec<crate::schema::TableDef> = match target {
+            // The pin's `analyzeDatabase` walks its schema hash
+            // table (#66: hipp took newest first, which is that walk
+            // for up to four objects only).
             Analyze::All => self
                 .conn
-                .catalog
-                .tables
+                .hash_order()
                 .iter()
-                .rev()
-                .cloned()
+                .filter_map(|o| match o {
+                    super::pragma::Obj::Table(t) => Some((*t).clone()),
+                    _ => None,
+                })
                 .collect_avec(),
             Analyze::Table(n) => self
                 .conn

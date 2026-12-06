@@ -5,6 +5,17 @@ All notable changes to hipp. Versions follow the milestones in
 
 ## Unreleased (0.17)
 
+### File bytes: change counter and schema order (issue #66)
+
+- Fix (ungated): a new file's first commit writes file change counter
+  1, as SQLite does (hipp wrote 2, so bytes 24-27 and 92-95 differed
+  from SQLite's file for ever after).
+- Fix (ungated): a whole-database `ANALYZE` writes its `sqlite_stat1`
+  rows in SQLite's order, and `PRAGMA table_list`, `integrity_check`,
+  `foreign_key_check` and `optimize` list tables in SQLite's order, for
+  any number of tables. hipp now replays SQLite's schema hash table; it
+  used newest first, which matches only up to four tables.
+
 ### Reserved keywords are never names (issue #71)
 
 - Fix (ungated): a reserved keyword where a name goes is a syntax error
