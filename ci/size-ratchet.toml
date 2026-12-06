@@ -190,7 +190,9 @@ justify_over = 4096
 # Merged with main (error codes, PR #70) and the new pragma errors'
 # codes / messages: measured 505,720.
 # Merged with main (upsert / functions, PR #72): measured 509,472 (both raises +8 B).
-ratchet = 509472
+# +264 B (v0.17, #71): a reserved keyword is never a name (the
+# `reserved()` guard on every `nm` / `id` the grammar reads).
+ratchet = 509736
 budget = 524288
 statics_budget = 8192
 justify_over = 16384
@@ -366,7 +368,9 @@ justify_over = 16384
 # codes / messages: measured 1,020,496.
 # Merged with main (upsert / functions, PR #72): measured 1,025,560 (both raises +320 B: PRAGMA compile_options now reads
 # func::COMPILE_OPTIONS, and the new functions join function_list).
-ratchet = 1025560
+# +232 B (v0.17, #71): a reserved keyword is never a name (the
+# `reserved()` guard on every `nm` / `id` the grammar reads).
+ratchet = 1025792
 budget = 1048576
 statics_budget = 8192
 justify_over = 32768
@@ -517,7 +521,9 @@ justify_over = 32768
 # codes / messages: measured 1,122,252.
 # Merged with main (upsert / functions, PR #72): measured 1,126,508 (both raises -808 B: layout, and the one
 # compile-options list).
-ratchet = 1126508
+# +232 B (v0.17, #71): a reserved keyword is never a name (the
+# `reserved()` guard on every `nm` / `id` the grammar reads).
+ratchet = 1126740
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768

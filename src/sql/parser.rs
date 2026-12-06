@@ -961,7 +961,12 @@ impl<'a> Parser<'a> {
         let t = self.toks.as_slice();
         let star = matches!(t.get(self.pos + 1).map(|t| t.tok), Some(Tok::Dot))
             && matches!(t.get(self.pos + 2).map(|t| t.tok), Some(Tok::Star));
-        (star && (quoted || !is_ctime_kw(handle_bytes(self.arena, h)))).then_some(h)
+        // A reserved word is no qualifier either (#71): `from.*`
+        // is a syntax error at `from`.
+        (star
+            && (quoted
+                || !(is_ctime_kw(handle_bytes(self.arena, h)) || self.reserved(self.pos, true))))
+        .then_some(h)
     }
 
     fn is_kw(&self, i: usize, word: &[u8]) -> bool {
@@ -1048,7 +1053,11 @@ impl<'a> Parser<'a> {
             return Ok(h);
         }
         match self.cur().tok {
-            Tok::Ident(h, _) => {
+            // The pin's `nm`: never a reserved word (#71; not in the
+            // tiny grammar, which does not grow for dialect work).
+            Tok::Ident(h, q)
+                if q || !(cfg!(feature = "query") && self.reserved(self.pos, true)) =>
+            {
                 self.pos += 1;
                 // Accept (and discard) the schema qualifier `main.`
                 // — the only schema a hipp connection has. Any
@@ -1115,7 +1124,7 @@ impl<'a> Parser<'a> {
         loop {
             // v0.17 (`attach`): a string names a CTE or its column.
             let name = match self.cur().tok {
-                Tok::Ident(h, _) => {
+                Tok::Ident(h, q) if q || !self.reserved(self.pos, true) => {
                     self.pos += 1;
                     h
                 }
@@ -1131,7 +1140,7 @@ impl<'a> Parser<'a> {
             if self.eat(Tok::LParen) {
                 loop {
                     match self.cur().tok {
-                        Tok::Ident(h, _) => {
+                        Tok::Ident(h, q) if q || !self.reserved(self.pos, true) => {
                             self.pos += 1;
                             columns.push(h);
                         }
@@ -4039,6 +4048,27 @@ impl<'a> Parser<'a> {
                         clause: None,
                     });
                 }
+                // A reserved word is never a column or a function
+                // name (#71): the pin's `expr ::= id | JOIN_KW` takes
+                // only the fallback keywords (and INDEXED), so
+                // `SELECT FROM t` is `near "FROM": syntax error`, not
+                // a column named FROM. NULL / TRUE / FALSE are
+                // literals (`expr_column`).
+                if !quoted && self.reserved(self.pos, true) && self.literal_at(self.pos).is_none() {
+                    return Err(perr(self.cur().offset, ParseKind::UnexpectedToken));
+                }
+                // CAST and RAISE start their own forms, so the pin
+                // falls back to an identifier only where neither can
+                // (after a dot): a bare `cast` is a syntax error at
+                // the token after it (#71).
+                if !quoted
+                    && (eq_ci(handle_bytes(self.arena, h), b"CAST")
+                        || eq_ci(handle_bytes(self.arena, h), b"RAISE"))
+                    && let Some(t) = self.toks.as_slice().get(self.pos + 1)
+                    && !matches!(t.tok, Tok::LParen)
+                {
+                    return Err(perr(t.offset, ParseKind::UnexpectedToken));
+                }
                 // Function call: ident followed by '('.
                 if !quoted
                     && matches!(
@@ -4077,16 +4107,23 @@ impl<'a> Parser<'a> {
         if matches!(self.cur().tok, Tok::Dot) {
             self.pos += 1;
             match self.cur().tok {
-                Tok::Ident(h2, _) => {
+                // `nm`: a reserved word is no column name (#71).
+                Tok::Ident(h2, q) if q || !self.reserved(self.pos, true) => {
                     self.pos += 1;
                     // `nm DOT nm DOT nm` (v0.16, `sql`): a column of
                     // table `h2` in database `h` — the pin's DOT node
                     // over a leaf and another DOT.
                     #[cfg(feature = "sql")]
                     if matches!(self.cur().tok, Tok::Dot)
-                        && let Some(Tok::Ident(h3, _)) =
+                        && let Some(Tok::Ident(h3, q3)) =
                             self.toks.as_slice().get(self.pos + 1).map(|t| t.tok)
                     {
+                        if !q3 && self.reserved(self.pos + 1, true) {
+                            return Err(perr(
+                                self.toks.as_slice()[self.pos + 1].offset,
+                                ParseKind::UnexpectedToken,
+                            ));
+                        }
                         self.pos += 2;
                         self.need::<E>(5)?;
                         self.set_h::<E>(3, 0)?;
@@ -5556,7 +5593,7 @@ impl<'a> Parser<'a> {
             self.expect::<E>(Tok::LParen)?;
             loop {
                 match self.cur().tok {
-                    Tok::Ident(h, _) => {
+                    Tok::Ident(h, q) if q || !self.reserved(self.pos, true) => {
                         self.pos += 1;
                         using.push(h);
                         // The pin's `a.x = b.x` term: an EQ node
@@ -6864,7 +6901,7 @@ impl<'a> Parser<'a> {
     /// schema qualifier to discard.
     fn plain_name<E>(&mut self) -> Result<ABytes, E> {
         match self.cur().tok {
-            Tok::Ident(h, _) => {
+            Tok::Ident(h, q) if q || !self.reserved(self.pos, true) => {
                 self.pos += 1;
                 if matches!(self.cur().tok, Tok::Dot) {
                     return Err(perr(self.cur().offset, ParseKind::UnexpectedToken));
