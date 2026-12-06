@@ -504,6 +504,19 @@ impl<'c, S: Storage> Statement<'c, S> {
         acc: &crate::xplan::IdxAccess,
         row: &RowData,
     ) -> Result<AVec<(AVec<OwnedValue>, Option<i64>)>, S::Error> {
+        // A LIKE optimisation range (#59): read as TEXT, then as BLOB.
+        if let Some((text, blob, blob_first)) = like_passes(acc, self.conn.pager.text_enc()) {
+            let a = alloc::boxed::Box::pin(self.access_rows(sp, &text, row)).await?;
+            let Some(blob) = blob else {
+                return Ok(a);
+            };
+            let b = alloc::boxed::Box::pin(self.access_rows(sp, &blob, row)).await?;
+            let (mut first, second) = if blob_first { (b, a) } else { (a, b) };
+            for r in second {
+                first.push(r);
+            }
+            return Ok(first);
+        }
         let mut out = AVec::new();
         // A table of another database (v0.17, `attach`): read through
         // its own pager, once the plan is checked to be still current.
@@ -776,6 +789,51 @@ impl<'c, S: Storage> Statement<'c, S> {
     ) -> Result<AVec<i64>, S::Error> {
         use crate::record::{compare_coll, compare_coll_in};
         use core::cmp::Ordering;
+        if let Some((text, blob, blob_first)) = like_passes(acc, self.conn.pager.text_enc()) {
+            let Some(blob) = blob else {
+                return alloc::boxed::Box::pin(
+                    self.access_walk(table_root, &text, row, db, ents, pays),
+                )
+                .await;
+            };
+            let mut e2: AVec<AVec<OwnedValue>> = AVec::new();
+            let mut p2: AVec<AVec<u8>> = AVec::new();
+            let (a, b) = if blob_first {
+                (&blob, &text)
+            } else {
+                (&text, &blob)
+            };
+            let mut first = alloc::boxed::Box::pin(self.access_walk(
+                table_root,
+                a,
+                row,
+                db,
+                ents.as_deref_mut(),
+                pays.as_deref_mut(),
+            ))
+            .await?;
+            let second = alloc::boxed::Box::pin(self.access_walk(
+                table_root,
+                b,
+                row,
+                db,
+                ents.as_ref().map(|_| &mut e2),
+                pays.as_ref().map(|_| &mut p2),
+            ))
+            .await?;
+            first.extend_from_slice(second.as_slice());
+            if let Some(e) = ents {
+                for x in e2 {
+                    e.push(x);
+                }
+            }
+            if let Some(p) = pays {
+                for x in p2 {
+                    p.push(x);
+                }
+            }
+            return Ok(first);
+        }
         let enc = self.conn.pager.text_enc();
         let mut out: AVec<i64> = AVec::new();
         let (Some(lo), Some(hi)) = (
@@ -2592,4 +2650,58 @@ impl<S: Storage> Connection<S> {
             self.mark_in_loops(f, &[(t.root, s)], t.columns.len());
         }
     }
+}
+
+/// A LIKE optimisation range's two passes (#59; the pin's
+/// `iLikeRepCntr` loop, OP_String8's P3 / P5): the access with its
+/// bounds as TEXT, the same with them as BLOBs, and whether the BLOB
+/// pass comes first (the walk meets BLOBs first: a reverse walk of an
+/// ascending key, or a forward walk of a descending one). `None` for
+/// any other access. In a UTF-16LE database a non-ASCII prefix is no
+/// range (the pin's prefix stops before it, and the byte order of
+/// UTF-8 bounds is not the key order there): the whole index is read
+/// in its order, the LIKE choosing the rows (no BLOB pass).
+fn like_passes(
+    acc: &crate::xplan::IdxAccess,
+    enc: crate::record::TextEnc,
+) -> Option<(
+    crate::xplan::IdxAccess,
+    Option<crate::xplan::IdxAccess>,
+    bool,
+)> {
+    if !acc.lo.as_ref().is_some_and(|b| b.like) {
+        return None;
+    }
+    #[cfg(feature = "utf16")]
+    if enc == crate::record::TextEnc::Utf16le
+        && acc.lo.iter().chain(acc.hi.iter()).any(|b| {
+            matches!(&b.e, crate::query::RExpr::Literal(OwnedValue::Text(t)) if t.iter().any(|c| *c >= 0x80))
+        })
+    {
+        let mut all = acc.clone();
+        all.lo = None;
+        all.hi = None;
+        return Some((all, None, false));
+    }
+    #[cfg(not(feature = "utf16"))]
+    let _ = enc;
+    let mut text = acc.clone();
+    let mut blob = acc.clone();
+    for b in text.lo.iter_mut().chain(text.hi.iter_mut()) {
+        b.like = false;
+    }
+    for b in blob.lo.iter_mut().chain(blob.hi.iter_mut()) {
+        b.like = false;
+        if let crate::query::RExpr::Literal(OwnedValue::Text(t)) = &b.e {
+            b.e = crate::query::RExpr::Literal(OwnedValue::Blob(t.clone()));
+        }
+        // (Compared as stored: no affinity turns the BLOB back.)
+        b.aff = None;
+    }
+    #[cfg(feature = "planner")]
+    let at = acc.eq.len() + acc.skip;
+    #[cfg(not(feature = "planner"))]
+    let at = acc.eq.len();
+    let desc = acc.desc.as_slice().get(at).is_some_and(|o| o.desc);
+    Some((text, Some(blob), acc.reverse != desc))
 }

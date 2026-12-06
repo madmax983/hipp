@@ -434,6 +434,14 @@ async fn explain(db: &mut Db) {
         &["SEARCH sales USING INTEGER PRIMARY KEY (rowid=?)"],
     )
     .await;
+    // A GLOB (or a LIKE on a NOCASE index) with a fixed prefix is a
+    // range on the index, as SQLite's LIKE optimisation.
+    plan(
+        db,
+        "SELECT * FROM sales WHERE region GLOB 'no*'",
+        &["SEARCH sales USING INDEX sales_region (region>? AND region<?)"],
+    )
+    .await;
     plan(
         db,
         "SELECT region, count(*) FROM sales GROUP BY region",
