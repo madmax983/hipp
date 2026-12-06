@@ -175,7 +175,12 @@ justify_over = 4096
 # +32 B.
 # -40 B (v0.17 errors): a nested BEGIN fails when stepped, not
 # also at prepare.
-ratchet = 499948
+# 499,948 -> 503,692 (v0.17 upsert_chain, #45 / #56): +3,744 B. The
+# chained upsert (one ON CONFLICT clause per constraint, conflicts
+# checked in the pin's order) and the
+# functions unistr / unistr_quote / sqlite_source_id /
+# sqlite_compileoption_used / _get, all behind `sql`. STATUS.md.
+ratchet = 503692
 budget = 524288
 statics_budget = 8192
 justify_over = 16384
@@ -336,7 +341,10 @@ justify_over = 16384
 # -4 B (layout).
 # -40 B (v0.17 errors): a nested BEGIN fails when stepped, not
 # also at prepare.
-ratchet = 1004240
+# 1,004,240 -> 1,008,984 (v0.17 upsert_chain): +4,744 B, the `full`
+# growth plus EXPLAIN QUERY PLAN's DO UPDATE per conflict check and
+# the per-clause FK / expression-index matching. STATUS.md.
+ratchet = 1008984
 budget = 1048576
 statics_budget = 8192
 justify_over = 32768
@@ -477,7 +485,8 @@ justify_over = 32768
 # -28 B (layout).
 # -8 B (v0.17 errors): a nested BEGIN fails when stepped, not
 # also at prepare.
-ratchet = 1108524
+# 1,108,524 -> 1,113,588 (v0.17 upsert_chain): +5,064 B, as max.
+ratchet = 1113588
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768

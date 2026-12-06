@@ -548,16 +548,10 @@ fn argument_counts_and_unknown_functions() {
         tw.refuse(sql, SchemaKind::LikelihoodNotConstant);
     }
     // Prepare-time: refused before any row is read, even over no
-    // rows. sqlite_source_id() names the pin's source check-in,
-    // which hipp is not: left undefined (a documented gap).
+    // rows. (sqlite_source_id() was left undefined here until v0.17:
+    // it now answers the pin's id, as sqlite_version() its version.)
     block_on(async {
         let mut db = open(&tw.hipp).await;
-        assert!(matches!(
-            db.prepare("SELECT sqlite_source_id()").await,
-            Err(Error::Schema {
-                kind: SchemaKind::UnknownFunction
-            })
-        ));
         assert!(matches!(
             db.prepare("SELECT nosuch(p) FROM t").await,
             Err(Error::Schema {

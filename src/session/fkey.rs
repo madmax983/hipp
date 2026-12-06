@@ -1092,10 +1092,25 @@ impl<S: Storage> Connection<S> {
         else {
             return false;
         };
+        // v0.17 (#45): any clause of a chained upsert.
+        up.chain()
+            .any(|u| self.upsert_clause_multi(u, cols.len(), *rowid_alias, table, arena))
+    }
+
+    /// `upsert_multi` for one upsert clause (v0.17).
+    fn upsert_clause_multi(
+        &self,
+        up: &super::UpsertPlan,
+        ncols: usize,
+        rowid_alias: Option<usize>,
+        table: &[u8],
+        arena: &Arena,
+    ) -> bool {
+        let rowid_alias = &rowid_alias;
         if !up.do_update {
             return false;
         }
-        let (a, r) = assigned_columns(up.sets.as_slice(), cols.len(), *rowid_alias);
+        let (a, r) = assigned_columns(up.sets.as_slice(), ncols, *rowid_alias);
         #[cfg(feature = "triggers")]
         {
             let ca = &self.catalog_arena;
@@ -1455,7 +1470,11 @@ impl<S: Storage> Connection<S> {
                 if insert_replaces(plan) {
                     self.sim_delete(sim, name.as_slice(), true, arena, depth)?;
                 }
-                if let Some(up) = upsert.as_ref().filter(|u| u.do_update) {
+                for up in upsert
+                    .iter()
+                    .flat_map(|u| u.chain())
+                    .filter(|u| u.do_update)
+                {
                     let (a, r) = assigned_columns(up.sets.as_slice(), cols.len(), *rowid_alias);
                     let uw = SimAt {
                         at: w.at,

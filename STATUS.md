@@ -15,6 +15,106 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### Parity: upsert_chain — chained upsert and the last scalar functions (2026-12-04)
+
+Closes #45 (chained upsert) and #56 (missing functions). Probed on a
+3.54.1 build first (the official amalgamation's `sqlite3.c`, source id
+`2026-10-16 14:45:20 555e07ef...`, with a `shell.c` generated from the
+3.54.1 tree's `shell.c.in`, compiled with `ci/build-oracle.sh`'s flags),
+and the pin's source read for the order (`insert.c`
+`sqlite3GenerateConstraintChecks`, `upsert.c`). All behind `sql`; no
+new leaf.
+
+**Built.**
+1. **Chained upsert** (`Parser::insert_tail`, `Upsert::next`,
+   `UpsertPlan::next`, `upsert_check_order`, `upsert_clause_matches`).
+   An INSERT takes a list of `ON CONFLICT` clauses; an `ON` after an
+   untargeted clause is trailing input (the pin's grammar ends there),
+   and each clause's items sit on the pin's parser stack above the
+   clauses before it. Each clause's target is planned as before (an
+   unmatched target is `Unsupported`, the pin's "Nth ON CONFLICT clause
+   does not match ..."). The conflicts are checked in the pin's order:
+   the indexes the targeted clauses name, in clause order (a repeated
+   target is the pin's `isDup` clause and never fires), then the other
+   indexes in table order; the rowid first when the first clause
+   targets it or has no target, else right after the index of the
+   clause whose next distinct clause targets the rowid, has no target
+   or does not exist (`sqlite3UpsertNextIsIPK`). The first conflict in
+   that order decides: the first clause naming its constraint, else
+   the untargeted last clause, else the statement's action (IGNORE
+   skips, REPLACE goes on to the next conflict, the rest fail). The
+   AST walkers (binding, trigger bodies, CTE / TEMP names, ALTER
+   renames, trigger validation) and the FK / trigger simulations walk
+   every clause.
+2. **EXPLAIN QUERY PLAN** (`upsert_update_sites`): a DO UPDATE's
+   subqueries (and the RETURNING it codes again) are shown once per
+   conflict check its clause arbitrates, in the pin's code order (the
+   rowid check, when the INSERT names the rowid, then the index checks
+   in check order). This fixes the single untargeted `DO UPDATE` too,
+   which was shown once where the pin shows it per check.
+3. **Functions** (`func::unistr`, `unistr_quote`, `SOURCE_ID`,
+   `COMPILE_OPTIONS`, `compileoption_used`, `compileoption_get`).
+   `unistr()` decodes the pin's escapes bit for bit
+   (`sqlite3AppendOneUtf8Character`, no range check; the backslash
+   scan stops at a NUL as `strchr` does) and fails with the new
+   `SchemaKind::UnicodeEscape`; `unistr_quote()` is `quote()` with
+   `%#Q` text. `sqlite_source_id()` is the pin's id, beside
+   `sqlite_version()`'s `3.54.1` (this reverses the v0.16 choice to
+   leave it undefined). The compile-option functions answer for hipp's
+   own build: `THREADSAFE=0`, `ENABLE_PERCENTILE`, and per Cargo
+   feature `ENABLE_DBSTAT_VTAB` / `_FTS5` / `_MATH_FUNCTIONS` /
+   `_RTREE` or `OMIT_ATTACH` / `_AUTOVACUUM` / `_DATETIME_FUNCS` /
+   `_FOREIGN_KEY` / `_JSON` / `_TRIGGER` / `_UTF16` / `_VIRTUALTABLE` /
+   `_WAL` / `_WINDOWFUNC`, sorted as the pin's list; the name match is
+   the pin's (`SQLITE_` prefix, ASCII case, a prefix ending before a
+   non-identifier character). These three are the pin's `DFUNCTION`s:
+   refused in generated columns and index expressions, constant within
+   a statement (`ScalarFn::slow_change`). `sqlite_offset()` stays
+   unknown: the pin's build leaves out `SQLITE_ENABLE_OFFSET_SQL_FUNC`.
+
+**Evidence.** `tests/upsert_chain_v17.rs` (8 tests: clause choice,
+composite / collated / WITHOUT ROWID targets, errors, triggers and
+foreign keys, plans, the functions, hipp's own compile options; each
+script's rows, error presence and resulting table against the pin) and
+`hipp-cli/tests/cli_v17_upsert_chain.rs` (4 tests, byte-identical
+stdout over stdin). Ad hoc: 2,500 random chained upserts (rowid and
+WITHOUT ROWID tables, IPK or not, REPLACE / IGNORE constraints, a
+composite index, 1-4 clauses over every target, OR actions, multi-row
+VALUES, RETURNING, DO UPDATE WHERE and key-changing SETs) and 400
+random `unistr()` / `unistr_quote()` inputs, all identical to the pin.
+`examples/full.rs` checks a chained upsert and the functions
+(`docs/profiles/full.md` shows them). `tests/indexes.rs` now uses the
+shell's `sha3()` as the function hipp lacks (it used `unistr_quote()`);
+`tests/functions_v16.rs` no longer expects `sqlite_source_id()` to be
+unknown. Full `cargo test --workspace` against the 3.54.1 build: green.
+
+**Size.** tiny unchanged (77,508: the `next` field is `sql`-only, so
+tiny's AST drop glue and walkers are as before); full 499,948 ->
+503,692 (+3,744); max 1,004,240 -> 1,008,984 (+4,744); xl 1,108,524 ->
+1,113,588 (+5,064), measured after merging main's #51 (its
+`nothing_to_expand` now checks every clause of a chain), #69 and #70
+(`UnicodeEscape` gets the pin's message). The check order uses an insertion sort, not the
+slice sort (which cost 3,160 B in full).
+
+**Honest gaps:**
+
+- A conflict REPLACE resolves before the clause that fires is not
+  replaced: the pin deletes that row, then runs the clause; hipp runs
+  the clause only (as the single-clause path always has). No random
+  case reached it.
+- A target that matches two UNIQUE indexes over the same key
+  arbitrates both (the pin's target names the first only); the two
+  always conflict together, so only an index collation difference
+  could show it.
+- "Nth ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE
+  constraint" is hipp's `Unsupported`, not the pin's text.
+  (`UnicodeEscape` carries the pin's "invalid Unicode escape" since
+  the merge of #70.)
+- A RETURNING subquery that reads the INSERT's own table is
+  `CORRELATED` on the pin's EXPLAIN QUERY PLAN (plain INSERT too);
+  hipp shows it uncorrelated. Pre-existing, not chained-upsert
+  specific.
+
 ### Parity: error codes and messages (2026-12-04)
 
 Errors were hipp's own enum only: the CLI printed `Error: Schema {
@@ -9843,8 +9943,9 @@ and the function-name table.
 
 **Honest gaps:**
 
-- `sqlite_source_id()` is undefined (`UnknownFunction`): it names
-  the pin's source check-in, which hipp is not.
+- (closed in v0.17: upsert_chain) `sqlite_source_id()` is undefined
+  (`UnknownFunction`): it names the pin's source check-in, which hipp
+  is not.
 - `last_insert_rowid()` inside an INSERT ... SELECT source reads
   the pre-statement value for every row (hipp materialises the
   source first; the pin streams it and later rows see earlier
@@ -16574,9 +16675,9 @@ the stack runs out in every build CI runs. Release constants are unchanged.
 
 **Honest gaps:**
 
-- hipp does not parse several ON CONFLICT clauses on one INSERT (the
-  pin's chained upsert: a syntax error in hipp); one clause is
-  explained as above.
+- (closed in v0.17: upsert_chain) hipp does not parse several ON
+  CONFLICT clauses on one INSERT (the pin's chained upsert: a syntax
+  error in hipp); one clause is explained as above.
 - The foreign-key part of the COVERING rule asks `fk_target` (hipp's
   `sqlite3FkRequired`), and the pin's FK child scans on a parent
   write are still not shown.

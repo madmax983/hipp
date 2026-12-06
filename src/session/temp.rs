@@ -305,7 +305,7 @@ pub(super) fn ast_names(
             if let Some(s) = select {
                 select_names(s, out, ctes);
             }
-            if let Some(u) = upsert {
+            for u in upsert.iter().flat_map(|u| u.chain()) {
                 for e in u.target_filter.iter() {
                     expr_names(e, out, ctes);
                 }

@@ -850,6 +850,168 @@ fn push_hex(out: &mut AVec<u8>, b: &[u8]) {
     }
 }
 
+/// `unistr(X)` (v0.17; the pin's `unistrFunc`): X as text with
+/// each escape decoded — `\\` a backslash, `\XXXX` and `\uXXXX` 4
+/// hex digits, `\+XXXXXX` 6, `\UXXXXXXXX` 8. A code point is UTF-8
+/// encoded bit for bit as the pin does (surrogates and values past
+/// U+10FFFF included). Any other backslash is "invalid Unicode
+/// escape". The scan for a backslash stops at a NUL, as the pin's
+/// `strchr` does: the rest is copied as it is.
+pub fn unistr<E>(v: &OwnedValue) -> Result<OwnedValue, E> {
+    let Some(t) = to_text(v) else {
+        return Ok(OwnedValue::Null);
+    };
+    let z = t.as_slice();
+    let mut out: AVec<u8> = AVec::new();
+    // Every escape decodes to no more bytes than it is written in.
+    room::<E>(&mut out, z.len())?;
+    let bad = || Error::Schema {
+        kind: SchemaKind::UnicodeEscape,
+    };
+    let hex = |from: usize, n: usize| -> Option<u32> {
+        z.get(from..from.checked_add(n)?)?
+            .iter()
+            .try_fold(0u32, |v, &c| Some((v << 4) | char::from(c).to_digit(16)?))
+    };
+    let mut i = 0;
+    while let Some(rest) = z.get(i..).filter(|r| !r.is_empty()) {
+        match rest.iter().position(|&b| b == b'\\' || b == 0) {
+            Some(k) if rest.get(k) == Some(&b'\\') => {
+                out.extend_from_slice(rest.get(..k).unwrap_or(&[]));
+                i += k;
+            }
+            _ => {
+                out.extend_from_slice(rest);
+                break;
+            }
+        }
+        let next = z.get(i + 1).copied().unwrap_or(0);
+        let (cp, len) = match next {
+            b'\\' => {
+                out.push(b'\\');
+                i += 2;
+                continue;
+            }
+            c if c.is_ascii_hexdigit() => (hex(i + 1, 4), 5),
+            b'+' => (hex(i + 2, 6), 8),
+            b'u' => (hex(i + 2, 4), 6),
+            b'U' => (hex(i + 2, 8), 10),
+            _ => (None, 0),
+        };
+        let cp = cp.ok_or_else(bad)?;
+        i += len;
+        // `sqlite3AppendOneUtf8Character`: no range check.
+        let b = |x: u32| (x & 0xff) as u8;
+        if cp < 0x80 {
+            out.push(b(cp));
+        } else if cp < 0x800 {
+            out.push(0xc0 + b((cp >> 6) & 0x1f));
+            out.push(0x80 + b(cp & 0x3f));
+        } else if cp < 0x10000 {
+            out.push(0xe0 + b((cp >> 12) & 0x0f));
+            out.push(0x80 + b((cp >> 6) & 0x3f));
+            out.push(0x80 + b(cp & 0x3f));
+        } else {
+            out.push(0xf0 + b((cp >> 18) & 0x07));
+            out.push(0x80 + b((cp >> 12) & 0x3f));
+            out.push(0x80 + b((cp >> 6) & 0x3f));
+            out.push(0x80 + b(cp & 0x3f));
+        }
+    }
+    Ok(OwnedValue::Text(out))
+}
+
+/// `unistr_quote(X)` (v0.17): `quote(X)`, except that a text with
+/// control characters is written `unistr('...')` with them as
+/// `\u00XX` escapes (the pin's `%#Q`).
+pub fn unistr_quote<E>(v: &OwnedValue) -> Result<OwnedValue, E> {
+    if !matches!(v, OwnedValue::Text(_)) {
+        return quote::<E>(v);
+    }
+    let mut f = AVec::new();
+    f.extend_from_slice(b"%#Q");
+    printf::<E>(&[OwnedValue::Text(f), v.clone()])
+}
+
+/// The source id of the pinned release (v0.17), as the pin's
+/// `sqlite_source_id()` returns it: the check-in time and SHA3-256
+/// hash of SQLite 3.54.1 (its `manifest` / `manifest.uuid`).
+pub const SOURCE_ID: &[u8] =
+    b"2026-10-16 14:45:20 555e07ef33f69a0957d24d8e555b702464a131d6f1607f4c3c1e4551e8e6ca76";
+
+/// The compile options hipp reports (v0.17), sorted as the pin's
+/// list is, each with whether this build claims it: the pin's names
+/// for the capabilities the Cargo features add (`ENABLE_*`) or leave
+/// out (`OMIT_*`). hipp is not C, so it claims no `COMPILER=` and
+/// none of the pin's tuning defaults.
+pub const COMPILE_OPTIONS: &[(&[u8], bool)] = &[
+    (b"ENABLE_DBSTAT_VTAB", cfg!(feature = "vtab")),
+    (b"ENABLE_FTS5", cfg!(feature = "fts5")),
+    (b"ENABLE_MATH_FUNCTIONS", cfg!(feature = "math")),
+    (b"ENABLE_PERCENTILE", true),
+    (b"ENABLE_RTREE", cfg!(feature = "rtree")),
+    (b"OMIT_ATTACH", !cfg!(feature = "attach")),
+    (b"OMIT_AUTOVACUUM", !cfg!(feature = "autovacuum")),
+    (b"OMIT_DATETIME_FUNCS", !cfg!(feature = "datetime")),
+    (b"OMIT_FOREIGN_KEY", !cfg!(feature = "foreign_keys")),
+    (b"OMIT_JSON", !cfg!(feature = "json")),
+    (b"OMIT_TRIGGER", !cfg!(feature = "triggers")),
+    (b"OMIT_UTF16", !cfg!(feature = "utf16")),
+    (b"OMIT_VIRTUALTABLE", !cfg!(feature = "vtab")),
+    (b"OMIT_WAL", !cfg!(feature = "wal")),
+    (b"OMIT_WINDOWFUNC", !cfg!(feature = "window")),
+    (b"THREADSAFE=0", true),
+];
+
+/// The compile options this build claims (v0.17), in order: what
+/// `sqlite_compileoption_get()` indexes.
+pub fn compile_options() -> impl Iterator<Item = &'static [u8]> {
+    COMPILE_OPTIONS
+        .iter()
+        .filter(|(_, on)| *on)
+        .map(|(n, _)| *n)
+}
+
+/// `sqlite_compileoption_used(X)` (v0.17; the pin's
+/// `sqlite3_compileoption_used`): NULL for NULL; else 1 when X,
+/// less an optional `SQLITE_` prefix, is a claimed option or the
+/// name of one before its `=` (ASCII case ignored), 0 otherwise.
+pub fn compileoption_used(v: &OwnedValue) -> OwnedValue {
+    let Some(t) = to_text(v) else {
+        return OwnedValue::Null;
+    };
+    let mut name = c_str(t.as_slice());
+    if name
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"SQLITE_"))
+    {
+        name = name.get(7..).unwrap_or(&[]);
+    }
+    let n = name.len();
+    let used = compile_options().any(|o| {
+        o.get(..n).is_some_and(|p| p.eq_ignore_ascii_case(name))
+            && !o
+                .get(n)
+                .is_some_and(|&c| c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80)
+    });
+    OwnedValue::Integer(i64::from(used))
+}
+
+/// `sqlite_compileoption_get(N)` (v0.17): the N-th claimed option
+/// (N read as the pin's 32-bit `sqlite3_value_int`), NULL when out
+/// of range.
+pub fn compileoption_get(n: i64) -> OwnedValue {
+    let n = n as i32;
+    usize::try_from(n)
+        .ok()
+        .and_then(|n| compile_options().nth(n))
+        .map_or(OwnedValue::Null, |o| {
+            let mut t = AVec::new();
+            t.extend_from_slice(o);
+            OwnedValue::Text(t)
+        })
+}
+
 /// `char(X1, ..., XN)`: the characters with these code points
 /// (each read as an integer — NULL is 0, a NUL character), UTF-8
 /// encoded; outside 0 ..= 0x10FFFF is U+FFFD; surrogates are

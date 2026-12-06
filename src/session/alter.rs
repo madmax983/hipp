@@ -1065,7 +1065,7 @@ fn target_edits(
             if matches!(step, Ast::Insert { .. }) {
                 push(target, new.as_slice(), true);
             }
-            if let Some(u) = upsert {
+            for u in upsert.into_iter().flat_map(crate::sql::Upsert::chain) {
                 // The pin renames the `excluded` qualifier too.
                 let mut refs = AVec::new();
                 upsert_refs(u, &mut refs);
@@ -1092,7 +1092,7 @@ fn target_edits(
                     push(*c, new.as_slice(), *quoted);
                 }
             }
-            if let Some(u) = upsert {
+            for u in upsert.into_iter().flat_map(crate::sql::Upsert::chain) {
                 for c in u.target.iter() {
                     if is_old(*c) {
                         push(*c, new.as_slice(), *quoted);

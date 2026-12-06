@@ -618,6 +618,12 @@ pub enum SchemaKind {
     /// view"). Drop the ON CONFLICT clause.
     #[cfg(feature = "triggers")]
     UpsertView,
+    /// `unistr()` text with a backslash not followed by `\`, four
+    /// hex digits, `u` + 4, `+` + 6 or `U` + 8 hex digits (v0.17,
+    /// `sql`; the pin's "invalid Unicode escape"). Write a literal
+    /// backslash as `\\`.
+    #[cfg(feature = "sql")]
+    UnicodeEscape,
     /// A JSON argument that is neither JSON text (RFC 8259 or
     /// JSON5) nor JSONB, or JSONB whose contents do not decode
     /// (v0.16, `json`; the pin's "malformed JSON"). Pass valid

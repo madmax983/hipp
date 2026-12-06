@@ -972,6 +972,36 @@ pub struct Upsert {
     /// ignores the predicate for non-partial indexes too.
     pub target_filter: Option<Expr>,
     pub action: UpsertAction,
+    /// The next `ON CONFLICT` clause of a chained upsert (v0.17,
+    /// #45): clauses are tried in statement order, and only the
+    /// last may omit its target.
+    #[cfg(feature = "sql")]
+    pub next: Option<Box<Upsert>>,
+}
+
+impl Upsert {
+    /// This clause and every clause chained after it, in
+    /// statement order (v0.17).
+    pub fn chain(&self) -> impl Iterator<Item = &Self> {
+        core::iter::successors(Some(self), |u| u.next())
+    }
+
+    /// The clause chained after this one (v0.17; none without the
+    /// `sql` feature, which alone parses a chain).
+    pub fn next(&self) -> Option<&Self> {
+        #[cfg(feature = "sql")]
+        return self.next.as_deref();
+        #[cfg(not(feature = "sql"))]
+        None
+    }
+
+    /// `next`, mutably.
+    pub fn next_mut(&mut self) -> Option<&mut Self> {
+        #[cfg(feature = "sql")]
+        return self.next.as_deref_mut();
+        #[cfg(not(feature = "sql"))]
+        None
+    }
 }
 
 #[derive(Debug, Clone)]

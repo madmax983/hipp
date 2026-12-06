@@ -51,7 +51,8 @@ impl Binder<'_> {
                 if let Some(s) = select {
                     b.select::<E>(s)?;
                 }
-                if let Some(u) = upsert {
+                let mut cur = upsert.as_deref_mut();
+                while let Some(u) = cur {
                     if let Some(f) = &mut u.target_filter {
                         b.expr::<E>(f)?;
                     }
@@ -67,6 +68,7 @@ impl Binder<'_> {
                             b.expr::<E>(f)?;
                         }
                     }
+                    cur = u.next_mut();
                 }
                 b.items::<E>(returning.as_mut_slice())?;
             }
