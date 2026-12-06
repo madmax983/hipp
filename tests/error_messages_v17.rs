@@ -44,6 +44,25 @@ fn fail(setup: &[&str], sql: &str) -> Error<MemError> {
 
 /// `(setup, sql, extended code, the pin's message)`.
 const CASES: &[(&[&str], &str, i32, &str)] = &[
+    // v0.17 pragmas (#55).
+    (
+        &["CREATE TABLE t(a)", "PRAGMA query_only = 1"],
+        "INSERT INTO t VALUES (1)",
+        8,
+        "attempt to write a readonly database",
+    ),
+    (
+        &["CREATE TABLE t(a)", "PRAGMA max_page_count = 2"],
+        "INSERT INTO t VALUES (zeroblob(20000))",
+        13,
+        "database or disk is full",
+    ),
+    (
+        &["CREATE TEMP TABLE x(a)", "BEGIN"],
+        "PRAGMA temp_store = 2",
+        1,
+        "temporary storage cannot be changed from within a transaction",
+    ),
     (&[], "SELECT * FROM missing", 1, "no such table: missing"),
     (
         &["CREATE TABLE t(a)"],

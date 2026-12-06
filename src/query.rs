@@ -3091,6 +3091,24 @@ fn resolve_args<E>(
     Ok(out)
 }
 
+/// Whether this build defines an SQL function of the name (v0.17,
+/// `pragma_lists`: `PRAGMA function_list` keeps the pin's rows of
+/// those only): a scalar, aggregate or window function, or (with
+/// `json`) the `->` / `->>` operators, which the pin lists as
+/// functions.
+#[cfg(feature = "pragma_lists")]
+pub(crate) fn function_known(name: &[u8]) -> bool {
+    #[cfg(feature = "window")]
+    if crate::window::WinFn::builtin(name).is_some() {
+        return true;
+    }
+    #[cfg(feature = "json")]
+    if name == b"->" || name == b"->>" {
+        return true;
+    }
+    scalar_fn(name).is_some() || agg_kind(name).is_some()
+}
+
 /// The scalar function a name calls (case-insensitive), or None
 /// for a name the pin does not define (or this build leaves out).
 /// Whether `name` is a scalar function (v0.16, `window`: OVER on

@@ -180,7 +180,17 @@ justify_over = 4096
 # checked in the pin's order) and the
 # functions unistr / unistr_quote / sqlite_source_id /
 # sqlite_compileoption_used / _get, all behind `sql`. STATUS.md.
-ratchet = 503692
+# 499,148 -> 504,936 (v0.17 pragmas, issue #55): +5,788 B under
+# `sql`: cache_size / temp_store / mmap_size / cell_size_check /
+# analysis_limit / secure_delete / query_only / max_page_count /
+# data_version / optimize, ANALYZE sampling and the partial-index
+# stat fixes (ungated correctness). Tiny unchanged. STATUS.md.
+# Merged with main (Bolt, PR #51): measured 505,736, the sum of both raises -8 B of alignment.
+# Merged with main (column names, PR #69): measured 505,744 (both raises +40 B).
+# Merged with main (error codes, PR #70) and the new pragma errors'
+# codes / messages: measured 505,720.
+# Merged with main (upsert / functions, PR #72): measured 509,472 (both raises +8 B).
+ratchet = 509472
 budget = 524288
 statics_budget = 8192
 justify_over = 16384
@@ -344,7 +354,19 @@ justify_over = 16384
 # 1,004,240 -> 1,008,984 (v0.17 upsert_chain): +4,744 B, the `full`
 # growth plus EXPLAIN QUERY PLAN's DO UPDATE per conflict check and
 # the per-clause FK / expression-index matching. STATUS.md.
-ratchet = 1008984
+# 1,003,468 -> 1,021,060 (v0.17 pragmas, issue #55): +17,592 B, the
+# full profile's +5,788 B plus the `journal_modes` leaf (MEMORY / OFF
+# / TRUNCATE / PERSIST, exclusive locking) and the `pragma_lists`
+# leaf (function_list's 196-row table, module_list, pragma_list,
+# compile_options). STATUS.md. Then 1,021,060 -> 1,020,836 (-224 B):
+# OFF is a query, as in the pin's defensive shell, so OFF mode went.
+# Merged with main (Bolt, PR #51): measured 1,021,668, the sum of both raises +16 B of alignment padding.
+# Merged with main (column names, PR #69): measured 1,020,536 (both changes -1,128 B: layout).
+# Merged with main (error codes, PR #70) and the new pragma errors'
+# codes / messages: measured 1,020,496.
+# Merged with main (upsert / functions, PR #72): measured 1,025,560 (both raises +320 B: PRAGMA compile_options now reads
+# func::COMPILE_OPTIONS, and the new functions join function_list).
+ratchet = 1025560
 budget = 1048576
 statics_budget = 8192
 justify_over = 32768
@@ -486,7 +508,16 @@ justify_over = 32768
 # -8 B (v0.17 errors): a nested BEGIN fails when stepped, not
 # also at prepare.
 # 1,108,524 -> 1,113,588 (v0.17 upsert_chain): +5,064 B, as max.
-ratchet = 1113588
+# 1,107,728 -> 1,121,688 (v0.17 pragmas, issue #55): +13,960 B, as
+# max's raise (the planner's code shares more of it). STATUS.md.
+# Then 1,121,688 -> 1,121,512 (-176 B): OFF mode removed, as in max.
+# Merged with main (Bolt, PR #51): measured 1,122,360, the sum of both raises +16 B of alignment padding.
+# Merged with main (column names, PR #69): measured 1,122,284 (both changes -48 B: layout).
+# Merged with main (error codes, PR #70) and the new pragma errors'
+# codes / messages: measured 1,122,252.
+# Merged with main (upsert / functions, PR #72): measured 1,126,508 (both raises -808 B: layout, and the one
+# compile-options list).
+ratchet = 1126508
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768

@@ -3,7 +3,7 @@
 //! thumbv7em): the heavyweight leaves. `max` is `full` + `window`,
 //! `triggers`, `foreign_keys`, `json`, `expr_index`, `without_rowid`,
 //! `utf16`, `wal`, `datetime`, `attach`, `autovacuum`, `vtab`,
-//! `rtree`, `fts5` and `explain`.
+//! `rtree`, `fts5`, `explain`, `journal_modes` and `pragma_lists`.
 //!
 //! ```text
 //! cargo run --example max --no-default-features --features max
@@ -66,6 +66,7 @@ fn main() {
         db.close().await.expect("close");
 
         wal().await;
+        journal_modes().await;
         utf16().await;
         autovacuum().await;
     });
@@ -538,6 +539,43 @@ async fn wal() {
         .expect("reopen");
     check(&mut db, "SELECT msg FROM log", &["one", "two", "three"]).await;
     check(&mut db, "PRAGMA journal_mode", &["wal"]).await;
+}
+
+async fn journal_modes() {
+    section("Journal modes and locking (feature `journal_modes`)");
+    let medium = MemStorage::new();
+    let mut db = Connection::open(medium.clone(), Config::default())
+        .await
+        .expect("open");
+    check(&mut db, "PRAGMA journal_mode = PERSIST", &["persist"]).await;
+    exec_all(
+        &mut db,
+        &[
+            "CREATE TABLE kv (k TEXT, v TEXT)",
+            "INSERT INTO kv VALUES ('a', '1')",
+        ],
+    )
+    .await;
+    // PERSIST keeps the journal after the commit, its header zeroed.
+    let kept = medium.journal_snapshot().expect("a kept journal");
+    println!("-journal kept: {} bytes, header zeroed", kept.len());
+    assert!(kept[..28].iter().all(|&b| b == 0));
+    check(&mut db, "PRAGMA journal_mode = TRUNCATE", &["truncate"]).await;
+    exec(&mut db, "INSERT INTO kv VALUES ('b', '2')").await;
+    assert_eq!(medium.journal_snapshot().map(|j| j.len()), Some(0));
+    // MEMORY journals in heap memory; OFF keeps no journal at all.
+    check(&mut db, "PRAGMA journal_mode = MEMORY", &["memory"]).await;
+    assert!(medium.journal_snapshot().is_none());
+    exec_all(&mut db, &["BEGIN", "DELETE FROM kv", "ROLLBACK"]).await;
+    check(&mut db, "SELECT count(*) FROM kv", &["2"]).await;
+    check(&mut db, "PRAGMA locking_mode = EXCLUSIVE", &["exclusive"]).await;
+    check(
+        &mut db,
+        "SELECT DISTINCT name FROM pragma_function_list WHERE name LIKE 'json_a%' ORDER BY name",
+        &["json_array", "json_array_insert", "json_array_length"],
+    )
+    .await;
+    db.close().await.expect("close");
 }
 
 async fn utf16() {

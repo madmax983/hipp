@@ -28,6 +28,8 @@ sql,vtab,rtree
 sql,vtab,without_rowid,math,fts5
 sql,vtab,without_rowid,math,fts5,fts5_delete
 sql,explain
+sql,journal_modes
+sql,pragma_lists
 sql,indexes,expr_index,planner
 query,vm
 sql,vm

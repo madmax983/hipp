@@ -4,7 +4,7 @@
 hipp = { git = "https://github.com/madmax983/hipp", default-features = false, features = ["max"] }
 ```
 
-**Budget:** 1 MiB of code on thumbv7em (ratchet 1,002,324 B). `no_std`.
+**Budget:** 1 MiB of code on thumbv7em (ratchet 1,025,560 B). `no_std`.
 **Example:** [`examples/max.rs`](../../examples/max.rs).
 
 ```bash
@@ -33,6 +33,8 @@ tables. Use it when your files come from, or go to, desktop SQLite.
 | `rtree` | the R*Tree module, with SQLite's shadow tables |
 | `fts5` | FTS5 full-text search, with SQLite's shadow tables |
 | `explain` | `EXPLAIN QUERY PLAN` |
+| `journal_modes` | `journal_mode = MEMORY / TRUNCATE / PERSIST`, `locking_mode = EXCLUSIVE` |
+| `pragma_lists` | `PRAGMA function_list`, `module_list`, `pragma_list`, `compile_options` |
 
 Every leaf can also be enabled on its own on top of `sql` (for example
 `features = ["sql", "json"]`). [`ci/feature-sets.txt`](../../ci/feature-sets.txt)
@@ -431,6 +433,52 @@ WAL here is **single-process**, as SQLite's `locking_mode=EXCLUSIVE`: the
 wal-index lives in heap memory and no `-shm` is written. A `-shm` that
 another process holds is refused (`DatabaseBusy`). Without `wal`, a WAL file
 is refused at open (`WalUnsupported`) rather than read stale.
+
+## Journal modes and locking (`journal_modes`)
+
+```text
+sqlite> PRAGMA journal_mode = PERSIST
+persist
+-journal kept: 8720 bytes, header zeroed
+sqlite> PRAGMA journal_mode = TRUNCATE
+truncate
+sqlite> PRAGMA journal_mode = MEMORY
+memory
+sqlite> SELECT count(*) FROM kv          -- after BEGIN; DELETE FROM kv; ROLLBACK
+2
+sqlite> PRAGMA locking_mode = EXCLUSIVE
+exclusive
+sqlite> SELECT DISTINCT name FROM pragma_function_list WHERE name LIKE 'json_a%' ORDER BY name
+json_array
+json_array_insert
+json_array_length
+```
+
+Each mode leaves the files SQLite leaves:
+
+- PERSIST keeps `<db>-journal` with its header zeroed. A later, smaller
+  transaction marks the end of its own records, so a crash never replays
+  the stale tail.
+- TRUNCATE cuts the journal to 0 bytes.
+- MEMORY journals in heap memory.
+- OFF is read as a query: `PRAGMA journal_mode = OFF` answers the current
+  mode and changes nothing, as in SQLite's shell, which runs in defensive
+  mode (`SQLITE_DBCONFIG_DEFENSIVE`).
+
+An in-memory database takes only MEMORY, and a transaction that has
+written keeps its mode, as on SQLite. `locking_mode = EXCLUSIVE` keeps a
+DELETE-mode journal (header zeroed) until close or the switch back to
+NORMAL, as SQLite's exclusive mode does. hipp has no other processes to lock
+out. Without `journal_modes`, the other modes and `locking_mode` are refused
+(`Unsupported`).
+
+`pragma_lists` adds `function_list`, `module_list`, `pragma_list` and
+`compile_options`. They describe this build, in SQLite's names and rows:
+only the functions, modules and pragmas compiled in, and `compile_options`
+names hipp's build in SQLite's option words (`ENABLE_FTS5`,
+`OMIT_WAL`, `THREADSAFE=0`, ...): the same list
+`sqlite_compileoption_get()` reads. Without `pragma_lists`, they are
+refused.
 
 ## UTF-16 databases (`utf16`)
 

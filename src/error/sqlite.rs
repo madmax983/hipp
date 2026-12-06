@@ -36,6 +36,9 @@ impl ResultCode {
     pub const LOCKED: Self = Self(6);
     /// `SQLITE_NOMEM`: an allocation (here: an arena or the cache) failed.
     pub const NOMEM: Self = Self(7);
+    /// `SQLITE_READONLY`: a write the connection may not make
+    /// (`PRAGMA query_only`).
+    pub const READONLY: Self = Self(8);
     /// `SQLITE_IOERR`: the storage device reported an error.
     pub const IOERR: Self = Self(10);
     /// `SQLITE_CORRUPT`: the file's bytes violate the format.
@@ -96,6 +99,7 @@ impl ResultCode {
             5 => "SQLITE_BUSY",
             6 => "SQLITE_LOCKED",
             7 => "SQLITE_NOMEM",
+            8 => "SQLITE_READONLY",
             10 => "SQLITE_IOERR",
             11 => "SQLITE_CORRUPT",
             13 => "SQLITE_FULL",
@@ -377,6 +381,13 @@ impl SchemaKind {
             Self::CannotDropColumn => (C::ERROR, "cannot drop column"),
             #[cfg(feature = "sql")]
             Self::DatabaseFull => (C::FULL, "database or disk is full"),
+            #[cfg(feature = "sql")]
+            Self::ReadOnlyDatabase => (C::READONLY, "attempt to write a readonly database"),
+            #[cfg(feature = "sql")]
+            Self::TempStoreInTransaction => (
+                C::ERROR,
+                "temporary storage cannot be changed from within a transaction",
+            ),
             Self::TableHasTriggers => (C::ERROR, "table has triggers this build cannot run"),
             #[cfg(feature = "triggers")]
             Self::DuplicateTrigger => (C::ERROR, "trigger already exists"),
