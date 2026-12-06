@@ -7350,10 +7350,8 @@ fn table_colls(t: &crate::schema::TableDef) -> AVec<crate::record::Coll> {
 }
 
 fn copy_vec(b: &[u8]) -> AVec<u8> {
-    let mut v = AVec::new();
-    for x in b {
-        v.push(*x);
-    }
+    let mut v = AVec::with_capacity(b.len());
+    v.extend_from_slice(b);
     v
 }
 
