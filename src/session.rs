@@ -1778,6 +1778,20 @@ impl<S: Storage> Connection<S> {
         self.env.notes.message()
     }
 
+    /// The byte offset in the prepared SQL that the pin's
+    /// `sqlite3_error_offset()` reports for the last call's error,
+    /// where hipp knows it (v0.17, #54, `sql`): a parse error's token,
+    /// or the name of a function or column `prepare` could not resolve
+    /// (`no such function: f`, `no such column: t.b`, `ambiguous
+    /// column name: a`, `wrong number of arguments to function f()`).
+    /// `None` otherwise. For a parse error,
+    /// [`Error::error_offset`] gives the same offset from the error.
+    #[cfg(feature = "sql")]
+    #[must_use]
+    pub fn error_offset(&self) -> Option<usize> {
+        self.env.notes.offset()
+    }
+
     /// Prepare one statement (§5.6 grammar). A stale schema
     /// cookie forces a catalog rebuild first (§5.5); a commit left
     /// mid-flight by a dropped future must be resumed or rolled
@@ -1866,6 +1880,10 @@ impl<S: Storage> Connection<S> {
         // The original statement text, retained for CREATE TABLE:
         // it is what lands in `sqlite_schema.sql` (§5.5).
         let sql_text = kept!(arena.alloc_copy_handle(sql.as_bytes()).map_err(Error::from))?;
+        // Names are handles into that copy: an error placed at one
+        // gets its offset (v0.17, #54; `Connection::error_offset`).
+        #[cfg(feature = "sql")]
+        notes.set_base(handle_bytes(&arena, sql_text));
         // Every lexer reads that copy, so a name or string literal is a
         // handle into it, not a copy of its own (v0.17 review fix,
         // `Arena::handle_or_copy`).
@@ -2604,7 +2622,7 @@ impl<S: Storage> Connection<S> {
                         }
                     }
                     let nb = handle_bytes(arena, cd.name);
-                    let col = match self.resolve_target(arena, t, nb)? {
+                    let col = match self.resolve_target(arena, t, nb, true)? {
                         // `rowid` / `oid` / `_rowid_` name no column
                         // an index can hold (v0.16 fix, ungated: hipp
                         // built the index the pin refuses with "no
@@ -2762,7 +2780,7 @@ impl<S: Storage> Connection<S> {
                     Some(names) => {
                         for n in names.iter() {
                             let nb = handle_bytes(arena, *n);
-                            let tg = self.resolve_target(arena, t, nb);
+                            let tg = self.resolve_target(arena, t, nb, false);
                             // (The pin's "table t has no column named b",
                             // v0.17, #54.)
                             #[cfg(feature = "sql")]
@@ -4491,7 +4509,7 @@ impl<S: Storage> Connection<S> {
         // Canonical target set: the rowid-alias column and the
         // rowid names all canonicalise to Target::Rowid.
         let canon = |this: &Self, name: &[u8]| -> Result<Target, S::Error> {
-            match this.resolve_target(arena, t, name)? {
+            match this.resolve_target(arena, t, name, false)? {
                 Target::Col(i) if Some(i) == t.rowid_alias => Ok(Target::Rowid),
                 other => Ok(other),
             }
@@ -4731,7 +4749,7 @@ impl<S: Storage> Connection<S> {
         let cur = crate::query::ScopeGroup::new(sources, offsets, 0);
         let mut sets = AVec::new();
         for (colname, e) in assignments.iter() {
-            let target = self.resolve_target(arena, t, handle_bytes(arena, *colname))?;
+            let target = self.resolve_target(arena, t, handle_bytes(arena, *colname), false)?;
             // v0.16: a generated column is never assigned.
             if matches!(target, Target::Col(i) if t.columns.as_slice()[i].gen_expr.is_some()) {
                 return Err(Error::Schema {
@@ -5239,7 +5257,7 @@ impl<S: Storage> Connection<S> {
             None => Access::FullScan,
             Some((colname, lit)) => {
                 let nb = handle_bytes(arena, colname);
-                match self.resolve_target(arena, t, nb)? {
+                match self.resolve_target(arena, t, nb, true)? {
                     Target::Rowid => literal_rowid(arena, lit),
                     Target::Col(i) if Some(i) == t.rowid_alias => literal_rowid(arena, lit),
                     // v0.16 (`expr_index`): the general planner
@@ -5280,7 +5298,7 @@ impl<S: Storage> Connection<S> {
                     return Err(Error::Unsupported);
                 };
                 let nb = handle_bytes(arena, *name);
-                match self.resolve_target(arena, t, nb)? {
+                match self.resolve_target(arena, t, nb, true)? {
                     Target::Col(i) => {
                         out.push(i);
                         aff.push(t.columns.as_slice()[i].affinity);
@@ -6861,6 +6879,7 @@ impl<S: Storage> Connection<S> {
         arena: &Arena,
         t: &crate::schema::TableDef,
         name: &[u8],
+        placed: bool,
     ) -> Result<Target, S::Error> {
         for (i, c) in t.columns.iter().enumerate() {
             if eq_ci(handle_bytes(&self.catalog_arena, c.name), name) {
@@ -6872,6 +6891,20 @@ impl<S: Storage> Connection<S> {
         {
             return Ok(Target::Rowid);
         }
+        // (The pin places a column it resolves as an expression, not
+        // an UPDATE target or an INSERT column list: `placed`.)
+        #[cfg(feature = "sql")]
+        if placed {
+            return Err(crate::error::named_err!(
+                @at name;
+                arena,
+                UnknownColumn,
+                b"no such column: ",
+                name
+            ));
+        }
+        #[cfg(not(feature = "sql"))]
+        let _ = placed;
         Err(crate::error::named_err!(
             arena,
             UnknownColumn,

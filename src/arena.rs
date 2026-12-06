@@ -183,6 +183,15 @@ impl Arena {
         }
     }
 
+    /// `note`, placed at `name` (its offset in the SQL being prepared:
+    /// `crate::error::Notes::note_at`).
+    #[cfg(feature = "sql")]
+    pub(crate) fn note_at(&self, kind: crate::error::SchemaKind, parts: &[&[u8]], name: &[u8]) {
+        if let Some(n) = &self.notes {
+            n.note_at(kind, parts, name);
+        }
+    }
+
     /// Caller-backed arena (SPEC §7.5.6): the whole scope lives inside
     /// one lent slab; `max` becomes the slab length and exhaustion is
     /// the only growth policy. The slab is NOT copied and NOT owned:

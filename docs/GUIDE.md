@@ -353,6 +353,10 @@ sees the same thing:
   still borrows the connection. Where hipp does not know a name (a
   schema qualifier it dropped, `main.t`), the message is the error's own
   text, never another object's name.
+- `db.error_offset()` (`full` and up) is SQLite's `sqlite3_error_offset()`:
+  the byte offset in the prepared SQL of a parse error's token, or of the
+  function or column name `prepare` could not resolve (`no such
+  function: f`, `no such column: t.b`), else `None`.
 - `e.message()`, and `Display` (`{e}`), are the error's own text: the
   errors carry no strings (they are plain values, in every profile), so
   where SQLite names an object they stop before the name (`no such

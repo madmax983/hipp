@@ -1238,12 +1238,44 @@ pub(crate) fn named<E>(arena: &crate::arena::Arena, kind: SchemaKind, parts: &[&
     Error::Schema { kind }
 }
 
+/// `named`, for an error the pin places at `name` in the statement
+/// text (its `%#T` / `sqlite3RecordErrorOffsetOfExpr`: the function
+/// or column name), so `Connection::error_offset` can report it.
+#[cfg(feature = "sql")]
+#[inline(always)]
+pub(crate) fn named_at<E>(
+    arena: &crate::arena::Arena,
+    kind: SchemaKind,
+    parts: &[&[u8]],
+    name: &[u8],
+) -> Error<E> {
+    arena.note_at(kind, parts, name);
+    Error::Schema { kind }
+}
+
 /// `Error::Schema { kind: SchemaKind::$kind }` (v0.17, #54): with
 /// `sql`, its full message — the concatenation of the byte-string
 /// parts — is noted in `$arena`'s connection notes first (`named`).
 /// Without `sql` the parts are not evaluated, so the profiles without
 /// it compile the plain error.
 macro_rules! named_err {
+    // Placed at `$at` (`named_at`).
+    (@at $at:expr; $arena:expr, $kind:ident, $($part:expr),+ $(,)?) => {{
+        #[cfg(feature = "sql")]
+        let e = $crate::error::named_at(
+            $arena,
+            $crate::error::SchemaKind::$kind,
+            &[$($part),+],
+            $at,
+        );
+        #[cfg(not(feature = "sql"))]
+        let _ = $arena;
+        #[cfg(not(feature = "sql"))]
+        let e = $crate::error::Error::Schema {
+            kind: $crate::error::SchemaKind::$kind,
+        };
+        e
+    }};
     ($arena:expr, $kind:ident, $($part:expr),+ $(,)?) => {{
         #[cfg(feature = "sql")]
         let e = $crate::error::named($arena, $crate::error::SchemaKind::$kind, &[$($part),+]);

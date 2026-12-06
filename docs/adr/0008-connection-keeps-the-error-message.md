@@ -26,6 +26,9 @@
    error they return; the message is the note only when the kinds
    match, else the error's own text. A site that records nothing reads
    as the plain message, never as another object's name.
+   `Connection::error_offset` follows the same rule: a site that places
+   the name (`named_at`, the pin's `%#T`) records its address, which
+   becomes an offset when it lies in the text `prepare` is planning.
 4. **Without `sql`, nothing is compiled.** `named_err!` evaluates no
    name, and `prepare` / `step` record at their exits inline (a macro
    that is the identity without `sql`), not through a wrapper future:
@@ -38,6 +41,6 @@
 - Names are added site by site: the unit's STATUS entry lists the sites
   covered and the gaps (dropped schema qualifiers, upsert / REPLACE
   conflicts, STRICT, foreign keys).
-- full / max / xl grow by 4.9–5.2 KB for the recording and the
+- full / max / xl grow by 5.2–5.5 KB for the recording and the
   constraint helpers. Tiny grows only by an
   unrelated correctness fix in the same unit (duplicate column names).

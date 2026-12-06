@@ -26,9 +26,14 @@ pub(crate) struct Notes(RefCell<Inner>);
 
 #[derive(Default)]
 struct Inner {
-    /// The last named error raised in the current call: its kind and
-    /// full message.
-    note: Option<(SchemaKind, AVec<u8>)>,
+    /// The last named error raised in the current call: its kind,
+    /// full message, and the byte offset of the name in the prepared
+    /// SQL where the pin reports one (`sqlite3_error_offset`).
+    note: Option<(SchemaKind, AVec<u8>, Option<usize>)>,
+    /// The address range of the SQL text `prepare` is planning (the
+    /// statement arena's copy), whose names are handles into it:
+    /// `note_at` turns a name's address into its offset.
+    base: (usize, usize),
     /// What the last call failed with (`None`: it succeeded).
     last: Option<Error<()>>,
     /// That call's SQL text (a parse error's message quotes it).
@@ -50,7 +55,27 @@ impl Notes {
     /// Record the full message of the `kind` error being raised.
     pub(crate) fn note(&self, kind: SchemaKind, parts: &[&[u8]]) {
         if let Ok(mut i) = self.0.try_borrow_mut() {
-            i.note = joined(parts).map(|m| (kind, m));
+            i.note = joined(parts).map(|m| (kind, m, None));
+        }
+    }
+
+    /// `note`, for an error the pin places at `name` (its
+    /// `sqlite3RecordErrorOffsetOfExpr`): when `name` lies in the text
+    /// being prepared, its offset there is kept too.
+    pub(crate) fn note_at(&self, kind: SchemaKind, parts: &[&[u8]], name: &[u8]) {
+        if let Ok(mut i) = self.0.try_borrow_mut() {
+            let (start, len) = i.base;
+            let at = (name.as_ptr() as usize).wrapping_sub(start);
+            let off = (len > 0 && at < len).then_some(at);
+            i.note = joined(parts).map(|m| (kind, m, off));
+        }
+    }
+
+    /// `prepare` plans `sql` (the statement arena's copy): names in it
+    /// get offsets (`note_at`).
+    pub(crate) fn set_base(&self, sql: &[u8]) {
+        if let Ok(mut i) = self.0.try_borrow_mut() {
+            i.base = (sql.as_ptr() as usize, sql.len());
         }
     }
 
@@ -58,10 +83,11 @@ impl Notes {
     #[inline]
     pub(crate) fn begin(&self) {
         if let Ok(mut i) = self.0.try_borrow_mut()
-            && (i.note.is_some() || i.last.is_some())
+            && (i.note.is_some() || i.last.is_some() || i.base.1 > 0)
         {
             i.note = None;
             i.last = None;
+            i.base = (0, 0);
         }
     }
 
@@ -87,7 +113,7 @@ impl Notes {
             s.push_str("not an error");
             return s;
         };
-        if let (Error::Schema { kind }, Some((k, m))) = (e, &i.note)
+        if let (Error::Schema { kind }, Some((k, m, _))) = (e, &i.note)
             && kind == k
         {
             if s.try_reserve(m.len()).is_ok() {
@@ -101,6 +127,20 @@ impl Notes {
             let _ = write!(s, "{}", e.message_in(sql));
         }
         s
+    }
+}
+
+impl Notes {
+    /// The pin's `sqlite3_error_offset()` for the last call, where hipp
+    /// knows it: the byte offset of a named error's name in the
+    /// prepared SQL, or of a parse error's token.
+    pub(crate) fn offset(&self) -> Option<usize> {
+        let i = self.0.try_borrow().ok()?;
+        match (&i.last, &i.note) {
+            (Some(Error::Schema { kind }), Some((k, _, off))) if kind == k => *off,
+            (Some(e), _) => e.error_offset(core::str::from_utf8(i.sql.as_slice()).ok()?),
+            (None, _) => None,
+        }
     }
 }
 

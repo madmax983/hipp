@@ -571,3 +571,93 @@ fn the_oracle_agrees() {
         );
     }
 }
+
+/// `prepare` of `sql` after `CREATE TABLE t(a); CREATE TABLE u(a)`:
+/// the connection's message and `error_offset`.
+fn offset_of(sql: &str) -> (String, Option<usize>) {
+    block_on(async {
+        let mut db = Connection::open(MemStorage::new(), Config::default())
+            .await
+            .expect("open");
+        for s in ["CREATE TABLE t(a)", "CREATE TABLE u(a)"] {
+            let mut st = db.prepare(s).await.expect("setup prepares");
+            while let Step::Row = st.step().await.expect("setup steps") {}
+        }
+        assert!(db.prepare(sql).await.is_err(), "{sql} fails to prepare");
+        (db.error_message(), db.error_offset())
+    })
+}
+
+/// `sqlite3_error_offset()` for a name the pin places (its `%#T` and
+/// `sqlite3RecordErrorOffsetOfExpr`): the function name, or a column
+/// reference's first part. A table name has none; a parse error has
+/// its token's. The pin's offsets, as SQLite 3.45 and later report
+/// them (the shell's `^--- error here` context lines).
+#[test]
+fn named_errors_carry_the_pins_offset() {
+    for (sql, msg, off) in [
+        ("SELECT nosuch(1)", "no such function: nosuch", Some(7)),
+        (
+            "SELECT abs(1,2)",
+            "wrong number of arguments to function abs()",
+            Some(7),
+        ),
+        ("SELECT t.zz FROM t", "no such column: t.zz", Some(7)),
+        ("SELECT a FROM t, u", "ambiguous column name: a", Some(7)),
+        ("SELECT  b FROM (SELECT 1 a)", "no such column: b", Some(8)),
+        ("SELECT a FROM t WHERE zz=1", "no such column: zz", Some(22)),
+        (
+            "SELECT 1 FROM t ORDER BY qq",
+            "no such column: qq",
+            Some(25),
+        ),
+        ("SELECT * FROM nope", "no such table: nope", None),
+        (
+            "UPDATE t SET a=1 WHERE zz=2",
+            "no such column: zz",
+            Some(23),
+        ),
+        ("DELETE FROM t WHERE zz=1", "no such column: zz", Some(20)),
+        ("CREATE INDEX i ON t(zz)", "no such column: zz", Some(20)),
+        ("UPDATE t SET zz=1", "no such column: zz", None),
+        (
+            "INSERT INTO t(zz) VALUES(1)",
+            "table t has no column named zz",
+            None,
+        ),
+        (
+            "SELECT count(*,1) FROM t",
+            "near \",\": syntax error",
+            Some(14),
+        ),
+    ] {
+        assert_eq!(offset_of(sql), (msg.to_string(), off), "{sql}");
+    }
+    // A later success, or a step error, carries no offset.
+    block_on(async {
+        let mut db = Connection::open(MemStorage::new(), Config::default())
+            .await
+            .expect("open");
+        assert!(db.prepare("SELECT nosuch(1)").await.is_err());
+        assert_eq!(db.error_offset(), Some(7));
+        let mut st = db.prepare("SELECT 1").await.expect("prepares");
+        while let Step::Row = st.step().await.expect("steps") {}
+        drop(st);
+        assert_eq!(db.error_offset(), None);
+        let mut st = db
+            .prepare("CREATE TABLE u(a UNIQUE)")
+            .await
+            .expect("prepares");
+        while let Step::Row = st.step().await.expect("steps") {}
+        drop(st);
+        for _ in 0..2 {
+            let mut st = db
+                .prepare("INSERT INTO u VALUES (1)")
+                .await
+                .expect("prepares");
+            while let Ok(Step::Row) = st.step().await {}
+        }
+        assert_eq!(db.error_message(), "UNIQUE constraint failed: u.a");
+        assert_eq!(db.error_offset(), None);
+    });
+}

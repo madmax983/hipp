@@ -60,11 +60,17 @@ below.
 **Evidence.** `tests/error_names_v17.rs` (72 exact messages, 4 gaps
 checked to drop only a schema qualifier, the oracle's own text for all
 76, success clears the message, parse errors, OR IGNORE does not leak a
-name, TEMP and trigger-program errors, `Statement::error_message`),
+name, TEMP and trigger-program errors, `Statement::error_message`, and
+`error_offset` for 14 statements against the pin's
+`sqlite3_error_offset`, checked through libsqlite3 3.45.1 with ctypes:
+the function or column name, none for a table or an UPDATE target),
+`hipp-cli/tests/cli_v17_errors.rs` (every line byte for byte with the
+pin, its `^--- error here` context included: CI's pin showed it for
+`no such function`),
 `tests/duplicate_column_v17.rs` (tiny too), `examples/full.rs`
 (`fails_as` now checks the named messages). Size vs main: tiny +176 B
 (the duplicate-column fix; without `sql` the notes and the recording
-compile out), full +4,872 B, max +5,032 B, xl +5,232 B: the per-site
+compile out), full +5,200 B, max +5,336 B, xl +5,536 B: the per-site
 recording, the constraint helpers (`session::errname`), the CHECK label
 walk, and the recording at `prepare` / `step`'s exits. (Those record
 inline, not through a wrapper future: wrapping `step` overflowed the
@@ -82,8 +88,9 @@ layout depth of the embassy example's task, and a wrapper cost tiny
   give the plain message.
 - The trigger program's own prepare records names; the statements a
   view, CTE or `table_info` helper plans in an arena of its own do not.
-- Still no offsets for named errors, so the CLI prints no context lines
-  for them (the pin points at the name).
+- Offsets: only the function and column names `prepare` resolves are
+  placed (`Connection::error_offset`). A qualified `main.t.b` is placed
+  at `t`, where the pin points at `main`.
 
 ### Parity: LIKE / GLOB prefix optimisation (2026-12-06, issue #59)
 

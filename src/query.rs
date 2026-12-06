@@ -2382,8 +2382,13 @@ fn resolve_col_ref<E>(
         };
         let col = handle_bytes(arena, name);
         return Err(match table {
-            Some(t) => crate::error::named(arena, k, &[what, handle_bytes(arena, t), b".", col]),
-            None => crate::error::named(arena, k, &[what, col]),
+            // (Placed at the reference's first part, as the pin's
+            // `sqlite3RecordErrorOffsetOfExpr` walks a TK_DOT left.)
+            Some(t) => {
+                let tb = handle_bytes(arena, t);
+                crate::error::named_at(arena, k, &[what, tb, b".", col], tb)
+            }
+            None => crate::error::named_at(arena, k, &[what, col], col),
         });
     }
     let r = r?;
@@ -3537,6 +3542,7 @@ fn resolve_call_body<E>(
         }
         if !star && (args.len() < want.0 || args.len() > want.1) {
             return Err(crate::error::named_err!(
+                @at name;
                 arena,
                 WrongArgumentCount,
                 b"wrong number of arguments to function ",
@@ -3652,6 +3658,7 @@ fn resolve_call_body<E>(
     }
     let Some(f) = scalar_fn(name) else {
         return Err(crate::error::named_err!(
+            @at name;
             arena,
             UnknownFunction,
             b"no such function: ",
@@ -3685,6 +3692,7 @@ fn resolve_call_body<E>(
     }
     if args.len() < want.0 || args.len() > want.1 {
         return Err(crate::error::named_err!(
+            @at name;
             arena,
             WrongArgumentCount,
             b"wrong number of arguments to function ",

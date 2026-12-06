@@ -142,7 +142,7 @@ const CASES: &[Case] = &[
         args: &[":memory:"],
         stdin: ".read f.sql\n",
         file: "SELECT 1;\nSELECT nosuch(1);\n",
-        hipp: "Parse error near line 2 of f.sql: no such function: nosuch\n",
+        hipp: "Parse error near line 2 of f.sql: no such function: nosuch\n  SELECT nosuch(1);\n         ^--- error here\n",
     },
     Case {
         args: &[":memory:", ".read f.sql"],

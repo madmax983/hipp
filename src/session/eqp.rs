@@ -2709,7 +2709,7 @@ fn legacy_lookup<S: Storage>(
             ) else {
                 return (false, None);
             };
-            match conn.resolve_target(arena, t, handle_bytes(arena, *name)) {
+            match conn.resolve_target(arena, t, handle_bytes(arena, *name), true) {
                 Ok(Target::Rowid) => (true, None),
                 Ok(Target::Col(i)) if Some(i) == t.rowid_alias => (true, None),
                 #[cfg(all(feature = "indexes", not(feature = "expr_index")))]

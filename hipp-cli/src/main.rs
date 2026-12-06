@@ -1057,7 +1057,10 @@ fn err_msg<S: hipp::Storage>(
     if rc > 1 && matches!(phase, Phase::Prepare) {
         let _ = write!(m, " ({rc})");
     }
-    if let (Phase::Prepare, Some(off)) = (phase, e.error_offset(sql)) {
+    // (A name the pin places, `no such function: f`, has its offset
+    // in the connection: v0.17, #54.)
+    let off = e.error_offset(sql).or_else(|| db.error_offset());
+    if let (Phase::Prepare, Some(off)) = (phase, off) {
         m.push_str(&error_context(rest, off));
     }
     m
