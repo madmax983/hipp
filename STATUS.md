@@ -15,6 +15,29 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### Parity: reserved keywords are never names (2026-12-06, issue #71)
+
+**Built (ungated, every profile with the expression grammar).** The
+parser's `reserved()` list (the pin's keywords outside `%fallback ID`)
+now guards every `nm` / `id` the grammar reads: an expression's column
+or function name (`expr_primary`), each part of `a.b` / `a.b.c`, a
+`name.*` qualifier, `name()` (table, INSERT column list, schema
+qualifier), `plain_name()` (UPDATE SET), `USING (...)` and a CTE's name
+and column list. The join keywords and INDEXED still pass (`nm = true`),
+as on the pin. A bare CAST / RAISE (keywords the pin shifts as the
+start of their own forms) is a syntax error at the next token.
+
+**Evidence.** `tests/reserved_words_v17.rs`: 27 refused statements with
+the pin's messages (probed on Python's sqlite3 3.53.1), re-checked on
+the oracle CI runs (`the_oracle_refuses_the_same_statements`), and the
+names that stay names (quoted, fallback, join keywords, INDEXED,
+`x.cast`). The workspace suite against main with the same approximate
+oracle (apt's 3.45.1) had no new failures.
+
+**Honest gaps.** `SELECT a AS from` is refused at `AS` (the pin: at
+`from`): `opt_alias` cannot fail, so it leaves the AS for the caller.
+None other known.
+
 ### Parity: pragmas — journal modes and the refused pragmas (2026-12-04, issue #55)
 
 **Built.**
@@ -225,7 +248,9 @@ went).
   differ from the pin's for errors hipp finds later or earlier.
 - Found while testing: hipp accepts reserved words as column names in
   expressions (`SELECT FROM t`, `WHERE ORDER`), where the pin says `near
-  "FROM": syntax error`; hipp then fails with `no such column`.
+  "FROM": syntax error`; hipp then fails with `no such column`
+  (closed in v0.17, #71: reserved keywords).
+
 ### API: result column names and declared types (2026-12-04, #53)
 
 `Statement::column_name(i)` / `Statement::column_decltype(i)` (feature

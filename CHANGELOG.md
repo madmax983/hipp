@@ -5,6 +5,19 @@ All notable changes to hipp. Versions follow the milestones in
 
 ## Unreleased (0.17)
 
+### Reserved keywords are never names (issue #71)
+
+- Fix (ungated): a reserved keyword where a name goes is a syntax error
+  at that word, as on SQLite. `SELECT FROM t` is
+  `near "FROM": syntax error`; it used to fail later with
+  `no such column`, and `SELECT t.from FROM t` read a column named
+  `from`. This covers result columns, qualifiers (`t.from`, `from.*`),
+  INSERT and UPDATE column lists, `USING (...)`, CTE names and their
+  columns, and table names. SQLite's fallback keywords (`key`,
+  `replace`, `abort`, ...), the join keywords and `indexed` stay names,
+  and quoting makes any word a name. A bare `cast` or `raise` fails at
+  the token after it, as on SQLite.
+
 ### Pragmas and journal modes (issue #55)
 
 - `PRAGMA journal_mode` takes `MEMORY`, `TRUNCATE` and `PERSIST`, and `PRAGMA locking_mode` takes `EXCLUSIVE`, with
