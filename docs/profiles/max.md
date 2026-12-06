@@ -218,7 +218,8 @@ sqlite> PRAGMA index_xinfo(users_email_lower)
 
 Expression and partial indexes are maintained on every write path, and
 UNIQUE is enforced over the rows a partial index's WHERE admits. The access
-planner answers equality, IN and range terms (and ORDER BY) through the
+planner answers equality, IN and range terms (and ORDER BY; a LIKE or GLOB
+with a fixed prefix is a range, as SQLite's LIKE optimisation) through the
 rowid, PRIMARY KEY, UNIQUE, ordinary, partial and expression indexes, in
 SQLite's row order.
 
@@ -342,6 +343,8 @@ sqlite> EXPLAIN QUERY PLAN SELECT * FROM sales WHERE region = 'north' ORDER BY m
 `--USE TEMP B-TREE FOR ORDER BY
 sqlite> EXPLAIN QUERY PLAN SELECT * FROM sales WHERE id = 3
 `--SEARCH sales USING INTEGER PRIMARY KEY (rowid=?)
+sqlite> EXPLAIN QUERY PLAN SELECT * FROM sales WHERE region GLOB 'no*'
+`--SEARCH sales USING INDEX sales_region (region>? AND region<?)
 sqlite> EXPLAIN QUERY PLAN SELECT region, count(*) FROM sales GROUP BY region
 `--SCAN sales USING COVERING INDEX sales_region
 ```
