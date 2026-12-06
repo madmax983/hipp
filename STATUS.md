@@ -15,6 +15,50 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### Parity: LIKE / GLOB prefix optimisation (2026-12-06, issue #59)
+
+**Built (`expr_index`: max, xl).**
+- `xplan::like_terms` is the pin's `isLikeOrGlob` + `exprAnalyze` LIKE
+  block (whereexpr.c, 3.54.1): `x LIKE p`, `like(p, x)`, `like(p, x,
+  e)` with a one-character escape that is not a wildcard, and `glob(p,
+  x)`, over a literal pattern in a top-level conjunct. The prefix stops
+  at the first wildcard, U+FFFD / malformed UTF-8 or 0xff; escapes are
+  removed; a left operand that is not a TEXT column refuses a prefix
+  (or its successor) that reads as a number, or `-`. LIKE adds `x >=
+  UPPER COLLATE NOCASE` and `x < lower+1 COLLATE NOCASE` (an `@` last
+  clears `isComplete`), GLOB the BINARY pair; the last byte is
+  incremented past 0xbf runs as the pin does.
+- The pair is used only together (`TERM_LIKEOPT`: the upper bound never
+  stands alone or pairs with another lower bound). It stands for the
+  LIKE in the cost estimate only when the pattern is complete
+  (`markTermAsChild`); hipp still checks the LIKE on every row, which
+  gives the pin's rows (its TERM_LIKECOND skips it only where it holds).
+- The scan reads the range as TEXT and then as BLOB (`Bound::like`,
+  `xindex::like_passes`: the pin's `iLikeRepCntr` loop and OP_String8
+  P3/P5), BLOB first where the walk meets BLOBs first.
+
+**Evidence.** `tests/like_opt_v17.rs`: 28 fixed queries (NOCASE /
+BINARY / no-affinity columns, escapes, `@`, 0xff, non-ASCII, NOT LIKE,
+OR, joins, rowid, a DESC index, ORDER BY both ways, BLOB rows) and 120
+generated patterns: rows in order and EXPLAIN QUERY PLAN against the
+oracle; UPDATE / DELETE through the range. Checked locally against
+Python's sqlite3 3.53.1 (whereexpr.c's LIKE code is unchanged in
+3.54.1); CI's pin is the check of record. `examples/max.rs` checks the
+GLOB plan. Size vs main: tiny and full unchanged, max +3,800 B,
+xl +5,392 B (past `justify_over` for neither).
+
+**Honest gaps.**
+- A bound parameter as the pattern: the pin plans with the bound value
+  (and re-prepares on rebind); hipp's EXPLAIN QUERY PLAN of such a
+  statement shows the scan.
+- Under `PRAGMA case_sensitive_like` the pin's LIKE ranges are BINARY;
+  hipp keeps the NOCASE pair (rows are the same, the plan may differ).
+- A UTF-16LE database: the pin's prefix stops at the first non-ASCII
+  character; hipp reads the whole index in order for such a prefix
+  (`like_passes`: the same rows in the same order), so its EXPLAIN QUERY
+  PLAN still shows the range.
+- `full` (no `expr_index`) keeps its scan.
+
 ### Parity: file bytes — change counter and schema hash order (2026-12-06, issue #66)
 
 **Built (ungated).**

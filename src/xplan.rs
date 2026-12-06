@@ -61,8 +61,8 @@
 //! never the rows): without `planner`, join reordering (sources run
 //! in FROM order, each with its own best loop), automatic indexes and
 //! every `sqlite_stat1` estimate; without `planner`, the
-//! MULTI-INDEX OR plan and skip-scans; in every build the LIKE prefix
-//! optimisation and `sqlite_stat4`.
+//! MULTI-INDEX OR plan and skip-scans; in every build `sqlite_stat4`.
+//! The LIKE / GLOB prefix optimisation (#59) is modelled: `like_terms`.
 
 use crate::arena::AVec;
 use crate::query::{RExpr, RefRange, binary_coll, expr_coll, expr_refs_range, same_expr};
@@ -248,6 +248,11 @@ pub struct Term {
     /// OR-to-IN) inherit their parent's (`markTermAsChild`).
     #[cfg(feature = "planner")]
     pub truth: i32,
+    /// The pin's LIKE optimisation range (`TERM_LIKEOPT`, #59): 1 for
+    /// the lower bound `x >= 'ABC'`, 2 for its upper bound `x <
+    /// 'abd'` (the next term), 0 otherwise. They are only used as a
+    /// pair, and the scan also reads the same range as BLOBs.
+    pub like: u8,
 }
 
 impl Term {
@@ -613,6 +618,7 @@ fn add_terms(
             lateral,
             isnull,
             vnull: false,
+            like: 0,
             #[cfg(feature = "planner")]
             virt,
             #[cfg(feature = "planner")]
@@ -682,6 +688,7 @@ fn add_terms(
                     lateral,
                     isnull: false,
                     vnull: false,
+                    like: 0,
                     #[cfg(feature = "planner")]
                     virt: false,
                     #[cfg(feature = "planner")]
@@ -706,6 +713,7 @@ fn add_terms(
                 lateral,
                 isnull: false,
                 vnull: false,
+                like: 0,
                 #[cfg(feature = "planner")]
                 virt: false,
                 #[cfg(feature = "planner")]
@@ -754,6 +762,7 @@ fn add_terms(
                 lateral,
                 isnull: false,
                 vnull: false,
+                like: 0,
                 #[cfg(feature = "planner")]
                 virt: false,
                 #[cfg(feature = "planner")]
@@ -775,6 +784,7 @@ fn add_terms(
                 lateral: false,
                 isnull: true,
                 vnull: false,
+                like: 0,
                 #[cfg(feature = "planner")]
                 virt: false,
                 #[cfg(feature = "planner")]
@@ -799,13 +809,204 @@ fn add_terms(
                 lateral: false,
                 isnull: false,
                 vnull: true,
+                like: 0,
                 #[cfg(feature = "planner")]
                 virt: true,
                 #[cfg(feature = "planner")]
                 truth: tp,
             });
         }
+        RExpr::Like(x, p, false) => like_terms(ci, tp, x, p, None, false, s, avail, out),
+        RExpr::Scalar(crate::query::ScalarFn::Like, a) => match a.as_slice() {
+            [p, x] => like_terms(ci, tp, x, p, None, false, s, avail, out),
+            [p, x, RExpr::Literal(crate::record::OwnedValue::Text(e))] => {
+                // The pin's `sqlite3IsLikeFunction`: one escape
+                // character, not a wildcard.
+                if let [c] = e.as_slice()
+                    && *c != b'%'
+                    && *c != b'_'
+                {
+                    like_terms(ci, tp, x, p, Some(*c), false, s, avail, out);
+                }
+            }
+            _ => {}
+        },
+        RExpr::Scalar(crate::query::ScalarFn::Glob, a) => {
+            if let [p, x] = a.as_slice() {
+                like_terms(ci, tp, x, p, None, true, s, avail, out);
+            }
+        }
         _ => {}
+    }
+}
+
+/// The pin's `isLikeOrGlob` prefix (#59): the pattern's bytes before
+/// its first wildcard, escapes removed, and whether the pattern is
+/// that prefix and one trailing `%` / `*` (`isComplete`). `None`
+/// where the pin does not optimise: a leading wildcard, a prefix
+/// that is only an escape, malformed UTF-8 or U+FFFD cut short.
+pub(crate) fn like_prefix(z: &[u8], glob: bool, esc: Option<u8>) -> Option<(AVec<u8>, bool)> {
+    let wc: [u8; 4] = if glob {
+        [b'*', b'?', b'[', 0]
+    } else {
+        [b'%', b'_', 0, esc.unwrap_or(0)]
+    };
+    let at = |i: usize| z.get(i).copied().unwrap_or(0);
+    let mut cnt = 0usize;
+    let mut c;
+    loop {
+        c = at(cnt);
+        if c == 0 || c == wc[0] || c == wc[1] || c == wc[2] {
+            break;
+        }
+        cnt += 1;
+        if c == wc[3] && at(cnt) > 0 && at(cnt) < 0x80 {
+            cnt += 1;
+        } else if c >= 0x80 {
+            // `sqlite3Utf8Read` from the lead byte.
+            let mut v = u32::from(c);
+            let mut end = cnt;
+            if c >= 0xc0 {
+                v &= match c {
+                    0xc0..=0xdf => 0x1f,
+                    0xe0..=0xef => 0x0f,
+                    0xf0..=0xf7 => 0x07,
+                    0xf8..=0xfb => 0x03,
+                    0xfc..=0xfd => 0x01,
+                    _ => 0,
+                };
+                while at(end) & 0xc0 == 0x80 {
+                    v = (v << 6) + u32::from(at(end) & 0x3f);
+                    end += 1;
+                }
+                if v < 0x80 || v & 0xFFFF_F800 == 0xD800 || v & 0xFFFF_FFFE == 0xFFFE {
+                    v = 0xFFFD;
+                }
+            }
+            if c == 0xff || v == 0xFFFD {
+                cnt -= 1;
+                break;
+            }
+            cnt = end;
+        }
+    }
+    let ok = (cnt > 1 || (cnt > 0 && at(0) != wc[3])) && at(cnt.checked_sub(1)?) != 0xff;
+    if !ok {
+        return None;
+    }
+    let complete = c == wc[0] && at(cnt + 1) == 0;
+    let mut out = AVec::new();
+    let mut i = 0;
+    while i < cnt {
+        if at(i) == wc[3] {
+            i += 1;
+        }
+        out.push(at(i));
+        i += 1;
+    }
+    Some((out, complete))
+}
+
+/// The pin's LIKE / GLOB optimisation terms (#59; `exprAnalyze`):
+/// `x LIKE 'aBc%'` adds the virtual pair `x >= 'ABC' COLLATE NOCASE`
+/// and `x < 'abd' COLLATE NOCASE` (GLOB: BINARY, the prefix as
+/// written). Only a literal pattern is read. When the pattern is the
+/// prefix and one trailing `%` / `*`, the pair stands for the LIKE
+/// (`markTermAsChild`). The LIKE itself is still checked on every
+/// row, which gives the pin's rows in every case.
+#[allow(clippy::too_many_arguments)]
+fn like_terms(
+    ci: usize,
+    tp: i32,
+    x: &RExpr,
+    p: &RExpr,
+    esc: Option<u8>,
+    glob: bool,
+    s: &Src,
+    avail: &dyn Fn(&RExpr) -> Option<bool>,
+    out: &mut AVec<Term>,
+) {
+    #[cfg(not(feature = "planner"))]
+    let _ = tp;
+    let RExpr::Literal(crate::record::OwnedValue::Text(z)) = strip(p) else {
+        return;
+    };
+    let key = strip(x);
+    if !s.reads(key) {
+        return;
+    }
+    let Some((prefix, mut complete)) = like_prefix(z.as_slice(), glob, esc) else {
+        return;
+    };
+    // A left operand that is not a TEXT column may hold numbers: a
+    // prefix (or its successor) that reads as a number is refused.
+    if !matches!(x, RExpr::Column(_, Affinity::Text, _)) {
+        let num = |b: &[u8]| crate::record::text_to_number(b).is_some();
+        let mut next = prefix.clone();
+        if let Some(l) = next.as_mut_slice().last_mut() {
+            *l = l.wrapping_add(1);
+        }
+        let is_num = num(prefix.as_slice()) || (prefix.as_slice() == b"-") || num(next.as_slice());
+        if is_num {
+            return;
+        }
+    }
+    let nocase = !glob;
+    let mut lo = prefix.clone();
+    let mut hi = prefix;
+    if nocase {
+        for (a, b) in lo
+            .as_mut_slice()
+            .iter_mut()
+            .zip(hi.as_mut_slice().iter_mut())
+        {
+            *a = a.to_ascii_uppercase();
+            *b = b.to_ascii_lowercase();
+        }
+    }
+    {
+        let h = hi.as_mut_slice();
+        let Some(mut i) = h.len().checked_sub(1) else {
+            return;
+        };
+        if nocase {
+            if h[i] == b'A' - 1 {
+                complete = false;
+            }
+            h[i] = h[i].to_ascii_lowercase();
+        }
+        while h[i] == 0xbf && i > 0 {
+            h[i] = 0x80;
+            i -= 1;
+        }
+        h[i] = h[i].wrapping_add(1);
+    }
+    let coll = if nocase { Coll::NoCase } else { Coll::Binary };
+    let lo_v = RExpr::Literal(crate::record::OwnedValue::Text(lo));
+    let hi_v = RExpr::Literal(crate::record::OwnedValue::Text(hi));
+    let (Some(lateral), Some(aff)) = (avail(&lo_v), crate::query::index_probe_aff(x, &lo_v)) else {
+        return;
+    };
+    // (Not a child of the LIKE unless complete: the LIKE's own
+    // estimate then still applies, `whereLoopOutputAdjust`.)
+    let parent = if complete { ci } else { usize::MAX };
+    for (op, val, like) in [(TOp::Ge, lo_v, 1u8), (TOp::Lt, hi_v, 2u8)] {
+        out.push(Term {
+            parent,
+            key: key.clone(),
+            op,
+            val,
+            coll,
+            aff,
+            lateral,
+            isnull: false,
+            vnull: false,
+            like,
+            #[cfg(feature = "planner")]
+            virt: true,
+            #[cfg(feature = "planner")]
+            truth: if complete { tp } else { 1 },
+        });
     }
 }
 
@@ -887,6 +1088,7 @@ pub(crate) fn or_in(
         lateral,
         isnull: false,
         vnull: false,
+        like: 0,
         #[cfg(feature = "planner")]
         virt: true,
         #[cfg(feature = "planner")]
@@ -1385,6 +1587,9 @@ pub struct Bound {
     pub e: RExpr,
     pub incl: bool,
     pub aff: Option<Affinity>,
+    /// A LIKE optimisation bound (#59): the range is read twice, as
+    /// TEXT and then as BLOB (the pin's `iLikeRepCntr` loop).
+    pub like: bool,
 }
 
 /// A source's access path (v0.16, `expr_index`): the B-tree to walk
@@ -2528,6 +2733,29 @@ fn add_index(
                     skip: 0,
                 });
                 deeper.push((used, in_mul + n_in, out));
+            } else if t.lower() && t.like == 1 {
+                // A LIKE range is used as its pair only (#59).
+                let ui = ti + 1;
+                let Some(u) = ts.get(ui).filter(|u| u.like == 2) else {
+                    continue;
+                };
+                let both = range_est(saved, Some(t), Some(u));
+                let used = used_with(&[ti, ui]);
+                loops.push(Loop {
+                    ix,
+                    eq: eq.clone(),
+                    lo: Some(ti),
+                    hi: Some(ui),
+                    run: cost(both) + join_in(in_mul),
+                    out: adjust(q, s, ts, used.as_slice(), rsize, both + in_mul),
+                    sorted: 0,
+                    reverse: false,
+                    bignull: None,
+                    #[cfg(feature = "planner")]
+                    or: None,
+                    #[cfg(feature = "planner")]
+                    skip: 0,
+                });
             } else if t.lower() {
                 let lo_out = range_est(saved, Some(t), None);
                 let used = used_with(&[ti]);
@@ -2548,7 +2776,9 @@ fn add_index(
                 });
                 // ... and with each upper bound on the same column.
                 for (ui, u) in ts.iter().enumerate() {
-                    if !u.upper() || !matches(k, u) {
+                    // (A LIKE range's upper bound never pairs with
+                    // another lower one: the pin's TERM_LIKEOPT rule.)
+                    if !u.upper() || u.like != 0 || !matches(k, u) {
                         continue;
                     }
                     let both = range_est(saved, Some(t), Some(u));
@@ -2569,7 +2799,7 @@ fn add_index(
                         skip: 0,
                     });
                 }
-            } else if t.upper() {
+            } else if t.upper() && t.like == 0 {
                 let hi_out = range_est(saved, None, Some(t));
                 let used = used_with(&[ti]);
                 loops.push(Loop {
@@ -2768,6 +2998,7 @@ pub(crate) fn lower(s: &Src, tab: &Table<'_>, ts: &[Term], l: &Loop, reverse: bo
             e: t.val.clone(),
             incl: incl_op(&t.op),
             aff: t.aff,
+            like: t.like != 0,
         })
     };
     let lo = bound(l.lo, |o| matches!(o, TOp::Ge));

@@ -5,6 +5,18 @@ All notable changes to hipp. Versions follow the milestones in
 
 ## Unreleased (0.17)
 
+### LIKE / GLOB prefix optimisation (issue #59)
+
+- `x LIKE 'abc%'` on a NOCASE index, and `x GLOB 'abc*'` on a BINARY
+  one, are now index range searches, as in SQLite: EXPLAIN QUERY PLAN
+  shows `SEARCH t USING INDEX i (x>? AND x<?)`, and rows without an
+  ORDER BY come in the index's order (TEXT values, then BLOBs), as
+  SQLite returns them. It follows SQLite's rules: the pattern must be a
+  literal with a fixed prefix (ESCAPE allowed), and a column that is not
+  TEXT refuses a prefix that reads as a number. In `max` and `xl`
+  (`expr_index`). Size: tiny and full unchanged, max +3,800 B, xl
+  +5,392 B.
+
 ### File bytes: change counter and schema order (issue #66)
 
 - Fix (ungated): a new file's first commit writes file change counter
@@ -37,7 +49,7 @@ All notable changes to hipp. Versions follow the milestones in
   `examples/bolt_lookup` this makes 11.6% / 11.6% / 12.9% fewer heap
   allocations and runs 5.6% / 5.7% / 5.9% fewer instructions at
   n=500 / 1000 / 2000 (`docs/perf-baselines.md`). No behaviour
-  change. Size: tiny -279 B, full -472 B, max -432 B, xl -432 B.
+  change. Size: tiny -279 B, full -472 B, max -408 B, xl -448 B.
 
 ### Pragmas and journal modes (issue #55)
 
