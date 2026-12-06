@@ -217,7 +217,9 @@ pub fn initial_page1(page_size: u32) -> Vec<u8> {
     p[21] = 64;
     p[22] = 32;
     p[23] = 32;
-    put_be_u32(&mut p, 24, 1); // change counter
+    // Change counter (24) and version-valid-for (92) stay 0: the
+    // pin's new file has no page 1 until its first commit, which
+    // writes counter 1 (`finalise_page1` increments; #66).
     put_be_u32(&mut p, 28, 1); // size in pages
     put_be_u32(&mut p, 40, 0); // schema cookie
     // Schema format 4, UTF-8. With `utf16` (v0.16) both stay 0 as
@@ -229,7 +231,6 @@ pub fn initial_page1(page_size: u32) -> Vec<u8> {
         put_be_u32(&mut p, 44, 4);
         put_be_u32(&mut p, 56, 1);
     }
-    put_be_u32(&mut p, 92, 1); // version-valid-for = change counter
     put_be_u32(&mut p, 96, PIN_VERSION_NUMBER);
     // B-tree leaf header at offset 100.
     p[100] = 0x0D;
@@ -1687,7 +1688,7 @@ impl<S: Storage> Pager<S> {
     #[cfg(feature = "sql")]
     pub fn pristine(&self) -> bool {
         self.created
-            && self.header.change_counter == 1
+            && self.header.change_counter == 0
             && self.header.page_count == 1
             && self.stage == CommitStage::Idle
     }
