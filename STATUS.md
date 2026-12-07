@@ -15,6 +15,39 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### Parity: the one-row shortcut and COVERING on expression indexes (2026-12-07, issue #44)
+
+**Built (`planner`: xl).**
+- `xplan::short_cut` is the pin's `whereShortCut` (where.c, 3.54.1): a
+  lone FROM source with no `INDEXED BY` / `NOT INDEXED` whose rowid is
+  bound by `=` / `IS`, or every key (at most three) of a UNIQUE
+  non-partial index by `=` (also `IS` when the keys are all NOT NULL
+  columns, `uniqNotNull`), to a value not reading the table, skips the
+  cost search: the rowid lookup first, else the first such index in
+  `pIndex` order. `xindex::plan_accesses_from` plans that loop alone.
+- That loop is covering only by its columns (`colNotIdxed`): the pin
+  never asks `whereIsCoveringIndex`, so an expression index's
+  `WHERE_EXPRIDX` (`IdxModel::xcover`) does not apply. `SELECT id FROM
+  t WHERE lower(a) = 'x'` over a UNIQUE index on `lower(a)` is `USING
+  INDEX`; a range, an IN list, `IS`, a join or `INDEXED BY` keeps
+  `USING COVERING INDEX`. `lower(a) = 'x' AND id = 1` is now the rowid
+  lookup.
+
+**Evidence.** `tests/short_cut_v17.rs`: the issue's query in every
+profile with `explain`, and 20 plans and their rows under `planner`
+(UNIQUE / plain / multi-column / partial expression indexes, IS, IN,
+ranges, joins, INDEXED BY, scalar subqueries, the rowid shortcut, the
+first of several UNIQUE indexes), against the pin's lines (read from
+where.c at `version-3.54.1`; Python's sqlite3 3.53.1 agrees) and, with
+the pin as the oracle, against it live. Red on main for the issue's
+query and 10 of the 20. `examples/xl.rs` checks both plan lines.
+Size: xl +928 B; tiny, full and max unchanged.
+
+**Honest gaps.**
+- `max` (no `planner`) plans with its own model: a range on an
+  expression index prints `USING INDEX` there (the pin: COVERING).
+- UPDATE / DELETE keep their own index choice; the pin's shortcut
+  applies there too (it only changes which loop a one-row write uses).
 ### Bolt: GROUP BY and DISTINCT find keys by binary search (2026-12-07)
 
 New profiling workload `examples/bolt_scan` (filtered scans, ORDER BY,

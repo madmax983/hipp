@@ -219,8 +219,10 @@ Without `fts5_delete`, those writes are refused.
 ## Known differences
 
 xl's plans follow SQLite 3.54.1's planner. Remaining differences are listed
-in [`STATUS.md`](../../STATUS.md) under each unit's "Still open". One found
-while writing this page: for an expression index that answers a query on
-its own (`SELECT id FROM users WHERE lower(email) = ?` with an index on
-`lower(email)`), xl prints `USING COVERING INDEX` where max and SQLite
-3.53.1 print `USING INDEX`. The rows are the same.
+in [`STATUS.md`](../../STATUS.md) under each unit's "Still open".
+
+A query on one table whose rowid, or every key of a UNIQUE index, is
+fixed by `=` takes SQLite's one-row shortcut, as in SQLite. With an index
+on an expression that loop is not covering: `SELECT id FROM users WHERE
+lower(email) = ?` over a UNIQUE index on `lower(email)` prints `USING
+INDEX`, while a range on that index prints `USING COVERING INDEX`.

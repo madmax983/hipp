@@ -556,9 +556,14 @@ justify_over = 32768
 # recording (`error::note`, `named_err!`), the constraint helpers
 # (`session::errname`), the CHECK label walk and the offsets of
 # misnamed functions and columns (ADR 0008).
+# +928 B (v0.17, #44): the pin's `whereShortCut` (a lone source's
+# rowid or UNIQUE index bound by `=`, its index loop covering only by
+# its columns: `xplan::short_cut`).
 # +280 B (Bolt): GROUP BY and DISTINCT find keys by binary search
 # (GroupFinder; -27.3% instructions on bolt_scan at n=2000).
-ratchet = 1139124
+# Merged with main (#44): measured 1,140,060, the sum of both raises
+# +8 B of alignment padding.
+ratchet = 1140060
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768

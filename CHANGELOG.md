@@ -5,6 +5,16 @@ All notable changes to hipp. Versions follow the milestones in
 
 ## Unreleased (0.17)
 
+### One-row lookups and COVERING on expression indexes (issue #44)
+
+- A query on one table whose rowid, or every key of a UNIQUE index, is
+  fixed by `=` now takes SQLite's one-row shortcut (`whereShortCut`):
+  EXPLAIN QUERY PLAN shows the loop SQLite uses, and over an index on
+  an expression it is `USING INDEX`, not `USING COVERING INDEX`
+  (`SELECT id FROM users WHERE lower(email) = ?`). `lower(email) = ?
+  AND id = 1` is a rowid lookup, as in SQLite. In `xl` (`planner`).
+  Rows are unchanged. Size: xl +928 B.
+
 ### Error messages name the object (issue #54)
 
 - New `Connection::error_message()` (and `Statement::error_message()`),
