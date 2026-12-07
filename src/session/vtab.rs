@@ -445,6 +445,7 @@ impl<S: Storage> Connection<S> {
             compound: AVec::new(),
             values: AVec::new(),
             comp_order: AVec::new(),
+            comp_sub: false,
             result_names: names,
             result_affs,
             result_named,

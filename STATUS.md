@@ -15,6 +15,74 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### Parity: compound merges pulled lazily (2026-12-07, issue #58)
+
+**Built (`sql`: full and up; the cores' index order with
+`expr_index`).**
+- `session::merge` replays the pin's `multiSelectByMerge` row by row
+  under a LIMIT (the statement's, or a FROM subquery's reader's): one
+  merge node per operator from the right, a chain of more than three
+  cores joined by one UNION / UNION ALL split in the middle
+  (`SQLITE_BalancedMerge`), each node with its own merge key (ORDER BY
+  terms, then every other column under an operator other than UNION
+  ALL) and duplicate key, Init / compare / EofA / EofB steps as the
+  pin's subroutines, and the output subroutine's dedup, OFFSET and
+  LIMIT (`OP_DecrJumpZero`). Sides of a UNION ALL node (or a UNION with
+  `LIMIT 1`, `unionWithLimitOne`) get OFFSET + LIMIT as their LIMIT.
+- A core runs through the ordinary executor with the merge key as its
+  ORDER BY, bounded at the rows pulled so far (`merge::bounds`): a loop
+  delivering the key stops at that row, one delivering a prefix stops
+  after the next prefix group's first row (`TopN::part`), a grouping,
+  aggregate or sorted core runs whole once (a top-N sorter under its
+  LIMIT). A core that needs more rows runs again with a doubled bound;
+  if that run fails it runs at the exact row the merge needs, so only
+  the pin's own failures surface.
+- A top-level statement returns the rows the merge produced before a
+  failing pull, then the error (`Statement::query_err`).
+- Not lazy (the old whole-core path): no LIMIT; a trailing UNION ALL
+  without ORDER BY (the pin runs its sides in turn); a COLLATE in the
+  ORDER BY with an operator other than UNION ALL (the pin sorts the
+  compound as a subquery, `convertCompoundSelectToSubquery`:
+  `SubPlan::comp_sub`); window functions or nondeterministic functions
+  in a core (it may run more than once); an EXISTS or a materialised
+  subquery.
+- EXPLAIN QUERY PLAN shows the balanced split (`eqp::merge_node`), and
+  each node's sorter line uses its own key length.
+
+**Evidence.** `tests/compound_merge_v17.rs`: 15 statements whose
+answers depend on where the merge stops (UNION / UNION ALL / EXCEPT /
+INTERSECT, LIMIT 1 / 2 / 3, OFFSET, DESC, an invented `ORDER BY 1`, a
+COLLATE term, scalar and FROM subqueries; rows before the error), 4
+merge answers in every `sql` profile and the five-core balanced plan.
+The pin's answers come from select.c at `version-3.54.1`, checked with
+Python's sqlite3 3.53.1 and, step by step, libsqlite3 3.45.1 (rows
+before the error); with the pin as the oracle, live. A generated
+differential corpus (1,200 compounds over two tables with indexes, a
+NOCASE column, DISTINCT / GROUP BY / VALUES cores, every operator,
+ORDER BY with DESC / NULLS LAST / COLLATE, LIMIT / OFFSET, FROM and
+scalar subqueries, with and without failing columns) against Python's
+3.53.1: no difference that main did not already have, and 7 fixed;
+9 of 10 balanced-merge plans that differed now match.
+`examples/xl.rs` checks the merge's plan and answer. Size: tiny
+unchanged, full +6,212 B, max +6,312 B, xl +6,480 B (under
+`justify_over`; full is 2.4 KB under its budget now).
+
+**Honest gaps.**
+- A FROM subquery's rows before its error: the pin's co-routine hands
+  its reader the rows before a failing pull (`SELECT x FROM (... UNION
+  ... ORDER BY 1 LIMIT 2)` returns 1 row, then fails); hipp fails with
+  none.
+- A core's WHERE is still evaluated over all its rows before the merge
+  reads it (the join is materialised), so a WHERE term failing on a
+  later row fails where the pin stops first.
+- A core whose index order the planner does not pick as the pin does
+  (a pre-existing planner difference) sorts whole, and may fail where
+  the pin's ordered loop stops.
+- `max` (no `planner`) may sort a core the pin reads in an expression
+  index's order.
+- The hidden, frozen `vm` feature (ADR 0005 / 0007) keeps its eager
+  compounds; the lazy cases run with `vm_off` there.
+
 ### Parity: the one-row shortcut and COVERING on expression indexes (2026-12-07, issue #44)
 
 **Built (`planner`: xl).**
@@ -869,7 +937,7 @@ planning-LIMIT rule under `expr_index`, the IN-index read under
    (`multiSelectValues`'s `bShowAll`).
 
 **Not built (evidence).**
-- Item 1, the compound merge's lazy arms: the pin codes each arm as a
+- Item 1 (built in v0.17, #58: `session::merge`), the compound merge's lazy arms: the pin codes each arm as a
   co-routine and its output routine stops at the LIMIT
   (`multiSelectOrderBy`: `OP_DecrJumpZero` in
   `generateOutputSubroutine`; arms pulled A then B, A<B outputs A,

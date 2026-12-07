@@ -41,6 +41,7 @@ fn main() {
         statistics(&mut db).await;
         flattening(&mut db).await;
         one_row(&mut db).await;
+        compound_merge(&mut db).await;
         fts5_delete(&mut db).await;
     });
     println!("\nxl: ok");
@@ -288,6 +289,43 @@ async fn one_row(db: &mut Db) {
         db,
         "SELECT id FROM users WHERE lower(email) > 'b'",
         &["SEARCH users USING COVERING INDEX users_email_lower (<expr>>?)"],
+    )
+    .await;
+}
+
+async fn compound_merge(db: &mut Db) {
+    section("Compound merges stop at the LIMIT");
+    exec_all(
+        db,
+        &[
+            "CREATE TABLE people (id INTEGER PRIMARY KEY, email TEXT)",
+            "INSERT INTO people (email) VALUES ('Ann@X.io'), ('bob@y.io'), ('CAT@z.io')",
+            "CREATE UNIQUE INDEX people_email_lower ON people(lower(email))",
+        ],
+    )
+    .await;
+    // Each side is read in the order that serves the ORDER BY, and the
+    // merge stops at the LIMIT: CAT's row, which would overflow, is
+    // never computed.
+    plan(
+        db,
+        "SELECT lower(email), abs(-9223372036854775805 - id) FROM people
+            UNION SELECT 'zz', 0 ORDER BY 1 LIMIT 1",
+        &[
+            "MERGE (UNION)",
+            "LEFT",
+            "SCAN people USING COVERING INDEX people_email_lower",
+            "USE TEMP B-TREE FOR LAST TERM OF ORDER BY",
+            "RIGHT",
+            "SCAN CONSTANT ROW",
+        ],
+    )
+    .await;
+    check(
+        db,
+        "SELECT lower(email), abs(-9223372036854775805 - id) FROM people
+            UNION SELECT 'zz', 0 ORDER BY 1 LIMIT 1",
+        &["ann@x.io|9223372036854775806"],
     )
     .await;
 }

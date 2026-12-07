@@ -203,7 +203,11 @@ justify_over = 4096
 # recording (`error::note`, `named_err!`), the constraint helpers
 # (`session::errname`), the CHECK label walk and the offsets of
 # misnamed functions and columns (ADR 0008).
-ratchet = 515592
+# +6,212 B (v0.17, #58): the compound merge pulled lazily under a LIMIT
+# (`session::merge`: the pin's merge tree and steps, cores re-run at a
+# doubled bound, rows before a failing pull) and the balanced-merge
+# EXPLAIN QUERY PLAN.
+ratchet = 521804
 budget = 524288
 statics_budget = 8192
 justify_over = 16384
@@ -390,7 +394,11 @@ justify_over = 16384
 # recording (`error::note`, `named_err!`), the constraint helpers
 # (`session::errname`), the CHECK label walk and the offsets of
 # misnamed functions and columns (ADR 0008).
-ratchet = 1034896
+# +6,312 B (v0.17, #58): the compound merge pulled lazily under a LIMIT
+# (`session::merge`: the pin's merge tree and steps, cores re-run at a
+# doubled bound, rows before a failing pull) and the balanced-merge
+# EXPLAIN QUERY PLAN.
+ratchet = 1041208
 budget = 1048576
 statics_budget = 8192
 justify_over = 32768
@@ -555,7 +563,11 @@ justify_over = 32768
 # +928 B (v0.17, #44): the pin's `whereShortCut` (a lone source's
 # rowid or UNIQUE index bound by `=`, its index loop covering only by
 # its columns: `xplan::short_cut`).
-ratchet = 1139772
+# +6,480 B (v0.17, #58): the compound merge pulled lazily under a LIMIT
+# (`session::merge`: the pin's merge tree and steps, cores re-run at a
+# doubled bound, rows before a failing pull) and the balanced-merge
+# EXPLAIN QUERY PLAN.
+ratchet = 1146252
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768
