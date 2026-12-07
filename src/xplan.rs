@@ -2171,6 +2171,69 @@ pub fn choose(q: &Query<'_>, s: &Src, tab: &Table<'_>, ts: &[Term]) -> Option<Id
     best_access(q, s, tab, ts, loops.as_slice())
 }
 
+/// The pin's `whereShortCut` (#44, `planner`): a lone source with no
+/// `INDEXED BY` / `NOT INDEXED` whose rowid, or every key (at most
+/// three) of a UNIQUE non-partial index, is bound by `=` (also `IS`
+/// on the rowid, or when the index's keys are all NOT NULL columns)
+/// to a value that does not read the table skips the cost search and
+/// takes that loop: the rowid first, else the first such index in
+/// `tab.indexes` (the pin's `pTab->pIndex` order). Its index loop
+/// counts as covering only by its columns (`colNotIdxed`), never by
+/// the expressions it holds (`whereIsCoveringIndex` is not asked):
+/// `SELECT id FROM t WHERE lower(a) = ?` over a UNIQUE index on
+/// `lower(a)` is `USING INDEX`.
+///
+/// `None` when no shortcut applies; `Some((None, terms))` for the
+/// rowid, `Some((Some(i), terms))` for index `i`, with the terms the
+/// loop uses (one per key, in key order).
+#[cfg(feature = "planner")]
+pub(crate) fn short_cut(
+    s: &Src,
+    tab: &Table<'_>,
+    ts: &[Term],
+) -> Option<(Option<usize>, AVec<Term>)> {
+    use crate::query::Hint;
+    if tab.hint != Hint::Any {
+        return None;
+    }
+    let usable = |t: &Term, is_ok: bool| {
+        !t.lateral
+            && !t.isnull
+            && !t.vnull
+            && (matches!(t.op, TOp::Eq) || (is_ok && matches!(t.op, TOp::Is)))
+    };
+    let mut picked: AVec<Term> = AVec::new();
+    if !tab.wr
+        && let Some(t) = ts.iter().find(|t| usable(t, true) && s.is_rowid(&t.key))
+    {
+        picked.push(t.clone());
+        return Some((None, picked));
+    }
+    for (i, m) in tab.indexes.iter().enumerate() {
+        if !m.unique || m.pred.is_some() || m.keys.len() > 3 {
+            continue;
+        }
+        let not_null = m.keys.iter().all(|k| {
+            matches!(k, IdxKey::Col(c)
+                if tab.notnull.get(*c).copied().unwrap_or(false) && s.rowid_alias != Some(*c))
+        });
+        picked.clear();
+        for k in 0..m.keys.len() {
+            match ts
+                .iter()
+                .find(|t| usable(t, not_null) && m.key_matches(k, s, t))
+            {
+                Some(t) => picked.push(t.clone()),
+                None => break,
+            }
+        }
+        if picked.len() == m.keys.len() {
+            return Some((Some(i), picked));
+        }
+    }
+    None
+}
+
 /// The pin's `aiRowLogEst` of index `m` in a table of `rows`
 /// (LogEst): `sqlite_stat1`'s (v0.17, `planner`), else
 /// `sqlite3DefaultRowEst` — the table (less half for a partial

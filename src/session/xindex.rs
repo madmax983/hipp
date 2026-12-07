@@ -1824,6 +1824,29 @@ impl<S: Storage> Connection<S> {
             #[cfg(feature = "planner")]
             mark_xcover(models.as_mut_slice(), &s, info, sources);
             let notnull = o.not_null_cols(t);
+            // The pin's `whereShortCut` (#44): a lone source's rowid or
+            // UNIQUE index bound by `=` is taken without a cost search,
+            // and its index counts as covering only by its columns.
+            #[cfg(feature = "planner")]
+            let sc = if n == 1 {
+                let probe = Table {
+                    width,
+                    indexes: models.as_slice(),
+                    wr: !t.has_rowid(),
+                    hint: sp.hint,
+                    notnull: notnull.as_slice(),
+                    rows: 0,
+                };
+                crate::xplan::short_cut(&s, &probe, ts.as_slice())
+            } else {
+                None
+            };
+            #[cfg(feature = "planner")]
+            if let Some((Some(i), _)) = &sc
+                && let Some(m) = models.as_mut_slice().get_mut(*i)
+            {
+                m.xcover = false;
+            }
             let tab = Table {
                 width,
                 indexes: models.as_slice(),
@@ -1864,15 +1887,29 @@ impl<S: Storage> Connection<S> {
                     })
                     .cloned()
                     .collect();
-                let mut a = crate::xmulti::choose(
-                    &q,
-                    &s,
-                    &tab,
-                    ts.as_slice(),
-                    ors.as_slice(),
-                    n > 1,
-                    &avail,
-                );
+                let mut a = match &sc {
+                    Some((ix, picked)) => {
+                        let one = ix.and_then(|i| tab.indexes.get(i..=i)).unwrap_or_default();
+                        let st = Table {
+                            width: tab.width,
+                            indexes: one,
+                            wr: tab.wr,
+                            hint: tab.hint,
+                            notnull: tab.notnull,
+                            rows: tab.rows,
+                        };
+                        crate::xplan::choose(&q, &s, &st, picked.as_slice())
+                    }
+                    None => crate::xmulti::choose(
+                        &q,
+                        &s,
+                        &tab,
+                        ts.as_slice(),
+                        ors.as_slice(),
+                        n > 1,
+                        &avail,
+                    ),
+                };
                 // (A table read in its own order whose WHERE holds the
                 // argument constant, `x IS NULL`, delivers it too.)
                 if mm.is_some() && a.is_none() {
