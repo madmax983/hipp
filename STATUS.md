@@ -80,6 +80,9 @@ unchanged, full +6,212 B, max +6,312 B, xl +6,480 B (under
   the pin's ordered loop stops.
 - `max` (no `planner`) may sort a core the pin reads in an expression
   index's order.
+- The hidden, frozen `vm` feature (ADR 0005 / 0007) keeps its eager
+  compounds; the lazy cases run with `vm_off` there.
+
 ### Parity: the one-row shortcut and COVERING on expression indexes (2026-12-07, issue #44)
 
 **Built (`planner`: xl).**

@@ -64,7 +64,13 @@ async fn run(db: &mut Connection<MemStorage>, sql: &str) -> Vec<String> {
 }
 
 async fn seeded() -> Connection<MemStorage> {
-    let mut db = Connection::open(MemStorage::new(), Config::default())
+    // The frozen `vm` (ADR 0005 / 0007) keeps its eager compounds, so
+    // these cases run on the executor, which carries the merge.
+    #[cfg(feature = "vm")]
+    let cfg = Config::default().vm_off(true);
+    #[cfg(not(feature = "vm"))]
+    let cfg = Config::default();
+    let mut db = Connection::open(MemStorage::new(), cfg)
         .await
         .expect("open");
     for s in SCHEMA {
