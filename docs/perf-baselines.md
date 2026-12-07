@@ -1139,3 +1139,6 @@ inclusive 14,231,086, 2.72%); `fold_rows` inclusive 100,632,196 ->
 16,078,526 (-84.0%). dhat (n=2000): 591,154 -> 591,256 blocks
 (+0.02%: one sorted index per grouping / DISTINCT), 102,259,253 ->
 102,309,733 bytes (+0.05%); t-gmax 1,619,821 -> 1,621,869 B.
+
+Size gates: tiny unchanged; full +584 B, max +304 B, xl +280 B;
+ratchets raised by those amounts (each well under `justify_over`).

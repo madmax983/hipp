@@ -203,7 +203,9 @@ justify_over = 4096
 # recording (`error::note`, `named_err!`), the constraint helpers
 # (`session::errname`), the CHECK label walk and the offsets of
 # misnamed functions and columns (ADR 0008).
-ratchet = 515592
+# +584 B (Bolt): GROUP BY and DISTINCT find keys by binary search
+# (GroupFinder; -27.3% instructions on bolt_scan at n=2000).
+ratchet = 516176
 budget = 524288
 statics_budget = 8192
 justify_over = 16384
@@ -390,7 +392,9 @@ justify_over = 16384
 # recording (`error::note`, `named_err!`), the constraint helpers
 # (`session::errname`), the CHECK label walk and the offsets of
 # misnamed functions and columns (ADR 0008).
-ratchet = 1034896
+# +304 B (Bolt): GROUP BY and DISTINCT find keys by binary search
+# (GroupFinder; -27.3% instructions on bolt_scan at n=2000).
+ratchet = 1035200
 budget = 1048576
 statics_budget = 8192
 justify_over = 32768
@@ -552,7 +556,9 @@ justify_over = 32768
 # recording (`error::note`, `named_err!`), the constraint helpers
 # (`session::errname`), the CHECK label walk and the offsets of
 # misnamed functions and columns (ADR 0008).
-ratchet = 1138844
+# +280 B (Bolt): GROUP BY and DISTINCT find keys by binary search
+# (GroupFinder; -27.3% instructions on bolt_scan at n=2000).
+ratchet = 1139124
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768

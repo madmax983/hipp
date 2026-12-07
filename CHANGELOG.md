@@ -175,7 +175,8 @@ All notable changes to hipp. Versions follow the milestones in
   groups was O(n x g); it is now O(n log g). The answers and their
   order are unchanged. On the new `examples/bolt_scan` profiling
   workload the change runs 20.9% / 27.3% / 37.4% fewer instructions at
-  n=1000 / 2000 / 4000 (`docs/perf-baselines.md`). Size: SIZE_TBD.
+  n=1000 / 2000 / 4000 (`docs/perf-baselines.md`). Size: full +584 B, max +304 B,
+  xl +280 B, tiny unchanged.
 
 ### Performance: no expansion pass for plain statements
 
