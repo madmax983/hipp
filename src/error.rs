@@ -11,6 +11,10 @@
 
 mod sqlite;
 pub use sqlite::{MessageIn, ResultCode};
+#[cfg(feature = "sql")]
+mod note;
+#[cfg(feature = "sql")]
+pub(crate) use note::Notes;
 
 /// Which arena scope ran out (SPEC §7.5.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1173,6 +1177,118 @@ impl<E> Error<E> {
         }
     }
 }
+
+impl<E> Error<E> {
+    /// This error without its storage error (v0.17, #54, `sql`): what
+    /// a connection keeps of its last error (`Notes`). A `Storage`
+    /// error keeps only that it was one.
+    #[cfg(feature = "sql")]
+    pub(crate) fn unit_copy(&self) -> Error<()> {
+        match self {
+            Error::Storage(_) => Error::Storage(()),
+            Error::BadMagic => Error::BadMagic,
+            Error::TruncatedHeader => Error::TruncatedHeader,
+            Error::UnsupportedPageSize => Error::UnsupportedPageSize,
+            Error::UnsupportedEncoding => Error::UnsupportedEncoding,
+            Error::WalUnsupported => Error::WalUnsupported,
+            Error::ReservedBytesUnsupported => Error::ReservedBytesUnsupported,
+            Error::AutoVacuumUnsupported => Error::AutoVacuumUnsupported,
+            Error::CorruptPage { page } => Error::CorruptPage { page: *page },
+            Error::CorruptRecord => Error::CorruptRecord,
+            Error::BadVarint => Error::BadVarint,
+            Error::BadSerialType => Error::BadSerialType,
+            Error::OverflowChainCycle => Error::OverflowChainCycle,
+            Error::PageOutOfRange { page } => Error::PageOutOfRange { page: *page },
+            Error::Unsupported => Error::Unsupported,
+            Error::Schema { kind } => Error::Schema { kind: *kind },
+            Error::Parse { offset, kind } => Error::Parse {
+                offset: *offset,
+                kind: *kind,
+            },
+            Error::CacheExhausted => Error::CacheExhausted,
+            Error::OperationInFlight => Error::OperationInFlight,
+            Error::TransactionState { nested } => Error::TransactionState { nested: *nested },
+            Error::ArenaExhausted { scope, needed } => Error::ArenaExhausted {
+                scope: *scope,
+                needed: *needed,
+            },
+            Error::CorruptJournal => Error::CorruptJournal,
+            Error::NoClock => Error::NoClock,
+            #[cfg(feature = "params")]
+            Error::BindIndexOutOfRange { index } => Error::BindIndexOutOfRange { index: *index },
+            #[cfg(feature = "params")]
+            Error::ResetRequired => Error::ResetRequired,
+            #[cfg(feature = "wal")]
+            Error::DatabaseBusy => Error::DatabaseBusy,
+            #[cfg(feature = "vm")]
+            Error::VmFallback => Error::VmFallback,
+        }
+    }
+}
+
+/// `Error::Schema { kind }`, whose full message — the pin's
+/// `sqlite3_errmsg()` text, object name included — is the
+/// concatenation of `parts` (v0.17, #54): recorded in the arena's
+/// connection notes under `sql` (`Connection::error_message`), dropped
+/// without (the error stays string-free either way, SPEC §5.8).
+#[cfg(feature = "sql")]
+#[inline(always)]
+pub(crate) fn named<E>(arena: &crate::arena::Arena, kind: SchemaKind, parts: &[&[u8]]) -> Error<E> {
+    arena.note(kind, parts);
+    Error::Schema { kind }
+}
+
+/// `named`, for an error the pin places at `name` in the statement
+/// text (its `%#T` / `sqlite3RecordErrorOffsetOfExpr`: the function
+/// or column name), so `Connection::error_offset` can report it.
+#[cfg(feature = "sql")]
+#[inline(always)]
+pub(crate) fn named_at<E>(
+    arena: &crate::arena::Arena,
+    kind: SchemaKind,
+    parts: &[&[u8]],
+    name: &[u8],
+) -> Error<E> {
+    arena.note_at(kind, parts, name);
+    Error::Schema { kind }
+}
+
+/// `Error::Schema { kind: SchemaKind::$kind }` (v0.17, #54): with
+/// `sql`, its full message — the concatenation of the byte-string
+/// parts — is noted in `$arena`'s connection notes first (`named`).
+/// Without `sql` the parts are not evaluated, so the profiles without
+/// it compile the plain error.
+macro_rules! named_err {
+    // Placed at `$at` (`named_at`).
+    (@at $at:expr; $arena:expr, $kind:ident, $($part:expr),+ $(,)?) => {{
+        #[cfg(feature = "sql")]
+        let e = $crate::error::named_at(
+            $arena,
+            $crate::error::SchemaKind::$kind,
+            &[$($part),+],
+            $at,
+        );
+        #[cfg(not(feature = "sql"))]
+        let _ = $arena;
+        #[cfg(not(feature = "sql"))]
+        let e = $crate::error::Error::Schema {
+            kind: $crate::error::SchemaKind::$kind,
+        };
+        e
+    }};
+    ($arena:expr, $kind:ident, $($part:expr),+ $(,)?) => {{
+        #[cfg(feature = "sql")]
+        let e = $crate::error::named($arena, $crate::error::SchemaKind::$kind, &[$($part),+]);
+        #[cfg(not(feature = "sql"))]
+        let _ = $arena;
+        #[cfg(not(feature = "sql"))]
+        let e = $crate::error::Error::Schema {
+            kind: $crate::error::SchemaKind::$kind,
+        };
+        e
+    }};
+}
+pub(crate) use named_err;
 
 /// Arena exhaustion in isolation (arena.rs returns this; it converts
 /// into `Error::ArenaExhausted` for any storage error type).

@@ -5,6 +5,27 @@ All notable changes to hipp. Versions follow the milestones in
 
 ## Unreleased (0.17)
 
+### Error messages name the object (issue #54)
+
+- New `Connection::error_message()` (and `Statement::error_message()`),
+  SQLite's `sqlite3_errmsg()`: the full message of the error the last
+  `prepare` or `step` returned, with the object it names (`no such table:
+  t`, `no such column: t.b`, `UNIQUE constraint failed: t.a, t.b`, `NOT
+  NULL constraint failed: t.a`, `CHECK constraint failed: a>0`, `table t
+  already exists`, `wrong number of arguments to function abs()`), or `not
+  an error` after a call that succeeded. `full` and up. `hipp::Error`
+  itself is unchanged and still carries no strings.
+- New `Connection::error_offset()`, SQLite's `sqlite3_error_offset()`:
+  the byte offset of a parse error's token, or of the function or column
+  name `prepare` could not resolve (`no such function`, `no such column`,
+  `ambiguous column name`, `wrong number of arguments to function`).
+- The CLI prints these messages, as `sqlite3` does, with the
+  `^--- error here` context lines under a misnamed function or column.
+- Fix (every profile): `CREATE TABLE x(a, a)` now fails with `duplicate
+  column name: a`. hipp created the table, which SQLite then refuses to
+  load.
+- Size: tiny +176 B (the fix), full +5.2 KB, max +5.3 KB, xl +5.5 KB.
+
 ### LIKE / GLOB prefix optimisation (issue #59)
 
 - `x LIKE 'abc%'` on a NOCASE index, and `x GLOB 'abc*'` on a BINARY

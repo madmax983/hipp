@@ -15,6 +15,83 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### Parity: object names in error messages (2026-12-06, issue #54)
+
+**Built (`sql`: full and up).**
+
+- `Connection::error_message()` (and `Statement::error_message()`) is the
+  pin's `sqlite3_errmsg()`: the full message of the error the last
+  `prepare` / `step` returned, or `not an error`. Mark's call
+  (2026-12-06): the connection keeps the text, errors stay string-free
+  values (SPEC §5.8), the `Error` API is unchanged.
+- How: the site that raises a named error records its whole message in
+  the connection's notes (`error::Notes`, shared with the TEMP and
+  attached connections) through the statement's arena (`error::named`,
+  `named_err!`) or `Env::notes`. `prepare` / `step` clear the notes on
+  entry and keep a copy of the error they return (`Error::unit_copy`, plus
+  the SQL text for a parse error). `error_message` composes lazily: the
+  note when its kind is the error's, else `Error::message_in`. A note is
+  never used for an error of another kind, so a site that records no
+  name gives the plain message, never another object's.
+- Named so far (76 statements probed on 3.53.1, cross-checked against the
+  oracle in CI): `no such table` (FROM, INSERT, UPDATE, DELETE, DROP,
+  CREATE INDEX / TRIGGER with the pin's `main.`, ALTER, ANALYZE,
+  `[db.]` as written in FROM), `no such column` (qualified as written),
+  `table t has no column named b`, `ambiguous column name`, `no such
+  function`, `wrong number of arguments to function f()`, `no such
+  index / view / trigger`, `table|view X already exists` (the name as
+  written, quotes kept), `there is already an index|a table named X`,
+  `index X already exists`, `trigger X already exists`, `there is
+  already another table or index with this name`, `duplicate column
+  name`, ALTER's `no such column: "b"`, `no such database`, `cannot detach
+  database`, `UNIQUE constraint failed: t.a, t.b` / `index 'i'` (INSERT,
+  UPDATE, CREATE UNIQUE INDEX), the rowid's `t.a` / `t.rowid`, `NOT NULL
+  constraint failed: t.a` (INSERT, UPDATE; the pin's column order and
+  REPLACE second pass), `CHECK constraint failed: <name or text>` (the
+  pin's `constraintName` rules, worked out from the table's text when a
+  write is planned).
+- The lexer keeps a quoted name without escapes as a handle into the SQL
+  text (as string literals already were), so `%T` can echo the quotes.
+- The CLI prints `error_message()`.
+- Fix (ungated, every profile): `CREATE TABLE x(a, a)` is refused with
+  the pin's `duplicate column name: a`; hipp stored a schema the pin
+  refuses to load.
+
+**Evidence.** `tests/error_names_v17.rs` (72 exact messages, 4 gaps
+checked to drop only a schema qualifier, the oracle's own text for all
+76, success clears the message, parse errors, OR IGNORE does not leak a
+name, TEMP and trigger-program errors, `Statement::error_message`, and
+`error_offset` for 14 statements against the pin's
+`sqlite3_error_offset`, checked through libsqlite3 3.45.1 with ctypes:
+the function or column name, none for a table or an UPDATE target),
+`hipp-cli/tests/cli_v17_errors.rs` (every line byte for byte with the
+pin, its `^--- error here` context included: CI's pin showed it for
+`no such function`),
+`tests/duplicate_column_v17.rs` (tiny too), `examples/full.rs`
+(`fails_as` now checks the named messages). Size vs main: tiny +176 B
+(the duplicate-column fix; without `sql` the notes and the recording
+compile out), full +5,200 B, max +5,336 B, xl +5,536 B: the per-site
+recording, the constraint helpers (`session::errname`), the CHECK label
+walk, and the recording at `prepare` / `step`'s exits. (Those record
+inline, not through a wrapper future: wrapping `step` overflowed the
+layout depth of the embassy example's task, and a wrapper cost tiny
+168 to 320 B.)
+
+**Honest gaps.**
+- A schema qualifier the router or parser dropped is missing: `DROP TABLE
+  main.x`, `SELECT * FROM temp.x` (routed to TEMP), `main.t.b`, and an
+  unknown schema (`nosuch.t` gives the plain `no such table`).
+- Named only at the sites above: the upsert and REPLACE paths' conflicts,
+  WITHOUT ROWID key conflicts, foreign keys, STRICT (`cannot store TEXT
+  value in INT column t.a`), `table t has 1 columns but 2 values were
+  supplied`, collations, windows, fts5 / rtree and the pragma errors still
+  give the plain message.
+- The trigger program's own prepare records names; the statements a
+  view, CTE or `table_info` helper plans in an arena of its own do not.
+- Offsets: only the function and column names `prepare` resolves are
+  placed (`Connection::error_offset`). A qualified `main.t.b` is placed
+  at `t`, where the pin points at `main`.
+
 ### Parity: LIKE / GLOB prefix optimisation (2026-12-06, issue #59)
 
 **Built (`expr_index`: max, xl).**
@@ -314,7 +391,8 @@ went).
   names (`table t already exists`, `table t has 1 columns but 2 values
   were supplied`, `cannot store TEXT value in INT column t.a`) become a
   nameless sentence. Carrying names needs the raise sites to record them
-  (about 200 sites).
+  (about 200 sites). (Mostly closed by issue #54's unit above:
+  `Connection::error_message`.)
 - Only parse errors have an offset, so the CLI's context lines are
   missing where the pin points at a name (`no such column: b`, `no such
   function: f`).

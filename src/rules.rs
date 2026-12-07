@@ -172,6 +172,12 @@ pub struct TableRules {
     /// codes one is refused at prepare (`TableRules::coded`).
     #[cfg(feature = "sql")]
     pub unknown: AVec<usize>,
+    /// What the pin's "CHECK constraint failed" names for each of
+    /// `checks` (v0.17, #54, `sql`; `session::errname::check_labels`):
+    /// its constraint name, else its text. Empty when not worked out
+    /// (the message then names none).
+    #[cfg(feature = "sql")]
+    pub labels: AVec<AVec<u8>>,
 }
 
 impl TableRules {
@@ -305,7 +311,9 @@ impl TableRules {
                 None => (AVec::new(), true),
             };
             let rd = eval_row(rowid_alias, affs, row, rowid);
-            for c in self.checks.iter() {
+            // (The index finds the CHECK's label under `sql`.)
+            #[cfg_attr(not(feature = "sql"), allow(clippy::unused_enumerate_index))]
+            for (_ci, c) in self.checks.iter().enumerate() {
                 if changed.is_some() && !reads_any(c, eff.as_slice(), rowid_changed) {
                     continue;
                 }
@@ -321,6 +329,14 @@ impl TableRules {
                 if crate::query::cond_false::<E>(c, &ctx)? {
                     if action == ConflictAction::Ignore {
                         return Ok(false);
+                    }
+                    // The pin's message names the constraint (v0.17, #54).
+                    #[cfg(feature = "sql")]
+                    if let (Some(env), Some(l)) = (env, self.labels.as_slice().get(_ci)) {
+                        env.notes.note(
+                            SchemaKind::CheckViolation,
+                            &[b"CHECK constraint failed: ", l.as_slice()],
+                        );
                     }
                     return Err(Error::Schema {
                         kind: SchemaKind::CheckViolation,

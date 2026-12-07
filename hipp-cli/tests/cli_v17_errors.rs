@@ -11,9 +11,8 @@
 //!
 //! The first tests check hipp's lines as the pin's 3.54.1 shell source
 //! and messages give them (they run without the pin); the last
-//! compares stderr with the live pin: byte for byte where hipp knows
-//! the whole message, and as a prefix where the pin's message ends with
-//! an object name hipp's errors do not carry (`no such table: nope`).
+//! compares stderr with the live pin byte for byte, object names
+//! included (`no such table: nope`; v0.17, #54).
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -65,11 +64,8 @@ struct Case {
     args: &'static [&'static str],
     stdin: &'static str,
     file: &'static str,
-    /// hipp's stderr.
+    /// hipp's stderr, the pin's byte for byte.
     hipp: &'static str,
-    /// The pin's stderr is hipp's exactly (else it extends hipp's
-    /// lines with object names).
-    exact: bool,
 }
 
 const CASES: &[Case] = &[
@@ -78,70 +74,60 @@ const CASES: &[Case] = &[
         stdin: "",
         file: "",
         hipp: "Parse error in 2nd command line argument: near \"SELEC\": syntax error\n  SELEC 1;\n  ^--- error here\n",
-        exact: true,
     },
     Case {
         args: &[":memory:", "SELECT 1 FROM;"],
         stdin: "",
         file: "",
         hipp: "Parse error in 2nd command line argument: near \";\": syntax error\n  SELECT 1 FROM;\n               ^--- error here\n",
-        exact: true,
     },
     Case {
         args: &[":memory:", "SELECT 1", "SELECT (1"],
         stdin: "",
         file: "",
         hipp: "Parse error in 3rd command line argument: incomplete input\n",
-        exact: true,
     },
     Case {
         args: &[":memory:", "SELECT 'abc"],
         stdin: "",
         file: "",
         hipp: "Parse error in 2nd command line argument: unrecognized token: \"'abc\"\n  SELECT 'abc\n         ^--- error here\n",
-        exact: true,
     },
     Case {
         args: &["-cmd", "SELEC 1", ":memory:", "SELECT 2;"],
         stdin: "",
         file: "",
         hipp: "Parse error in 2nd command line argument: near \"SELEC\": syntax error\n  SELEC 1\n  ^--- error here\n",
-        exact: true,
     },
     Case {
         args: &[":memory:"],
         stdin: "SELECT 1;\n\nSELECT abs(-9223372036854775808);\n",
         file: "",
         hipp: "Error near line 3: integer overflow\n",
-        exact: true,
     },
     Case {
         args: &[":memory:"],
         stdin: "CREATE TABLE t(a);\nCREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT RAISE(ABORT, 'boom'); END;\nINSERT INTO t\n  VALUES(1);\n",
         file: "",
         hipp: "Error near line 3: boom\n",
-        exact: true,
     },
     Case {
         args: &[":memory:"],
         stdin: "SELECT 1 FROM sqlite_schema WHERE name = 'a' AND type = 'b' AND sql = 'c' ORDER BY;\n",
         file: "",
         hipp: "Parse error near line 1: near \";\": syntax error\n  E name = 'a' AND type = 'b' AND sql = 'c' ORDER BY;\n                                      error here ---^\n",
-        exact: true,
     },
     Case {
         args: &[":memory:"],
         stdin: "BEGIN;\nBEGIN;\n",
         file: "",
         hipp: "Error near line 2: cannot start a transaction within a transaction\n",
-        exact: true,
     },
     Case {
         args: &[":memory:", "SELECT * FROM nope;"],
         stdin: "",
         file: "",
-        hipp: "Parse error in 2nd command line argument: no such table",
-        exact: false,
+        hipp: "Parse error in 2nd command line argument: no such table: nope\n",
     },
     Case {
         args: &[
@@ -150,22 +136,19 @@ const CASES: &[Case] = &[
         ],
         stdin: "",
         file: "",
-        hipp: "Error in 2nd command line argument: UNIQUE constraint failed",
-        exact: false,
+        hipp: "Error in 2nd command line argument: UNIQUE constraint failed: t.a\n",
     },
     Case {
         args: &[":memory:"],
         stdin: ".read f.sql\n",
         file: "SELECT 1;\nSELECT nosuch(1);\n",
-        hipp: "Parse error near line 2 of f.sql: no such function",
-        exact: false,
+        hipp: "Parse error near line 2 of f.sql: no such function: nosuch\n  SELECT nosuch(1);\n         ^--- error here\n",
     },
     Case {
         args: &[":memory:", ".read f.sql"],
         stdin: "",
         file: "\nSELECT * FROM nope;\n",
-        hipp: "Parse error near line 2 of f.sql: no such table",
-        exact: false,
+        hipp: "Parse error near line 2 of f.sql: no such table: nope\n",
     },
 ];
 
@@ -183,39 +166,17 @@ fn run(bin: &Path, tag: &str, c: &Case) -> String {
 fn error_lines_take_the_pins_shape() {
     for (i, c) in CASES.iter().enumerate() {
         let got = run(&hipp_bin(), &format!("h{i}"), c);
-        if c.exact {
-            assert_eq!(got, c.hipp, "{:?} {:?}", c.args, c.stdin);
-        } else {
-            assert_eq!(got.trim_end(), c.hipp, "{:?} {:?}", c.args, c.stdin);
-        }
+        assert_eq!(got, c.hipp, "{:?} {:?}", c.args, c.stdin);
     }
 }
 
-/// The live pin: the same lines (with the object names hipp leaves
-/// out where `exact` is false).
+/// The live pin: the same lines, object names included (v0.17, #54).
 #[test]
 fn error_lines_match_the_pin() {
     for (i, c) in CASES.iter().enumerate() {
         let h = run(&hipp_bin(), &format!("dh{i}"), c);
         let o = run(&oracle(), &format!("do{i}"), c);
-        if c.exact {
-            assert_eq!(h, o, "{:?} {:?}", c.args, c.stdin);
-        } else {
-            // hipp's line without the name: the pin's has `: NAME`
-            // before any ` (code)`.
-            let line = h.trim_end();
-            let (head, code) = match line.rfind(" (") {
-                Some(p) if line.ends_with(')') => line.split_at(p),
-                _ => (line, ""),
-            };
-            let pin = o.trim_end();
-            assert!(
-                pin.starts_with(head) && pin[head.len()..].starts_with(": ") && pin.ends_with(code),
-                "{:?} {:?}: hipp {h:?}, the pin {o:?}",
-                c.args,
-                c.stdin
-            );
-        }
+        assert_eq!(h, o, "{:?} {:?}", c.args, c.stdin);
     }
 }
 

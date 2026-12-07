@@ -1049,15 +1049,18 @@ fn err_msg<S: hipp::Storage>(
         hipp::Error::Schema {
             kind: SchemaKind::RaiseAbort | SchemaKind::RaiseRollback | SchemaKind::RaiseFail,
         } => m.push_str(&String::from_utf8_lossy(db.raise_message().as_slice())),
-        _ => {
-            let _ = write!(m, "{}", e.message_in(sql));
-        }
+        // The connection's message names the object (v0.17, #54):
+        // `no such table: t`, `UNIQUE constraint failed: t.a`.
+        _ => m.push_str(&db.error_message()),
     }
     let rc = e.result_code().primary().get();
     if rc > 1 && matches!(phase, Phase::Prepare) {
         let _ = write!(m, " ({rc})");
     }
-    if let (Phase::Prepare, Some(off)) = (phase, e.error_offset(sql)) {
+    // (A name the pin places, `no such function: f`, has its offset
+    // in the connection: v0.17, #54.)
+    let off = e.error_offset(sql).or_else(|| db.error_offset());
+    if let (Phase::Prepare, Some(off)) = (phase, off) {
         m.push_str(&error_context(rest, off));
     }
     m
