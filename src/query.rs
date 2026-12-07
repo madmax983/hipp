@@ -1172,6 +1172,13 @@ pub struct SubPlan {
     /// BY terms — an output ordinal or a column name some
     /// constituent core matches (the session's `CompKeys`).
     pub comp_order: AVec<(usize, SortOrder)>,
+    /// The compound ORDER BY names a collation (`COLLATE`) and an
+    /// operator is not UNION ALL (v0.17, #58): the pin rewrites the
+    /// compound as a FROM subquery sorted afterwards
+    /// (`convertCompoundSelectToSubquery`), so no merge stops at its
+    /// LIMIT.
+    #[cfg(feature = "sql")]
+    pub comp_sub: bool,
     /// Result column names (v0.9), parallel to the core's
     /// output width: alias if written, else the column name
     /// for a direct column reference, else the expression's

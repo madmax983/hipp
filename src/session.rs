@@ -133,6 +133,8 @@ mod json_tvf;
 #[cfg(feature = "sql")]
 mod maint;
 #[cfg(feature = "sql")]
+mod merge;
+#[cfg(feature = "sql")]
 mod pragma;
 #[cfg(feature = "rtree")]
 mod rtree;
@@ -1097,6 +1099,9 @@ pub(crate) struct QueryPlan {
     /// Compound ORDER BY (v0.9; see `SubPlan::comp_order`).
     #[cfg_attr(not(feature = "sql"), allow(dead_code))]
     comp_order: AVec<(usize, crate::sql::SortOrder)>,
+    /// See `SubPlan::comp_sub`.
+    #[cfg(feature = "sql")]
+    comp_sub: bool,
     /// The pin's select number (v0.16, `explain`; `SubPlan::sel`).
     #[cfg(feature = "explain")]
     sel: u32,
@@ -1133,6 +1138,7 @@ impl QueryPlan {
             compound,
             values: p.values.clone(),
             comp_order: p.comp_order.clone(),
+            comp_sub: p.comp_sub,
             #[cfg(feature = "explain")]
             sel: p.sel,
             #[cfg(feature = "explain")]
@@ -2056,6 +2062,8 @@ impl<S: Storage> Connection<S> {
             query_loaded: false,
             #[cfg(feature = "sql")]
             stream: None,
+            #[cfg(feature = "sql")]
+            query_err: None,
             #[cfg(feature = "sql")]
             hoist: AVec::new(),
             #[cfg(feature = "sql")]
@@ -4037,6 +4045,8 @@ impl<S: Storage> Connection<S> {
                 compound,
                 values,
                 comp_order,
+                #[cfg(feature = "sql")]
+                comp_sub: comp_sub(stmt),
                 result_names,
                 result_affs,
                 result_named,
@@ -4106,6 +4116,8 @@ impl<S: Storage> Connection<S> {
             compound,
             values: AVec::new(),
             comp_order,
+            #[cfg(feature = "sql")]
+            comp_sub: comp_sub(stmt),
             result_names: core.result_names,
             result_affs: core.result_affs,
             result_named: core.result_named,
@@ -5383,6 +5395,8 @@ impl<S: Storage> Connection<S> {
                 compound,
                 values,
                 comp_order,
+                #[cfg(feature = "sql")]
+                comp_sub: comp_sub(stmt),
                 #[cfg(feature = "explain")]
                 sel: stmt.sel,
                 #[cfg(feature = "explain")]
@@ -5427,6 +5441,8 @@ impl<S: Storage> Connection<S> {
             compound,
             values: AVec::new(),
             comp_order,
+            #[cfg(feature = "sql")]
+            comp_sub: comp_sub(stmt),
             #[cfg(feature = "explain")]
             sel: stmt.sel,
             #[cfg(feature = "explain")]
@@ -7331,6 +7347,11 @@ pub struct Statement<'c, S: Storage> {
     /// while it has more.
     #[cfg(feature = "sql")]
     stream: Option<Box<stream::Stream>>,
+    /// The error a materialised query met after the rows in
+    /// `query_rows` (v0.17, #58: a compound merge's failing pull),
+    /// returned once they are served.
+    #[cfg(feature = "sql")]
+    query_err: Option<Error<S::Error>>,
     /// Hoisted uncorrelated-subquery results for this
     /// statement's execution (v0.13): `(plan node id, value)`
     /// pairs, populated on first use and cleared when a fresh
@@ -8358,6 +8379,8 @@ impl<'c, S: Storage> Statement<'c, S> {
             #[cfg(feature = "sql")]
             stream: None,
             #[cfg(feature = "sql")]
+            query_err: None,
+            #[cfg(feature = "sql")]
             hoist: AVec::new(),
             #[cfg(feature = "sql")]
             dest: 0,
@@ -9063,6 +9086,10 @@ impl<'c, S: Storage> Statement<'c, S> {
             self.query_rowids.clear();
             self.query_pos = 0;
             self.query_loaded = false;
+        }
+        #[cfg(feature = "sql")]
+        {
+            self.query_err = None;
         }
         #[cfg(feature = "sql")]
         self.end_stream();
@@ -13323,6 +13350,19 @@ impl<'c, S: Storage> Statement<'c, S> {
             self.query_loaded = true;
             self.query_pos = 0;
         }
+        // (The error after a compound merge's rows, #58: stepped
+        // again, the statement starts over.)
+        #[cfg(feature = "sql")]
+        if self.query_pos >= self.query_rows.len()
+            && let Some(e) = self.query_err.take()
+        {
+            self.query_rows.clear();
+            self.query_rowids.clear();
+            self.query_pos = 0;
+            self.query_loaded = false;
+            self.phase = Phase::Fresh;
+            return Err(e);
+        }
         if self.query_pos >= self.query_rows.len() {
             self.phase = Phase::Done;
             self.current_rowid = None;
@@ -13629,6 +13669,11 @@ impl<'c, S: Storage> Statement<'c, S> {
         if self.limit_zero(window) {
             return Ok(());
         }
+        // Under a LIMIT, the pin's merge pulls each core only as far
+        // as it needs (#58: `session::merge`).
+        if let Some(t) = self.merge_tree(qp, window) {
+            return self.run_merge(qp, t).await;
+        }
         // The OFFSET skips rows before their columns are computed
         // (`pre_skip`) across a UNION ALL chain's cores.
         let chain = qp.comp_order.is_empty()
@@ -13716,6 +13761,253 @@ impl<'c, S: Storage> Statement<'c, S> {
         self.query_rows = rows;
         self.query_rowids = ids;
         Ok(())
+    }
+
+    /// `merge_tree` for a compound subquery `plan` with row window
+    /// `window` (its own LIMIT may be absent when its reader bounds
+    /// it).
+    #[cfg(feature = "sql")]
+    fn sub_merge_tree(
+        &self,
+        plan: &crate::query::SubPlan,
+        window: (usize, usize),
+    ) -> Option<merge::Tree> {
+        if plan.compound.is_empty()
+            || plan.comp_sub
+            // (Without an ORDER BY a trailing UNION ALL runs its sides
+            // one after the other: no merge.)
+            || (plan.comp_order.is_empty()
+                && plan
+                    .compound
+                    .as_slice()
+                    .last()
+                    .is_none_or(|(op, _)| *op == crate::sql::CompoundOp::UnionAll))
+            || !merge::lazy_ok(
+                core::iter::once(plan)
+                    .chain(plan.compound.iter().map(|(_, c)| &**c))
+                    .map(|c| (c.items.as_slice(), c.filter.as_ref())),
+            )
+        {
+            return None;
+        }
+        let mut cores = AVec::new();
+        for c in core::iter::once(plan).chain(plan.compound.iter().map(|(_, c)| &**c)) {
+            cores.push(core_colls(c.items.as_slice(), c.values.as_slice()));
+        }
+        let ops: AVec<crate::sql::CompoundOp> = plan.compound.iter().map(|(op, _)| *op).collect();
+        let one = plan.offset.is_none()
+            && matches!(plan.limit, Some(RExpr::Literal(OwnedValue::Integer(1))));
+        merge::build(
+            cores.as_slice(),
+            ops.as_slice(),
+            plan.comp_order.as_slice(),
+            window,
+            one,
+        )
+    }
+
+    /// The lazy merge tree of top-level compound `qp` with row window
+    /// `window` (v0.17, #58): under a LIMIT, when the pin merges
+    /// (an ORDER BY, or an operator other than UNION ALL) and its
+    /// cores may run more than once (`merge::lazy_ok`).
+    #[cfg(feature = "sql")]
+    fn merge_tree(&self, qp: &QueryPlan, window: (usize, usize)) -> Option<merge::Tree> {
+        if window.1 == usize::MAX
+            || qp.comp_sub
+            // (Without an ORDER BY a trailing UNION ALL runs its sides
+            // one after the other: no merge.)
+            || (qp.comp_order.is_empty()
+                && qp
+                    .compound
+                    .as_slice()
+                    .last()
+                    .is_none_or(|(op, _)| *op == crate::sql::CompoundOp::UnionAll))
+            || !merge::lazy_ok(
+                core::iter::once(qp)
+                    .chain(qp.compound.iter().map(|(_, c)| &**c))
+                    .map(|c| (c.items.as_slice(), c.filter.as_ref())),
+            )
+        {
+            return None;
+        }
+        let mut cores = AVec::new();
+        for c in core::iter::once(qp).chain(qp.compound.iter().map(|(_, c)| &**c)) {
+            cores.push(core_colls(c.items.as_slice(), c.values.as_slice()));
+        }
+        let ops: AVec<crate::sql::CompoundOp> = qp.compound.iter().map(|(op, _)| *op).collect();
+        let one =
+            qp.offset.is_none() && matches!(qp.limit, Some(RExpr::Literal(OwnedValue::Integer(1))));
+        merge::build(
+            cores.as_slice(),
+            ops.as_slice(),
+            qp.comp_order.as_slice(),
+            window,
+            one,
+        )
+    }
+
+    /// Run top-level compound `qp` through its merge tree `t`: the
+    /// rows it outputs, and an error after them for the last step
+    /// (`query_err`).
+    #[cfg(feature = "sql")]
+    async fn run_merge(&mut self, qp: &QueryPlan, mut t: merge::Tree) -> Result<(), S::Error> {
+        let mut cores: AVec<&QueryPlan> = AVec::new();
+        cores.push(qp);
+        for (_, c) in qp.compound.iter() {
+            cores.push(&**c);
+        }
+        let arms = merge::Arms::Top(cores.as_slice());
+        let mut rows: AVec<AVec<OwnedValue>> = AVec::new();
+        let root = merge::Child::Node(t.root());
+        let err = loop {
+            match self.merge_pull(&mut t, &arms, root).await {
+                Ok(Some(r)) => rows.push(r),
+                Ok(None) => break None,
+                Err(e) => break Some(e),
+            }
+        };
+        if let Some(e) = err {
+            if rows.is_empty() {
+                return Err(e);
+            }
+            self.query_err = Some(e);
+        }
+        let mut ids: AVec<Option<i64>> = AVec::new();
+        for _ in rows.iter() {
+            ids.push(None);
+        }
+        self.query_rows = rows;
+        self.query_rowids = ids;
+        Ok(())
+    }
+
+    /// The next row of merge-tree child `c` (`merge::Tree`): a merge
+    /// node steps until it outputs, pulling its sides; a core runs
+    /// (again) when the rows it gave so far are used up.
+    #[cfg(feature = "sql")]
+    fn merge_pull<'a>(
+        &'a mut self,
+        t: &'a mut merge::Tree,
+        arms: &'a merge::Arms<'a>,
+        c: merge::Child,
+    ) -> merge::Pull<'a, S::Error> {
+        Box::pin(async move {
+            let enc = self.conn.pager.text_enc();
+            match c {
+                merge::Child::Leaf(l) => loop {
+                    if let Some(r) = t.leaf_next(l) {
+                        return Ok(r);
+                    }
+                    let (wide, need) = t.leaf_bounds(l);
+                    let Some(f) = t.leaves.as_slice().get(l) else {
+                        return Ok(None);
+                    };
+                    let (core, key, limit) = (f.core, f.key.clone(), f.limit);
+                    // (A wider run that fails may fail past the row
+                    // the merge needs: run again at that row.)
+                    let (rows, bound, whole) = match self
+                        .merge_arm(arms, core, key.as_slice(), wide, limit)
+                        .await
+                    {
+                        Ok((r, w)) => (r, wide, w),
+                        Err(e) if wide <= need => return Err(e),
+                        Err(_) => {
+                            let (r, w) = self
+                                .merge_arm(arms, core, key.as_slice(), need, limit)
+                                .await?;
+                            (r, need, w)
+                        }
+                    };
+                    t.leaf_store(l, rows, bound, whole, enc);
+                },
+                merge::Child::Node(n) => loop {
+                    match t.step(n, enc) {
+                        merge::Need::Out(r) => return Ok(r),
+                        merge::Need::Pull(m, side, b) => {
+                            let r = self.merge_pull(t, arms, side).await?;
+                            t.give(m, b, r);
+                        }
+                    }
+                },
+            }
+        })
+    }
+
+    /// Core `core` of `arms`' first `bound` rows in merge key `key`'s
+    /// order, under its parent's LIMIT `limit` (`merge::bounds`), and
+    /// whether they are every row it gives.
+    #[cfg(feature = "sql")]
+    async fn merge_arm(
+        &mut self,
+        arms: &merge::Arms<'_>,
+        core: usize,
+        key: &[(usize, crate::sql::SortOrder)],
+        bound: usize,
+        limit: usize,
+    ) -> Result<(AVec<AVec<OwnedValue>>, bool), S::Error> {
+        let keyed = |items: &[RExpr]| {
+            let mut o = AVec::new();
+            for (i, s) in key.iter() {
+                if let Some(e) = items.get(*i) {
+                    o.push((e.clone(), *s));
+                }
+            }
+            o
+        };
+        match arms {
+            merge::Arms::Top(cores) => {
+                let Some(arm) = cores.get(core).copied() else {
+                    return Ok((AVec::new(), true));
+                };
+                if !arm.values.is_empty() {
+                    let rows = self
+                        .exec_qp_core_values(arm, None, (0, usize::MAX, usize::MAX))
+                        .await?;
+                    return Ok((rows, true));
+                }
+                let mut c = arm.clone();
+                c.order_by = keyed(arm.items.as_slice());
+                let (cap, pre, whole) = merge::bounds(
+                    c.items.as_slice(),
+                    c.group_by.as_slice(),
+                    c.order_by.as_slice(),
+                    c.sources.as_slice(),
+                    (c.distinct, c.has_agg),
+                    (0, 0),
+                    bound,
+                    limit,
+                );
+                let rows = self.exec_qp_core_values(&c, cap, pre).await?;
+                Ok((rows, whole))
+            }
+            merge::Arms::Sub(cores, outer) => {
+                let Some(arm) = cores.get(core).copied() else {
+                    return Ok((AVec::new(), true));
+                };
+                let mut c = arm.clone();
+                c.order_by = keyed(arm.items.as_slice());
+                let (cap, pre, whole) = if arm.values.is_empty() {
+                    merge::bounds(
+                        c.items.as_slice(),
+                        c.group_by.as_slice(),
+                        c.order_by.as_slice(),
+                        c.sources.as_slice(),
+                        (c.distinct, c.has_agg),
+                        (outer.vals.len(), outer.rowids.len()),
+                        bound,
+                        limit,
+                    )
+                } else {
+                    (None, (0, usize::MAX, usize::MAX), true)
+                };
+                let p = self.exec_subplan_core(&c, outer, cap, None, pre).await?;
+                let mut rows = AVec::new();
+                for r in p.iter() {
+                    rows.push(r.out.clone());
+                }
+                Ok((rows, whole))
+            }
+        }
     }
 
     /// One core's output rows for a compound top-level query
@@ -14611,6 +14903,31 @@ impl<'c, S: Storage> Statement<'c, S> {
                     .skip(k)
                     .all(|(op, _)| *op == crate::sql::CompoundOp::UnionAll)
         };
+        // Under a LIMIT (its own or its reader's), the pin's merge
+        // pulls each core only as far as it needs (#58:
+        // `session::merge`).
+        #[cfg(feature = "sql")]
+        if dest != DEST_EXISTS
+            && !no_top
+            && streamed.1 != usize::MAX
+            && let Some(mut t) = self.sub_merge_tree(plan, window)
+        {
+            let mut cores: AVec<&crate::query::SubPlan> = AVec::new();
+            cores.push(plan);
+            for (_, c) in plan.compound.iter() {
+                cores.push(&**c);
+            }
+            let arms = merge::Arms::Sub(cores.as_slice(), outer);
+            let root = merge::Child::Node(t.root());
+            let mut rows: AVec<AVec<OwnedValue>> = AVec::new();
+            while rows.len() < streamed.1 {
+                match self.merge_pull(&mut t, &arms, root).await? {
+                    Some(r) => rows.push(r),
+                    None => break,
+                }
+            }
+            return Ok(rows);
+        }
         #[cfg(feature = "sql")]
         if unions(0) {
             head_pre = none;
@@ -16370,6 +16687,18 @@ fn count_of_view(stmt: &SelectStmt, arena: &Arena, depth: usize) -> bool {
         }
         _ => false,
     }
+}
+
+/// `SubPlan::comp_sub` for `stmt`.
+#[cfg(feature = "sql")]
+fn comp_sub(stmt: &SelectStmt) -> bool {
+    stmt.compound
+        .iter()
+        .any(|(op, _)| *op != crate::sql::CompoundOp::UnionAll)
+        && stmt
+            .order_by
+            .iter()
+            .any(|(e, _)| matches!(e, Expr::Collate(..)))
 }
 
 /// Resolve a compound SELECT's ORDER BY terms (v0.9) to

@@ -5,6 +5,19 @@ All notable changes to hipp. Versions follow the milestones in
 
 ## Unreleased (0.17)
 
+### Compound merges stop at the LIMIT (issue #58)
+
+- Fix (wrong answer: hipp failed where SQLite answers): a compound
+  SELECT with an ORDER BY, or a UNION / INTERSECT / EXCEPT, under a
+  LIMIT is now merged as SQLite merges it, pulling each side only as far
+  as the merge needs, so a row past the LIMIT is never computed (`SELECT
+  b, X FROM t UNION SELECT 9, 9 ORDER BY 1 LIMIT 1` over an index on `b`
+  answers although `X` fails on a later row). A failing row ends the
+  statement after the rows before it, as in SQLite.
+- EXPLAIN QUERY PLAN shows SQLite's balanced merge for a chain of more
+  than three cores joined by one UNION or UNION ALL.
+- Size: tiny unchanged, full +6.2 KB, max +6.3 KB, xl +6.5 KB.
+
 ### One-row lookups and COVERING on expression indexes (issue #44)
 
 - A query on one table whose rowid, or every key of a UNIQUE index, is

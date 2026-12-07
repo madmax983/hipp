@@ -562,6 +562,7 @@ fn placeholder(id: usize) -> SubPlan {
         compound: AVec::new(),
         values: AVec::new(),
         comp_order: AVec::new(),
+        comp_sub: false,
         result_names: AVec::new(),
         result_affs: AVec::new(),
         result_named: AVec::new(),
