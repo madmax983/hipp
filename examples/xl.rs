@@ -40,6 +40,7 @@ fn main() {
         or_and_minmax(&mut db).await;
         statistics(&mut db).await;
         flattening(&mut db).await;
+        one_row(&mut db).await;
         fts5_delete(&mut db).await;
     });
     println!("\nxl: ok");
@@ -253,6 +254,40 @@ async fn flattening(db: &mut Db) {
         db,
         "SELECT count(*) FROM customer c WHERE country = 'se' AND EXISTS (SELECT 1 FROM orders o WHERE o.customer = c.id AND o.qty = 5)",
         &["10"],
+    )
+    .await;
+}
+
+async fn one_row(db: &mut Db) {
+    section("One-row lookups on an expression index");
+    exec_all(
+        db,
+        &[
+            "CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT)",
+            "INSERT INTO users (email) VALUES ('Ann@X.io'), ('bob@y.io'), ('CAT@z.io')",
+            "CREATE UNIQUE INDEX users_email_lower ON users(lower(email))",
+        ],
+    )
+    .await;
+    // Every key of a UNIQUE index fixed by `=`: SQLite's one-row
+    // shortcut, which reads the table row (no COVERING) ...
+    plan(
+        db,
+        "SELECT id FROM users WHERE lower(email) = 'cat@z.io'",
+        &["SEARCH users USING INDEX users_email_lower (<expr>=?)"],
+    )
+    .await;
+    check(
+        db,
+        "SELECT id FROM users WHERE lower(email) = 'cat@z.io'",
+        &["3"],
+    )
+    .await;
+    // ... while a range on the same index is answered from it.
+    plan(
+        db,
+        "SELECT id FROM users WHERE lower(email) > 'b'",
+        &["SEARCH users USING COVERING INDEX users_email_lower (<expr>>?)"],
     )
     .await;
 }
