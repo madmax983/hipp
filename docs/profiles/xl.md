@@ -179,6 +179,29 @@ Also part of `planner`: dropping a materialised subquery's result columns
 that its reader never uses, and EXPLAIN QUERY PLAN's lines for foreign-key
 child scans of a parent DELETE / UPDATE.
 
+## Compound merges
+
+A compound SELECT with an ORDER BY (or a UNION, INTERSECT or EXCEPT) is a
+merge, as in SQLite: each side is read in the order that serves the ORDER
+BY, and the merge stops at the LIMIT, so a row it never reaches is never
+computed. A failing row ends the statement after the rows before it.
+
+```sql
+CREATE TABLE people (id INTEGER PRIMARY KEY, email TEXT);
+INSERT INTO people (email) VALUES ('Ann@X.io'), ('bob@y.io'), ('CAT@z.io');
+CREATE UNIQUE INDEX people_email_lower ON people(lower(email));
+```
+
+```text
+sqlite> SELECT lower(email), abs(-9223372036854775805 - id) FROM people
+   ...>   UNION SELECT 'zz', 0 ORDER BY 1 LIMIT 1
+ann@x.io|9223372036854775806
+```
+
+CAT's row (`id` 3) would overflow; the merge stops before it. A chain of
+more than three cores joined by one UNION or UNION ALL is merged as two
+halves (SQLite's balanced merge), which EXPLAIN QUERY PLAN shows.
+
 ## FTS5 deletes (`fts5_delete`)
 
 A contentless FTS5 table stores only the index, not the text. With

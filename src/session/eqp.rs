@@ -727,37 +727,14 @@ impl<'a> Walk<'a> {
         };
         if k <= last && last > 0 {
             // The merge key's length: the ORDER BY terms, and every
-            // other column unless the last operator is UNION ALL.
-            let all = s
-                .cores
-                .as_slice()
-                .last()
-                .is_none_or(|(op, _)| *op != CompoundOp::UnionAll);
-            let klen = if s.comp_order == 0 || all {
+            // other column under an operator other than UNION ALL
+            // (each merge node's own, `multiSelectByMerge`).
+            let klen = if s.comp_order == 0 {
                 usize::MAX
             } else {
                 s.comp_order
             };
-            let m = self.add(parent, &[b"MERGE (", name, b")"]);
-            let l = self.add(m, &[b"LEFT"]);
-            match s.cores.as_slice().first() {
-                Some((_, c0)) if k == 1 => {
-                    self.core(c0, l, false);
-                    self.merge_sort(c0, l, klen);
-                }
-                _ => {
-                    // (A merge on the left yields to this one.)
-                    self.chain(s, (k - 1, false), last, l);
-                }
-            }
-            let r = self.add(m, &[b"RIGHT"]);
-            self.core(c, r, false);
-            self.merge_sort(c, r, klen);
-            let outs = match op {
-                CompoundOp::Union | CompoundOp::UnionAll => 2,
-                _ => 1,
-            };
-            self.blooms(bloom && k == last, m, self.rows.len(), outs);
+            self.merge_node(s, (0, k), klen, bloom, parent);
             return parent;
         }
         let up = if k == 1 {
@@ -777,6 +754,65 @@ impl<'a> Walk<'a> {
         self.core(c, u, true);
         self.blooms(bloom, u, from, 1);
         up
+    }
+
+    /// The merge of cores `lo..=hi` under `parent` (the pin's
+    /// `multiSelectByMerge` on core `hi`; v0.17, #58): its key is
+    /// `klen` terms long, every column under an operator other than
+    /// UNION ALL. A chain of more than three cores joined by one
+    /// UNION / UNION ALL splits in the middle (`SQLITE_BalancedMerge`).
+    fn merge_node(
+        &mut self,
+        s: &Sel<'_>,
+        (lo, hi): (usize, usize),
+        klen: usize,
+        bloom: bool,
+        parent: i64,
+    ) {
+        let Some((op, _)) = s.cores.as_slice().get(hi) else {
+            return;
+        };
+        let op = *op;
+        let name: &[u8] = match op {
+            CompoundOp::Union => b"UNION",
+            CompoundOp::UnionAll => b"UNION ALL",
+            CompoundOp::Intersect => b"INTERSECT",
+            CompoundOp::Except => b"EXCEPT",
+        };
+        let klen = if op == CompoundOp::UnionAll {
+            klen
+        } else {
+            usize::MAX
+        };
+        let mut count = 1usize;
+        if matches!(op, CompoundOp::Union | CompoundOp::UnionAll) {
+            let mut j = hi;
+            while j > lo && s.cores.as_slice().get(j).is_some_and(|(o, _)| *o == op) {
+                count += 1;
+                j -= 1;
+            }
+        }
+        let split = if count <= 3 { hi } else { hi - (count - 1) / 2 };
+        let m = self.add(parent, &[b"MERGE (", name, b")"]);
+        for (side, (a, b)) in [
+            (&b"LEFT"[..], (lo, split - 1)),
+            (&b"RIGHT"[..], (split, hi)),
+        ] {
+            let at = self.add(m, &[side]);
+            if a == b {
+                if let Some((_, c)) = s.cores.as_slice().get(a) {
+                    self.core(c, at, false);
+                    self.merge_sort(c, at, klen);
+                }
+            } else {
+                self.merge_node(s, (a, b), klen, false, at);
+            }
+        }
+        let outs = match op {
+            CompoundOp::Union | CompoundOp::UnionAll => 2,
+            _ => 1,
+        };
+        self.blooms(bloom, m, self.rows.len(), outs);
     }
 
     /// A merged compound member's sort (hipp sorts each member).

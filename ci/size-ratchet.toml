@@ -203,9 +203,15 @@ justify_over = 4096
 # recording (`error::note`, `named_err!`), the constraint helpers
 # (`session::errname`), the CHECK label walk and the offsets of
 # misnamed functions and columns (ADR 0008).
+# +6,212 B (v0.17, #58): the compound merge pulled lazily under a LIMIT
+# (`session::merge`: the pin's merge tree and steps, cores re-run at a
+# doubled bound, rows before a failing pull) and the balanced-merge
+# EXPLAIN QUERY PLAN.
 # +584 B (Bolt): GROUP BY and DISTINCT find keys by binary search
 # (GroupFinder; -27.3% instructions on bolt_scan at n=2000).
-ratchet = 516176
+# Merged with main (#58): measured 522,372, +568 B over main's
+# ratchet (code layout shifts the Bolt raise slightly).
+ratchet = 522372
 budget = 524288
 statics_budget = 8192
 justify_over = 16384
@@ -392,9 +398,15 @@ justify_over = 16384
 # recording (`error::note`, `named_err!`), the constraint helpers
 # (`session::errname`), the CHECK label walk and the offsets of
 # misnamed functions and columns (ADR 0008).
+# +6,312 B (v0.17, #58): the compound merge pulled lazily under a LIMIT
+# (`session::merge`: the pin's merge tree and steps, cores re-run at a
+# doubled bound, rows before a failing pull) and the balanced-merge
+# EXPLAIN QUERY PLAN.
 # +304 B (Bolt): GROUP BY and DISTINCT find keys by binary search
 # (GroupFinder; -27.3% instructions on bolt_scan at n=2000).
-ratchet = 1035200
+# Merged with main (#58): measured 1,041,464, +256 B over main's
+# ratchet (code layout shifts the Bolt raise slightly).
+ratchet = 1041464
 budget = 1048576
 statics_budget = 8192
 justify_over = 32768
@@ -559,11 +571,15 @@ justify_over = 32768
 # +928 B (v0.17, #44): the pin's `whereShortCut` (a lone source's
 # rowid or UNIQUE index bound by `=`, its index loop covering only by
 # its columns: `xplan::short_cut`).
+# +6,480 B (v0.17, #58): the compound merge pulled lazily under a LIMIT
+# (`session::merge`: the pin's merge tree and steps, cores re-run at a
+# doubled bound, rows before a failing pull) and the balanced-merge
+# EXPLAIN QUERY PLAN.
 # +280 B (Bolt): GROUP BY and DISTINCT find keys by binary search
 # (GroupFinder; -27.3% instructions on bolt_scan at n=2000).
-# Merged with main (#44): measured 1,140,060, the sum of both raises
-# +8 B of alignment padding.
-ratchet = 1140060
+# Merged with main (#58): measured 1,146,548, +296 B over main's
+# ratchet (code layout shifts the Bolt raise slightly).
+ratchet = 1146548
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768
