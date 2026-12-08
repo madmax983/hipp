@@ -1,0 +1,37 @@
+[package]
+name = "hipp-bench"
+version = "0.16.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "Criterion benchmarks of hipp against SQLite 3.54.1 (rusqlite's bundled amalgamation), running identical workloads through both. Its own workspace, so neither the core's zero-dependency rule nor the main workspace's build ever pulls in a C compiler or SQLite."
+
+# Its own workspace: `cargo test --workspace` at the root never builds
+# the bundled SQLite. The root `Cargo.toml` excludes this directory.
+[workspace]
+
+[dependencies]
+hipp = { path = ".." }
+# 0.43 / libsqlite3-sys 0.40 bundles SQLite 3.54.1, source id
+# 2026-10-16 14:45:20 555e07ef..., the same build hipp is pinned to.
+# `tests/pin.rs` checks this, so a bump that moves the pin fails.
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+
+[dev-dependencies]
+criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
+
+[[bench]]
+name = "vs_sqlite"
+harness = false
+
+# What `cargo bench` builds. Both engines get the same codegen: full
+# optimisation, LTO across the Rust code (SQLite's C is built by `cc`
+# at -O3 either way).
+[profile.bench]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+debug = false
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }

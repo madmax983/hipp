@@ -1,5 +1,8 @@
 [workspace]
 members = ["hipp-cli", "runtimes"]
+# `bench/` is its own workspace: it builds SQLite from C (rusqlite
+# bundled), which the main build and test runs never need.
+exclude = ["bench"]
 resolver = "2"
 
 [package]

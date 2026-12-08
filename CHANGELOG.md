@@ -17,6 +17,18 @@ All notable changes to hipp. Versions follow the milestones in
 - `.eqp on|off` shows each statement's query plan before it runs, and
   `.version` prints the version lines.
 
+### Benchmarks against SQLite
+
+- New `bench/` crate (its own workspace, so the core stays
+  dependency-free): criterion benchmarks running identical workloads
+  (scans, sorts, index ranges, aggregates, joins, subqueries, point
+  lookups, bulk inserts, CREATE INDEX, updates, deletes, file I/O) on
+  hipp and on SQLite 3.54.1 through rusqlite's bundled build, with tests
+  that both engines agree on every answer. `bench/report.py` prints a
+  comparison table; results and how to run are in `docs/benchmarks.md`.
+  A `Bench` workflow runs each benchmark once on pull requests and the
+  full set on manual dispatch. Measurement only: no engine change.
+
 ### Compound merges stop at the LIMIT (issue #58)
 
 - Fix (wrong answer: hipp failed where SQLite answers): a compound

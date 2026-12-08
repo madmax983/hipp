@@ -1,0 +1,82 @@
+name: Bench
+
+# hipp vs SQLite 3.54.1 (bench/, its own workspace; see docs/benchmarks.md).
+# Pull requests and main: lint, check both engines agree, and run every
+# benchmark once (`--test`) so the harness cannot rot. Manual dispatch:
+# the full timed run, with the markdown report in the job summary and the
+# criterion output as an artifact.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      rows:
+        description: "Fixture rows (HIPP_BENCH_ROWS)"
+        required: false
+        default: "5000"
+
+concurrency:
+  group: bench-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # Keep in sync with rust-toolchain.toml and ci.yml.
+  RUST_TOOLCHAIN: "1.97.0"
+  RUSTUP_TOOLCHAIN: "1.97.0"
+
+jobs:
+  smoke:
+    name: bench (lint, agreement, one pass)
+    if: github.event_name != 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt --component clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: bench
+          key: bench
+      - name: fmt
+        run: cargo fmt --manifest-path bench/Cargo.toml -- --check
+      - name: clippy
+        run: cargo clippy --manifest-path bench/Cargo.toml --all-targets -- -D warnings
+      - name: Both engines agree; SQLite is the pin
+        run: cargo test --manifest-path bench/Cargo.toml
+      - name: Every benchmark runs once
+        run: cargo bench --manifest-path bench/Cargo.toml -- --test
+
+  full:
+    name: bench (full run)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    env:
+      HIPP_BENCH_ROWS: ${{ inputs.rows }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: bench
+          key: bench
+      - name: cargo bench
+        run: cargo bench --manifest-path bench/Cargo.toml
+      - name: Report
+        run: |
+          {
+            echo "## hipp vs SQLite 3.54.1 (${HIPP_BENCH_ROWS} rows, GitHub runner: noisy, compare ratios)"
+            echo
+            python3 bench/report.py
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: criterion
+          path: bench/target/criterion
