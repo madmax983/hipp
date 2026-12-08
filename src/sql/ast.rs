@@ -664,6 +664,14 @@ pub struct FromSource {
     /// clause (`session::flatten`). False from the parser.
     #[cfg(feature = "planner")]
     pub flat: bool,
+    /// The pin reads this FROM subquery, a multi-row VALUES co-routine
+    /// (`sqlite3MultiValues`), as its reader's own `N-ROW VALUES
+    /// CLAUSE` source once its `SELECT * FROM` wrapper is flattened
+    /// (v0.17, `planner`): the join planner orders it with the
+    /// reader's other sources. Settled by the view / CTE expansion;
+    /// false from the parser.
+    #[cfg(feature = "planner")]
+    pub vflat: bool,
 }
 
 /// A FROM source's (or an UPDATE / DELETE target's) index clause

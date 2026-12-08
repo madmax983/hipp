@@ -5113,6 +5113,8 @@ impl<'a> Parser<'a> {
             indexed: None,
             #[cfg(feature = "planner")]
             flat: false,
+            #[cfg(feature = "planner")]
+            vflat: false,
         });
         s
     }
@@ -5450,6 +5452,8 @@ impl<'a> Parser<'a> {
             indexed: None,
             #[cfg(feature = "planner")]
             flat: false,
+            #[cfg(feature = "planner")]
+            vflat: false,
         });
         SelectStmt {
             distinct: false,
@@ -5697,6 +5701,8 @@ impl<'a> Parser<'a> {
                     indexed: None,
                     #[cfg(feature = "planner")]
                     flat: false,
+                    #[cfg(feature = "planner")]
+                    vflat: false,
                 }));
             }
         }
@@ -5775,6 +5781,8 @@ impl<'a> Parser<'a> {
             indexed,
             #[cfg(feature = "planner")]
             flat: false,
+            #[cfg(feature = "planner")]
+            vflat: false,
         })
     }
 

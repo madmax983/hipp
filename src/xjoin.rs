@@ -102,6 +102,10 @@ pub struct JSrc<'x> {
     /// Its OR terms that may drive a MULTI-INDEX OR loop (v0.17,
     /// `planner`; `xmulti::or_infos`).
     pub ors: AVec<crate::xmulti::OrInfo>,
+    /// A FROM subquery (v0.17, `planner`: a VALUES co-routine): its
+    /// automatic index costs `rLogSize + rSize - 25` to build, the
+    /// pin's reduced setup for an ephemeral source, not `+ 28`.
+    pub eph: bool,
 }
 
 /// The statement around the join.
@@ -422,7 +426,7 @@ pub(crate) fn all_loops(srcs: &[JSrc<'_>], jq: &JQuery<'_>, pre: &[u64]) -> AVec
                         skip: 0,
                     },
                     prereq: mpre | js.tmask.as_slice().get(*ti).copied().unwrap_or(0),
-                    setup: (rlog + rsize + 28).max(0),
+                    setup: (rlog + rsize + if js.eph { -25 } else { 28 }).max(0),
                     auto: true,
                     width: None,
                     sort_idx,

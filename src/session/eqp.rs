@@ -147,6 +147,16 @@ pub(super) fn source_names(s: &crate::sql::FromSource, arena: &Arena) -> (AVec<u
     (scan, AVec::new())
 }
 
+/// The name of an `n`-row VALUES co-routine's loop (v0.17,
+/// `planner`): `n-ROW VALUES CLAUSE`.
+#[cfg(feature = "planner")]
+pub(super) fn values_clause(n: usize) -> AVec<u8> {
+    let mut v = AVec::new();
+    num(&mut v, n as u64, false);
+    v.extend_from_slice(b"-ROW VALUES CLAUSE");
+    v
+}
+
 /// Append `n` in decimal (or `0x` hex) to `out`.
 fn num(out: &mut AVec<u8>, n: u64, hex: bool) {
     let mut buf = [0u8; 20];
@@ -1091,7 +1101,18 @@ impl<'a> Walk<'a> {
         // FROM subqueries, views and CTEs first.
         let n = c.sources.len();
         let ltorj = c.sources.iter().any(|s| s.kind.pads_left());
-        for (i, sp) in c.sources.iter().enumerate() {
+        // (In FROM-clause order, where the join planner reordered the
+        // sources: v0.17, `planner`.)
+        let mut from: AVec<&SubSource> = AVec::new();
+        for sp in c.sources.iter() {
+            from.push(sp);
+        }
+        #[cfg(feature = "planner")]
+        crate::arena::sort_by(from.as_mut_slice(), &mut |a, b| {
+            a.eqp.from_pos.cmp(&b.eqp.from_pos)
+        });
+        let from = from;
+        for (i, sp) in from.iter().copied().enumerate() {
             let Some(d) = sp.derived.as_deref() else {
                 continue;
             };
@@ -1106,13 +1127,18 @@ impl<'a> Walk<'a> {
             // position goes.
             let at = !ltorj
                 && if i == 0 {
-                    n == 1 || !self.update_from
+                    n == 1
+                        || from
+                            .as_slice()
+                            .get(1)
+                            .is_some_and(|s| s.kind == JoinKind::Cross)
+                        || !self.update_from
                 } else {
+                    // (No LEFT or CROSS JOIN up to it, and no FROM
+                    // subquery before it: v0.17 fix, CROSS JOIN.)
                     !self.update_from
-                        && c.sources.iter().take(i + 1).enumerate().all(|(j, s)| {
-                            // (hipp's parser gives `,` and CROSS JOIN one
-                            // kind: both count as the inner join `,` is.)
-                            !matches!(s.kind, JoinKind::Left | JoinKind::Full)
+                        && from.iter().take(i + 1).enumerate().all(|(j, s)| {
+                            !matches!(s.kind, JoinKind::Left | JoinKind::Full | JoinKind::Cross)
                                 && (j == i || s.derived.is_none())
                         })
                 };
@@ -1595,6 +1621,25 @@ impl<'a> Walk<'a> {
             out.push(b':');
             return;
         }
+        // A VALUES co-routine read as the reader's own source (v0.17,
+        // `planner`): `SEARCH n-ROW VALUES CLAUSE USING AUTOMATIC
+        // COVERING INDEX (column1=?)` through an automatic index.
+        // A FROM subquery read through an automatic index (v0.17,
+        // `planner`): `SEARCH v USING AUTOMATIC COVERING INDEX ...`; a
+        // VALUES co-routine read as the reader's own source, `SEARCH
+        // n-ROW VALUES CLAUSE ...`.
+        #[cfg(feature = "planner")]
+        if sp.derived.is_some()
+            && let Some(a) = sp.access.as_deref()
+            && a.auto.is_some()
+        {
+            self.access(sp, a, out);
+            return;
+        }
+        #[cfg(feature = "planner")]
+        if sp.vclause {
+            return;
+        }
         if sp.eqp.mat.as_slice() == b"\0" {
             // A table-valued pragma function: the pin's pragma module
             // sets no index number.
@@ -1674,7 +1719,10 @@ impl<'a> Walk<'a> {
         let (cat, ca) = self.cat_of(sp);
         #[cfg(not(feature = "attach"))]
         let (cat, ca) = (self.cat, self.ca);
-        let t = cat.tables.iter().find(|t| t.root == sp.root);
+        let t = cat
+            .tables
+            .iter()
+            .find(|t| t.root == sp.root && sp.derived.is_none());
         out.push(b'(');
         for (i, k) in ai.keys.iter().enumerate() {
             if i > 0 {
@@ -1682,6 +1730,13 @@ impl<'a> Walk<'a> {
             }
             if let Some(c) = t.and_then(|t| t.columns.as_slice().get(k.col)) {
                 out.extend_from_slice(handle_bytes(ca, c.name));
+            } else if let Some(n) = sp
+                .derived
+                .as_deref()
+                .and_then(|d| d.result_names.as_slice().get(k.col))
+            {
+                // (A FROM subquery's column, by its result name.)
+                out.extend_from_slice(n.as_slice());
             }
             out.extend_from_slice(b"=?");
         }
@@ -2090,6 +2145,8 @@ fn placeholder(name: &[u8]) -> SubSource {
         },
         #[cfg(feature = "planner")]
         exists: false,
+        #[cfg(feature = "planner")]
+        vclause: false,
     }
 }
 

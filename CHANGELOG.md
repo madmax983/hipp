@@ -5,6 +5,26 @@ All notable changes to hipp. Versions follow the milestones in
 
 ## Unreleased (0.17)
 
+### VALUES in FROM joins in SQLite's order (issue #60, first part)
+
+- A multi-row `(VALUES ...)` in FROM now joins as SQLite joins it: the
+  join planner places it among the tables by cost, with an automatic
+  index and a Bloom filter where SQLite uses them, so a join without
+  ORDER BY returns its rows in SQLite's order (`SELECT * FROM t, (VALUES
+  (2),(1),(3)) v WHERE t.a = v.column1` gives 2, 1, 3, as SQLite; hipp
+  gave 1, 2, 3). EXPLAIN QUERY PLAN shows SQLite's `SCAN 3-ROW VALUES
+  CLAUSE` loop with no `CO-ROUTINE` line, and `SEARCH 2-ROW VALUES CLAUSE
+  USING AUTOMATIC COVERING INDEX (column1=?)`. A VALUES that SQLite
+  keeps as a subquery (`SCAN n CONSTANT ROWS`, after a WITH or a CAST
+  in the first row), a FROM-less select, and a UNION ALL of these join
+  in SQLite's order too. In `xl` (`planner`). Size: max +176 B, xl
+  +1.9 KB.
+- EXPLAIN QUERY PLAN fixes found on the way: a FROM subquery after a
+  CROSS JOIN is `MATERIALIZE`, not `CO-ROUTINE`; a LEFT JOIN that
+  changes nothing is left out when the one after it is (SQLite omits
+  them innermost first); and a DISTINCT whose ORDER BY repeats its
+  result list omits none. Rows are unchanged by these.
+
 ### Shell: more output modes, `.eqp`, `.version` (issue #65)
 
 - `hipp` (the shell) renders the modes it used to refuse: `.mode html`,

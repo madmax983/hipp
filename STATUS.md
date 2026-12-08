@@ -15,6 +15,70 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### Parity: VALUES in FROM in the join order (2026-12-08, issue #60, first part)
+
+**Built (`planner`: xl).**
+- The pin's parser makes a constant multi-row VALUES a co-routine
+  (`sqlite3MultiValues`), read by `SELECT * FROM <N-ROW VALUES CLAUSE>`,
+  which the flattener brings up into the reader. The view / CTE
+  expansion marks such a FROM subquery (`FromSource::vflat`, the
+  flattener's 26 and 3c: not a RIGHT / FULL join's right operand, not a
+  DISTINCT reader's LEFT JOIN right side once `simplify_left` ran, not
+  under RETURNING; a compound arm's and a window reader's do flatten,
+  probed), and its plan becomes the reader's own source
+  (`SubSource::vclause`).
+- The join planner takes FROM subqueries of constant rows
+  (`join::const_rows`): that VALUES clause and a VALUES co-routine the
+  flattener leaves alone (`nRowLogEst` 200: `sqlite3ExpandSubquery`'s
+  default, which the coded co-routine never replaces), a chain of
+  one-row selects (`SCAN n CONSTANT ROWS`: `multiSelectValues` sets
+  `nSelectRow` to `n` as a LogEst), a FROM-less select (0) and a UNION
+  ALL of these (`multiSelect` adds the arms' estimates). Each is a
+  table with no index, a fake rowid key, a full scan at `rSize + 16`,
+  and an automatic index costing `rLogSize + rSize - 25` to build (the
+  pin's reduced setup for an ephemeral source; `JSrc::eph`), with a
+  Bloom filter; none over a correlated subquery (`isCorrelated`). A
+  subquery column with no affinity is `SQLITE_AFF_NONE`, so `x = y`
+  between it and a typeless table column makes no transitive term
+  (`termIsEquivalence` (5)).
+- The executors read an automatic index over a subquery's rows
+  (`auto_rows` runs the subplan and sorts them; every consumer).
+- EXPLAIN QUERY PLAN: `SCAN n-ROW VALUES CLAUSE` / `SEARCH n-ROW VALUES
+  CLAUSE USING AUTOMATIC COVERING INDEX (column1=?)` with no
+  `CO-ROUTINE` line; a subquery's automatic index by its result column
+  names; subquery headers in FROM-clause order after the join planner
+  reordered the loops (`EqpInfo::from_pos`), with
+  `fromClauseTermCanBeCoroutine`'s CROSS JOIN rule (a later source of a
+  CROSS JOIN is `MATERIALIZE`; fixed for every subquery).
+- Two plan fixes the corpus found (tables too): `whereOmitNoopJoin`
+  clears an omitted loop's terms, so the LEFT JOIN before it can go
+  too; a DISTINCT whose ORDER BY repeats its result list is the pin's
+  GROUP BY and omits no loop.
+
+**Evidence.** `hipp-cli/tests/cli_v17_values_join.rs`: 35 statements
+with their plans (the cases above, LEFT / RIGHT / CROSS joins, IN and
+scalar subqueries, windows, compounds) and a generated corpus of 240
+joins over three tables and VALUES lists of mixed types (`,` / JOIN /
+LEFT / CROSS, count(*), DISTINCT, ORDER BY, CAST first rows), rows and
+plans byte-for-byte against the oracle. Probed against Python's sqlite3
+3.53.1 first: 1,000 generated joins and 66 hand cases match in rows,
+row order and plan, where main differed on about 780; the pin's
+where.c / select.c / insert.c / whereexpr.c at `version-3.54.1` for
+the costs. `examples/xl.rs` checks two plans and their rows. Size: tiny and full
+unchanged, max +176 B (the subquery header rule), xl +1,888 B.
+
+**Honest gaps.**
+- Other FROM subqueries (a table's rows, an aggregate, a LIMIT) still
+  run in FROM order without the planner's cost model: their
+  `nSelectRow` is the subquery's own plan's estimate, which hipp does
+  not carry yet. #60's other parts stay open: flattening a compound
+  subquery into its reader, the push-down of a term constant
+  propagation fixes, and a co-routine's partly delivered order.
+- 3.54's `tag-202607231411` (no Bloom filter under a non-BINARY
+  collation) was already hipp's rule; 3.53 still prints one there.
+- `max` (no `planner`) reads the VALUES as a co-routine in FROM order:
+  the same rows, in another order where no ORDER BY fixes one.
+
 ### Parity: shell output modes, `.eqp`, `.version` (2026-12-08, issue #65)
 
 **Built (hipp-cli only; no library file changed).**

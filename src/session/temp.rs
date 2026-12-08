@@ -1595,6 +1595,8 @@ impl<S: Storage> Connection<S> {
             ext: 0,
             #[cfg(feature = "planner")]
             exists: false,
+            #[cfg(feature = "planner")]
+            vclause: false,
         });
         Ok(t.columns.len())
     }

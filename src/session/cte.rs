@@ -393,6 +393,8 @@ impl<S: Storage> Connection<S> {
             indexed: None,
             #[cfg(feature = "planner")]
             flat: false,
+            #[cfg(feature = "planner")]
+            vflat: false,
         };
         x.view::<S::Error>(&mut f, v)?;
         let cols = f.cte.map(|c| c.columns).unwrap_or_default();
@@ -890,8 +892,10 @@ impl Expander<'_> {
             for i in 0..n {
                 let next = from.get(i + 1).map(|f| f.kind);
                 let flat = ok && from.get(i).is_some_and(|f| self.flat_ok(f, o, i, next));
+                let vflat = from.get(i).is_some_and(|f| self.vflat_ok(f));
                 if let Some(f) = from.get_mut(i) {
                     f.flat = flat;
+                    f.vflat = vflat;
                 }
             }
         }
@@ -974,6 +978,40 @@ impl Expander<'_> {
             }
         }
         flattens(d, o, f.kind, idx, next, self.arena)
+    }
+
+    /// Whether FROM subquery `f` of a reader shaped `o` is a multi-row
+    /// VALUES co-routine the pin's flattener brings up into the reader
+    /// (v0.17, `planner`): `(VALUES ...)` is `SELECT * FROM <N-ROW
+    /// VALUES CLAUSE>`, which flattens unless it is the right operand
+    /// of a RIGHT / FULL join (26), a DISTINCT reader's LEFT JOIN
+    /// right side (3c), or under RETURNING (computed once for the
+    /// statement). Probed: a compound arm's VALUES flattens, and so
+    /// does one under a window function (the window's rewrite reads
+    /// the FROM clause in a subquery of its own). A chain of one-row selects
+    /// (`vchain`: a WITH clause, a view, a non-constant row) is no
+    /// co-routine.
+    #[cfg(feature = "planner")]
+    fn vflat_ok(&self, f: &FromSource) -> bool {
+        if self.returning || f.cte.is_some() {
+            return false;
+        }
+        let Some(d) = f.derived.as_deref() else {
+            return false;
+        };
+        if d.values.len() < 2
+            || !d.compound.is_empty()
+            || d.vchain
+            || !d.order_by.is_empty()
+            || d.limit.is_some()
+            || d.offset.is_some()
+        {
+            return false;
+        }
+        // (A DISTINCT reader's LEFT JOIN right side is not, unless
+        // the WHERE clause makes it an inner join: `flatten_core`
+        // decides that once the LEFT JOIN simplification ran.)
+        !matches!(f.kind, JoinKind::Right | JoinKind::Full)
     }
 
     /// The CTE a source names, as (frame, index), searching the
@@ -2159,6 +2197,8 @@ impl<S: Storage> Connection<S> {
             ext: 0,
             #[cfg(feature = "planner")]
             exists: false,
+            #[cfg(feature = "planner")]
+            vclause: false,
         });
         Ok(w)
     }

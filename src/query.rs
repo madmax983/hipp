@@ -1057,6 +1057,13 @@ pub struct SubSource {
     /// rows that makes a joined row.
     #[cfg(feature = "planner")]
     pub exists: bool,
+    /// A multi-row VALUES the pin reads as its reader's own `N-ROW
+    /// VALUES CLAUSE` source (v0.17, `planner`; `FromSource::vflat`):
+    /// `derived` holds its rows, and the join planner orders it with
+    /// the other sources, with no index (an automatic one aside) and
+    /// the pin's default estimate of 1,048,576 rows.
+    #[cfg(feature = "planner")]
+    pub vclause: bool,
 }
 
 /// What EXPLAIN QUERY PLAN says of a FROM source (v0.16, `explain`;
@@ -1095,6 +1102,12 @@ pub struct EqpInfo {
     /// (a `f(DISTINCT)` sorter is not needed).
     #[cfg(feature = "planner")]
     pub minmax: u8,
+    /// Its place in the FROM clause, plus one, once the join planner
+    /// reordered the sources (v0.17, `planner`; 0 before): the pin
+    /// codes FROM subqueries, and decides co-routine or
+    /// materialization, in FROM-clause order.
+    #[cfg(feature = "planner")]
+    pub from_pos: u16,
 }
 
 /// A resolved `INDEXED BY` / `NOT INDEXED` clause (v0.16, `sql`):
