@@ -1108,3 +1108,21 @@ strace -f -c -o sc.txt target/release/examples/bolt_file 1000 /tmp/bolt.db
 | 1000 | 48,410         | 19,116 | 39.5%       | 17,547 | 1,575 | 3,013 |
 
 Workload checksums: 21560 / 43365 / 86995.
+
+### After: positional reads and writes on unix
+
+`read_exact` / `write_exact` in `FileStorage` call
+`std::os::unix::fs::FileExt::read_exact_at` / `write_all_at` (`pread64`
+/ `pwrite64`), which take the offset in the call. Nothing in
+`FileStorage` or `FileSidecar` relies on the file cursor. Other
+platforms keep the seek.
+
+| n    | syscalls before | after  | Δ        | lseek before → after |
+|------|-----------------|--------|----------|----------------------|
+| 250  | 11,286          | 6,962  | -38.3%   | 4,324 → 0            |
+| 500  | 22,469          | 13,807 | -38.6%   | 8,662 → 0            |
+| 1000 | 48,410          | 29,294 | -39.5%   | 19,116 → 0           |
+
+`write` + `pwrite64` (17,547 → 17,547 at n=1000), `read` + `pread64`
+and `fsync` (3,013) counts are unchanged, as are the workload
+checksums (21560 / 43365 / 86995).

@@ -5,6 +5,16 @@ All notable changes to hipp. Versions follow the milestones in
 
 ## Unreleased (0.17)
 
+### FileStorage reads and writes with one syscall each
+
+- Performance: on unix, `FileStorage` (and its journal, WAL and other
+  sidecar files) reads and writes with positional `pread` / `pwrite`
+  instead of an `lseek` before every `read` / `write`. On the new
+  `examples/bolt_file` on-disk workload this removes every `lseek`:
+  39.5% fewer syscalls at n=1000 (48,410 to 29,294). Bytes written,
+  fsyncs and file contents are unchanged. Other platforms keep the seek.
+- Size: no change (the size-gated builds have no `std`).
+
 ### Compound merges stop at the LIMIT (issue #58)
 
 - Fix (wrong answer: hipp failed where SQLite answers): a compound
