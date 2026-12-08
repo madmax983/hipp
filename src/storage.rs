@@ -480,7 +480,6 @@ impl Storage for MemStorage {
 mod file_storage {
     use super::{Sidecar, SidecarFile, Storage};
     use std::fs::{File, OpenOptions};
-    use std::io::{Read, Seek, SeekFrom, Write};
     use std::path::PathBuf;
 
     #[derive(Debug)]
@@ -492,13 +491,30 @@ mod file_storage {
         }
     }
 
+    // Positional I/O: one `pread` / `pwrite` per call on unix rather
+    // than an `lseek` before each `read` / `write`. Nothing here relies
+    // on the file cursor.
+    #[cfg(unix)]
     fn read_exact(f: &File, offset: u64, buf: &mut [u8]) -> Result<(), FileError> {
+        std::os::unix::fs::FileExt::read_exact_at(f, buf, offset)?;
+        Ok(())
+    }
+    #[cfg(unix)]
+    fn write_exact(f: &mut File, offset: u64, buf: &[u8]) -> Result<(), FileError> {
+        std::os::unix::fs::FileExt::write_all_at(f, buf, offset)?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    fn read_exact(f: &File, offset: u64, buf: &mut [u8]) -> Result<(), FileError> {
+        use std::io::{Read, Seek, SeekFrom};
         let mut f = f;
         f.seek(SeekFrom::Start(offset))?;
         f.read_exact(buf)?;
         Ok(())
     }
+    #[cfg(not(unix))]
     fn write_exact(f: &mut File, offset: u64, buf: &[u8]) -> Result<(), FileError> {
+        use std::io::{Seek, SeekFrom, Write};
         f.seek(SeekFrom::Start(offset))?;
         f.write_all(buf)?;
         Ok(())
@@ -638,7 +654,7 @@ mod file_storage {
         if f.metadata().map(|m| m.len() != 0).unwrap_or(true) {
             return false;
         }
-        f.write_all(image).is_ok() && f.sync_all().is_ok()
+        std::io::Write::write_all(&mut f, image).is_ok() && f.sync_all().is_ok()
     }
 
     /// Hosted storage over a real file. The journal sidecar is the

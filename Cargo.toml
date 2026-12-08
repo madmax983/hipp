@@ -496,3 +496,7 @@ required-features = ["full"]
 [[example]]
 name = "crash_writer"
 required-features = ["std"]
+
+[[example]]
+name = "bolt_file"
+required-features = ["std", "full"]

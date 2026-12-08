@@ -1086,3 +1086,43 @@ two outputs are identical.
 
 Size gates: tiny unchanged (no `sql`), full +808 B, max +816 B,
 xl +832 B.
+
+## FileStorage seeks before every read and write (baseline at 4e272c3)
+
+A new workload, `examples/bolt_file.rs`, covers an on-disk database
+through `FileStorage` in the default rollback-journal mode: n
+autocommit INSERTs into an indexed table (one transaction each), one
+batched transaction of n more, an UPDATE, n primary-key reads, a close,
+a reopen and two scans. Every `read_at` / `write_at` on the database
+file and on the journal is an `lseek` followed by a `read` / `write`.
+
+```
+cargo build --release --example bolt_file
+strace -f -c -o sc.txt target/release/examples/bolt_file 1000 /tmp/bolt.db
+```
+
+| n    | total syscalls | lseek  | lseek share | write  | read  | fsync |
+|------|----------------|--------|-------------|--------|-------|-------|
+| 250  | 11,286         | 4,324  | 38.3%       | 4,312  | 18    | 763   |
+| 500  | 22,469         | 8,662  | 38.6%       | 8,618  | 50    | 1,513 |
+| 1000 | 48,410         | 19,116 | 39.5%       | 17,547 | 1,575 | 3,013 |
+
+Workload checksums: 21560 / 43365 / 86995.
+
+### After: positional reads and writes on unix
+
+`read_exact` / `write_exact` in `FileStorage` call
+`std::os::unix::fs::FileExt::read_exact_at` / `write_all_at` (`pread64`
+/ `pwrite64`), which take the offset in the call. Nothing in
+`FileStorage` or `FileSidecar` relies on the file cursor. Other
+platforms keep the seek.
+
+| n    | syscalls before | after  | Δ        | lseek before → after |
+|------|-----------------|--------|----------|----------------------|
+| 250  | 11,286          | 6,962  | -38.3%   | 4,324 → 0            |
+| 500  | 22,469          | 13,807 | -38.6%   | 8,662 → 0            |
+| 1000 | 48,410          | 29,294 | -39.5%   | 19,116 → 0           |
+
+`write` + `pwrite64` (17,547 → 17,547 at n=1000), `read` + `pread64`
+and `fsync` (3,013) counts are unchanged, as are the workload
+checksums (21560 / 43365 / 86995).
