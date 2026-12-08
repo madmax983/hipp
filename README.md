@@ -189,6 +189,7 @@ Known gaps in SQLite parity are tracked unit by unit in
 | [Design spec](docs/SPEC.md), [risks](docs/RISKS.md), [ADRs](docs/adr) | Why it is built this way |
 | [`CHANGELOG.md`](CHANGELOG.md), [history](docs/HISTORY.md), [`STATUS.md`](STATUS.md) | What changed, when, and the evidence |
 | [Performance baselines](docs/perf-baselines.md) | Instruction-count baselines from `bolt_workload` |
+| [Benchmarks vs SQLite](docs/benchmarks.md) | Criterion timings of identical workloads on hipp and SQLite 3.54.1 (`bench/`) |
 | [Contributing](CONTRIBUTING.md) | Building, testing, gates, and the rules of the house |
 
 API docs: `cargo doc --open`.

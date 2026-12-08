@@ -15,6 +15,25 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### Tooling: benchmarks against SQLite (2026-12-08)
+
+**Built (no engine change, every profile untouched).** `bench/`
+(`hipp-bench`, its own workspace, excluded from the root one): criterion
+benchmarks of 24 workloads run identically on hipp (xl, `MemStorage` /
+`FileStorage`) and on SQLite 3.54.1 via rusqlite 0.43 bundled, plus
+`bench/report.py` and the `Bench` workflow (one pass per PR, full run on
+dispatch). Results and method: `docs/benchmarks.md`.
+
+**Evidence.** `bench/tests/agree.rs`: both engines give the same checksum
+for every query, lookup and write workload (600 rows); `bench/tests/pin.rs`:
+the bundled library reports 3.54.1 and the pin's source id. First full run
+at 4e272c3 (5000 rows, cloud VM): hipp is 3.6x (sorts) to 50x (CREATE
+INDEX) slower; `scan/count_star` 1225x is SQLite's `OP_Count` shortcut.
+
+**Honest gaps.** Wall-clock on shared VMs is noisy (ratios are the
+signal); no regression gate on the numbers; no WAL or concurrent-reader
+workloads; one fixture size by default.
+
 ### Parity: compound merges pulled lazily (2026-12-07, issue #58)
 
 **Built (`sql`: full and up; the cores' index order with

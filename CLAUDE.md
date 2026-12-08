@@ -16,6 +16,9 @@ reference is [`docs/profiles/`](docs/profiles/README.md).
 - `runtimes/`: `hipp-runtimes`, the tokio / smol / embassy examples. It is a
   separate crate so the core stays dependency-free. Don't add dependencies
   (dev-dependencies included) to the root `hipp` package.
+- `bench/`: `hipp-bench`, criterion benchmarks of hipp against SQLite 3.54.1
+  (rusqlite bundled). Its own workspace (root `exclude`), so the main build
+  never compiles SQLite; see [`docs/benchmarks.md`](docs/benchmarks.md).
 - `tests/`: integration and differential tests, one file per unit
   (`*_v16.rs`, `*_v17.rs`). `tests/common` drives the oracle.
 - `examples/`: `tiny.rs`, `full.rs`, `max.rs`, `xl.rs` (one per profile,
