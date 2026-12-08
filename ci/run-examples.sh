@@ -23,7 +23,7 @@ examples_for() {
     full) echo "$(examples_for tiny) full params bolt_workload bolt_lookup" ;;
     max) echo "$(examples_for full) max" ;;
     xl) echo "$(examples_for max) xl" ;;
-    default) echo "$(examples_for xl) file_db crash_writer" ;;
+    default) echo "$(examples_for xl) file_db crash_writer bolt_file" ;;
     # The async-runtime examples live in their own crate (runtimes/),
     # so the core keeps zero dependencies, dev-dependencies included.
     runtimes) echo "tokio smol embassy" ;;
@@ -50,6 +50,9 @@ for p in "${profiles[@]}"; do
       bolt_workload | bolt_lookup)
         # A profiling workload; a small n keeps it quick.
         cargo run -q --example "${ex}" $(flags_for "$p") -- 200 ;;
+      bolt_file)
+        # The on-disk profiling workload, on a scratch file.
+        cargo run -q --example "${ex}" $(flags_for "$p") -- 50 "${tmp}/bolt.db" ;;
       crash_writer)
         # The crash-injection harness tests/crash.rs drives: set up a
         # database, then commit a second row without a crash.
