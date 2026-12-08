@@ -288,6 +288,11 @@ impl Settings {
             out.push(b' ');
             out.extend_from_slice(&c_string(v));
         };
+        // (The tcl and c modes set a blob quoting, which the pin's
+        // description always names.)
+        if matches!(self.mode, Mode::Tcl | Mode::C) {
+            out.extend_from_slice(b" --blob-quote tcl");
+        }
         if c.is_some_and(|c| self.colsep != c) {
             opt(&mut out, "colsep", &self.colsep);
         }
