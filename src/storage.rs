@@ -480,7 +480,6 @@ impl Storage for MemStorage {
 mod file_storage {
     use super::{Sidecar, SidecarFile, Storage};
     use std::fs::{File, OpenOptions};
-    use std::io::Write;
     use std::path::PathBuf;
 
     #[derive(Debug)]
@@ -655,7 +654,7 @@ mod file_storage {
         if f.metadata().map(|m| m.len() != 0).unwrap_or(true) {
             return false;
         }
-        f.write_all(image).is_ok() && f.sync_all().is_ok()
+        std::io::Write::write_all(&mut f, image).is_ok() && f.sync_all().is_ok()
     }
 
     /// Hosted storage over a real file. The journal sidecar is the
