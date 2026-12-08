@@ -5,6 +5,18 @@ All notable changes to hipp. Versions follow the milestones in
 
 ## Unreleased (0.17)
 
+### Shell: more output modes, `.eqp`, `.version` (issue #65)
+
+- `hipp` (the shell) renders the modes it used to refuse: `.mode html`,
+  `tcl`, `c`, `jatom`, `jobject`, `qbox`, `psql`, `count` and `off`, as
+  the `sqlite3` shell writes them; `-html` and `-psql` set them from the
+  command line.
+- When a statement fails partway, the shell writes what SQLite's shell
+  writes first: the rows before the error (a box or table of them), the
+  json mode's closing bracket, the count.
+- `.eqp on|off` shows each statement's query plan before it runs, and
+  `.version` prints the version lines.
+
 ### Compound merges stop at the LIMIT (issue #58)
 
 - Fix (wrong answer: hipp failed where SQLite answers): a compound

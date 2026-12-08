@@ -670,6 +670,7 @@ fn help_text_is_the_pins() {
         "databases",
         "dump",
         "echo",
+        "eqp",
         "exit",
         "fullschema",
         "headers",
@@ -688,6 +689,7 @@ fn help_text_is_the_pins() {
         "schema",
         "tables",
         "timer",
+        "version",
     ];
     for c in cmds {
         let arg = format!(".help {c}");

@@ -1,6 +1,7 @@
 //! The pin shell's output modes (v0.17, `shell` unit): `.mode list`,
 //! `csv`, `column`, `line`, `box`, `markdown`, `table`, `quote`,
-//! `json`, `tabs`, `insert` and `ascii`, with `.headers`,
+//! `json`, `tabs`, `insert` and `ascii` (and, #65, `html`, `tcl`, `c`,
+//! `jatom`, `jobject`, `qbox`, `psql`, `count` and `off`), with `.headers`,
 //! `.separator`, `.nullvalue` and `.width`, rendered byte for byte as
 //! the pinned SQLite 3.54.1 shell renders them (its query result
 //! formatter: probed on the live pin, see STATUS.md's `shell` notes).
@@ -51,8 +52,9 @@ impl Val {
     }
 }
 
-/// The output modes hipp renders (the pin's `.mode --list` has more:
-/// `html`, `tcl`, `qbox`, `psql`, ... are refused by name).
+/// The output modes hipp renders: every mode of the pin's
+/// `.mode --list` but `split` (which lays a column out by the screen
+/// width), `www`, `batch` and `tty`, which are refused by name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     List,
@@ -67,6 +69,24 @@ pub enum Mode {
     Tabs,
     Insert,
     Ascii,
+    /// Nothing written (v0.17, #65).
+    Off,
+    /// Each statement's row count (v0.17, #65).
+    Count,
+    /// `<tr>` / `<td>` rows (v0.17, #65).
+    Html,
+    /// Values as Tcl strings, blank-separated (v0.17, #65).
+    Tcl,
+    /// Values as C strings, comma-separated (v0.17, #65).
+    C,
+    /// Values as JSON atoms, comma-separated (v0.17, #65).
+    JAtom,
+    /// One JSON object per row (v0.17, #65).
+    JObject,
+    /// `box` with SQL-quoted values (v0.17, #65).
+    QBox,
+    /// `table` without its outer border, with a row count (v0.17, #65).
+    Psql,
 }
 
 /// The pin's `.mode --list`, in its order.
@@ -76,64 +96,89 @@ pub const PIN_MODES: &[&str] = &[
     "batch", "tty",
 ];
 
+/// A setting a mode sets (`Some`) or keeps (`None`).
+type Sep = Option<&'static [u8]>;
+
+/// The modes hipp renders and their names, in the pin's order.
+const MODES: &[(&str, Mode)] = &[
+    ("ascii", Mode::Ascii),
+    ("box", Mode::Box),
+    ("c", Mode::C),
+    ("column", Mode::Column),
+    ("count", Mode::Count),
+    ("csv", Mode::Csv),
+    ("html", Mode::Html),
+    ("insert", Mode::Insert),
+    ("jatom", Mode::JAtom),
+    ("jobject", Mode::JObject),
+    ("json", Mode::Json),
+    ("line", Mode::Line),
+    ("list", Mode::List),
+    ("markdown", Mode::Markdown),
+    ("off", Mode::Off),
+    ("psql", Mode::Psql),
+    ("qbox", Mode::QBox),
+    ("quote", Mode::Quote),
+    ("table", Mode::Table),
+    ("tabs", Mode::Tabs),
+    ("tcl", Mode::Tcl),
+];
+
 impl Mode {
     /// The mode a `.mode` argument names (exact, case-sensitive, as
     /// on the pin), `None` for one hipp does not render.
     pub fn named(n: &str) -> Option<Mode> {
-        Some(match n {
-            "list" => Mode::List,
-            "csv" => Mode::Csv,
-            "column" => Mode::Column,
-            "line" => Mode::Line,
-            "box" => Mode::Box,
-            "markdown" => Mode::Markdown,
-            "table" => Mode::Table,
-            "quote" => Mode::Quote,
-            "json" => Mode::Json,
-            "tabs" => Mode::Tabs,
-            "insert" => Mode::Insert,
-            "ascii" => Mode::Ascii,
-            _ => return None,
-        })
+        MODES.iter().find(|(name, _)| *name == n).map(|(_, m)| *m)
     }
 
     pub fn name(self) -> &'static str {
-        match self {
-            Mode::List => "list",
-            Mode::Csv => "csv",
-            Mode::Column => "column",
-            Mode::Line => "line",
-            Mode::Box => "box",
-            Mode::Markdown => "markdown",
-            Mode::Table => "table",
-            Mode::Quote => "quote",
-            Mode::Json => "json",
-            Mode::Tabs => "tabs",
-            Mode::Insert => "insert",
-            Mode::Ascii => "ascii",
-        }
+        MODES
+            .iter()
+            .find(|(_, m)| *m == self)
+            .map_or("list", |(name, _)| name)
     }
 
-    /// The columnar modes, which show headers unless turned off.
+    /// The columnar modes, which lay out every row at once.
     pub fn columnar(self) -> bool {
         matches!(
             self,
-            Mode::Column | Mode::Box | Mode::Markdown | Mode::Table
+            Mode::Column | Mode::Box | Mode::Markdown | Mode::Table | Mode::QBox | Mode::Psql
         )
     }
 
-    /// `(colsep, rowsep, nullvalue)` a `.mode` sets (the pin's
-    /// `.show` after each `.mode`).
-    fn defaults(self) -> (&'static [u8], &'static [u8], &'static [u8]) {
+    /// The pin's `ModeInfo.bHdr`: whether titles apply to the mode at
+    /// all (`None`: json, jobject, line, count, off) and whether it
+    /// shows them by default (`always` in the columnar modes and
+    /// html, off elsewhere).
+    fn default_titles(self) -> Option<Titles> {
         match self {
-            Mode::Csv => (b",", b"\r\n", b""),
-            Mode::Tabs => (b"\t", b"\n", b""),
-            Mode::Line => (b": ", b"\n", b""),
-            Mode::Json => (b"|", b"\n", b"null"),
-            Mode::Quote => (b",", b"\n", b"NULL"),
-            Mode::Insert => (b"|", b"\n", b"NULL"),
-            Mode::Ascii => (b"\x1f", b"\x1e", b""),
-            _ => (b"|", b"\n", b""),
+            Mode::Json | Mode::JObject | Mode::Line | Mode::Count | Mode::Off => None,
+            m if m.columnar() || m == Mode::Html => Some(Titles::Always),
+            _ => Some(Titles::Off),
+        }
+    }
+
+    /// `(colsep, rowsep, nullvalue)` a `.mode` sets, where it sets
+    /// them (the pin's `aModeInfo`: a mode without a separator keeps
+    /// the one set before, and count and off keep the NULL text).
+    fn defaults(self) -> (Sep, Sep, Sep) {
+        match self {
+            Mode::Ascii => (Some(b"\x1f"), Some(b"\x1e"), Some(b"")),
+            Mode::C => (Some(b","), Some(b"\n"), Some(b"NULL")),
+            Mode::Csv => (Some(b","), Some(b"\r\n"), Some(b"")),
+            Mode::Insert | Mode::QBox => (None, None, Some(b"NULL")),
+            Mode::JAtom => (Some(b","), Some(b"\n"), Some(b"null")),
+            Mode::JObject => (None, Some(b"\n"), Some(b"null")),
+            Mode::Json => (None, None, Some(b"null")),
+            Mode::Line => (Some(b": "), Some(b"\n"), Some(b"")),
+            Mode::List => (Some(b"|"), Some(b"\n"), Some(b"")),
+            Mode::Count | Mode::Off => (None, None, None),
+            Mode::Quote => (Some(b","), Some(b"\n"), Some(b"NULL")),
+            Mode::Tabs => (Some(b"\t"), Some(b"\n"), Some(b"")),
+            Mode::Tcl => (Some(b" "), Some(b"\n"), Some(b"\"\"")),
+            Mode::Box | Mode::Column | Mode::Html | Mode::Markdown | Mode::Psql | Mode::Table => {
+                (None, None, Some(b""))
+            }
         }
     }
 }
@@ -179,45 +224,55 @@ impl Default for Settings {
 }
 
 impl Settings {
-    /// `.mode NAME`: the mode's separators and NULL text (titles,
-    /// widths and the insert table stay). The modes that write no
-    /// separator (the columnar ones, json, insert) keep the ones set
-    /// before, as `.show` shows on the pin.
+    /// `.mode NAME`: the mode's separators and NULL text, where the
+    /// mode sets them (titles, widths and the insert table stay).
     pub fn set_mode(&mut self, m: Mode) {
         let (c, r, n) = m.defaults();
         self.mode = m;
-        if !m.columnar() && !matches!(m, Mode::Json | Mode::Insert) {
+        if let Some(c) = c {
             self.colsep = c.to_vec();
+        }
+        if let Some(r) = r {
             self.rowsep = r.to_vec();
         }
-        self.null = n.to_vec();
+        if let Some(n) = n {
+            self.null = n.to_vec();
+        }
+    }
+
+    /// The title setting in effect: `.headers`'s, else the mode's
+    /// default.
+    fn titles_now(&self) -> Titles {
+        match (self.titles, self.mode.default_titles()) {
+            (Titles::Auto, Some(t)) => t,
+            (Titles::Auto, None) => Titles::Off,
+            (t, _) => t,
+        }
     }
 
     /// Whether a result shows its titles: `Some(always)`, where
     /// `always` also shows them over no rows.
     fn shows_titles(&self) -> Option<bool> {
-        match self.titles {
+        match self.titles_now() {
             Titles::On => Some(false),
             Titles::Always => Some(true),
-            Titles::Off => None,
-            Titles::Auto => self.mode.columnar().then_some(true),
+            Titles::Off | Titles::Auto => None,
         }
     }
 
     /// Whether a result needs its column names: shown as titles, or
-    /// written by the json and line modes.
+    /// written by the json, jobject and line modes.
     pub fn wants_names(&self) -> bool {
-        self.shows_titles().is_some() || matches!(self.mode, Mode::Json | Mode::Line)
+        self.shows_titles().is_some()
+            || matches!(self.mode, Mode::Json | Mode::JObject | Mode::Line)
     }
 
     /// `.show`'s `headers:` word.
     pub fn titles_word(&self) -> &'static str {
-        match self.titles {
+        match self.titles_now() {
             Titles::On => "on",
-            Titles::Off => "off",
             Titles::Always => "always",
-            Titles::Auto if self.mode.columnar() => "always",
-            Titles::Auto => "off",
+            Titles::Off | Titles::Auto => "off",
         }
     }
 
@@ -233,36 +288,26 @@ impl Settings {
             out.push(b' ');
             out.extend_from_slice(&c_string(v));
         };
-        let seps = !matches!(self.mode, Mode::Json | Mode::Insert) && !self.mode.columnar();
-        if seps && self.colsep != c {
+        if c.is_some_and(|c| self.colsep != c) {
             opt(&mut out, "colsep", &self.colsep);
         }
-        if self.null != n {
+        if n.is_some_and(|n| self.null != n) {
             opt(&mut out, "null", &self.null);
         }
-        if seps && self.rowsep != r {
+        if r.is_some_and(|r| self.rowsep != r) {
             opt(&mut out, "rowsep", &self.rowsep);
         }
         if self.mode == Mode::Insert {
             opt(&mut out, "tablename", &self.table);
         }
-        if !matches!(self.mode, Mode::Line | Mode::Json) {
-            let def = if self.mode.columnar() {
-                Titles::Always
-            } else {
-                Titles::Off
-            };
-            let t = if self.titles == Titles::Auto {
-                def
-            } else {
-                self.titles
-            };
+        if let Some(def) = self.mode.default_titles() {
+            let t = self.titles_now();
             if t != def {
                 out.extend_from_slice(b" --titles ");
                 out.extend_from_slice(match t {
                     Titles::On => b"on".as_slice(),
-                    Titles::Off => b"off",
-                    _ => b"always",
+                    Titles::Off | Titles::Auto => b"off",
+                    Titles::Always => b"always",
                 });
             }
         }
@@ -419,6 +464,80 @@ fn json_value(v: &Val, out: &mut Vec<u8>) {
     }
 }
 
+/// Text as the html mode writes it (the pin's `QRF_TEXT_Html`): `<`,
+/// `>`, `&`, `"` and `'` as entities, then control bytes as `^X`.
+fn html_text(t: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(t.len());
+    for &c in t {
+        match c {
+            b'<' => out.extend_from_slice(b"&lt;"),
+            b'>' => out.extend_from_slice(b"&gt;"),
+            b'&' => out.extend_from_slice(b"&amp;"),
+            b'"' => out.extend_from_slice(b"&quot;"),
+            b'\'' => out.extend_from_slice(b"&#39;"),
+            c => out.push(c),
+        }
+    }
+    escape(&out)
+}
+
+/// A value as the html mode writes it: NULL as `null` (the pin's
+/// formatter sets it for html, whatever `.nullvalue` says), text
+/// escaped as `html_text`, a blob's bytes as is (`^X` escaped).
+fn html_value(v: &Val) -> Vec<u8> {
+    match v {
+        Val::Null => b"null".to_vec(),
+        Val::Text(t) => html_text(c_text(t)),
+        v => display(v, b""),
+    }
+}
+
+/// A Tcl / C string (the pin's `QRF_TEXT_Tcl`): in `"..."`, `"` and
+/// `\` escaped, `\b \f \n \r \t` named, other control bytes in octal.
+fn tcl_string(t: &[u8], out: &mut Vec<u8>) {
+    out.push(b'"');
+    for &c in t {
+        match c {
+            b'"' => out.extend_from_slice(b"\\\""),
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            0x08 => out.extend_from_slice(b"\\b"),
+            0x0c => out.extend_from_slice(b"\\f"),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            b'\r' => out.extend_from_slice(b"\\r"),
+            b'\t' => out.extend_from_slice(b"\\t"),
+            c if c < 0x20 => out.extend_from_slice(format!("\\{c:03o}").as_bytes()),
+            c => out.push(c),
+        }
+    }
+    out.push(b'"');
+}
+
+/// A value as the tcl and c modes write it: text as `tcl_string`, a
+/// blob as `"\ooo..."` (every byte in octal), NULL as `.nullvalue`.
+fn tcl_value(v: &Val, null: &[u8], out: &mut Vec<u8>) {
+    match v {
+        Val::Text(t) => tcl_string(c_text(t), out),
+        Val::Blob(b) => {
+            out.push(b'"');
+            for c in b {
+                out.extend_from_slice(format!("\\{c:03o}").as_bytes());
+            }
+            out.push(b'"');
+        }
+        v => out.extend_from_slice(&display(v, null)),
+    }
+}
+
+/// A value as the jatom mode writes it: json's text and blobs, a real
+/// as the display form (the list layout sets no `%.16g`), NULL as
+/// `.nullvalue`.
+fn jatom_value(v: &Val, null: &[u8], out: &mut Vec<u8>) {
+    match v {
+        Val::Text(_) | Val::Blob(_) => json_value(v, out),
+        v => out.extend_from_slice(&display(v, null)),
+    }
+}
+
 /// One result being written: the streaming modes write each row as it
 /// comes, the columnar ones keep the rows until `finish`.
 pub struct Emit<'s> {
@@ -455,19 +574,35 @@ impl<'s> Emit<'s> {
     }
 
     /// The end of the result: a columnar mode's whole table, a json
-    /// mode's closing bracket, or the titles of an empty result.
+    /// mode's closing bracket, the count mode's count, or the titles
+    /// of an empty result.
     pub fn finish(self, out: &mut dyn Write) {
         let mut b = Vec::new();
         if self.set.mode.columnar() {
             columnar(self.set, &self.names, &self.rows, &mut b);
+        } else if self.set.mode == Mode::Count {
+            b.extend_from_slice(format!("{}\n", self.count).as_bytes());
         } else if self.count == 0 {
             if self.set.shows_titles() == Some(true) {
                 self.head(&mut b);
             }
         } else if self.set.mode == Mode::Json {
             b.extend_from_slice(b"]\n");
+        } else if self.set.mode == Mode::JObject {
+            b.push(b'\n');
         }
         let _ = out.write_all(&b);
+    }
+
+    /// The end of a result whose statement failed while stepping: the
+    /// pin's formatter still finishes what it has (a columnar mode's
+    /// table of the rows before the error, a json mode's bracket, the
+    /// count), unless a columnar mode has no row.
+    pub fn finish_failed(self, out: &mut dyn Write) {
+        if self.set.mode.columnar() && self.rows.is_empty() {
+            return;
+        }
+        self.finish(out);
     }
 
     /// The title line of a streaming mode.
@@ -477,7 +612,14 @@ impl<'s> Emit<'s> {
         }
         let s = self.set;
         match s.mode {
-            Mode::List | Mode::Ascii | Mode::Csv | Mode::Tabs | Mode::Quote => {
+            Mode::List
+            | Mode::Ascii
+            | Mode::Csv
+            | Mode::Tabs
+            | Mode::Quote
+            | Mode::Tcl
+            | Mode::C
+            | Mode::JAtom => {
                 for (i, n) in self.names.iter().enumerate() {
                     if i > 0 {
                         b.extend_from_slice(&s.colsep);
@@ -487,10 +629,20 @@ impl<'s> Emit<'s> {
                         Mode::Quote => {
                             b.extend_from_slice(&crate::dump_literal(hipp::Value::Text(n)))
                         }
+                        Mode::Tcl | Mode::C => tcl_string(n, b),
+                        Mode::JAtom => json_string(n, b),
                         _ => b.extend_from_slice(&escape(n)),
                     }
                 }
                 b.extend_from_slice(&s.rowsep);
+            }
+            Mode::Html => {
+                b.extend_from_slice(b"<tr>");
+                for n in &self.names {
+                    b.extend_from_slice(b"\n<th>");
+                    b.extend_from_slice(&html_text(n));
+                }
+                b.extend_from_slice(b"\n</tr>\n");
             }
             _ => {}
         }
@@ -499,7 +651,14 @@ impl<'s> Emit<'s> {
     fn stream_row(&self, vals: &[Val], first: bool, b: &mut Vec<u8>) {
         let s = self.set;
         match s.mode {
-            Mode::List | Mode::Ascii | Mode::Csv | Mode::Tabs | Mode::Quote => {
+            Mode::List
+            | Mode::Ascii
+            | Mode::Csv
+            | Mode::Tabs
+            | Mode::Quote
+            | Mode::Tcl
+            | Mode::C
+            | Mode::JAtom => {
                 for (i, v) in vals.iter().enumerate() {
                     if i > 0 {
                         b.extend_from_slice(&s.colsep);
@@ -509,10 +668,20 @@ impl<'s> Emit<'s> {
                             b.extend_from_slice(&csv_text(c_text(t), &s.colsep))
                         }
                         (Mode::Quote, v) => b.extend_from_slice(&quote_value(v, &s.null)),
+                        (Mode::Tcl | Mode::C, v) => tcl_value(v, &s.null, b),
+                        (Mode::JAtom, v) => jatom_value(v, &s.null, b),
                         (_, v) => b.extend_from_slice(&display(v, &s.null)),
                     }
                 }
                 b.extend_from_slice(&s.rowsep);
+            }
+            Mode::Html => {
+                b.extend_from_slice(b"<tr>");
+                for v in vals {
+                    b.extend_from_slice(b"\n<td>");
+                    b.extend_from_slice(&html_value(v));
+                }
+                b.extend_from_slice(b"\n</tr>\n");
             }
             Mode::Insert => {
                 b.extend_from_slice(b"INSERT INTO ");
@@ -540,8 +709,13 @@ impl<'s> Emit<'s> {
                 }
                 b.extend_from_slice(b");\n");
             }
-            Mode::Json => {
-                b.extend_from_slice(if first { b"[{" } else { b",\n{" });
+            Mode::Json | Mode::JObject => {
+                b.extend_from_slice(match (s.mode, first) {
+                    (Mode::Json, true) => b"[{".as_slice(),
+                    (Mode::Json, false) => b",\n{",
+                    (_, true) => b"{",
+                    (_, false) => b"\n{",
+                });
                 for (i, (n, v)) in self.names.iter().zip(vals).enumerate() {
                     if i > 0 {
                         b.push(b',');
@@ -883,7 +1057,23 @@ fn pad(text: &[u8], w: usize, how: u8, b: &mut Vec<u8>) {
 /// its column (or the `.width` given).
 fn columnar(set: &Settings, names: &[Vec<u8>], rows: &[Vec<Val>], b: &mut Vec<u8>) {
     let titles = set.shows_titles();
+    // qbox is box over SQL-quoted values; psql is table without its
+    // outer border, followed by a row count.
+    let style = match set.mode {
+        Mode::QBox => Mode::Box,
+        Mode::Psql => Mode::Table,
+        m => m,
+    };
+    let border = set.mode != Mode::Psql;
+    let count = |b: &mut Vec<u8>| {
+        if set.mode == Mode::Psql {
+            let n = rows.len();
+            let s = if n == 1 { "" } else { "s" };
+            b.extend_from_slice(format!("({n} row{s})\n").as_bytes());
+        }
+    };
     if rows.is_empty() && titles != Some(true) {
+        count(b);
         return;
     }
     let ncol = names.len();
@@ -905,6 +1095,7 @@ fn columnar(set: &Settings, names: &[Vec<u8>], rows: &[Vec<Val>], b: &mut Vec<u8
                 .map(|i| {
                     let v = r.get(i).unwrap_or(&Val::Null);
                     let d = match v {
+                        v if set.mode == Mode::QBox => quote_value(v, &set.null),
                         Val::Text(t) => escape_cr(&crlf(c_text(t)), false),
                         Val::Blob(t) => escape_cr(&crlf(t), false),
                         v => display(v, &set.null),
@@ -944,15 +1135,21 @@ fn columnar(set: &Settings, names: &[Vec<u8>], rows: &[Vec<Val>], b: &mut Vec<u8
         }
         widths.push(fw);
     }
-    let mode = set.mode;
+    let mode = style;
     // (left edge, between cells, right edge) of a text line, and the
-    // rule lines' (left, fill, joint, right).
+    // rule lines' (left, fill, joint, right). Without the border, a
+    // line starts with a blank, rules have no ends, and trailing
+    // blanks are trimmed.
     let (le, mid, re): (&[u8], &[u8], &[u8]) = match mode {
+        Mode::Box if !border => (b" ", " │ ".as_bytes(), b""),
+        Mode::Table if !border => (b" ", b" | ", b""),
         Mode::Box => ("│ ".as_bytes(), " │ ".as_bytes(), " │".as_bytes()),
         Mode::Table | Mode::Markdown => (b"| ", b" | ", b" |"),
         _ => (b"", b"  ", b""),
     };
+    let trim = mode == Mode::Column || !border;
     let rule = |b: &mut Vec<u8>, l: &str, f: &str, j: &str, r: &str| {
+        let (l, r) = if border { (l, r) } else { ("", "") };
         b.extend_from_slice(l.as_bytes());
         for (i, w) in widths.iter().enumerate() {
             if i > 0 {
@@ -990,7 +1187,7 @@ fn columnar(set: &Settings, names: &[Vec<u8>], rows: &[Vec<Val>], b: &mut Vec<u8
                 pad(t, widths[i], how, b);
             }
             b.extend_from_slice(re);
-            if mode == Mode::Column {
+            if trim {
                 while b.len() > start && b.last() == Some(&b' ') {
                     b.pop();
                 }
@@ -999,6 +1196,7 @@ fn columnar(set: &Settings, names: &[Vec<u8>], rows: &[Vec<Val>], b: &mut Vec<u8
         }
     };
     match mode {
+        _ if !border => {}
         Mode::Box => rule(b, "╭", "─", "┬", "╮"),
         Mode::Table => rule(b, "+", "-", "+", "+"),
         _ => {}
@@ -1036,15 +1234,15 @@ fn columnar(set: &Settings, names: &[Vec<u8>], rows: &[Vec<Val>], b: &mut Vec<u8
         }
         text_rows(b, r, false);
     }
-    if !rows.is_empty() || titles.is_none() {
+    if border && (!rows.is_empty() || titles.is_none()) {
         match mode {
             Mode::Box => rule(b, "╰", "─", "┴", "╯"),
             Mode::Table => rule(b, "+", "-", "+", "+"),
             _ => {}
         }
-    } else if mode == Mode::Table {
-        // (An empty table's title rule is also its bottom.)
     }
+    // (An empty table's title rule is also its bottom.)
+    count(b);
 }
 
 /// `.tables` / `.indexes`: names in columns down then across, as many

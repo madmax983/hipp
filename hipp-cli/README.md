@@ -62,7 +62,7 @@ These are taken, as the `sqlite3` shell takes them (each also spelled `--x`):
 | option | |
 |---|---|
 | `-help`, `-version` | usage, and `3.54.1 ... hipp-0.16.0` |
-| `-list`, `-csv`, `-column`, `-line`, `-box`, `-markdown`, `-table`, `-quote`, `-json`, `-tabs`, `-ascii` | the output mode |
+| `-list`, `-csv`, `-column`, `-line`, `-box`, `-markdown`, `-table`, `-quote`, `-json`, `-tabs`, `-ascii`, `-html`, `-psql` | the output mode |
 | `-header`, `-noheader` | column headers on or off |
 | `-separator SEP`, `-newline SEP`, `-nullvalue TEXT` | output formatting |
 | `-cmd COMMAND` | run COMMAND before reading stdin |
@@ -91,11 +91,13 @@ hipp: Error: option not supported by hipp: -readonly
 | `.databases` | the main, temp and attached databases |
 | `.open FILE` | open another database |
 | `.read FILE` | run a script |
-| `.mode MODE` | `list`, `csv`, `column`, `line`, `box`, `markdown`, `table`, `quote`, `json`, `tabs`, `insert`, `ascii` |
+| `.mode MODE` | `list`, `csv`, `column`, `line`, `box`, `markdown`, `table`, `quote`, `json`, `tabs`, `insert`, `ascii`, `html`, `tcl`, `c`, `jatom`, `jobject`, `qbox`, `psql`, `count`, `off` |
 | `.headers on\|off`, `.separator`, `.nullvalue`, `.width` | formatting |
 | `.output [FILE]`, `.once FILE` | send output to a file |
 | `.parameter set\|unset\|clear\|list\|init` | bound parameters, bound by name as the `sqlite3` shell binds them |
 | `.print`, `.echo`, `.bail`, `.changes`, `.timer`, `.limit`, `.show` | the shell's settings and helpers |
+| `.eqp on\|off` | show each statement's query plan before it runs |
+| `.version` | the version lines |
 | `.help [PATTERN]` | help text |
 | `.exit [N]`, `.quit` | leave |
 

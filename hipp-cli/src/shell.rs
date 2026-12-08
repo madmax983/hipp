@@ -93,6 +93,8 @@ pub struct Io {
     pub echo: bool,
     pub bail: bool,
     pub changes: bool,
+    /// `.eqp on`: each statement's query plan shown before it runs.
+    pub eqp: bool,
     pub timer: Timer,
     pub params: Params,
 }
@@ -387,6 +389,7 @@ const COMMANDS: &[(&str, usize)] = &[
     ("databases", 2),
     ("dump", 1),
     ("echo", 1),
+    ("eqp", 2),
     ("exit", 2),
     ("fullschema", 2),
     ("headers", 1),
@@ -407,6 +410,7 @@ const COMMANDS: &[(&str, usize)] = &[
     ("show", 3),
     ("tables", 2),
     ("timer", 5),
+    ("version", 1),
     ("width", 2),
 ];
 
@@ -563,6 +567,7 @@ impl Shell {
                 echo: false,
                 bail: false,
                 changes: false,
+                eqp: false,
                 timer: Timer::Off,
                 params: Params::new(),
             },
@@ -863,6 +868,22 @@ impl Shell {
                 }
                 Ok(Flow::Continue)
             }
+            "eqp" => {
+                if n != 2 {
+                    return usage("Usage: .eqp off|on|trace|trigger|full");
+                }
+                if a[1] == "full" || a[1] == "trigger" {
+                    eprintln!("Error: .eqp {} is not supported by hipp", a[1]);
+                    return Err(Failed);
+                }
+                self.io.eqp = boolean_value(a[1]);
+                Ok(Flow::Continue)
+            }
+            "version" => {
+                let _ = writeln!(self.io.out, "SQLite {}", crate::version_line_long());
+                let _ = writeln!(self.io.out, "rustc ({}-bit)", usize::BITS);
+                Ok(Flow::Continue)
+            }
             "timer" => {
                 if n != 2 {
                     return usage("Usage: .timer on|off|once");
@@ -990,7 +1011,7 @@ impl Shell {
         let mut b: Vec<u8> = Vec::new();
         let on = |v: bool| if v { "on" } else { "off" };
         let _ = writeln!(b, "{:>12}: {}", "echo", on(self.io.echo));
-        let _ = writeln!(b, "{:>12}: off", "eqp");
+        let _ = writeln!(b, "{:>12}: {}", "eqp", on(self.io.eqp));
         let _ = writeln!(b, "{:>12}: auto", "explain");
         let _ = writeln!(b, "{:>12}: {}", "headers", s.titles_word());
         let _ = writeln!(b, "{:>12}: {}", "mode", s.mode.name());
@@ -1112,9 +1133,9 @@ impl Shell {
                     None => return Err(self.caret(line, off, "unknown mode", HINT)),
                 }
             } else if words == 2 {
-                if self.io.set.mode == Mode::Insert {
-                    self.io.set.table = raw[i].0.clone();
-                }
+                // (The pin takes the word after any mode as the insert
+                // table's name, not only after `insert`.)
+                self.io.set.table = raw[i].0.clone();
             } else {
                 return Err(self.caret(line, off, "bad argument", HINT));
             }
