@@ -15,6 +15,79 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### Parity: FROM subqueries in the join order (2026-12-09, issue #60, second part)
+
+**Built (`planner`: xl).**
+- The join planner takes every FROM subquery whose `nSelectRow` hipp
+  models (`join::sub_rows` / `sel_rows`), not only constant rows: the
+  pin codes each subquery before it plans its reader and copies that
+  estimate to the source (`pItem->pSTab->nRowLogEst = pSub->nSelectRow`,
+  select.c tag-select-0482 / -0488). A core's estimate is 320, or its
+  LIMIT's LogEst when smaller (`computeLimitRegisters`); then its WHERE's
+  output estimate when smaller (`sqlite3WhereOutputRowCount`, less 30
+  under DISTINCT); 0 for an aggregate without GROUP BY; at most 66 with
+  one. A compound adds its arms (UNION ALL run serially, capped at its
+  LIMIT; a merged UNION), keeps the smaller (INTERSECT) or the right
+  arm's (EXCEPT, the merge's quirk). A multi-row VALUES core keeps 200, a
+  one-row one 0.
+- The WHERE output estimate: the path's `nRow` for a join (`JPlan::nrow`),
+  the lone source's best loop's `nOut` (`xplan::where_out`, `best_access`'s
+  pick, now `xplan::pick`), 1 after `whereShortCut`;
+  `Connection::plan_out` carries it from `plan_join` / `plan_accesses`
+  to the core's `SubPlan::nrow`.
+- A full scan of a FROM subquery delivers the reader's ORDER BY terms its
+  own order repeats (`wherePathMatchSubqueryOB`; `JSrc::sub_ob` from the
+  new `session::sub_spec`, which `sub_match` now shares), forward only.
+- A subquery column with no affinity (`SQLITE_AFF_NONE`) takes no `=`
+  probe of TEXT affinity (`sqlite3IndexAffinityOk`), so no automatic
+  index on it there.
+- An automatic index over a subquery computes the subquery against the
+  reader's enclosing row (`join::auto_rows`'s new `outer`), as a
+  materialization does: a subquery inside a correlated subquery placed
+  its columns wrongly with an empty one.
+
+**Evidence.** `hipp-cli/tests/cli_v17_subquery_join.rs`: 22 hand
+statements with their plans (each estimate, compounds, LEFT JOIN, a
+subquery's ORDER BY delivering the reader's, a subquery inside a
+correlated subquery) and a generated corpus of 240 joins (GROUP BY,
+LIMIT, DISTINCT, ORDER BY + LIMIT, aggregate, WHERE and compound
+subqueries with `,` / JOIN / LEFT JOIN, count(*), ORDER BY), rows and
+plans byte-for-byte against the oracle. Probed against Python's sqlite3
+3.53.1 first (Bloom filter lines aside, where 3.53 and the pin differ):
+of 3,200 generated joins this unit fixes 1,826 that main got wrong in
+plan or row order and leaves 24 (the gaps below), with no new
+difference. `examples/xl.rs` checks a plan and its rows. Size: tiny
+unchanged, full -8 B, max +128 B, xl +1,104 B.
+- Also fixed on the way: the COVERING check counted a FROM subquery's
+  own column references as its reader's (their slot numbers can
+  coincide), so a reader's index looked non-covering (`xindex::args_plan`:
+  only a table-valued source's placeholder plan holds the reader's
+  columns). Plans only.
+
+**Honest gaps.**
+- A join inside an expression subquery coded in its reader's loop (a
+  correlated one, a result column's) starts the pin's path solver at
+  `nQueryLoop` (`MIN(nQueryLoop, 48)`, the outer loops' output), which
+  hipp does not model, for tables and subqueries alike: those plans
+  can differ (rows do not).
+- A UNION ALL subquery the pin flattens into its reader (one compound
+  of joins: `COMPOUND QUERY` over the reader's loops) is still read as a
+  subquery: #60's compound-flattening part, open.
+- A materialized subquery read backwards for a DESC ORDER BY (the pin's
+  reverse scan of the ephemeral table) is sorted instead.
+- A DISTINCT subquery with an ORDER BY (the pin's GROUP BY), a window
+  subquery, a reused CTE materialization and an INTERSECT / EXCEPT chain
+  of more than three arms keep FROM order (no estimate modelled).
+- Comparing a subquery's affinity-less column with a TEXT column applies
+  no TEXT affinity in hipp's evaluation (the pin does), a wrong answer
+  older than this unit (main gives it too); tracked separately.
+- `max` (no `planner`) reads FROM subqueries in FROM order.
+- The frozen `vm` feature (ADR 0005) does not cover a FROM subquery
+  probed through an automatic index inside another table: those plans
+  fall back to today's executor (strict mode: `VmFallback`). The vm
+  tests keep their VM coverage with `CROSS JOIN` and check the fallback in
+  `from_subquery_join_orders_fall_back`.
+
 ### Parity: VALUES in FROM in the join order (2026-12-08, issue #60, first part)
 
 **Built (`planner`: xl).**

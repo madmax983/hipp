@@ -555,7 +555,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         // executors keep its sorted rows instead (`session::join`).
         #[cfg(feature = "planner")]
         if let Some(ai) = acc.auto.as_deref() {
-            let rows = alloc::boxed::Box::pin(self.auto_rows(sp, ai)).await?;
+            let rows = alloc::boxed::Box::pin(self.auto_rows(sp, ai, &RowData::empty())).await?;
             let mut none = AVec::new();
             return alloc::boxed::Box::pin(self.auto_lookup(ai, &rows, 0, &mut none, row)).await;
         }
@@ -1381,11 +1381,31 @@ pub(super) fn core_reads(info: &CoreInfo<'_>, sources: &[SourcePlan], slot: usiz
         || sources.iter().any(|s| {
             s.on.as_ref().is_some_and(f)
                 // A table-valued source's arguments (v0.16 review
-                // fix: they live in its placeholder plan).
-                || s.derived
-                    .as_ref()
-                    .is_some_and(|d| crate::query::plan_refs_range(d, &r))
+                // fix: they live in its placeholder plan). A FROM
+                // subquery reads none of its reader's columns: its own
+                // slots may share their numbers (v0.17).
+                || (args_plan(s)
+                    && s.derived
+                        .as_ref()
+                        .is_some_and(|d| crate::query::plan_refs_range(d, &r)))
         })
+}
+
+/// Whether source `s`'s derived plan is a table-valued function's or
+/// virtual table's placeholder, whose expressions are its arguments
+/// over the reader's row.
+fn args_plan(s: &SourcePlan) -> bool {
+    #[cfg(not(any(feature = "json", feature = "vtab")))]
+    let _ = s;
+    #[cfg(any(feature = "json", feature = "vtab"))]
+    if s.tvf != 0 {
+        return true;
+    }
+    #[cfg(feature = "vtab")]
+    if s.vt.is_some() {
+        return true;
+    }
+    false
 }
 
 impl<S: Storage> Connection<S> {
@@ -1962,6 +1982,15 @@ impl<S: Storage> Connection<S> {
                 }
                 a
             };
+            // (A lone source's output estimate, for a FROM subquery's
+            // `nSelectRow`: `whereShortCut`'s 1, else the best loop's.)
+            #[cfg(feature = "planner")]
+            if n == 1 {
+                self.plan_out.set(match &sc {
+                    Some(_) => 1,
+                    None => crate::xplan::where_out(&q, &s, &tab, ts.as_slice()),
+                });
+            }
             #[cfg(feature = "explain")]
             if chosen.is_none() {
                 naturals.push((i, crate::xplan::natural_sat(&q, &s, &tab, ts.as_slice())));

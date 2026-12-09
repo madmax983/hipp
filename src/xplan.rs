@@ -2377,15 +2377,23 @@ pub(crate) fn candidates(q: &Query<'_>, s: &Src, tab: &Table<'_>, ts: &[Term]) -
     loops
 }
 
-/// The cheapest of `loops` (their ORDER BY delivery computed) as an
-/// access path; `None` for the table's own order.
-pub(crate) fn best_access(
-    q: &Query<'_>,
-    s: &Src,
-    tab: &Table<'_>,
-    ts: &[Term],
-    loops: &[Loop],
-) -> Option<IdxAccess> {
+/// The estimated output rows of a lone source's best loop (v0.17,
+/// `planner`; the pin's `sqlite3WhereOutputRowCount` for a FROM
+/// subquery's `nSelectRow`): `choose`'s pick among the source's
+/// loops, its `nOut`.
+#[cfg(feature = "planner")]
+pub fn where_out(q: &Query<'_>, s: &Src, tab: &Table<'_>, ts: &[Term]) -> i32 {
+    let mut loops = candidates(q, s, tab, ts);
+    for l in loops.as_mut_slice() {
+        l.sorted = order_sat(q, s, tab, ts, l, false).0;
+    }
+    let b = pick(q, tab, loops.as_slice());
+    loops.as_slice().get(b).map_or(tab.nrow(), |l| l.out)
+}
+
+/// `best_access`'s choice: the index in `loops` of the loop the pin's
+/// path solver keeps for a lone source.
+fn pick(q: &Query<'_>, tab: &Table<'_>, loops: &[Loop]) -> usize {
     // Pass 1: the cheapest loop; its rows estimate the sort.
     let mut best = 0usize;
     let mut bk: Option<(i32, i32)> = None;
@@ -2422,6 +2430,19 @@ pub(crate) fn best_access(
             }
         }
     }
+    best
+}
+
+/// The cheapest of `loops` (their ORDER BY delivery computed) as an
+/// access path; `None` for the table's own order.
+pub(crate) fn best_access(
+    q: &Query<'_>,
+    s: &Src,
+    tab: &Table<'_>,
+    ts: &[Term],
+    loops: &[Loop],
+) -> Option<IdxAccess> {
+    let best = pick(q, tab, loops);
     let l = loops.get(best)?.clone();
     // A MULTI-INDEX OR loop (v0.17, `planner`): its branches'
     // paths are chosen by the caller (`xmulti::choose`).

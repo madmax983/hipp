@@ -5,6 +5,24 @@ All notable changes to hipp. Versions follow the milestones in
 
 ## Unreleased (0.17)
 
+### FROM subqueries join in SQLite's order (issue #60, second part)
+
+- A FROM subquery that is not flattened (an aggregate, a GROUP BY, a
+  LIMIT, a DISTINCT, a UNION / INTERSECT / EXCEPT) now joins where
+  SQLite puts it: the join planner places it among the tables by
+  SQLite's row estimate for it (`nSelectRow`), with an automatic index
+  and a Bloom filter where SQLite uses them. A join without ORDER BY
+  returns its rows in SQLite's order (`SELECT p.name, top.n FROM product
+  p, (SELECT product, sum(qty) n FROM orders GROUP BY product ORDER BY n
+  DESC LIMIT 3) top WHERE p.id = top.product` gives the top three in
+  the subquery's order, as SQLite; hipp scanned `product` first). A
+  subquery read in full delivers the reader's ORDER BY when its own
+  ORDER BY repeats it, so the join needs no sorter. EXPLAIN QUERY PLAN
+  matches. In `xl` (`planner`). Size: max +128 B, xl +1.1 KB.
+- EXPLAIN QUERY PLAN fix: an index read after a FROM subquery is
+  `COVERING` when it covers the statement (hipp counted the subquery's
+  own columns as the reader's).
+
 ### VALUES in FROM joins in SQLite's order (issue #60, first part)
 
 - A multi-row `(VALUES ...)` in FROM now joins as SQLite joins it: the

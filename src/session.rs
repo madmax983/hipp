@@ -1554,6 +1554,12 @@ pub struct Connection<S: Storage> {
     /// as the pin plans a `multiSelectOrderBy` member.
     #[cfg(feature = "expr_index")]
     merge_core: core::cell::Cell<Option<MergeSpec>>,
+    /// The output row estimate of the core just planned (v0.17,
+    /// `planner`; the pin's `sqlite3WhereOutputRowCount`, what a FROM
+    /// subquery's `nSelectRow` starts from): set by `plan_join` and
+    /// `plan_accesses`, -1 when neither estimated it.
+    #[cfg(feature = "planner")]
+    plan_out: core::cell::Cell<i32>,
     /// The next SELECT core to plan is a FROM subquery the query
     /// flattener merges into its reader (v0.17, `planner`): it is
     /// planned without access paths or join order, which its reader
@@ -1682,6 +1688,8 @@ impl<S: Storage> Connection<S> {
             next_subplan_id: core::cell::Cell::new(1),
             #[cfg(feature = "expr_index")]
             merge_core: core::cell::Cell::new(None),
+            #[cfg(feature = "planner")]
+            plan_out: core::cell::Cell::new(-1),
             #[cfg(feature = "planner")]
             flat_raw: core::cell::Cell::new(false),
             #[cfg(feature = "planner")]
@@ -4070,6 +4078,8 @@ impl<S: Storage> Connection<S> {
                 grp: 0,
                 #[cfg(feature = "planner")]
                 in_loop: false,
+                #[cfg(feature = "planner")]
+                nrow: -1,
             };
             self.stamp_subplan(&mut plan, base_width, base_src);
             return Ok((plan, keys));
@@ -4079,6 +4089,8 @@ impl<S: Storage> Connection<S> {
             self.merge_core.set(merge_member(stmt, 0));
         }
         let core = self.plan_core(stmt, arena, enclosing)?;
+        #[cfg(feature = "planner")]
+        let nrow = self.plan_out.get();
         #[cfg(feature = "sql")]
         let (compound, comp_order) = if stmt.compound.is_empty() {
             (AVec::new(), AVec::new())
@@ -4146,6 +4158,8 @@ impl<S: Storage> Connection<S> {
             grp: 0,
             #[cfg(feature = "planner")]
             in_loop: false,
+            #[cfg(feature = "planner")]
+            nrow,
         };
         // A compound's cores sort by its ORDER BY (and, under
         // UNION / INTERSECT / EXCEPT, every column) on the pin,
@@ -6061,6 +6075,8 @@ impl<S: Storage> Connection<S> {
             (_, None | Some(Expr::Literal(Literal::Integer(1)))) => Some(&one),
             (_, Some(_)) => None,
         };
+        #[cfg(feature = "planner")]
+        self.plan_out.set(-1);
         // v0.17 (`planner`): a join of tables in the pin's order
         // (`session::join`), the core laid out in it.
         #[cfg(feature = "planner")]
@@ -13612,10 +13628,10 @@ impl<'c, S: Storage> Statement<'c, S> {
             // through an automatic index: its rows in the index's order.
             #[cfg(feature = "planner")]
             if sp.derived.is_some()
-                && join::const_rows(sp).is_some()
+                && join::sub_rows(sp).is_some()
                 && let Some(ai) = sp.access.as_deref().and_then(|a| a.auto.as_deref())
             {
-                src_rows.push(alloc::boxed::Box::pin(self.auto_rows(sp, ai)).await?);
+                src_rows.push(alloc::boxed::Box::pin(self.auto_rows(sp, ai, outer)).await?);
                 continue;
             }
             #[cfg(feature = "sql")]
@@ -13651,7 +13667,7 @@ impl<'c, S: Storage> Statement<'c, S> {
             // order (probed per combination in `join_step`).
             #[cfg(feature = "planner")]
             if let Some(ai) = sp.access.as_deref().and_then(|a| a.auto.as_deref()) {
-                src_rows.push(alloc::boxed::Box::pin(self.auto_rows(sp, ai)).await?);
+                src_rows.push(alloc::boxed::Box::pin(self.auto_rows(sp, ai, outer)).await?);
                 continue;
             }
             // v0.16 (`expr_index`): the rows an index finds, for
@@ -17770,18 +17786,18 @@ fn sub_delivers(
     n > 0 && sub_match(d, offsets, order, group) == n
 }
 
-/// How many leading terms of `order` (else `group`) the subquery's
-/// order delivers (`sub_delivers`).
+/// The order a FROM subquery's rows come in, as its result columns
+/// (v0.17, `sql`; the pin's `pSubq->pSelect->pOrderBy` with each
+/// term's `iOrderByCol`, `None` for a term that is no result column):
+/// its written ORDER BY, or the merge key a compound other than UNION
+/// ALL sorts by (`multiSelectOrderBy`: its terms, then every other
+/// column ascending). Empty for none.
 #[cfg(feature = "sql")]
-fn sub_match(
-    d: &crate::query::SubPlan,
-    offsets: &[usize],
-    order: &[(RExpr, crate::sql::SortOrder)],
-    group: &[RExpr],
-) -> usize {
+pub(crate) fn sub_spec(d: &crate::query::SubPlan) -> AVec<(Option<usize>, crate::sql::SortOrder)> {
     use crate::query::same_expr;
-    if (order.is_empty() && group.is_empty()) || d.rec.is_some() || !d.values.is_empty() {
-        return 0;
+    let mut spec: AVec<(Option<usize>, crate::sql::SortOrder)> = AVec::new();
+    if d.rec.is_some() || !d.values.is_empty() {
+        return spec;
     }
     // A window core whose ORDER BY starts its outer window's sort
     // has none on the pin: `sqlite3WindowRewrite` drops it, the
@@ -17793,9 +17809,8 @@ fn sub_match(
                 same_expr(e, x) && o.desc == ko.desc && o.nulls_first == ko.nulls_first
             })
     }) {
-        return 0;
+        return spec;
     }
-    let mut spec: AVec<(Option<usize>, crate::sql::SortOrder)> = AVec::new();
     if d.compound.is_empty() {
         for (e, o) in d.order_by.iter() {
             // (An ordinal or alias under COLLATE is its column:
@@ -17835,6 +17850,22 @@ fn sub_match(
             }
         }
     }
+    spec
+}
+
+/// How many leading terms of `order` (else `group`) the subquery's
+/// order delivers (`sub_delivers`).
+#[cfg(feature = "sql")]
+fn sub_match(
+    d: &crate::query::SubPlan,
+    offsets: &[usize],
+    order: &[(RExpr, crate::sql::SortOrder)],
+    group: &[RExpr],
+) -> usize {
+    if order.is_empty() && group.is_empty() {
+        return 0;
+    }
+    let spec = sub_spec(d);
     let base = offsets.first().copied().unwrap_or(0);
     let n = order.len().max(group.len());
     // (How many leading terms match: `sub_sat` asks.)

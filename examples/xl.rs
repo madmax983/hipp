@@ -38,6 +38,7 @@ fn main() {
         join_order(&mut db).await;
         automatic_index(&mut db).await;
         values_join(&mut db).await;
+        subquery_join(&mut db).await;
         or_and_minmax(&mut db).await;
         statistics(&mut db).await;
         flattening(&mut db).await;
@@ -177,6 +178,31 @@ async fn values_join(db: &mut Db) {
         &["800"],
     )
     .await;
+}
+
+async fn subquery_join(db: &mut Db) {
+    section("A FROM subquery in a join");
+    // A FROM subquery joins at the place its row estimate earns it, as
+    // on SQLite (issue #60): the top three products by quantity (an
+    // estimate of 3 rows, from the LIMIT) drive the join, so the rows
+    // come in the subquery's order.
+    let q = "SELECT p.name, top.n FROM product p,
+             (SELECT product, sum(qty) AS n FROM orders GROUP BY product ORDER BY n DESC, product LIMIT 3) AS top
+             WHERE p.id = top.product";
+    plan(
+        db,
+        q,
+        &[
+            "CO-ROUTINE top",
+            "SCAN orders",
+            "USE TEMP B-TREE FOR GROUP BY",
+            "USE TEMP B-TREE FOR ORDER BY",
+            "SCAN top",
+            "SEARCH p USING INTEGER PRIMARY KEY (rowid=?)",
+        ],
+    )
+    .await;
+    check(db, q, &["p5|200", "p10|200", "p15|200"]).await;
 }
 
 async fn or_and_minmax(db: &mut Db) {

@@ -222,7 +222,10 @@ fn subqueries_match_the_pin() {
 
 const FROMQ: &[&str] = &[
     "SELECT * FROM (SELECT a, b FROM t ORDER BY a DESC LIMIT 3) WHERE a > 1;",
-    "SELECT * FROM (SELECT k, count(*) c FROM u GROUP BY k) AS g JOIN t ON t.a = g.k;",
+    // (`CROSS JOIN`: SQLite's join order puts `t` outside the
+    // subquery and probes it through an automatic index, a shape the
+    // frozen VM does not cover; `from_subquery_join_orders_fall_back`.)
+    "SELECT * FROM (SELECT k, count(*) c FROM u GROUP BY k) AS g CROSS JOIN t ON t.a = g.k;",
     "SELECT * FROM vg ORDER BY s DESC;",
     "SELECT * FROM vg, vg AS g2 WHERE vg.k = g2.k;",
     "SELECT * FROM t, (SELECT max(v) m FROM u);",
@@ -617,7 +620,9 @@ fn gen_query(r: &mut Rng) -> String {
             )
         }
         3 => format!(
-            "WITH w AS (SELECT a, count(*) n FROM {t} GROUP BY a) SELECT w.a, w.n, {} FROM w, {} y WHERE y.a {} w.a;",
+            // (`CROSS JOIN` keeps `w` outside: see
+            // `from_subquery_join_orders_fall_back`.)
+            "WITH w AS (SELECT a, count(*) n FROM {t} GROUP BY a) SELECT w.a, w.n, {} FROM w CROSS JOIN {} y WHERE y.a {} w.a;",
             gen_sub(r, "w", 0),
             r.pick(&["p", "q", "z"]),
             r.pick(&["=", "<"]),
@@ -850,6 +855,31 @@ fn outer_aggregate_bounds_run_on_the_vm() {
     let base = pin_file("ownb", S);
     corpus(&base, "ownb", &strict(), OWNED_BOUNDS);
     corpus(&base, "ownbr", &strict().cache_pages(1), OWNED_BOUNDS);
+}
+
+/// A FROM subquery that SQLite's join order (issue #60) puts inside
+/// another table, probed through an automatic index: a plan shape the
+/// frozen VM does not cover (ADR 0005), so strict mode refuses it
+/// (`VmFallback`) and the default falls back to today's executor,
+/// which gives the pin's rows.
+#[test]
+fn from_subquery_join_orders_fall_back() {
+    let qs = [
+        "SELECT * FROM (SELECT k, count(*) c FROM u GROUP BY k) AS g JOIN t ON t.a = g.k;",
+        "WITH c AS (SELECT a, count(*) n FROM t GROUP BY a) SELECT c.a, c.n, EXISTS (SELECT 1 FROM u) FROM c, w y WHERE y.p = c.a;",
+    ];
+    let base = pin_file("sjo", S);
+    for (i, q) in qs.iter().enumerate() {
+        let (_, on_vm, e) = hipp_run(&copy_of(&base, &format!("vms17-sjo{i}-s")), strict(), q);
+        assert!(!on_vm && matches!(e, Some(Error::VmFallback)), "{q}: {e:?}");
+        let want = pin_run(&copy_of(&base, &format!("vms17-sjo{i}-o")), q);
+        let (d, _, _) = hipp_run(
+            &copy_of(&base, &format!("vms17-sjo{i}-d")),
+            Config::default().vm_strict(false),
+            q,
+        );
+        assert_eq!(d, want, "{q}");
+    }
 }
 
 /// Outer-aggregate shapes that still fall back whole (strict:

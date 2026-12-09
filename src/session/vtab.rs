@@ -469,6 +469,8 @@ impl<S: Storage> Connection<S> {
             grp: 0,
             #[cfg(feature = "planner")]
             in_loop: false,
+            #[cfg(feature = "planner")]
+            nrow: -1,
         };
         let vname = if own { copy_vec(n) } else { AVec::new() };
         plans.push(SourcePlan {

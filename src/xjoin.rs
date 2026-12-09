@@ -106,6 +106,10 @@ pub struct JSrc<'x> {
     /// automatic index costs `rLogSize + rSize - 25` to build, the
     /// pin's reduced setup for an ephemeral source, not `+ 28`.
     pub eph: bool,
+    /// A FROM subquery's own row order (`session::sub_spec`): the
+    /// result column and direction of each of its ORDER BY terms,
+    /// which a full scan of it delivers (`wherePathMatchSubqueryOB`).
+    pub sub_ob: AVec<(Option<usize>, crate::sql::SortOrder)>,
 }
 
 /// The statement around the join.
@@ -184,6 +188,8 @@ pub(crate) struct JPlan {
     /// QUERY PLAN prints) it — itself, or an earlier one by the pin's
     /// Bloom filter pull-down (`sqlite3ConstructBloomFilter`).
     pub bloom_at: AVec<Option<usize>>,
+    /// The path's output rows (`pWInfo->nRowOut`), a LogEst.
+    pub nrow: i32,
 }
 
 /// Whether loop `jl` of source `i` is self-culling (`WHERE_SELFCULL`,
@@ -844,6 +850,13 @@ fn path_order(
             let mut cols: AVec<(OCol<'_>, KeyOrder)> = AVec::new();
             let mut nkey = 0usize;
             match jl.l.ix.and_then(|x| js.tab.indexes.get(x)) {
+                // A FROM subquery read in its own order delivers the
+                // ORDER BY terms that order repeats, from the first one
+                // not yet delivered (`wherePathMatchSubqueryOB`); its
+                // rows are then no more distinct than its rowid's.
+                None if sub_order(js, jq, &mut ob_sat) => {
+                    distinct = false;
+                }
                 None => {
                     distinct = false;
                     cols.push((OCol::Rowid, KeyOrder::default()));
@@ -1000,6 +1013,34 @@ fn path_order(
         return 0;
     }
     -1
+}
+
+/// `wherePathMatchSubqueryOB` for FROM subquery `js` read in full:
+/// each next ORDER BY term not yet delivered that is a bare column of
+/// the subquery, in its order's sequence, NULLS placement and (but for
+/// a GROUP BY) one direction; never backwards (a co-routine cannot be,
+/// and hipp reads a materialization forward too). Marks those terms;
+/// whether any matched.
+fn sub_order(js: &JSrc<'_>, jq: &JQuery<'_>, ob_sat: &mut u64) -> bool {
+    let n = jq.order.len();
+    let first = (0..n).find(|i| *ob_sat & (1u64 << i) == 0).unwrap_or(n);
+    let mut k = 0usize;
+    for (i, (c, so)) in (first..).zip(js.sub_ob.iter()) {
+        let (Some(c), Some((e, o))) = (c, jq.order.get(i)) else {
+            break;
+        };
+        if !matches!(e, RExpr::Column(..)) || ob_col(js, e) != Some(Some(*c)) {
+            break;
+        }
+        if !jq.group_by
+            && ((o.nulls_first == o.desc) != (so.nulls_first == so.desc) || so.desc != o.desc)
+        {
+            break;
+        }
+        *ob_sat |= 1u64 << i;
+        k += 1;
+    }
+    k > 0
 }
 
 /// The pin's `computeMxChoice` for three or more sources: 18 for a
@@ -1377,6 +1418,7 @@ pub(crate) fn plan(srcs: &[JSrc<'_>], jq: &JQuery<'_>) -> Option<JPlan> {
         ob_od,
         ob_grp,
         distinct_ordered,
+        nrow: best.nrow,
     })
 }
 

@@ -287,13 +287,16 @@ impl<'c, S: Storage> Statement<'c, S> {
         &mut self,
         sp: &SourcePlan,
         ai: &crate::xplan::AutoIdx,
+        outer: &RowData,
     ) -> Result<AVec<(AVec<OwnedValue>, Option<i64>)>, S::Error> {
         // (A FROM subquery's rows: an uncorrelated one, as the
-        // planner allows no automatic index on any other.)
+        // planner allows no automatic index on any other, computed
+        // against its reader's enclosing row `outer`, which places
+        // its columns.)
         let mut rows = match sp.derived.as_deref() {
-            Some(d) if const_rows(sp).is_some() => {
+            Some(d) if sub_rows(sp).is_some() => {
                 let mut rows = AVec::new();
-                for mut r in self.exec_subplan_need(d, &RowData::empty(), None).await? {
+                for mut r in self.exec_subplan_need(d, outer, None).await? {
                     crate::rules::real_row(r.as_mut_slice(), d.real_cols.as_slice());
                     rows.push((r, None));
                 }
@@ -727,7 +730,7 @@ pub(super) fn join_source_ok(sp: &SourcePlan) -> bool {
     if sp.temp && sp.root <= 1 {
         return false;
     }
-    if virtual_source(sp) || const_rows(sp).is_some() {
+    if virtual_source(sp) || sub_rows(sp).is_some() {
         return true;
     }
     #[cfg(any(feature = "json", feature = "vtab"))]
@@ -737,16 +740,15 @@ pub(super) fn join_source_ok(sp: &SourcePlan) -> bool {
     sp.derived.is_none() && sp.root > 1
 }
 
-/// The row estimate (`nRowLogEst`) of a FROM subquery of constant
-/// rows the join planner orders with its reader's sources (v0.17,
-/// `planner`; issue #60): a VALUES co-routine (`SCAN n-ROW VALUES
-/// CLAUSE`, flattened into the reader or not) keeps the pin's
-/// default 200, which `sqlite3ExpandSubquery` set before the rows
-/// were coded; a chain of one-row selects (`SCAN n CONSTANT ROWS`)
-/// counts its `n` rows as a LogEst as they are, as `multiSelectValues`
-/// sets `nSelectRow`; a UNION ALL of such parts adds theirs. Not a
-/// shared (CTE) materialization.
-pub(super) fn const_rows(sp: &SourcePlan) -> Option<i32> {
+/// The row estimate (`nRowLogEst`) of a FROM subquery the join
+/// planner orders with its reader's sources (v0.17, `planner`; issue
+/// #60): the subquery's `nSelectRow` (`sel_rows`), which the pin
+/// copies to the source's table before it plans the reader. A VALUES
+/// clause flattened into the reader keeps the pin's default 200, which
+/// `sqlite3ExpandSubquery` set. Not a recursive reference, a
+/// table-valued function, or a shared (CTE) materialization (the pin's
+/// reused CTE keeps its own estimate path).
+pub(super) fn sub_rows(sp: &SourcePlan) -> Option<i32> {
     if sp.vclause {
         return Some(crate::xplan::ROWS);
     }
@@ -758,44 +760,118 @@ pub(super) fn const_rows(sp: &SourcePlan) -> Option<i32> {
         return None;
     }
     let d = sp.derived.as_deref()?;
-    if d.mat != 0
-        || d.rec.is_some()
-        || d.limit.is_some()
-        || d.offset.is_some()
-        || !d.order_by.is_empty()
-        || !d.comp_order.is_empty()
-    {
+    if d.mat != 0 || d.rec.is_some() {
         return None;
     }
-    // (A core of constant rows: a co-routine's `SELECT * FROM <n-ROW
-    // VALUES CLAUSE>` counts the clause's 200, a select with no FROM
-    // clause 0.)
-    let core = |c: &crate::query::SubPlan| -> Option<i32> {
-        if !c.sources.is_empty() || c.has_agg || !c.group_by.is_empty() || c.distinct {
-            return None;
-        }
-        Some(if c.values.len() >= 2 {
-            crate::xplan::ROWS
-        } else {
-            0
-        })
-    };
-    let mut est = core(d)?;
+    sel_rows(d)
+}
+
+/// A LIMIT written as an integer literal (`sqlite3ExprIsInteger`).
+fn lit_limit(e: Option<&RExpr>) -> Option<i64> {
+    match e? {
+        RExpr::Literal(OwnedValue::Integer(n)) => Some(*n),
+        _ => None,
+    }
+}
+
+/// The pin's `nSelectRow` of a planned SELECT (`sqlite3Select`,
+/// `multiSelect`, `multiSelectByMerge`, `multiSelectValues`), a LogEst;
+/// `None` for a shape whose estimate hipp does not model (a window
+/// query, a DISTINCT with an ORDER BY, a core the planner gave no
+/// estimate, an INTERSECT / EXCEPT chain the merge splits).
+fn sel_rows(d: &crate::query::SubPlan) -> Option<i32> {
+    use crate::sql::CompoundOp as Op;
+    let lim = lit_limit(d.limit.as_ref());
+    if d.compound.is_empty() {
+        return core_rows(d, lim);
+    }
+    // A chain of one-row selects (`SCAN n CONSTANT ROWS`):
+    // `multiSelectValues` sets `nSelectRow` to `n` as it is.
     if d.vchain
         && d.compound
             .iter()
-            .all(|(op, c)| *op == crate::sql::CompoundOp::UnionAll && c.vchain)
+            .all(|(op, c)| *op == Op::UnionAll && c.vchain)
     {
         return i32::try_from(d.compound.len() + 1).ok();
     }
-    // (A UNION ALL of them: `multiSelect` adds its arms' estimates.)
+    // `multiSelect` runs a UNION ALL without ORDER BY (and a UNION
+    // with a LIMIT of 1) core after core and caps the sum at the
+    // LIMIT; every other compound is merged, its LIMIT not counted.
+    let ops = || d.compound.iter().map(|(op, _)| *op);
+    let serial = d.comp_order.is_empty()
+        && (ops().all(|o| o == Op::UnionAll)
+            || (d.compound.len() == 1
+                && ops().all(|o| o == Op::Union)
+                && lim == Some(1)
+                && d.offset.is_none()));
+    if !serial && d.compound.len() > 2 && ops().any(|o| matches!(o, Op::Intersect | Op::Except)) {
+        return None;
+    }
+    let mut est = core_rows(d, None)?;
     for (op, c) in d.compound.iter() {
-        if *op != crate::sql::CompoundOp::UnionAll {
-            return None;
-        }
-        est = crate::xplan::log_est_add(est, core(c)?);
+        let r = core_rows(c, None)?;
+        est = match op {
+            Op::UnionAll | Op::Union => crate::xplan::log_est_add(est, r),
+            Op::Intersect => est.min(r),
+            // (The merge keeps the right side's estimate.)
+            Op::Except => r,
+        };
+    }
+    if serial && let Some(n) = lim.filter(|n| *n > 0) {
+        est = est.min(crate::xplan::log_est(n.unsigned_abs()));
     }
     Some(est)
+}
+
+/// One core's `nSelectRow`: 320 or its LIMIT's, then the WHERE's
+/// output estimate (less 30 under DISTINCT) when smaller; 0 for an
+/// aggregate with no GROUP BY, at most 66 with one (tag-select-0650,
+/// -0700, -0800).
+fn core_rows(c: &crate::query::SubPlan, lim: Option<i64>) -> Option<i32> {
+    if !c.values.is_empty() {
+        // (A multi-row VALUES core is the pin's `SELECT * FROM
+        // <n-ROW VALUES CLAUSE>`, which keeps 200; one row is a select
+        // with no FROM clause.)
+        if lim.is_some() || c.vchain {
+            return None;
+        }
+        return Some(if c.values.len() >= 2 {
+            crate::xplan::ROWS
+        } else {
+            0
+        });
+    }
+    #[cfg(feature = "window")]
+    if c.items.iter().any(crate::window::has_win) {
+        return None;
+    }
+    let mut start = 320;
+    if let Some(n) = lim.filter(|n| *n > 0) {
+        start = start.min(crate::xplan::log_est(n.unsigned_abs()));
+    }
+    if c.has_agg || !c.group_by.is_empty() {
+        return Some(if c.group_by.is_empty() {
+            0
+        } else {
+            start.min(66)
+        });
+    }
+    if c.sources.is_empty() {
+        return Some(0);
+    }
+    if c.nrow < 0 {
+        return None;
+    }
+    let mut out = c.nrow;
+    if c.distinct {
+        // (A DISTINCT whose ORDER BY repeats its result list is the
+        // pin's GROUP BY: not modelled.)
+        if !c.order_by.is_empty() {
+            return None;
+        }
+        out -= 30;
+    }
+    Some(out.min(start))
 }
 
 /// A virtual-table or JSON table-valued source (v0.17).
@@ -1154,7 +1230,7 @@ impl<S: Storage> Connection<S> {
         // Per source: its table (None for a virtual one).
         let mut tabs: AVec<Option<(xindex::Own<'_, S>, &crate::schema::TableDef)>> = AVec::new();
         for sp in sources.iter() {
-            if virtual_source(sp) || const_rows(sp).is_some() {
+            if virtual_source(sp) || sub_rows(sp).is_some() {
                 tabs.push(None);
                 continue;
             }
@@ -1469,7 +1545,7 @@ impl<S: Storage> Connection<S> {
                 break;
             };
             let ot = *t;
-            let crows = const_rows(sp);
+            let crows = sub_rows(sp);
             if ot.is_none() && crows.is_none() {
                 // A virtual table: no b-tree loops, only its own.
                 #[cfg(not(any(feature = "json", feature = "vtab")))]
@@ -1515,6 +1591,7 @@ impl<S: Storage> Connection<S> {
                     vt: Some(vl),
                     ors: AVec::new(),
                     eph: false,
+                    sub_ob: AVec::new(),
                 });
                 continue;
             }
@@ -1529,6 +1606,21 @@ impl<S: Storage> Connection<S> {
                 Some(src_mask(e, bands.as_slice()) != 0)
             };
             let left = sp.kind == crate::sql::JoinKind::Left;
+            let none_col = |k: &RExpr| match (k, sp.derived.as_deref()) {
+                (RExpr::Column(slot, ..), Some(d)) if !virtual_source(sp) => slot
+                    .checked_sub(s.base)
+                    .and_then(|c| {
+                        let a = *d.result_affs.as_slice().get(c)?;
+                        Some(crate::rules::compound_affinity(
+                            a,
+                            d,
+                            d.compound.as_slice(),
+                            c,
+                        ))
+                    })
+                    .is_some_and(|a| a.is_none()),
+                _ => false,
+            };
             let mut ts: AVec<Term> = AVec::new();
             for t in terms(conj.as_slice(), truth.as_slice(), &s, &avail).iter() {
                 let owner = on_of.as_slice().get(t.parent).copied().flatten();
@@ -1548,6 +1640,14 @@ impl<S: Storage> Connection<S> {
                                 })
                             })
                         }));
+                // (A FROM subquery's affinity-less column takes no
+                // `=` probe of TEXT affinity: the comparison is TEXT,
+                // which the pin's `sqlite3IndexAffinityOk` refuses for
+                // its automatic index.)
+                let ok = ok
+                    && !(matches!(t.op, crate::xplan::TOp::Eq | crate::xplan::TOp::Is)
+                        && crate::query::text_class(&t.val)
+                        && none_col(&t.key));
                 if ok {
                     ts.push(t.clone());
                 }
@@ -1629,9 +1729,8 @@ impl<S: Storage> Connection<S> {
                     wr: ot.is_some_and(|(_, t)| !t.has_rowid()),
                     hint: sp.hint,
                     notnull: nn.as_slice(),
-                    // (A subquery's `nRowLogEst` is the pin's default,
-                    // 200, until its rows are counted; a VALUES
-                    // co-routine's never are.)
+                    // (A subquery's `nRowLogEst` is its `nSelectRow`,
+                    // `sub_rows`; a VALUES clause's keeps 200.)
                     rows: ot.map_or(crows.unwrap_or(crate::xplan::ROWS), |(o, t)| {
                         o.table_rows(t)
                     }),
@@ -1656,6 +1755,10 @@ impl<S: Storage> Connection<S> {
                 vt: None,
                 ors,
                 eph: ot.is_none(),
+                sub_ob: match sp.derived.as_deref() {
+                    Some(d) if ot.is_none() && !sp.vclause => super::sub_spec(d),
+                    _ => AVec::new(),
+                },
             });
         }
         if jsrcs.len() != n {
@@ -2260,6 +2363,7 @@ impl<S: Storage> Connection<S> {
             }
         }
         cur.offsets = new_offsets;
+        self.plan_out.set(plan.nrow);
         Ok(true)
     }
 
