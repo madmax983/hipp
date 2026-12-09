@@ -126,6 +126,46 @@ pub fn eq_ci(a: &[u8], b: &[u8]) -> bool {
     a.eq_ignore_ascii_case(b)
 }
 
+/// The join keywords and INDEXED (the pin's `JOIN_KW`, which `nm`
+/// admits), as `RESERVED_BY_LEN` lays them out: entry `i` holds the
+/// words of length `i + 2`, back to back.
+const NM_KW_BY_LEN: [&[u8]; 6] = [
+    b"",
+    b"",
+    b"FULLLEFT",
+    b"CROSSINNEROUTERRIGHT",
+    b"",
+    b"NATURALINDEXED",
+];
+
+/// The pin's keywords that never fall back to an identifier
+/// (`Parser::reserved`). Entry `i` holds the words of length `i + 2`
+/// back to back, so a lookup compares only the words of the
+/// identifier's own length.
+const RESERVED_BY_LEN: [&[u8]; 12] = [
+    b"ASINISONORTO",
+    b"ADDALLANDNOTSET",
+    b"CASEDROPELSEFROMINTOJOINNULLTHENWHEN",
+    b"ALTERCHECKGROUPINDEXLIMITORDERTABLEUNIONUSINGWHERE",
+    b"COMMITCREATEDELETEESCAPEEXCEPTEXISTSHAVINGINSERTISNULLSELECTUNIQUEUPDATEVALUES",
+    b"BETWEENCOLLATEDEFAULTFOREIGNNOTHINGNOTNULLPRIMARY",
+    b"DISTINCT",
+    b"INTERSECTRETURNING",
+    b"CONSTRAINTDEFERRABLEREFERENCES",
+    b"TRANSACTION",
+    b"",
+    b"AUTOINCREMENT",
+];
+
+/// Whether `w` is (ASCII case-insensitively) one of the words in a
+/// by-length keyword table.
+fn kw_in(table: &[&[u8]], w: &[u8]) -> bool {
+    match w.len().checked_sub(2).and_then(|i| table.get(i)) {
+        Some(words) => words.chunks_exact(w.len()).any(|k| eq_ci(k, w)),
+        None => false,
+    }
+}
+
 struct Parser<'a> {
     toks: AVec<Token>,
     pos: usize,
@@ -6027,22 +6067,10 @@ impl<'a> Parser<'a> {
             return false;
         };
         let w = handle_bytes(self.arena, h);
-        let hit = |list: &str| list.split(' ').any(|k| eq_ci(k.as_bytes(), w));
-        {
-            if hit("CROSS FULL INNER LEFT NATURAL OUTER RIGHT") {
-                return !nm;
-            }
-            if hit("INDEXED") {
-                return !nm;
-            }
-            hit(
-                "ADD ALL ALTER AND AS AUTOINCREMENT BETWEEN CASE CHECK COLLATE COMMIT \
-CONSTRAINT CREATE DEFAULT DEFERRABLE DELETE DISTINCT DROP ELSE ESCAPE EXCEPT EXISTS FOREIGN \
-FROM GROUP HAVING IN INDEX INSERT INTERSECT INTO IS ISNULL JOIN LIMIT NOT NOTHING NOTNULL NULL \
-ON OR ORDER PRIMARY REFERENCES RETURNING SELECT SET TABLE THEN TO TRANSACTION UNION UNIQUE \
-UPDATE USING VALUES WHEN WHERE",
-            )
+        if kw_in(&NM_KW_BY_LEN, w) {
+            return !nm;
         }
+        kw_in(&RESERVED_BY_LEN, w)
     }
 
     /// Consume one `nm` (v0.16, `sql`): its handle and whether it
@@ -7631,6 +7659,41 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// The by-length keyword tables hold exactly the pin's word
+    /// lists (as `Parser::reserved` once spelled them), each word
+    /// in its own length's entry.
+    #[test]
+    fn keyword_tables() {
+        let nm = "CROSS FULL INNER LEFT NATURAL OUTER RIGHT INDEXED";
+        let reserved = "ADD ALL ALTER AND AS AUTOINCREMENT BETWEEN CASE CHECK \
+COLLATE COMMIT CONSTRAINT CREATE DEFAULT DEFERRABLE DELETE DISTINCT DROP ELSE \
+ESCAPE EXCEPT EXISTS FOREIGN FROM GROUP HAVING IN INDEX INSERT INTERSECT INTO IS \
+ISNULL JOIN LIMIT NOT NOTHING NOTNULL NULL ON OR ORDER PRIMARY REFERENCES \
+RETURNING SELECT SET TABLE THEN TO TRANSACTION UNION UNIQUE UPDATE USING VALUES \
+WHEN WHERE";
+        for (table, list) in [(&NM_KW_BY_LEN[..], nm), (&RESERVED_BY_LEN[..], reserved)] {
+            let mut n = 0;
+            for (i, words) in table.iter().enumerate() {
+                assert_eq!(words.len() % (i + 2), 0);
+                for k in words.chunks_exact(i + 2) {
+                    assert!(list.split(' ').any(|w| w.as_bytes() == k));
+                    n += 1;
+                }
+            }
+            assert_eq!(n, list.split(' ').count());
+            for w in list.split(' ') {
+                assert!(kw_in(table, w.as_bytes()));
+                assert!(kw_in(table, w.to_ascii_lowercase().as_bytes()));
+            }
+        }
+        for w in [
+            "", "A", "t", "id", "ASI", "SELECTS", "ELECT", "INDEXEDX", "name",
+        ] {
+            assert!(!kw_in(&RESERVED_BY_LEN, w.as_bytes()));
+            assert!(!kw_in(&NM_KW_BY_LEN, w.as_bytes()));
+        }
     }
 
     /// The ON / USING fold equals the left-deep AND tree the pin

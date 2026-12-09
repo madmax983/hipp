@@ -1086,3 +1086,52 @@ two outputs are identical.
 
 Size gates: tiny unchanged (no `sql`), full +808 B, max +816 B,
 xl +832 B.
+
+## Parser::reserved splits the keyword lists on every call (baseline at 717a6b5)
+
+`Parser::reserved` decides whether an identifier token is one of the
+pin's reserved words. It runs `str::split(' ')` over three
+space-separated keyword lists (about 70 words) and compares each word
+case-insensitively, so every check searches the list text for spaces
+(`CharSearcher::next_match` + `memchr_aligned`, 5.3% of the program's
+self cost). The parser calls it for most identifiers it reads, so its
+cost scales with the SQL text prepared. bolt_workload prepares
+literal SQL for every statement, as an ad-hoc client would.
+
+| workload      | n    | total Ir    | reserved inclusive Ir |
+|---------------|------|-------------|-----------------------|
+| bolt_workload | 500  | 165,323,575 | 19,129,585 (11.57%)   |
+| bolt_workload | 1000 | 367,220,387 | 36,217,185 (9.86%)    |
+| bolt_workload | 2000 | 845,229,699 | 70,392,385 (8.33%)    |
+| bolt_lookup   | 2000 | 393,022,278 | 1,261,736 (0.32%)     |
+
+bolt_lookup prepares each statement once and binds parameters, so the
+parser is a small share of it.
+
+### After: by-length keyword tables (`kw_in`)
+
+The word lists become two constant tables, one entry per word length
+with that length's words back to back (`NM_KW_BY_LEN`,
+`RESERVED_BY_LEN`). A check compares the identifier only with the
+words of its own length, and never searches for separators. The
+`keyword_tables` unit test checks that the tables hold exactly the old
+word lists. Workload checksums are identical before and after.
+
+| workload      | n    | Ir before   | Ir after    | Δ Ir        |
+|---------------|------|-------------|-------------|-------------|
+| bolt_workload | 500  | 165,323,575 | 146,408,704 | **-11.44%** |
+| bolt_workload | 1000 | 367,220,387 | 331,392,216 | **-9.76%**  |
+| bolt_workload | 2000 | 845,229,699 | 775,839,569 | **-8.21%**  |
+| bolt_lookup   | 2000 | 393,022,278 | 391,786,195 | -0.31%      |
+
+`reserved` inclusive at n=2000 goes from 70,392,385 to 744,832 Ir.
+
+Size gates: tiny -160 B (77,480), full -64 B (521,740), max +144 B
+(1,041,352), xl +136 B (1,146,388).
+
+Equivalence check: `cargo test --workspace --no-fail-fast` was run on
+the baseline and on the change, both with `HIPP_ORACLE` pointing at the
+`hipp` CLI built from the baseline commit (the pin was not reachable
+from the build machine). The per-test results are identical apart from
+the new `keyword_tables` test: 1384 passed and 41 failed after the change.
+The failures are tests where hipp's own shell differs from the pin.

@@ -5,6 +5,14 @@ All notable changes to hipp. Versions follow the milestones in
 
 ## Unreleased (0.17)
 
+### Faster reserved-word checks in the parser (Bolt)
+
+- The parser finds reserved words in tables grouped by word length,
+  comparing only the words of the identifier's length, instead of
+  splitting the space-separated keyword lists on every check. Preparing
+  literal SQL costs less: `examples/bolt_workload` runs 8.2% to 11.4%
+  fewer instructions (callgrind). No behaviour change.
+
 ### Benchmarks against SQLite
 
 - New `bench/` crate (its own workspace, so the core stays
