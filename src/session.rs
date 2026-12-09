@@ -15590,27 +15590,28 @@ impl<'c, S: Storage> Statement<'c, S> {
             // (Rows that arrive grouped close a group at the next key:
             // `groups_adjacent`.)
             let adj = groups_adjacent(qp.sources.as_slice(), qp.group_by.as_slice(), 0);
+            let mut finder = GroupFinder::new();
             for r in rows {
                 let mut key = AVec::new();
                 for g in qp.group_by.iter() {
                     key.push(self.eval_row_sub(g, r).await?);
                 }
                 let mut found = None;
-                let from = if adj {
-                    groups.len().saturating_sub(1)
-                } else {
-                    0
-                };
-                for (gi, (k, _)) in groups.iter().enumerate().skip(from) {
-                    if k.len() == key.len()
-                        && k.iter()
-                            .zip(key.iter())
-                            .zip(gcolls.iter())
-                            .all(|((a, b), c)| crate::query::values_equal_coll(a, b, *c))
-                    {
-                        found = Some(gi);
-                        break;
+                if adj {
+                    let from = groups.len().saturating_sub(1);
+                    for (gi, (k, _)) in groups.iter().enumerate().skip(from) {
+                        if k.len() == key.len()
+                            && k.iter()
+                                .zip(key.iter())
+                                .zip(gcolls.iter())
+                                .all(|((a, b), c)| crate::query::values_equal_coll(a, b, *c))
+                        {
+                            found = Some(gi);
+                            break;
+                        }
                     }
+                } else {
+                    found = finder.find(groups.as_slice(), key.as_slice(), gcolls.as_slice());
                 }
                 match found {
                     Some(gi) => groups.as_mut_slice()[gi].1.push(r.clone()),
@@ -15879,27 +15880,28 @@ impl<'c, S: Storage> Statement<'c, S> {
                 plan.group_by.as_slice(),
                 outer.vals.len(),
             );
+            let mut finder = GroupFinder::new();
             for r in rows {
                 let mut key = AVec::new();
                 for g in plan.group_by.iter() {
                     key.push(self.eval_row_sub(g, r).await?);
                 }
                 let mut found = None;
-                let from = if adj {
-                    groups.len().saturating_sub(1)
-                } else {
-                    0
-                };
-                for (gi, (k, _)) in groups.iter().enumerate().skip(from) {
-                    if k.len() == key.len()
-                        && k.iter()
-                            .zip(key.iter())
-                            .zip(gcolls.iter())
-                            .all(|((a, b), c)| crate::query::values_equal_coll(a, b, *c))
-                    {
-                        found = Some(gi);
-                        break;
+                if adj {
+                    let from = groups.len().saturating_sub(1);
+                    for (gi, (k, _)) in groups.iter().enumerate().skip(from) {
+                        if k.len() == key.len()
+                            && k.iter()
+                                .zip(key.iter())
+                                .zip(gcolls.iter())
+                                .all(|((a, b), c)| crate::query::values_equal_coll(a, b, *c))
+                        {
+                            found = Some(gi);
+                            break;
+                        }
                     }
+                } else {
+                    found = finder.find(groups.as_slice(), key.as_slice(), gcolls.as_slice());
                 }
                 match found {
                     Some(gi) => groups.as_mut_slice()[gi].1.push(r.clone()),
@@ -18187,6 +18189,68 @@ pub(crate) fn group_desc(
     out
 }
 
+/// Finds GROUP BY groups by key without scanning every group (Bolt:
+/// a linear scan per row made grouping O(rows x groups)). `order`
+/// keeps the group indices sorted by key under the comparison the
+/// match uses (each term's collation), so a binary search finds the
+/// group. That comparison is a total order, so at most one group
+/// equals a key and it is the group a linear scan finds first; a
+/// REAL NaN (whose comparisons are not) switches to that scan.
+#[cfg(feature = "query")]
+pub(crate) struct GroupFinder {
+    order: AVec<usize>,
+    lin: bool,
+}
+
+#[cfg(feature = "query")]
+impl GroupFinder {
+    pub(crate) fn new() -> GroupFinder {
+        GroupFinder {
+            order: AVec::new(),
+            lin: false,
+        }
+    }
+
+    /// The group whose key equals `key`, or None after noting that
+    /// the caller pushes a new group (index `groups.len()`) for it.
+    pub(crate) fn find(
+        &mut self,
+        groups: &[(AVec<OwnedValue>, AVec<RowData>)],
+        key: &[OwnedValue],
+        gcolls: &[crate::record::Coll],
+    ) -> Option<usize> {
+        let cmp = |k: &[OwnedValue]| {
+            for ((a, b), c) in k.iter().zip(key.iter()).zip(gcolls.iter()) {
+                let o = crate::record::compare_coll(&a.as_value(), &b.as_value(), *c);
+                if o != core::cmp::Ordering::Equal {
+                    return o;
+                }
+            }
+            k.len().cmp(&key.len())
+        };
+        self.lin |= key
+            .iter()
+            .any(|v| matches!(v, OwnedValue::Real(r) if r.is_nan()));
+        if self.lin {
+            return groups
+                .iter()
+                .position(|(k, _)| cmp(k.as_slice()) == core::cmp::Ordering::Equal);
+        }
+        let (mut lo, mut hi) = (0, self.order.len());
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let gi = self.order.as_slice()[mid];
+            match cmp(groups[gi].0.as_slice()) {
+                core::cmp::Ordering::Less => lo = mid + 1,
+                core::cmp::Ordering::Greater => hi = mid,
+                core::cmp::Ordering::Equal => return Some(gi),
+            }
+        }
+        self.order.insert_at(lo, groups.len());
+        None
+    }
+}
+
 /// Sort GROUP BY groups into key order: each term under its
 /// collation, descending where `gdesc` says (v0.17 size pass: the
 /// one comparator every grouping path shares).
@@ -18760,24 +18824,14 @@ fn project_rows<E>(
             qp.items.as_slice(),
             qp.order_by.as_slice(),
         );
+        let mut finder = GroupFinder::new();
         for r in rows {
             let ctx = Ctx::of(r).with(env);
             let mut key = AVec::new();
             for g in qp.group_by.iter() {
                 key.push(crate::query::eval::<E>(g, &ctx)?);
             }
-            let mut found = None;
-            for (gi, (k, _)) in groups.iter().enumerate() {
-                if k.len() == key.len()
-                    && k.iter()
-                        .zip(key.iter())
-                        .zip(gcolls.iter())
-                        .all(|((a, b), c)| crate::query::values_equal_coll(a, b, *c))
-                {
-                    found = Some(gi);
-                    break;
-                }
-            }
+            let found = finder.find(groups.as_slice(), key.as_slice(), gcolls.as_slice());
             match found {
                 Some(gi) => groups.as_mut_slice()[gi].1.push(r.clone()),
                 None => {

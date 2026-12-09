@@ -207,7 +207,11 @@ justify_over = 4096
 # (`session::merge`: the pin's merge tree and steps, cores re-run at a
 # doubled bound, rows before a failing pull) and the balanced-merge
 # EXPLAIN QUERY PLAN.
-ratchet = 521804
+# +584 B (Bolt): GROUP BY and DISTINCT find keys by binary search
+# (GroupFinder; -27.3% instructions on bolt_scan at n=2000).
+# Merged with main (#58): measured 522,372, +568 B over main's
+# ratchet (code layout shifts the Bolt raise slightly).
+ratchet = 522372
 budget = 524288
 statics_budget = 8192
 justify_over = 16384
@@ -398,7 +402,11 @@ justify_over = 16384
 # (`session::merge`: the pin's merge tree and steps, cores re-run at a
 # doubled bound, rows before a failing pull) and the balanced-merge
 # EXPLAIN QUERY PLAN.
-ratchet = 1041208
+# +304 B (Bolt): GROUP BY and DISTINCT find keys by binary search
+# (GroupFinder; -27.3% instructions on bolt_scan at n=2000).
+# Merged with main (#58): measured 1,041,464, +256 B over main's
+# ratchet (code layout shifts the Bolt raise slightly).
+ratchet = 1041464
 budget = 1048576
 statics_budget = 8192
 justify_over = 32768
@@ -567,7 +575,11 @@ justify_over = 32768
 # (`session::merge`: the pin's merge tree and steps, cores re-run at a
 # doubled bound, rows before a failing pull) and the balanced-merge
 # EXPLAIN QUERY PLAN.
-ratchet = 1146252
+# +280 B (Bolt): GROUP BY and DISTINCT find keys by binary search
+# (GroupFinder; -27.3% instructions on bolt_scan at n=2000).
+# Merged with main (#58): measured 1,146,548, +296 B over main's
+# ratchet (code layout shifts the Bolt raise slightly).
+ratchet = 1146548
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768

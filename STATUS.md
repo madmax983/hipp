@@ -135,6 +135,31 @@ Size: xl +928 B; tiny, full and max unchanged.
   expression index prints `USING INDEX` there (the pin: COVERING).
 - UPDATE / DELETE keep their own index choice; the pin's shortcut
   applies there too (it only changes which loop a one-row write uses).
+### Bolt: GROUP BY and DISTINCT find keys by binary search (2026-12-07)
+
+New profiling workload `examples/bolt_scan` (filtered scans, ORDER BY,
+GROUP BY, COUNT(DISTINCT) over one table). At 27e673c,
+`values_equal_coll` was 14.6% / 18.7% / 24.7% of its instructions at
+n=1000 / 2000 / 4000: every grouping path scanned every group per row,
+and `fold_rows`' DISTINCT scanned every kept value per value
+(O(rows x keys); calls ~3x per doubling of n). `session::GroupFinder`
+and the DISTINCT dedup now binary-search a sorted index under the same
+`compare_coll` (a total order; a REAL NaN key falls back to the scan).
+Total Ir -20.9% / -27.3% / -37.4%; dhat flat (+0.02% blocks).
+
+Evidence: workload checksums identical; hipp-cli output byte-identical
+before/after over 40 seeded random GROUP BY / DISTINCT corpora; test
+pass/fail set identical (1427 tests; failures are the absent oracle,
+which this session could not download); new `tests/group_lookup.rs`
+(oracle-free, answers checked against Python's sqlite3 3.53.1).
+Numbers in `docs/perf-baselines.md`.
+
+Size: tiny unchanged; full +584 B, max +304 B, xl +280 B (each under
+`justify_over`).
+
+Honest gaps: not probed against the 3.54.1 pin (network policy
+refused the download); behaviour preservation is shown against the
+pre-change build instead.
 
 ### Parity: object names in error messages (2026-12-06, issue #54)
 

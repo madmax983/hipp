@@ -1086,3 +1086,59 @@ two outputs are identical.
 
 Size gates: tiny unchanged (no `sql`), full +808 B, max +816 B,
 xl +832 B.
+
+## GROUP BY and DISTINCT find keys by linear scan (baseline at 126b836)
+
+`examples/bolt_scan` (new: filtered scans, ORDER BY, GROUP BY and
+COUNT(DISTINCT) over one in-memory table; callgrind, release +
+debuginfo). Every grouping path (`project_qp_async`, the subquery path
+`sub_project` and the sync `project_rows` path) compares each
+row's key with every group formed so far (`values_equal_coll`), and
+`agg::fold_rows`' DISTINCT compares each value with every value kept so
+far: both O(rows x keys). The workload groups by a 17-value, a
+211-value and an n/8-value key.
+
+| n    | total Ir      | values_equal_coll inclusive | calls (GROUP BY / DISTINCT) |
+|------|---------------|-----------------------------|-----------------------------|
+| 1000 | 334,649,523   | 48,868,049 (14.60%)         | 526,437 / 493,203           |
+| 2000 | 718,115,637   | 133,897,776 (18.65%)        | 1,437,558 / 1,371,033       |
+| 4000 | 1,664,509,153 | 411,737,449 (24.74%)        | 4,406,445 / 4,273,221       |
+
+Calls grow ~3x per doubling of n. dhat (n=2000): 591,154 blocks,
+102,259,253 bytes; t-gmax 1,619,821 B.
+
+Reproduce: `valgrind --tool=callgrind target/release/examples/bolt_scan 2000`;
+dhat: `valgrind --tool=dhat target/release/examples/bolt_scan 2000`
+
+### After: binary search over the keys seen so far
+
+`session::GroupFinder` keeps the group indices sorted by key under the
+comparison the match uses (`compare_coll` per term, each term's
+collation) and binary-searches it; `fold_rows` keeps the DISTINCT
+values it kept sorted the same way. `compare_coll` is a total order
+(BINARY / NOCASE / RTRIM, INTEGER vs REAL exact), so at most one group
+equals a key and it is the one the scan found; a REAL NaN key (whose
+comparisons are not a total order) switches back to the scan. Groups
+are still formed in first-seen order and sorted as before, so the
+output is unchanged: workload checksums identical (1604340 / 6179205 /
+24472278), and the CLI's output before/after is byte-identical over 40
+seeded random GROUP BY / DISTINCT corpora (NOCASE / RTRIM / COLLATE
+keys, mixed INTEGER / REAL / TEXT / BLOB / NULL keys, multi-column
+keys, DISTINCT aggregates, subqueries). Test pass/fail set identical
+before/after (1427 tests; the failures are the absent `sqlite3` oracle
+and CLI binary, same on the baseline commit).
+
+| n    | total before  | GROUP BY only | Δ     | both          | Δ total |
+|------|---------------|---------------|-------|---------------|---------|
+| 1000 | 334,649,523   | 294,651,422   | -12.0% | 264,741,258  | -20.9%  |
+| 2000 | 718,115,637   | 607,247,868   | -15.4% | 522,329,188  | -27.3%  |
+| 4000 | 1,664,509,153 | 1,311,980,470 | -21.2% | 1,042,584,606 | -37.4% |
+
+n=2000: GROUP BY key comparisons 1,437,558 -> 110,589 (`GroupFinder::find`
+inclusive 14,231,086, 2.72%); `fold_rows` inclusive 100,632,196 ->
+16,078,526 (-84.0%). dhat (n=2000): 591,154 -> 591,256 blocks
+(+0.02%: one sorted index per grouping / DISTINCT), 102,259,253 ->
+102,309,733 bytes (+0.05%); t-gmax 1,619,821 -> 1,621,869 B.
+
+Size gates: tiny unchanged; full +584 B, max +304 B, xl +280 B;
+ratchets raised by those amounts (each well under `justify_over`).

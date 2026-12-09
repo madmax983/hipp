@@ -39,7 +39,7 @@ use crate::error::{Error, Result, SchemaKind};
 use crate::query::{
     AggKind, AggParts, args_coll, parse_num_prefix, real_value, to_text, values_equal_coll,
 };
-use crate::record::{OwnedValue, fabs, text_to_number};
+use crate::record::{OwnedValue, Value, fabs, text_to_number};
 
 /// Fold one aggregate over the per-row input values of the rows
 /// it steps (`rows`: one entry per row whose FILTER passed, each
@@ -145,16 +145,45 @@ fn fold_rows(
     #[cfg(not(feature = "json"))]
     let keep_null = false;
     if p.distinct && !p.unique {
+        // `seen` holds the kept rows sorted by value (Bolt: a scan of
+        // every kept value per row made this O(rows x distinct)). The
+        // comparison is a total order, so a binary search finds the
+        // equal value a scan would; a REAL NaN (whose comparisons are
+        // not) switches to that scan.
         let mut kept: AVec<usize> = AVec::new();
+        let mut seen: AVec<usize> = AVec::new();
+        let mut lin = false;
         for &i in idx.iter() {
             let Some(v) = first(i).filter(|v| keep_null || !matches!(v, OwnedValue::Null)) else {
                 continue;
             };
-            if kept
-                .iter()
-                .any(|&j| first(j).is_some_and(|w| values_equal_coll(w, v, coll)))
-            {
-                continue;
+            lin |= matches!(v, OwnedValue::Real(r) if r.is_nan());
+            if lin {
+                if kept
+                    .iter()
+                    .any(|&j| first(j).is_some_and(|w| values_equal_coll(w, v, coll)))
+                {
+                    continue;
+                }
+            } else {
+                let (mut lo, mut hi) = (0, seen.len());
+                let mut dup = false;
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let w = first(seen.as_slice()[mid]).map_or(Value::Null, |w| w.as_value());
+                    match crate::record::compare_coll(&w, &v.as_value(), coll) {
+                        core::cmp::Ordering::Less => lo = mid + 1,
+                        core::cmp::Ordering::Greater => hi = mid,
+                        core::cmp::Ordering::Equal => {
+                            dup = true;
+                            break;
+                        }
+                    }
+                }
+                if dup {
+                    continue;
+                }
+                seen.insert_at(lo, i);
             }
             kept.push(i);
         }

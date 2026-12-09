@@ -201,6 +201,18 @@ All notable changes to hipp. Versions follow the milestones in
   (`hipp-cli/src/names.rs`) is gone; the shell's headers are unchanged
   on every probed query.
 
+### Performance: GROUP BY and DISTINCT find keys by binary search
+
+- GROUP BY finds each row's group, and a DISTINCT aggregate
+  (`count(DISTINCT x)`, `group_concat(DISTINCT x)`, ...) finds each
+  value's earlier copy, by binary search over the keys seen so far
+  instead of comparing with every one of them. Grouping n rows into g
+  groups was O(n x g); it is now O(n log g). The answers and their
+  order are unchanged. On the new `examples/bolt_scan` profiling
+  workload the change runs 20.9% / 27.3% / 37.4% fewer instructions at
+  n=1000 / 2000 / 4000 (`docs/perf-baselines.md`). Size: full +584 B, max +304 B,
+  xl +280 B, tiny unchanged.
+
 ### Performance: no expansion pass for plain statements
 
 - A SELECT or INSERT with no view, CTE, subquery, compound or window
