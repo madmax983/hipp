@@ -234,8 +234,10 @@ const SHAPES: &[&str] = &[
      ORDER BY 1, 2",
     "SELECT * FROM (SELECT c x FROM t UNION ALL SELECT 1) a JOIN (SELECT 1 y) b ON a.x = b.y",
     "SELECT a.x, typeof(a.x) FROM u LEFT JOIN (SELECT c x FROM t UNION ALL SELECT 1) a ON 1",
+    // (`a.x + 0`: no automatic index on `a`, so the frozen VM runs it;
+    // the `a.x = u.i` probe is in `derived_real_affinity_behind_an_auto_index`.)
     "SELECT a.x, typeof(a.x), i FROM u LEFT JOIN (SELECT c x FROM t UNION ALL SELECT 1) a \
-     ON a.x = u.i",
+     ON a.x + 0 = u.i",
     "SELECT x, typeof(x) FROM (SELECT c x FROM t UNION ALL SELECT 1) WHERE x IN (SELECT 1)",
     "SELECT x, typeof(x) FROM (SELECT c x FROM t UNION ALL SELECT 1) AS d \
      WHERE d.x BETWEEN 0.5 AND 1.5",
@@ -332,6 +334,22 @@ const SHAPES: &[&str] = &[
 #[test]
 fn derived_real_affinity_matches_the_pin() {
     corpus(S, "shapes", SHAPES);
+}
+
+/// The same subquery probed through an automatic index inside `u`
+/// (SQLite's join order, issue #60): a plan the frozen VM does not
+/// cover (ADR 0005), so every engine may fall back, and each gives
+/// the pin's rows.
+#[test]
+fn derived_real_affinity_behind_an_auto_index() {
+    let base = pin_file("autoix", S);
+    let qs = vec![
+        "SELECT a.x, typeof(a.x), i FROM u LEFT JOIN (SELECT c x FROM t UNION ALL SELECT 1) a \
+         ON a.x = u.i"
+            .to_string(),
+    ];
+    let bad = diffs(&base, "autoix", &qs, false);
+    assert!(bad.is_empty(), "{} differ:\n{}", bad.len(), bad.join("\n"));
 }
 
 /// A plain core the pin does not flatten (its GROUP BY, its
