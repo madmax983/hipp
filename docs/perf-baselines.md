@@ -1128,3 +1128,10 @@ word lists. Workload checksums are identical before and after.
 
 Size gates: tiny -160 B (77,480), full -64 B (521,740), max +144 B
 (1,041,352), xl +136 B (1,146,388).
+
+Equivalence check: `cargo test --workspace --no-fail-fast` was run on
+the baseline and on the change, both with `HIPP_ORACLE` pointing at the
+`hipp` CLI built from the baseline commit (the pin was not reachable
+from the build machine). The per-test results are identical apart from
+the new `keyword_tables` test: 1384 passed and 41 failed after the change.
+The failures are tests where hipp's own shell differs from the pin.
