@@ -1840,6 +1840,8 @@ impl<S: Storage> Connection<S> {
             ext: u16::try_from(k + 1).unwrap_or(u16::MAX),
             #[cfg(feature = "planner")]
             exists: false,
+            #[cfg(feature = "planner")]
+            vclause: false,
         });
         Ok(e.cols.len())
     }

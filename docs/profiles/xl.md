@@ -94,6 +94,32 @@ sqlite> SELECT count(*) FROM product p CROSS JOIN orders o WHERE o.product = p.i
 
 When the WHERE constrains that table alone, the automatic index is partial.
 
+## A VALUES list in a join
+
+A multi-row `VALUES` in FROM is a source like a table: the planner places
+it by cost, with an automatic index and a Bloom filter on either side, as
+SQLite does with its `N-ROW VALUES CLAUSE`. Without an ORDER BY the rows
+come in the join's order, here the list's:
+
+```text
+sqlite> EXPLAIN QUERY PLAN SELECT p.name, p.price FROM product p, (VALUES (7),(3),(5)) AS pick WHERE p.id = pick.column1
+`--SCAN 3-ROW VALUES CLAUSE
+`--SEARCH p USING INTEGER PRIMARY KEY (rowid=?)
+sqlite> SELECT p.name, p.price FROM product p, (VALUES (7),(3),(5)) AS pick WHERE p.id = pick.column1
+p7|70
+p3|30
+p5|50
+sqlite> EXPLAIN QUERY PLAN SELECT count(*) FROM orders o, (VALUES (2),(4)) AS pick WHERE o.qty = pick.column1
+`--SCAN 2-ROW VALUES CLAUSE
+`--BLOOM FILTER ON o (qty=?)
+`--SEARCH o USING AUTOMATIC COVERING INDEX (qty=?)
+sqlite> SELECT count(*) FROM orders o, (VALUES (2),(4)) AS pick WHERE o.qty = pick.column1
+800
+```
+
+Without the planner (full, max) the VALUES list is a co-routine read in
+FROM order: the same rows, here in `product`'s order.
+
 ## MULTI-INDEX OR and the min() / max() lookup
 
 ```text

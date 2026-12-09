@@ -398,7 +398,10 @@ justify_over = 16384
 # (`session::merge`: the pin's merge tree and steps, cores re-run at a
 # doubled bound, rows before a failing pull) and the balanced-merge
 # EXPLAIN QUERY PLAN.
-ratchet = 1041208
+# +176 B (v0.17, #60): EXPLAIN QUERY PLAN's subquery headers in FROM
+# order, with the pin's CROSS JOIN rule (`MATERIALIZE` after a CROSS
+# JOIN).
+ratchet = 1041384
 budget = 1048576
 statics_budget = 8192
 justify_over = 32768
@@ -567,7 +570,11 @@ justify_over = 32768
 # (`session::merge`: the pin's merge tree and steps, cores re-run at a
 # doubled bound, rows before a failing pull) and the balanced-merge
 # EXPLAIN QUERY PLAN.
-ratchet = 1146252
+# +1,888 B (v0.17, #60): a VALUES in FROM in the join order (the
+# flattened `N-ROW VALUES CLAUSE`, constant-row subqueries' estimates,
+# the ephemeral automatic index over a subquery's rows) and the
+# no-op LEFT JOIN fixes.
+ratchet = 1148140
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768

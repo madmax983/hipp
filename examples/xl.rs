@@ -37,6 +37,7 @@ fn main() {
         setup(&mut db).await;
         join_order(&mut db).await;
         automatic_index(&mut db).await;
+        values_join(&mut db).await;
         or_and_minmax(&mut db).await;
         statistics(&mut db).await;
         flattening(&mut db).await;
@@ -133,6 +134,47 @@ async fn automatic_index(db: &mut Db) {
         db,
         "SELECT count(*) FROM product p CROSS JOIN orders o WHERE o.product = p.id",
         &["2000"],
+    )
+    .await;
+}
+
+async fn values_join(db: &mut Db) {
+    section("A VALUES list in a join");
+    // A multi-row VALUES in FROM is SQLite's `N-ROW VALUES CLAUSE`: the
+    // planner places it among the tables by cost (issue #60). Here it
+    // drives the join, so the rows come in the list's order, as on
+    // SQLite.
+    plan(
+        db,
+        "SELECT p.name, p.price FROM product p, (VALUES (7),(3),(5)) AS pick WHERE p.id = pick.column1",
+        &[
+            "SCAN 3-ROW VALUES CLAUSE",
+            "SEARCH p USING INTEGER PRIMARY KEY (rowid=?)",
+        ],
+    )
+    .await;
+    check(
+        db,
+        "SELECT p.name, p.price FROM product p, (VALUES (7),(3),(5)) AS pick WHERE p.id = pick.column1",
+        &["p7|70", "p3|30", "p5|50"],
+    )
+    .await;
+    // With no index on orders.qty, each VALUES row probes an automatic
+    // one.
+    plan(
+        db,
+        "SELECT count(*) FROM orders o, (VALUES (2),(4)) AS pick WHERE o.qty = pick.column1",
+        &[
+            "SCAN 2-ROW VALUES CLAUSE",
+            "BLOOM FILTER ON o (qty=?)",
+            "SEARCH o USING AUTOMATIC COVERING INDEX (qty=?)",
+        ],
+    )
+    .await;
+    check(
+        db,
+        "SELECT count(*) FROM orders o, (VALUES (2),(4)) AS pick WHERE o.qty = pick.column1",
+        &["800"],
     )
     .await;
 }

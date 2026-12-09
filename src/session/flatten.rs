@@ -500,6 +500,22 @@ impl<S: Storage> Connection<S> {
             first_src,
             p.filter.as_ref(),
         );
+        // A VALUES co-routine on a DISTINCT reader's LEFT JOIN right
+        // side stays a subquery of its own (the flattener's 3c; v0.17,
+        // #60).
+        if stmt.distinct && p.sources.len() == stmt.from.len() {
+            for (sp, f) in p.sources.as_mut_slice().iter_mut().zip(stmt.from.iter()) {
+                if sp.vclause && sp.kind == crate::sql::JoinKind::Left {
+                    sp.vclause = false;
+                    #[cfg(feature = "explain")]
+                    {
+                        (sp.eqp.scan, sp.eqp.mat) = super::eqp::source_names(f, arena);
+                    }
+                    #[cfg(not(feature = "explain"))]
+                    let _ = f;
+                }
+            }
+        }
         self.push_down(arena, stmt, enclosing, &mut p)?;
         if stmt.from.iter().any(|f| f.flat) {
             names = self.col_names_of(
@@ -1268,14 +1284,16 @@ pub(super) fn prune_sources(
 /// Whether source `i` of `sources` stands where the pin's
 /// `fromClauseTermCanBeCoroutine` allows a co-routine: no RIGHT /
 /// FULL join, and the first source, or one after plain tables of
-/// inner joins only.
+/// inner joins only (no LEFT or CROSS JOIN up to it: v0.17 fix).
 fn coroutine_at(sources: &[SourcePlan], i: usize) -> bool {
     !sources.iter().any(|s| s.kind.pads_left())
         && (i == 0
             || sources.iter().take(i + 1).enumerate().all(|(j, s)| {
                 !matches!(
                     s.kind,
-                    crate::sql::JoinKind::Left | crate::sql::JoinKind::Full
+                    crate::sql::JoinKind::Left
+                        | crate::sql::JoinKind::Full
+                        | crate::sql::JoinKind::Cross
                 ) && (j == i || s.derived.is_none())
             }))
 }

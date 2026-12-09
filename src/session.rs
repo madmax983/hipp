@@ -4955,6 +4955,8 @@ impl<S: Storage> Connection<S> {
             indexed,
             #[cfg(feature = "planner")]
             flat: false,
+            #[cfg(feature = "planner")]
+            vflat: false,
         };
         let mut descs = AVec::new();
         let mut offs = AVec::new();
@@ -6463,6 +6465,12 @@ impl<S: Storage> Connection<S> {
                 .push(crate::query::expr_coll(v).unwrap_or_default());
         }
         descs.push(desc);
+        #[cfg(feature = "planner")]
+        let vclause = s.vflat
+            && dplan.values.len() >= 2
+            && dplan.compound.is_empty()
+            && dplan.sources.is_empty()
+            && !dplan.vchain;
         plans.push(SourcePlan {
             #[cfg(feature = "explain")]
             eqp: Default::default(),
@@ -6493,6 +6501,8 @@ impl<S: Storage> Connection<S> {
             ext: 0,
             #[cfg(feature = "planner")]
             exists: false,
+            #[cfg(feature = "planner")]
+            vclause,
         });
         Ok(w)
     }
@@ -6717,6 +6727,8 @@ impl<S: Storage> Connection<S> {
                 ext: 0,
                 #[cfg(feature = "planner")]
                 exists: false,
+                #[cfg(feature = "planner")]
+                vclause: false,
             });
             total += t.columns.len();
         }
@@ -6740,6 +6752,15 @@ impl<S: Storage> Connection<S> {
                 #[cfg(not(any(feature = "json", feature = "vtab")))]
                 let tvf = false;
                 if s.derived.is_none() && p.derived.is_some() && !tvf && p.rec == 0 {
+                    p.eqp.mat = copy_vec(b"\0");
+                }
+                // A VALUES co-routine the pin's flattener brought up
+                // (v0.17, `planner`): no CO-ROUTINE line; its loop
+                // reads `N-ROW VALUES CLAUSE`.
+                #[cfg(feature = "planner")]
+                if p.vclause {
+                    let n = p.derived.as_deref().map_or(0, |d| d.values.len());
+                    p.eqp.scan = eqp::values_clause(n);
                     p.eqp.mat = copy_vec(b"\0");
                 }
             }
@@ -13585,6 +13606,16 @@ impl<'c, S: Storage> Statement<'c, S> {
                     rows.push((r.clone(), None));
                 }
                 src_rows.push(rows);
+                continue;
+            }
+            // v0.17 (`planner`): a FROM subquery of constant rows read
+            // through an automatic index: its rows in the index's order.
+            #[cfg(feature = "planner")]
+            if sp.derived.is_some()
+                && join::const_rows(sp).is_some()
+                && let Some(ai) = sp.access.as_deref().and_then(|a| a.auto.as_deref())
+            {
+                src_rows.push(alloc::boxed::Box::pin(self.auto_rows(sp, ai)).await?);
                 continue;
             }
             #[cfg(feature = "sql")]

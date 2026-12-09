@@ -866,7 +866,7 @@ fn max_vtab_rows_where_rows_are_kept() {
         "SELECT (SELECT count(*) FROM t, generate_series(1,30));",
         "SELECT * FROM t WHERE a IN (SELECT value FROM generate_series(1,100) LIMIT 2);",
         "SELECT * FROM (SELECT value, sum(value) OVER () FROM generate_series(1,30)) LIMIT 2;",
-        "SELECT * FROM (VALUES (1), (2)) v, generate_series(1, 100) g WHERE g.value = v.column1;",
+        "SELECT * FROM (SELECT * FROM (VALUES (1), (2)) LIMIT 2) v, generate_series(1, 100) g WHERE g.value = v.column1;",
         "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r, generate_series(1, 50) g WHERE g.value = 1 AND n < 3) SELECT * FROM r;",
         "SELECT j.id, (SELECT count(*) FROM json_each(j.doc), generate_series(1, 100)) FROM j;",
         "SELECT a FROM t UNION SELECT value FROM generate_series(1, 30) ORDER BY 1 LIMIT 3;",
@@ -882,6 +882,23 @@ fn max_vtab_rows_where_rows_are_kept() {
         }
     }
     assert!(bad.is_empty(), "{} differ:\n{}", bad.len(), bad.join("\n"));
+    // A VALUES list joined as the pin joins it (issue #60: the join
+    // planner's automatic index over the `2-ROW VALUES CLAUSE`) is a
+    // plan shape the frozen VM does not cover, so it falls back
+    // (ADR 0005's migration rule): strict refuses it, and the VM
+    // build's fallback gives today's rows under the same bound.
+    let q =
+        "SELECT * FROM (VALUES (1), (2)) v, generate_series(1, 100) g WHERE g.value = v.column1;";
+    let h = copy_of(&base, "vmr17-capk-v");
+    let (vm, on_vm, e) = hipp_run(&h, cap(strict()), q);
+    assert!(
+        !on_vm && !vm.ok && matches!(e, Some(Error::VmFallback)),
+        "{vm:?} {e:?}"
+    );
+    let (fb, _, _) = hipp_run(&h, cap(Config::default()), q);
+    let (today, _, _) = hipp_run(&h, cap(Config::default().vm_off(true)), q);
+    assert!(today.ok, "{today:?}");
+    assert_eq!(fb, today);
     // A UNION ALL chain streams its cores on the VM, as on the pin: the
     // first core's row comes before the second core's error, where
     // today's executor computes every core first. Both fail.
