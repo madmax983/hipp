@@ -17,6 +17,9 @@ pub const ENTRIES: &str = r#".bail on|off             Stop after hitting an erro
    OBJECTS is a LIKE pattern for tables, indexes, triggers or views to dump
    Additional LIKE patterns can be given in subsequent arguments
 .echo on|off             Turn command echo on or off
+.eqp on|off|full|...     Enable or disable automatic EXPLAIN QUERY PLAN
+   Other Modes:
+      trigger               Like "full" but also show trigger bytecode
 .exit ?CODE?             Exit this program with return-code CODE
 .fullschema ?--indent?   Show schema and the content of sqlite_stat tables
 .headers on|off          Turn display of headers on or off
@@ -59,6 +62,7 @@ pub const ENTRIES: &str = r#".bail on|off             Stop after hitting an erro
       --nosys              Omit objects whose names start with "sqlite_"
 .tables ?TABLE?          List names of tables matching LIKE pattern TABLE
 .timer on|off|once       Turn SQL timer on or off.
+.version                 Show source, library and compiler versions
 "#;
 
 /// `.help mode`: the pin's usage text.

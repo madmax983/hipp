@@ -15,6 +15,57 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### Parity: shell output modes, `.eqp`, `.version` (2026-12-08, issue #65)
+
+**Built (hipp-cli only; no library file changed).**
+- The output modes the shell refused: `html`, `tcl`, `c`, `jatom`,
+  `jobject`, `qbox`, `psql`, `count` and `off`, read from the pin's
+  query result formatter (`ext/qrf/qrf.c` and `shell.c.in` at
+  `version-3.54.1`): html's `<tr>` / `<th>` / `<td>` lines, entities
+  for `< > & " '`, NULL always `null` (the formatter sets it for html,
+  whatever `.nullvalue` says), blobs as bytes; tcl / c strings
+  (`\"`, `\\`, `\b \f \n \r \t`, octal for other control bytes,
+  blobs as `"\ooo..."`), tcl's NULL `""`, c's `NULL`; jatom (json
+  atoms, reals in the display form), jobject (one object per line);
+  qbox (box over SQL-quoted values, `NULL`); psql (table without the
+  outer border, a leading blank, trailing blanks trimmed, `(N rows)`
+  after, `(0 rows)` alone when no titles show); count (each
+  statement's row count, `0` for one without a result); off.
+- Each mode's `aModeInfo` defaults: the separators and NULL text it
+  sets or keeps (count and off keep the NULL text), its default titles
+  (`always` in the columnar modes, html, qbox and psql; none in json,
+  jobject, line, count and off), and `.mode` / `.show`'s description.
+- The formatter's output when a statement fails while stepping: the
+  rows before the error, a columnar mode's table of them (nothing if
+  none), json's closing bracket, the count, titles over no row with
+  `.headers always`. hipp printed nothing more in those cases.
+- `.eqp on|off` (each statement's query plan before it runs, as the
+  pin's `shell_exec`; `full` and `trigger` are refused by name),
+  `.version` (`SQLite 3.54.1 DATE TIME hipp-VERSION`, then the
+  compiler line), `.eq` / `.v` prefixes, their `.help` entries, the
+  `-psql` option and `-html` (no longer refused); `.mode MODE WORD`
+  takes WORD as the insert table after any mode, as the pin does.
+
+**Evidence.** `hipp-cli/tests/cli_v17_shell_modes.rs`: every new mode
+under every `.headers`, a separator and a NULL text, over rows and
+none, with `.mode` and `.show`; reals, texts, blobs and names in each;
+`count` / `off` over DDL, DML, PRAGMA and transactions; the output
+before a step error in all 21 modes; `.eqp`; the mode options; a
+generated corpus of 160 cases. With the pin as the oracle, live in CI
+(the auto-mode classifier refused building the pin locally). Locally,
+the hipp-cli suite with main's shell as the oracle shows no change in
+the old modes.
+
+**Honest gaps.**
+- Still refused by name: modes `split`, `www`, `batch`, `tty`;
+  `.import`, `.backup`, `.recover`, `.open --new` / `--readonly`,
+  setting a `.limit`, `.eqp full` / `trigger`, the `.mode` options
+  beyond `--titles`, `--colsep`, `--rowsep`, `--null`, `--tablename`,
+  `--widths`, and `.output -x` / `-e` / `--bom`.
+- `.version`'s compiler line names rustc, not the pin's C compiler.
+- `.eqp on` plans the statement unbound (as the pin does), so a plan
+  hipp makes only once its parameters are bound may differ.
+
 ### Tooling: benchmarks against SQLite (2026-12-08)
 
 **Built (no engine change, every profile untouched).** `bench/`

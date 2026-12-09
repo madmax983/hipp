@@ -1119,6 +1119,25 @@ where
     S::Error: core::fmt::Debug,
 {
     let mut st = db.prepare(sql).await.map_err(|e| (Phase::Prepare, e))?;
+    // `.eqp on` (v0.17, #65): the statement's query plan first, as the
+    // pin's `shell_exec` shows it before binding and running it.
+    if io.eqp && st.is_explain() == 0 {
+        drop(st);
+        let eqp = format!("EXPLAIN QUERY PLAN {sql}");
+        if let Ok(mut q) = db.prepare(&eqp).await {
+            let mut rows: Vec<(i64, i64, Vec<u8>)> = Vec::new();
+            while let Ok(Step::Row) = q.step().await {
+                rows.push((
+                    q.column_i64(0).unwrap_or(0),
+                    q.column_i64(1).unwrap_or(0),
+                    q.column_bytes(3).unwrap_or(&[]).to_vec(),
+                ));
+            }
+            drop(q);
+            eqp_render(&mut io.out, &rows);
+        }
+        st = db.prepare(sql).await.map_err(|e| (Phase::Prepare, e))?;
+    }
     // The oracle shell's `bind_prepared_stmt`: each parameter
     // from the `.parameter` table by name, else NULL.
     for i in 1..=st.parameter_count() {
@@ -1161,7 +1180,21 @@ where
             })
             .collect()
     };
-    while let Step::Row = st.step().await.map_err(|e| (Phase::Step, e))? {
+    loop {
+        match st.step().await {
+            Ok(Step::Row) => {}
+            Ok(_) => break,
+            Err(e) => {
+                // (The pin's formatter finishes what it has before the
+                // shell reports the error: v0.17, #65.)
+                let w = st.column_count();
+                if w > 0 || set.mode == render::Mode::Count {
+                    emit.unwrap_or_else(|| render::Emit::new(set, names(&st, w)))
+                        .finish_failed(out);
+                }
+                return Err((Phase::Step, e));
+            }
+        }
         let w = st.column_count();
         let vals: Vec<render::Val> = (0..w)
             .map(|i| render::Val::of(st.column_value(i).unwrap_or(Value::Null)))
@@ -1170,7 +1203,8 @@ where
         e.row(vals, out);
     }
     let w = st.column_count();
-    if w > 0 {
+    // (The count mode counts every statement's rows, none included.)
+    if w > 0 || set.mode == render::Mode::Count {
         emit.unwrap_or_else(|| render::Emit::new(set, names(&st, w)))
             .finish(out);
     }
@@ -2260,7 +2294,6 @@ const PIN_OPTIONS: &[&str] = &[
     "-deserialize",
     "-escape",
     "-heap",
-    "-html",
     "-ifexists",
     "-init",
     "-interactive",
@@ -2332,7 +2365,14 @@ fn parse_args(argv0: &str, args: impl Iterator<Item = String>) -> Result<Args, E
         }
         if let Some(m) = z
             .strip_prefix('-')
-            .filter(|m| *m != "insert")
+            // (The pin's mode options: not every mode has one.)
+            .filter(|m| {
+                [
+                    "ascii", "box", "column", "csv", "html", "json", "line", "list", "markdown",
+                    "psql", "quote", "table", "tabs",
+                ]
+                .contains(m)
+            })
             .and_then(render::Mode::named)
         {
             pre.push(Pre::Mode(m));
@@ -2408,10 +2448,15 @@ pub enum Pre {
 /// the first word, the SQLite version hipp is pinned to, stays the
 /// pin's, so tools that read it see 3.54.1.
 fn version_line() -> String {
+    format!("{} ({}-bit)", version_line_long(), usize::BITS)
+}
+
+/// The pin's `VERSION SOURCE-ID` (`.version`'s first line after
+/// `SQLite `), with hipp's name and version in the source id's hash.
+pub fn version_line_long() -> String {
     format!(
-        "3.54.1 2026-10-16 14:45:20 hipp-{} ({}-bit)",
-        env!("CARGO_PKG_VERSION"),
-        usize::BITS
+        "3.54.1 2026-10-16 14:45:20 hipp-{}",
+        env!("CARGO_PKG_VERSION")
     )
 }
 
