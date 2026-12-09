@@ -78,6 +78,10 @@ unchanged, max +176 B (the subquery header rule), xl +1,888 B.
   collation) was already hipp's rule; 3.53 still prints one there.
 - `max` (no `planner`) reads the VALUES as a co-routine in FROM order:
   the same rows, in another order where no ORDER BY fixes one.
+- Under the hidden, frozen `vm` feature, a VALUES list the join
+  planner gives an automatic index is a plan shape the VM does not
+  cover, so it falls back to today's executor (ADR 0005's migration
+  rule; `tests/vm_rest_v17.rs` checks the fallback's rows).
 
 ### Parity: shell output modes, `.eqp`, `.version` (2026-12-08, issue #65)
 
