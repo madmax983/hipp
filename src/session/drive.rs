@@ -268,6 +268,8 @@ impl<S: Storage> Statement<'_, S> {
             // the reader's future is boxed and awaited through one
             // state of this future.
             type Rows<E> = Result<AVec<(AVec<OwnedValue>, Option<i64>)>, E>;
+            #[cfg(feature = "planner")]
+            let no_row = RowData::empty();
             let fut: core::pin::Pin<Box<dyn core::future::Future<Output = Rows<S::Error>> + '_>> =
                 match op.p5 {
                     #[cfg(any(feature = "json", feature = "vtab"))]
@@ -284,7 +286,7 @@ impl<S: Storage> Statement<'_, S> {
                             .as_deref()
                             .and_then(|a| a.auto.as_deref())
                             .ok_or(Error::Unsupported)?;
-                        Box::pin(self.auto_rows(sp, ai))
+                        Box::pin(self.auto_rows(sp, ai, &no_row))
                     }
                     vop::HOST_SCAN if sp.temp => Box::pin(self.scan_temp(sp)),
                     vop::HOST_SCAN => Box::pin(self.scan_source(sp)),

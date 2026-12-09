@@ -120,6 +120,33 @@ sqlite> SELECT count(*) FROM orders o, (VALUES (2),(4)) AS pick WHERE o.qty = pi
 Without the planner (full, max) the VALUES list is a co-routine read in
 FROM order: the same rows, here in `product`'s order.
 
+## A FROM subquery in a join
+
+A FROM subquery the planner cannot flatten (an aggregate, a LIMIT, a
+DISTINCT, a compound) joins where its row estimate places it, as SQLite
+places it: SQLite's `nSelectRow`, which a LIMIT, a GROUP BY or an
+aggregate bounds. Here the LIMIT makes the subquery the small side, so
+it drives the join and the rows come in its order:
+
+```text
+sqlite> EXPLAIN QUERY PLAN SELECT p.name, top.n FROM product p, (SELECT product, sum(qty) AS n FROM orders GROUP BY product ORDER BY n DESC, product LIMIT 3) AS top WHERE p.id = top.product
+|--CO-ROUTINE top
+|  |--SCAN orders
+|  |--USE TEMP B-TREE FOR GROUP BY
+|  `--USE TEMP B-TREE FOR ORDER BY
+|--SCAN top
+`--SEARCH p USING INTEGER PRIMARY KEY (rowid=?)
+sqlite> SELECT p.name, top.n FROM product p, (SELECT product, sum(qty) AS n FROM orders GROUP BY product ORDER BY n DESC, product LIMIT 3) AS top WHERE p.id = top.product
+p5|200
+p10|200
+p15|200
+```
+
+A subquery read in full also delivers the reader's ORDER BY when its own
+ORDER BY repeats it, so the join needs no sorter. Without the planner
+(full, max) a FROM subquery is read in FROM order: the same rows, in
+another order where no ORDER BY fixes one.
+
 ## MULTI-INDEX OR and the min() / max() lookup
 
 ```text

@@ -1288,6 +1288,12 @@ pub struct SubPlan {
     /// place (`xindex::in_index_pick`), its ORDER BY runs.
     #[cfg(feature = "planner")]
     pub in_loop: bool,
+    /// The core's WHERE output estimate (v0.17, `planner`; the pin's
+    /// `sqlite3WhereOutputRowCount`, from which a FROM subquery's
+    /// `nSelectRow` follows: `join::sub_rows`), a LogEst; -1 when the
+    /// planner made none.
+    #[cfg(feature = "planner")]
+    pub nrow: i32,
 }
 
 impl SubPlan {
@@ -6037,6 +6043,15 @@ pub(crate) fn index_probe_aff(key: &RExpr, val: &RExpr) -> Option<Option<Affinit
         (CmpClass::None, CmpClass::Text) => None,
         _ => Some(None),
     }
+}
+
+/// Whether `e` has a TEXT comparison affinity of its own (v0.17,
+/// `planner`): against a FROM subquery's affinity-less column
+/// (`SQLITE_AFF_NONE`) it makes the comparison TEXT, which the pin's
+/// `sqlite3IndexAffinityOk` refuses for that column's index.
+#[cfg(feature = "planner")]
+pub(crate) fn text_class(e: &RExpr) -> bool {
+    cmp_class(e) == CmpClass::Text
 }
 
 /// How an index lookup converts the items of a written `key IN

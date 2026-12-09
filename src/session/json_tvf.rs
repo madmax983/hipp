@@ -105,6 +105,8 @@ impl<S: Storage> Connection<S> {
             grp: 0,
             #[cfg(feature = "planner")]
             in_loop: false,
+            #[cfg(feature = "planner")]
+            nrow: -1,
         };
         plans.push(SourcePlan {
             #[cfg(feature = "explain")]

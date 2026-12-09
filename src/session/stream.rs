@@ -790,7 +790,8 @@ impl<S: Storage> Statement<'_, S> {
         #[cfg(feature = "planner")]
         if let Some(ai) = sp.access.as_deref().and_then(|a| a.auto.as_deref()) {
             if lv.cache.is_none() {
-                let rows = alloc::boxed::Box::pin(self.auto_rows(sp, ai)).await?;
+                let rows =
+                    alloc::boxed::Box::pin(self.auto_rows(sp, ai, &RowData::empty())).await?;
                 if ai.bloom {
                     lv.bloom = super::join::bloom_build(rows.as_slice(), ai);
                 }

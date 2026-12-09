@@ -207,7 +207,8 @@ justify_over = 4096
 # (`session::merge`: the pin's merge tree and steps, cores re-run at a
 # doubled bound, rows before a failing pull) and the balanced-merge
 # EXPLAIN QUERY PLAN.
-ratchet = 521804
+# -8 B (v0.17, #60 second part): `sub_spec` shared by `sub_match`.
+ratchet = 521796
 budget = 524288
 statics_budget = 8192
 justify_over = 16384
@@ -401,7 +402,11 @@ justify_over = 16384
 # +176 B (v0.17, #60): EXPLAIN QUERY PLAN's subquery headers in FROM
 # order, with the pin's CROSS JOIN rule (`MATERIALIZE` after a CROSS
 # JOIN).
-ratchet = 1041384
+# +128 B (v0.17, #60 second part): `session::sub_spec` (a subquery's
+# order as result columns, shared with the join planner) and the
+# covering check that skips a FROM subquery's own slots
+# (`xindex::args_plan`).
+ratchet = 1041512
 budget = 1048576
 statics_budget = 8192
 justify_over = 32768
@@ -574,7 +579,13 @@ justify_over = 32768
 # flattened `N-ROW VALUES CLAUSE`, constant-row subqueries' estimates,
 # the ephemeral automatic index over a subquery's rows) and the
 # no-op LEFT JOIN fixes.
-ratchet = 1148140
+# +1,104 B (v0.17, #60 second part): every FROM subquery in the join
+# order (`join::sel_rows`: the pin's `nSelectRow` of cores and
+# compounds; `xplan::where_out`; `Connection::plan_out`), a subquery's
+# ORDER BY delivering its reader's (`xjoin::sub_order`), the
+# affinity-less column's probe rule and the automatic index over a
+# subquery computed against its reader's row.
+ratchet = 1149244
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768

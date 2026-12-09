@@ -586,6 +586,8 @@ fn placeholder(id: usize) -> SubPlan {
         grp: 0,
         #[cfg(feature = "planner")]
         in_loop: false,
+        #[cfg(feature = "planner")]
+        nrow: -1,
     }
 }
 
