@@ -1124,3 +1124,14 @@ Workload checksums are identical before and after.
 
 `index_delete_core` inclusive at n=2000: 142,415,399 → 48,590,564
 (-65.9%). dhat bytes at n=2000: 318,464,575 → 306,876,572 (-3.64%).
+`examples/bolt_workload` at n=2000 (no index deletes): 846,274,890 →
+846,250,490 Ir, checksum identical.
+
+Equivalence check: `cargo test --workspace --no-fail-fast` ran on the
+baseline and on the change, both with `HIPP_ORACLE` pointing at the
+`hipp` CLI built from the baseline (the pin was not reachable). Both runs
+gave 1,402 passed and 35 failed (tests where hipp's own shell differs
+from the pin), with identical per-test results, including the
+byte-level `delete_balance_v14` twins.
+
+Size gates: tiny unchanged (no `indexes`), full / max / xl +88 B.

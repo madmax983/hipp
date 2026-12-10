@@ -14,7 +14,8 @@ All notable changes to hipp. Versions follow the milestones in
   and file bytes are unchanged. On the new `examples/bolt_query` workload
   (joins, `IN (SELECT ...)`, and DELETE + re-INSERT of 1/50 of a table)
   this means 6.7% / 7.1% fewer instructions at n=1000 / 2000, with
-  15.3% / 16.7% fewer allocations (`docs/perf-baselines.md`).
+  15.3% / 16.7% fewer allocations (`docs/perf-baselines.md`). Size:
+  full / max / xl +88 B, tiny unchanged.
 
 ### FROM subqueries join in SQLite's order (issue #60, second part)
 
