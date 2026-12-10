@@ -5927,19 +5927,28 @@ pub async fn index_delete_core<S: Storage>(
                 return Err(Error::Unsupported);
             }
             let cells = index_leaf_cells::<S::Error>(snap.as_slice(), page, usable)?;
+            // The leaf is in key order under the same comparison the
+            // descent above steers by, and entries are unique (the
+            // rowid or primary key is part of each), so a binary
+            // search finds the one equal entry, or shows there is none.
             let mut hit = None;
-            for (i, c) in cells.iter().enumerate() {
-                let p = index_cell_payload(pager, c).await?;
+            let (mut lo, mut hi) = (0, cells.len());
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let p = index_cell_payload(pager, &cells.as_slice()[mid]).await?;
                 let e = decode_index_entry::<S::Error>(p.as_slice(), nfields)?;
-                if compare_entries(
+                match compare_entries(
                     e.values.as_slice(),
                     leaf_target.values.as_slice(),
                     desc,
                     pager.text_enc(),
-                ) == Ordering::Equal
-                {
-                    hit = Some(i);
-                    break;
+                ) {
+                    Ordering::Equal => {
+                        hit = Some(mid);
+                        break;
+                    }
+                    Ordering::Less => lo = mid + 1,
+                    Ordering::Greater => hi = mid,
                 }
             }
             let Some(pos) = hit else {
@@ -6057,13 +6066,10 @@ pub async fn index_delete_core<S: Storage>(
         page = descend.unwrap_or(rightmost);
     };
     // ---- remove the entry from its leaf ----
-    let removed = leaf_cells.as_slice()[leaf_pos].clone();
-    let mut kept: AVec<IndexCell> = AVec::new();
-    for (i, c) in leaf_cells.iter().enumerate() {
-        if i != leaf_pos {
-            kept.push(c.clone());
-        }
-    }
+    let mut kept = leaf_cells;
+    let Some(removed) = kept.remove_at(leaf_pos) else {
+        return Err(Error::CorruptPage { page: leaf_page });
+    };
     let removal = index_remove_from_leaf(pager, root, leaf_page, kept, path.as_slice()).await?;
     match removal {
         IndexRemoval::Done => {}

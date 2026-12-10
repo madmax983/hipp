@@ -1086,3 +1086,41 @@ two outputs are identical.
 
 Size gates: tiny unchanged (no `sql`), full +808 B, max +816 B,
 xl +832 B.
+
+## index_delete_core scans every leaf cell (baseline at 5a211b9)
+
+Workload: `examples/bolt_query` (the `bench/` fixture, then three rounds
+of a rowid join, an index join, an `IN (SELECT ...)` and a DELETE +
+literal re-INSERT of 1/50 of `t`). Reproduce as above with
+`--example bolt_query`.
+
+To delete an index entry, `index_delete_core` found it on its leaf by
+reassembling and decoding cells from the first one until one compared
+equal: about 267 cells per DELETE at n=2000 (31,968 `index_cell_payload`
++ 32,088 `decode_index_entry` calls for 120 deletions). It then cloned
+every surviving cell, each with its own byte buffer, into a new list.
+
+| n    | total Ir      | index_delete_core inclusive |
+|------|---------------|-----------------------------|
+| 500  | 209,449,828   | 20,070,266 (9.58%)          |
+| 1000 | 452,176,126   | 60,089,357 (13.29%)         |
+| 2000 | 1,002,569,651 | 142,415,399 (14.21%)        |
+
+### After: binary-search the leaf, move the removed cell out
+
+The leaf is in key order under `compare_entries`, the same comparison
+the interior descent above it steers by, and every entry is unique (it
+carries the rowid or primary key), so a binary search finds the one
+equal entry. The survivors are the parsed list itself, with the removed
+cell taken out by `remove_at`.
+
+Workload checksums are identical before and after.
+
+| n    | Ir before     | Ir after    | Δ Ir       | blocks before | blocks after | Δ blocks    |
+|------|---------------|-------------|------------|---------------|--------------|-------------|
+| 500  | 209,449,828   | 201,330,623 | -3.88%     | 182,910       | 166,266      | -9.10%      |
+| 1000 | 452,176,126   | 421,848,802 | **-6.71%** | 394,913       | 334,391      | **-15.33%** |
+| 2000 | 1,002,569,651 | 931,059,373 | **-7.13%** | 882,881       | 735,524      | **-16.69%** |
+
+`index_delete_core` inclusive at n=2000: 142,415,399 → 48,590,564
+(-65.9%). dhat bytes at n=2000: 318,464,575 → 306,876,572 (-3.64%).

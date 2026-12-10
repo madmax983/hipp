@@ -5,6 +5,17 @@ All notable changes to hipp. Versions follow the milestones in
 
 ## Unreleased (0.17)
 
+### Performance: index entry deletes find their cell by binary search
+
+- Deleting an index entry (a DELETE, or an UPDATE of an indexed column)
+  found the entry on its leaf by decoding cells one at a time from the
+  first, then copied every other cell on the page. It now binary-searches
+  the leaf and keeps the parsed cells, taking out the removed one. Answers
+  and file bytes are unchanged. On the new `examples/bolt_query` workload
+  (joins, `IN (SELECT ...)`, and DELETE + re-INSERT of 1/50 of a table)
+  this means 6.7% / 7.1% fewer instructions at n=1000 / 2000, with
+  15.3% / 16.7% fewer allocations (`docs/perf-baselines.md`).
+
 ### FROM subqueries join in SQLite's order (issue #60, second part)
 
 - A FROM subquery that is not flattened (an aggregate, a GROUP BY, a
