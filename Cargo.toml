@@ -497,5 +497,9 @@ name = "bolt_lookup"
 required-features = ["full"]
 
 [[example]]
+name = "bolt_query"
+required-features = ["full"]
+
+[[example]]
 name = "crash_writer"
 required-features = ["std"]
