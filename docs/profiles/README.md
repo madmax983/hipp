@@ -22,7 +22,7 @@ ADR 0004 set the budgets.
 
 Each page lists everything its profile adds, with SQL and the exact output
 of its example program. CI runs every example in its own profile and in
-every larger one (`ci/run-examples.sh`), so the answers shown here are
+every larger one (`cargo xtask examples`), so the answers shown here are
 tested, and a larger profile is checked to answer the smaller profiles' SQL
 identically.
 

@@ -583,7 +583,7 @@ cargo build --profile tiny --target thumbv7em-none-eabihf --no-default-features 
 ```
 
 ```bash
-python3 ci/size_gate.py --section tiny target/thumbv7em-none-eabihf/tiny/hipp_thumb_demo
+cargo xtask size-gate --section tiny target/thumbv7em-none-eabihf/tiny/hipp_thumb_demo
 ```
 
 CI also builds the library for `thumbv6m-none-eabi`, `riscv32imac-unknown-none-elf`

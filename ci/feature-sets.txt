@@ -1,6 +1,6 @@
 # One feature set per line, each checked with
 #   cargo clippy --lib --no-default-features --features "<set>" -- -D warnings
-# by CI (features job) and ci/local-gates.sh. An empty line-set is
+# by `cargo xtask features` (the CI features job). An empty line-set is
 # written as `-` (the tiny profile). New leaves add a line for
 # themselves with only their required features, and stay covered by
 # `full` / `max` / `xl` (ADR 0002 / 0004 / 0006).

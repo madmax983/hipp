@@ -5,7 +5,7 @@
 //! Both engines are in memory unless the group name starts with `file/`.
 //!
 //!     cargo bench --manifest-path bench/Cargo.toml
-//!     python3 bench/report.py   # markdown table from target/criterion
+//!     cargo xtask bench report   # markdown table from target/criterion
 //!
 //! `HIPP_BENCH_ROWS` sets the fixture size (default 5000). Pass a filter
 //! after `--` to run some groups only, e.g. `-- join/`.

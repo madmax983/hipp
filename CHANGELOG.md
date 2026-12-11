@@ -15,6 +15,24 @@ All notable changes to hipp. Versions follow the milestones in
   allocations at n=2000. The file bytes are unchanged. Size: tiny
   unchanged, full +312 B, max +232 B, xl +224 B.
 
+### CI runs on `cargo xtask` (ADR 0009)
+
+- Every CI job is now one `cargo xtask <task>` call, scripted in Rust with
+  the `smop` crate (`xtask/`), so a job runs the same locally:
+  `cargo xtask fmt | clippy | features | test [--vm] | examples | no-std |
+  size | miri | coverage | oracle | bench smoke|full|report | flip-probe`,
+  and `cargo xtask ci [--quick]` for all gates in order. The workflows only
+  install the toolchain, restore caches and call a task.
+- Removed `ci/local-gates.sh`, `ci/run-examples.sh`, `ci/build-oracle.sh`,
+  `ci/coverage.sh`, `ci/flip_probe.sh`, `ci/size_gate.py` and
+  `bench/report.py`; their tasks replace them (ADR 0009 maps each). No task
+  needs Python. `ci/size-ratchet.toml` and `ci/feature-sets.txt` are
+  unchanged.
+- The tasks have unit tests (the ELF reader, ratchet verdicts, the
+  checked-in ratchet and feature-set files, the criterion and coverage
+  parsers), run by `cargo test --workspace`. The `hipp` crate is unchanged
+  and keeps zero dependencies.
+
 ### FROM subqueries join in SQLite's order (issue #60, second part)
 
 - A FROM subquery that is not flattened (an aggregate, a GROUP BY, a

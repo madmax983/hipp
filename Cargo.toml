@@ -1,5 +1,5 @@
 [workspace]
-members = ["hipp-cli", "runtimes"]
+members = ["hipp-cli", "runtimes", "xtask"]
 # `bench/` is its own workspace: it builds SQLite from C (rusqlite
 # bundled), which the main build and test runs never need.
 exclude = ["bench"]
@@ -17,10 +17,10 @@ description = "A little no_std database that reads and writes SQLite database fi
 # default, so a whole test suite runs every SELECT strict on the VM
 # (ADR 0005 Stage 2, hidden `vm` feature).
 # `--cfg hipp_flip_probe` (with `vm`; build-only, never run): the flip
-# probe of ADR 0005 Stage 2 (`ci/flip_probe.sh`) cuts today's read
+# probe of ADR 0005 Stage 2 (`cargo xtask flip-probe`) cuts today's read
 # executor off so LTO drops it, measuring the flip's best case.
 # `--cfg hipp_s3_probe` (with `vm`; build-only, never run): the Stage 3
-# probe (`ci/flip_probe.sh --s3`) keeps those cuts and also cuts the
+# probe (`cargo xtask flip-probe --s3`) keeps those cuts and also cuts the
 # write executors, the trigger / foreign-key runners and the VM's async
 # source readers: the combined Stage 2 + 3 flip's best case. With a
 # value (`hipp_s3_probe="readers"` / `"triggers"` / `"fk"` /
@@ -465,7 +465,7 @@ panic = "abort"
 
 [dev-dependencies]
 
-# The profile examples (ci/run-examples.sh runs each in its own
+# The profile examples (cargo xtask examples runs each in its own
 # profile and in every larger one). `tiny`, `custom_storage` and
 # `mem_demo` need no features.
 [[example]]

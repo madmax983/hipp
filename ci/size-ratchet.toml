@@ -1,4 +1,4 @@
-# Tiny-profile size ratchet (SPEC §4.1). Measured by ci/size_gate.py on
+# Tiny-profile size ratchet (SPEC §4.1). Measured by `cargo xtask size` (xtask/src/size.rs) on
 #   cargo build --profile tiny --target thumbv7em-none-eabihf \
 #     --no-default-features --bin hipp_thumb_demo
 # with the toolchain pinned in rust-toolchain.toml.

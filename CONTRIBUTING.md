@@ -11,12 +11,13 @@ linker-script flags in `.cargo/config.toml`.
 ## The oracle
 
 The differential tests compare hipp against SQLite **3.54.1** (decision D1).
-`ci/build-oracle.sh DIR` downloads the official amalgamation, verifies its
-SHA3, and builds `DIR/sqlite3`. Tests find it at
+`cargo xtask oracle [DIR]` downloads the official amalgamation, verifies its
+SHA3, and builds `DIR/sqlite3` (default `../hipp-design/oracle`; it needs
+`curl`, `openssl`, `unzip` and a C compiler). Tests find it at
 `../hipp-design/oracle/sqlite3` or through `HIPP_ORACLE`:
 
 ```bash
-ci/build-oracle.sh ../hipp-design/oracle
+cargo xtask oracle
 ```
 
 ```bash
@@ -25,24 +26,30 @@ HIPP_ORACLE=/path/to/sqlite3 cargo test --workspace
 
 ## The gates
 
-CI runs these jobs (`.github/workflows/ci.yml`), and `ci/local-gates.sh` runs
-them locally in order (`--quick` skips the full test suite):
+Every CI job (`.github/workflows/ci.yml`) runs one `cargo xtask` task, so
+the same command reproduces it locally (ADR 0009; the tasks live in
+`xtask/`). `cargo xtask ci` runs the gates in CI order (`--quick` skips the
+test suites), and `cargo xtask --help` lists every task:
 
 | gate | command |
 |---|---|
-| format | `cargo fmt --all -- --check` |
-| lint | `cargo clippy --workspace --all-targets -- -D warnings`, also with `--all-features` |
-| feature matrix | every line of `ci/feature-sets.txt` builds warning-free with `--no-default-features --features <set>`, and the lib unit tests run in tiny / full / max / xl |
-| examples | `ci/run-examples.sh`: every example in its own profile and every larger one, plus the tokio / smol / embassy examples in `runtimes/` |
-| tests | `cargo test --workspace` against the oracle, and again with `--features vm` |
-| no_std | the library builds for thumbv7em, thumbv6m, riscv32imac and wasm32 in every profile |
-| size | `ci/size_gate.py` checks each profile's `hipp_thumb_demo` against its ratchet and budget |
-| miri | the arena's `unsafe`, and an end-to-end engine run |
-| coverage | `ci/coverage.sh --fail-under 80` |
+| format | `cargo xtask fmt` (`--fix` formats) |
+| lint | `cargo xtask clippy`: `--workspace --all-targets -D warnings`, also with `--all-features` |
+| feature matrix | `cargo xtask features`: every line of `ci/feature-sets.txt` builds warning-free with `--no-default-features --features <set>`, and the lib unit tests run in tiny / full / max / xl |
+| examples | `cargo xtask examples [profile...]`: every example in its own profile and every larger one, plus the tokio / smol / embassy examples in `runtimes/` |
+| tests | `cargo xtask test` against the oracle, and `cargo xtask test --vm` |
+| no_std | `cargo xtask no-std [--target T]`: the library builds for thumbv7em, thumbv6m, riscv32imac and wasm32 in every profile |
+| size | `cargo xtask size [profile...]` builds each profile's `hipp_thumb_demo` and checks it against its ratchet and budget |
+| miri | `cargo xtask miri`: the arena's `unsafe`, and an end-to-end engine run (nightly) |
+| coverage | `cargo xtask coverage --fail-under 80` (`llvm-tools`) |
+| bench | `cargo xtask bench smoke` (the `Bench` workflow) |
 
 ```bash
-ci/local-gates.sh --quick
+cargo xtask ci --quick
 ```
+
+A change to CI logic goes in `xtask/src/`, with a test; the workflows only
+install the toolchain, restore caches and call the task.
 
 ## Size ratchets
 
@@ -55,14 +62,11 @@ have, measured on thumbv7em with `--profile tiny`) and a hard `budget`.
   why. Growth past `justify_over` bytes needs a justification in `STATUS.md`.
   The tiny profile does not grow for dialect work (ADR 0001).
 
-To measure a profile:
+To measure a profile (it builds `hipp_thumb_demo` with `--profile tiny` for
+thumbv7em and prints the table CI puts in its job summary):
 
 ```bash
-cargo build --profile tiny --target thumbv7em-none-eabihf --no-default-features --features full --bin hipp_thumb_demo
-```
-
-```bash
-python3 ci/size_gate.py --section full target/thumbv7em-none-eabihf/tiny/hipp_thumb_demo
+cargo xtask size full
 ```
 
 ## Features and profiles
