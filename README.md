@@ -204,16 +204,17 @@ cargo test --workspace
 ```
 
 ```bash
-ci/run-examples.sh
+cargo xtask examples
 ```
 
 ```bash
-ci/local-gates.sh --quick
+cargo xtask ci --quick
 ```
 
-The differential tests need the pinned SQLite 3.54.1 oracle. Build it with
-`ci/build-oracle.sh` (it downloads and SHA3-verifies the amalgamation) or
-point `HIPP_ORACLE` at one. [`CONTRIBUTING.md`](CONTRIBUTING.md) covers the
+Every CI job is a `cargo xtask` task (`xtask/`, `cargo xtask --help`), so it
+runs the same locally. The differential tests need the pinned SQLite 3.54.1
+oracle. Build it with `cargo xtask oracle` (it downloads and SHA3-verifies
+the amalgamation) or point `HIPP_ORACLE` at one. [`CONTRIBUTING.md`](CONTRIBUTING.md) covers the
 full gate list, the size ratchet and the feature matrix.
 
 ## License

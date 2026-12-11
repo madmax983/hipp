@@ -397,7 +397,7 @@ pub const STACK_PER_TRIGGER: usize = 16 * 1024;
 /// step path in a debug build with debug info of the `xl` profile
 /// reached ~500 KiB, the step future's poll frame alone ~230 KiB): it
 /// covers the worst build CI runs, a debug build with debug info
-/// under `-C instrument-coverage` (ci/coverage.sh), where
+/// under `-C instrument-coverage` (cargo xtask coverage), where
 /// tests/depth_v16.rs and tests/triggers_v16.rs pass on their
 /// budgeted threads.
 #[cfg(all(feature = "query", debug_assertions))]
@@ -10056,7 +10056,7 @@ impl<'c, S: Storage> Statement<'c, S> {
 
     async fn step_insert(&mut self) -> Result<Step, S::Error> {
         // The Stage 3 probe (ADR 0005, unit `s3_probe`; build-only,
-        // never run: `ci/flip_probe.sh --s3`): with writes compiled to
+        // never run: `cargo xtask flip-probe --s3`): with writes compiled to
         // VM programs, today's INSERT executor (VALUES, SELECT, upsert,
         // RETURNING, OR-conflict handling, its trigger and FK firing) is cut off here,
         // so LTO drops what only it reaches (DDL keeps what it calls);
@@ -11796,7 +11796,7 @@ impl<'c, S: Storage> Statement<'c, S> {
     #[cfg(feature = "write")]
     async fn step_update(&mut self) -> Result<Step, S::Error> {
         // The Stage 3 probe (ADR 0005, unit `s3_probe`; build-only,
-        // never run: `ci/flip_probe.sh --s3`): with writes compiled to
+        // never run: `cargo xtask flip-probe --s3`): with writes compiled to
         // VM programs, today's UPDATE executor (incl. FROM, RETURNING,
         // OR-conflict handling, its trigger and FK firing) is cut off here,
         // so LTO drops what only it reaches (DDL keeps what it calls).
@@ -11832,7 +11832,7 @@ impl<'c, S: Storage> Statement<'c, S> {
     #[cfg(feature = "write")]
     async fn step_delete(&mut self) -> Result<Step, S::Error> {
         // The Stage 3 probe (ADR 0005, unit `s3_probe`; build-only,
-        // never run: `ci/flip_probe.sh --s3`): with writes compiled to
+        // never run: `cargo xtask flip-probe --s3`): with writes compiled to
         // VM programs, today's DELETE executor (RETURNING, its trigger
         // and FK firing) is cut off here,
         // so LTO drops what only it reaches (DDL keeps what it calls).
@@ -13340,7 +13340,7 @@ impl<'c, S: Storage> Statement<'c, S> {
             return Ok(Step::Done);
         }
         // The flip probe (ADR 0005 Stage 2, unit `vm_shrink`;
-        // build-only, never run: `ci/flip_probe.sh`): with the VM the
+        // build-only, never run: `cargo xtask flip-probe`): with the VM the
         // only SELECT path, today's read executor is cut off here, so
         // LTO drops it. Rows a statement loaded itself (PRAGMA,
         // EXPLAIN QUERY PLAN, plain EXPLAIN) are still served below.

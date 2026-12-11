@@ -13,7 +13,8 @@ SQLite's C.
 ## Running
 
     cargo bench --manifest-path bench/Cargo.toml          # ~4 min
-    python3 bench/report.py > results.md                    # markdown table
+    cargo xtask bench report > results.md                 # markdown table
+    cargo xtask bench smoke                                # what CI runs on a PR
     cargo bench --manifest-path bench/Cargo.toml -- join/   # some groups only
     HIPP_BENCH_ROWS=20000 cargo bench --manifest-path bench/Cargo.toml
 

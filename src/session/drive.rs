@@ -155,7 +155,7 @@ impl<S: Storage> Statement<'_, S> {
                 }
                 Ok(Exec::Host(_)) => return None,
                 // The Stage 3 probe (ADR 0005, unit `s3_probe`;
-                // build-only, never run: `ci/flip_probe.sh --s3`):
+                // build-only, never run: `cargo xtask flip-probe --s3`):
                 // with sync source readers in the VM, today's async
                 // readers it reaches here (`vm_call`, `vm_host_next`)
                 // are cut off, so LTO drops what only they reach.

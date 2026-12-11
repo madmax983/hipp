@@ -41,9 +41,9 @@
 
 #![no_std]
 #![deny(unsafe_code)]
-// The flip probe (`ci/flip_probe.sh`, build-only) cuts today's read
+// The flip probe (`cargo xtask flip-probe`, build-only) cuts today's read
 // executor off, leaving its helpers without callers; the Stage 3
-// probe (`--cfg hipp_s3_probe`, `ci/flip_probe.sh --s3`) also cuts the
+// probe (`--cfg hipp_s3_probe`, `cargo xtask flip-probe --s3`) also cuts the
 // write executors, the trigger and foreign-key runners and the VM's
 // async source readers.
 #![cfg_attr(

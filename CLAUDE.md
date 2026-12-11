@@ -15,7 +15,8 @@ reference is [`docs/profiles/`](docs/profiles/README.md).
   differential tests.
 - `runtimes/`: `hipp-runtimes`, the tokio / smol / embassy examples. It is a
   separate crate so the core stays dependency-free. Don't add dependencies
-  (dev-dependencies included) to the root `hipp` package.
+  (dev-dependencies included) to the root `hipp` package (the `xtask`
+  package may have its own).
 - `bench/`: `hipp-bench`, criterion benchmarks of hipp against SQLite 3.54.1
   (rusqlite bundled). Its own workspace (root `exclude`), so the main build
   never compiles SQLite; see [`docs/benchmarks.md`](docs/benchmarks.md).
@@ -25,8 +26,10 @@ reference is [`docs/profiles/`](docs/profiles/README.md).
   self-checking), `custom_storage.rs`, `file_db.rs`, `params.rs`,
   `mem_demo.rs`, `bolt_workload.rs` (profiling), `crash_writer.rs` (driven by
   `tests/crash.rs`). Shared helpers are in `examples/common/mod.rs`.
-- `ci/`: gate scripts (`local-gates.sh`, `run-examples.sh`, `size_gate.py`,
-  `build-oracle.sh`, `coverage.sh`), `size-ratchet.toml`, `feature-sets.txt`.
+- `xtask/`: every CI job as `cargo xtask <task>` (ADR 0009), scripted with
+  `smop`. The workflows only install the toolchain, cache, and call a task;
+  CI logic changes go here, with a test. `cargo xtask --help` lists tasks.
+- `ci/`: the gates' data: `size-ratchet.toml`, `feature-sets.txt`.
 - `docs/`: `GUIDE.md`, `profiles/`, `ARCHITECTURE.md`, `SPEC.md` (the
   original design, a historical record), `RISKS.md`, `adr/`, `HISTORY.md`,
   `perf-baselines.md`.
@@ -54,15 +57,18 @@ cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 ```bash
-ci/run-examples.sh
+cargo xtask examples
 ```
 
 ```bash
-ci/local-gates.sh --quick
+cargo xtask ci --quick
 ```
 
+Single gates: `cargo xtask fmt | clippy | features | test [--vm] | no-std |
+size [profile] | miri | coverage | bench smoke | flip-probe`.
+
 The oracle tests need `HIPP_ORACLE` or `../hipp-design/oracle/sqlite3`
-(`ci/build-oracle.sh` builds it). Python's `sqlite3` module (3.53.x) works
+(`cargo xtask oracle` builds it). Python's `sqlite3` module (3.53.x) works
 as a quick sanity check when the pin is unavailable, but it is not the pin.
 
 ## Rules

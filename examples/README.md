@@ -46,7 +46,7 @@ one. CI runs each example in its own profile and in every larger one, and
 the runtime examples too:
 
 ```bash
-ci/run-examples.sh
+cargo xtask examples
 ```
 
 When editing an example, `HIPP_EXAMPLE_KEEP_GOING=1` reports every mismatch

@@ -7,7 +7,7 @@ implementation suited to its runtime.
 
 They are in a crate of their own (`hipp-runtimes`, not published) so the core
 library keeps zero dependencies, dev-dependencies included. CI runs all three
-(`ci/run-examples.sh runtimes`).
+(`cargo xtask examples runtimes`).
 
 ```bash
 cargo run -p hipp-runtimes --example tokio

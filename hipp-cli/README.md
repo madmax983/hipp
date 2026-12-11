@@ -117,7 +117,7 @@ QUERY PLAN
 
 `hipp-cli/tests/cli_*.rs` run the same input through `hipp` and the pinned
 `sqlite3` and compare stdout, stderr and exit codes. They need the oracle:
-build it with `ci/build-oracle.sh`, or set `HIPP_ORACLE` to a 3.54.1
+build it with `cargo xtask oracle`, or set `HIPP_ORACLE` to a 3.54.1
 `sqlite3` binary. See [`CONTRIBUTING.md`](../CONTRIBUTING.md).
 
 ```bash
