@@ -1086,3 +1086,68 @@ two outputs are identical.
 
 Size gates: tiny unchanged (no `sql`), full +808 B, max +816 B,
 xl +832 B.
+
+## Table row deletes rebuild the leaf from cell metadata (bolt_mutate)
+
+Workload: `examples/bolt_mutate N` (callgrind, release + debuginfo).
+It runs a prepared bulk INSERT into a table with one index, two ORDER BY
+sorts, 101 prepared UPDATEs that grow every row (so each row is
+deleted and re-inserted), and two bulk DELETEs. Checksum 37812 at
+n=200 matches Python's sqlite3. Reproduce:
+
+    CARGO_PROFILE_RELEASE_DEBUG=true cargo build --release --example bolt_mutate
+    valgrind --tool=callgrind --callgrind-out-file=cg.out target/release/examples/bolt_mutate 2000
+    callgrind_annotate --inclusive=yes cg.out | grep 'btree_delete::<'
+
+### Baseline profile (n=2000, 1,593,930,848 Ir)
+
+| inclusive                                   | Ir          | %      |
+|---------------------------------------------|-------------|--------|
+| `exec_delete`                               | 765,432,545 | 48.02% |
+| `index_delete` (open PR #90 targets it)     | 615,482,623 | 38.61% |
+| `exec_update`                               | 518,547,107 | 32.53% |
+| malloc + free (all callers)                 | 671,806,740 | 42.15% |
+| **`btree_delete` (table rows; target)**     | 229,132,727 | 14.38% |
+| ↳ `leaf_cells` (one owned image per cell)   | 140,942,265 | 8.84%  |
+| ↳ `write_leaf_page`                         | 44,494,981  | 2.79%  |
+
+On each call, `btree_delete` parsed every cell of the leaf into a
+`LeafCell` that owns a heap copy of the cell, cloned each kept cell
+(a second allocation per cell), and then built the page from the
+clones. dhat, n=2000: 511,697,456 B in 2,340,794 blocks.
+
+### After: `build_leaf_image_removed`
+
+The descent now reads the leaf with `leaf_cells_meta`, which makes one
+allocation for the cell table. When the leaf is the root, or it stays
+at least a third full, the page is built from the snapshot with every
+cell except the removed one, laid out exactly as `build_leaf_image`
+laid it out. The underfull (balance) path still parses `LeafCell`s, as
+before. Workload checksums are identical.
+
+| n    | total Ir before | total Ir after | Δ total     | `btree_delete` before | after       | Δ           |
+|------|-----------------|----------------|-------------|-----------------------|-------------|-------------|
+| 1000 | 700,362,764     | 522,809,843    | **-25.35%** | 115,064,415           | 63,371,602  | **-44.92%** |
+| 2000 | 1,593,930,848   | 1,219,572,793  | **-23.48%** | 229,132,727           | 101,236,909 | **-55.81%** |
+| 4000 | 3,220,270,538   | 2,497,942,778  | **-22.43%** | 474,188,386           | 236,181,779 | **-50.19%** |
+
+The total falls by more than `btree_delete` does. At n=2000,
+`exec_update` drops 273.6M Ir, while `btree_delete` drops 127.9M and
+`btree_insert` drops 39.3M. The remainder is glibc's allocator
+(`_int_malloc`, `malloc_consolidate`) doing less work once ~790k small
+cell images per run stop being allocated and freed.
+
+dhat, n=2000: 2,340,794 → 1,552,829 blocks (**-33.66%**),
+511,697,456 → 361,874,962 B (**-29.28%**), peak unchanged
+(1,458,462 B).
+
+Other workloads at n=2000: bolt_workload 846,957,669 → 846,272,474
+(-0.08%), bolt_lookup 393,084,374 → 393,086,611 (+0.0006%).
+
+File bytes: a 5,435-statement script (page size 1024, shuffled
+inserts, overflow rows, an indexed text column, 2,400 single-row
+deletes in six transactions, growing UPDATEs, range deletes) and a
+DROP TABLE / DROP INDEX script (deletes from page 1's
+`sqlite_schema`) give byte-identical files from the baseline and the
+changed `hipp` CLI. Python's sqlite3 reports `integrity_check` ok and
+the same final counts.

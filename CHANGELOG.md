@@ -5,6 +5,16 @@ All notable changes to hipp. Versions follow the milestones in
 
 ## Unreleased (0.17)
 
+### Faster row deletes (Bolt)
+
+- Deleting a row from a table (DELETE, and every UPDATE that rewrites
+  a row) no longer copies each remaining cell on the leaf into its own
+  buffer: the leaf is rebuilt straight from the page. On the new
+  `examples/bolt_mutate` workload (bulk INSERT, ORDER BY, prepared
+  UPDATEs, bulk DELETEs) this is -23.5% instructions and -33.7% heap
+  allocations at n=2000. The file bytes are unchanged. Size: tiny
+  unchanged, full +312 B, max +232 B, xl +224 B.
+
 ### CI runs on `cargo xtask` (ADR 0009)
 
 - Every CI job is now one `cargo xtask <task>` call, scripted in Rust with

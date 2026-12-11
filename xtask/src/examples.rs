@@ -30,7 +30,13 @@ pub fn examples_for(profile: &str) -> Result<Vec<&'static str>> {
         other => bail!("unknown profile {other:?}; expected one of {ALL:?}"),
     };
     list.extend(match profile {
-        "full" => &["full", "params", "bolt_workload", "bolt_lookup"][..],
+        "full" => &[
+            "full",
+            "params",
+            "bolt_workload",
+            "bolt_lookup",
+            "bolt_mutate",
+        ][..],
         "max" => &["max"][..],
         "xl" => &["xl"][..],
         _ => &["file_db", "crash_writer"][..],
@@ -70,7 +76,7 @@ pub fn run(root: &Path, profiles: &[String]) -> Result<()> {
                 };
                 match example {
                     // A profiling workload; a small n keeps it quick.
-                    "bolt_workload" | "bolt_lookup" => run().arg("200").run(),
+                    "bolt_workload" | "bolt_lookup" | "bolt_mutate" => run().arg("200").run(),
                     "crash_writer" => {
                         // The crash-injection harness tests/crash.rs drives:
                         // set up a database, then commit a second row
