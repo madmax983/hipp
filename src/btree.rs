@@ -330,6 +330,42 @@ fn build_leaf_image_inserted(
     img
 }
 
+/// `build_leaf_image` of `metas` without the cell at `skip`, copying
+/// cell bytes straight from the page image `snap` (which also supplies
+/// page 1's file header).
+fn build_leaf_image_removed(
+    page: u32,
+    page_size: usize,
+    snap: &[u8],
+    metas: &[CellMeta],
+    skip: usize,
+) -> AVec<u8> {
+    let mut img = vec_zeroed(page_size);
+    if page == 1 {
+        img.as_mut_slice()[0..100].copy_from_slice(&snap[0..100]);
+    }
+    let hdr_off = if page == 1 { 100 } else { 0 };
+    let out = img.as_mut_slice();
+    let mut content = page_size;
+    let mut k = 0usize;
+    for (i, m) in metas.iter().enumerate() {
+        if i == skip {
+            continue;
+        }
+        let src = &snap[m.cell_off..m.cell_off + m.cell_len];
+        content -= src.len();
+        out[content..content + src.len()].copy_from_slice(src);
+        put_be_u16(out, hdr_off + 8 + 2 * k, content as u16);
+        k += 1;
+    }
+    out[hdr_off] = KIND_LEAF_TABLE;
+    put_be_u16(out, hdr_off + 1, 0);
+    put_be_u16(out, hdr_off + 3, k as u16);
+    put_be_u16(out, hdr_off + 5, content_code(content));
+    out[hdr_off + 7] = 0;
+    img
+}
+
 fn build_interior_image(
     page: u32,
     page_size: usize,
@@ -2008,11 +2044,6 @@ fn page_underfull(free: usize, usable: usize) -> bool {
     free > usable * 2 / 3
 }
 
-fn table_leaf_free(usable: usize, page: u32, cells: &[LeafCell]) -> usize {
-    let hdr_off = if page == 1 { 100 } else { 0 };
-    usable.saturating_sub(leaf_need(cells, hdr_off))
-}
-
 fn table_interior_free(usable: usize, page: u32, pairs: &[(u32, i64)]) -> usize {
     let hdr_off = if page == 1 { 100 } else { 0 };
     usable.saturating_sub(interior_need(pairs, hdr_off))
@@ -2770,7 +2801,7 @@ pub async fn btree_delete<S: Storage>(
     // the balance cascade walks this path back up.
     let mut path: AVec<(u32, usize)> = AVec::new();
     let mut page = root;
-    let (leaf_page, cells, pos) = loop {
+    let (leaf_page, snap, metas, pos) = loop {
         let idx = pager.load(page).await?;
         let snap = copy_bytes(pager.frame_data(idx));
         let h = head::<S::Error>(snap.as_slice(), page)?;
@@ -2778,9 +2809,9 @@ pub async fn btree_delete<S: Storage>(
             if h.kind != KIND_LEAF_TABLE {
                 return Err(Error::Unsupported);
             }
-            let cells = leaf_cells::<S::Error>(snap.as_slice(), page, usable)?;
-            let pos = cells.iter().position(|c| c.rowid == rowid);
-            break (page, cells, pos);
+            let metas = leaf_cells_meta::<S::Error>(snap.as_slice(), page, usable)?;
+            let pos = metas.iter().position(|c| c.rowid == rowid);
+            break (page, snap, metas, pos);
         }
         let (pairs, rightmost) = interior_cells::<S::Error>(snap.as_slice(), page)?;
         let mut child = rightmost;
@@ -2798,24 +2829,33 @@ pub async fn btree_delete<S: Storage>(
     let Some(pos) = pos else {
         return Ok(false);
     };
-    let removed = cells.as_slice()[pos].clone();
-    let mut kept: AVec<LeafCell> = AVec::new();
-    for (i, c) in cells.iter().enumerate() {
-        if i != pos {
-            kept.push(c.clone());
-        }
-    }
-    if leaf_page == root {
-        // A root leaf may legally empty; no siblings exist.
-        write_leaf_page(pager, leaf_page, kept.as_slice(), false).await?;
+    let gone = metas.as_slice()[pos];
+    // free_table_overflow reads only the overflow fields.
+    let removed = LeafCell {
+        rowid,
+        bytes: AVec::new(),
+        payload_len: gone.payload_len,
+        local_len: gone.local_len,
+        overflow: gone.overflow,
+    };
+    // A root leaf may legally empty (it has no siblings); any other
+    // leaf is rewritten in place unless it falls underfull. Either way
+    // the cells are copied from the snapshot, never parsed into owned
+    // images.
+    let hdr_off = if leaf_page == 1 { 100 } else { 0 };
+    let content: usize = metas.iter().map(|m| m.cell_len).sum::<usize>() - gone.cell_len;
+    let free = usable.saturating_sub(hdr_off + 8 + 2 * (metas.len() - 1) + content);
+    if leaf_page == root || !page_underfull(free, usable) {
+        let page_size = pager.page_size() as usize;
+        let img =
+            build_leaf_image_removed(leaf_page, page_size, snap.as_slice(), metas.as_slice(), pos);
+        let idx = pager.dirty_page(leaf_page).await?;
+        pager.frame_data_mut(idx).copy_from_slice(img.as_slice());
         free_table_overflow(pager, &removed).await?;
         return Ok(true);
     }
-    if !page_underfull(table_leaf_free(usable, leaf_page, kept.as_slice()), usable) {
-        write_leaf_page(pager, leaf_page, kept.as_slice(), false).await?;
-        free_table_overflow(pager, &removed).await?;
-        return Ok(true);
-    }
+    let mut kept = leaf_cells::<S::Error>(snap.as_slice(), leaf_page, usable)?;
+    kept.remove_at(pos);
     // Underfull: balance the leaf's window. The leaf page itself
     // has not been written yet — the balance gathers the kept
     // cells from `preset`, and a Rebuild verdict therefore still
