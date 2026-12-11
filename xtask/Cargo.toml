@@ -1,0 +1,19 @@
+[package]
+name = "xtask"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "hipp's CI and developer tasks (`cargo xtask <task>`), scripted with smop. Every CI job runs one of these, so a task runs the same on a laptop and in GitHub Actions (ADR 0009). Its own package, so the core keeps zero dependencies."
+
+[dependencies]
+# Only what the tasks use: commands (`sh`), files (`fs`), `path::which`
+# / `workspace_root`, `env::is_ci`, argument parsing (`cli`, clap
+# derive), the size-ratchet file (`toml`) and cargo's / criterion's JSON
+# (`json`).
+smop = { version = "0.4", default-features = false, features = ["sh", "fs", "path", "env", "cli", "toml", "json"] }
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+unwrap_used = "warn"

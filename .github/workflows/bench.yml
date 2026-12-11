@@ -4,7 +4,8 @@ name: Bench
 # Pull requests and main: lint, check both engines agree, and run every
 # benchmark once (`--test`) so the harness cannot rot. Manual dispatch:
 # the full timed run, with the markdown report in the job summary and the
-# criterion output as an artifact.
+# criterion output as an artifact. Both jobs run `cargo xtask bench`
+# (xtask/, ADR 0009).
 
 on:
   push:
@@ -44,14 +45,8 @@ jobs:
         with:
           workspaces: bench
           key: bench
-      - name: fmt
-        run: cargo fmt --manifest-path bench/Cargo.toml -- --check
-      - name: clippy
-        run: cargo clippy --manifest-path bench/Cargo.toml --all-targets -- -D warnings
-      - name: Both engines agree; SQLite is the pin
-        run: cargo test --manifest-path bench/Cargo.toml
-      - name: Every benchmark runs once
-        run: cargo bench --manifest-path bench/Cargo.toml -- --test
+      - name: Lint, both engines agree, every benchmark runs once
+        run: cargo xtask bench smoke
 
   full:
     name: bench (full run)
@@ -67,15 +62,8 @@ jobs:
         with:
           workspaces: bench
           key: bench
-      - name: cargo bench
-        run: cargo bench --manifest-path bench/Cargo.toml
-      - name: Report
-        run: |
-          {
-            echo "## hipp vs SQLite 3.54.1 (${HIPP_BENCH_ROWS} rows, GitHub runner: noisy, compare ratios)"
-            echo
-            python3 bench/report.py
-          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: cargo bench, then the report (also in the job summary)
+        run: cargo xtask bench full
       - uses: actions/upload-artifact@v4
         with:
           name: criterion

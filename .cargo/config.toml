@@ -1,2 +1,6 @@
 [target.thumbv7em-none-eabihf]
 rustflags = ["-C", "link-arg=-Tlink.x"]
+
+[alias]
+# `cargo xtask <task>`: hipp's CI and developer tasks (xtask/, ADR 0009).
+xtask = "run --quiet --package xtask --"

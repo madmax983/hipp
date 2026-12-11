@@ -15,6 +15,35 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### Tooling: CI runs on `cargo xtask` (2026-12-11, ADR 0009)
+
+**Built.** `xtask/` (workspace member, `publish = false`, `smop` 0.4 with
+`sh`, `fs`, `path`, `env`, `cli`, `toml`, `json`): one task per CI job
+(`fmt`, `clippy`, `features`, `test [--vm]`, `examples`, `no-std`,
+`size`, `size-gate`, `miri`, `coverage`, `oracle`, `bench
+smoke|full|report`, `flip-probe`) and `ci [--quick]` for all gates in
+order. `ci.yml` and `bench.yml` now only install the toolchain, restore
+caches and call a task. The seven `ci/*.sh` / `*.py` scripts and
+`bench/report.py` are deleted; `ci/size-ratchet.toml` and
+`ci/feature-sets.txt` stay as data. The ELF reader of the size gate is
+std-only Rust (no Python, no binutils).
+
+**Evidence.** `cargo test -p xtask`: 31 tests (ELF32 reader on a
+synthetic file, ratchet / budget / statics verdicts, the checked-in
+ratchet and feature-set files, the example lists against `examples/`,
+cargo-JSON and `llvm-cov` parsers, a criterion tree, the CLI).
+`cargo xtask size tiny` prints the same table as `ci/size_gate.py` did
+(77,640 B, Δ +0). `cargo xtask ci --quick` ends "all gates passed" (fmt,
+both clippy runs, 51 feature sets, lib tests in four profiles, every
+example in every profile and the runtimes, thumbv7em in four profiles,
+all four size gates). Size: no change in any profile (the `hipp` crate is
+untouched apart from comments).
+
+**Honest gaps.** The oracle download (`cargo xtask oracle`), the
+oracle-backed `test` / `test --vm` / `coverage`, `miri` (nightly) and
+the bench tasks were not run in the session that built this (sqlite.org
+is blocked there, no nightly); the PR's CI runs them.
+
 ### Parity: FROM subqueries in the join order (2026-12-09, issue #60, second part)
 
 **Built (`planner`: xl).**

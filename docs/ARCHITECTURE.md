@@ -109,5 +109,6 @@ crate has no dependencies, not even dev-dependencies.
 | `tests/gates.rs`, `tests/size_v17.rs` | the RAM and allocation gates |
 | `tests/crash.rs` | crash injection at every write of a commit, plus real SQLite recovering hipp's journals |
 | `hipp-cli/tests/` | the CLI diffed byte for byte against the `sqlite3` shell |
-| `examples/`, `runtimes/examples/` | the profile examples, run in every profile by `ci/run-examples.sh`, and the async-runtime examples |
+| `examples/`, `runtimes/examples/` | the profile examples, run in every profile by `cargo xtask examples`, and the async-runtime examples |
 | miri (CI) | the arena's `unsafe` and an end-to-end engine run |
+| `xtask/` | every CI job as a `cargo xtask` task (ADR 0009), with unit tests of the size gate's ELF reader, the ratchet verdicts and the report parsers |
