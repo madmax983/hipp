@@ -15,6 +15,46 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### Performance: in-place index-leaf inserts (2026-12-14, issue #9)
+
+**Built.** An index entry that fits its leaf goes in as the pin's
+`insertCell` puts it (`btree::index_leaf_insert_in_place`):
+`allocate_space`, `page_find_slot` and `defragment_page` port
+`allocateSpace`, `pageFindSlot` and `defragmentPage` (both paths) from
+the 3.54.1 `btree.c`, and `index_leaf_free` ports
+`btreeComputeFreeSpace`. `index_search_raw` no longer walks every cell
+of each page on the descent; `write_index_leaf_inserted` and
+`flush_run` are gone. Issue #9's other items were already closed by
+earlier work: the nested-loop JOIN by the v0.17 join planner
+(automatic indexes, one seek per rowid probe), and allocation
+attribution by valgrind's dhat (no dependency).
+
+**Evidence.** `bolt_workload` instructions -17.9% / -19.6% / -19.5% at
+n=500 / 1000 / 2000, `index_insert_core` -61.5% at n=2000, checksums
+unchanged (`docs/perf-baselines.md`). `tests/index_insert_inplace_v17.rs`
+(3 differential tests: random-order keys in two indexes, freeblock
+reuse, both defragment paths) requires byte-identical pages against
+the oracle after every statement; all three fail on 2ce282d. Unit tests
+`btree::in_place_tests` (4) feed corrupt headers and freeblock chains
+and get `CorruptPage`. Without a pin binary in the session, the
+workspace suite ran against SQLite 3.45.1 on 2ce282d and on this change:
+the same 1,004 tests pass and the same 469 fail (3.45 vs 3.54
+differences). Clippy, the feature matrix and the no_std builds are clean.
+
+**Size.** tiny unchanged; full +672 B, max +592 B, xl +720 B (ratchets
+raised, each under `justify_over`).
+
+**Honest gaps.**
+
+- An insert no longer checks cells its binary search does not visit,
+  as the pin does without `PRAGMA cell_size_check`. A corrupt cell
+  elsewhere on the page is found by the next read, balance or
+  defragment that touches it, not by this insert.
+- Leaves that a balance writes, and table leaves, are still rebuilt
+  whole (hipp's repack-on-write), so their bytes can differ from the
+  pin's. `CREATE INDEX` still inserts in table order, where the pin
+  builds through its sorter.
+
 ### Tooling: CI runs on `cargo xtask` (2026-12-11, ADR 0009)
 
 **Built.** `xtask/` (workspace member, `publish = false`, `smop` 0.4 with

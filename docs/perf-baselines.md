@@ -1086,3 +1086,62 @@ two outputs are identical.
 
 Size gates: tiny unchanged (no `sql`), full +808 B, max +816 B,
 xl +832 B.
+
+## Index leaf inserts walk and rewrite every cell (baseline at 2ce282d)
+
+`bolt_workload` (callgrind, release + debuginfo). Issue #9's last
+open item. An index insert whose cell fits its leaf first ran
+`index_search_raw`, which validated every cell on every page of the
+descent and summed their sizes, and then `write_index_leaf_inserted`,
+which rewrote the whole leaf in key order. Both are O(cells on the
+page); the binary search itself visits only ~log2(n) cells. SQLite's
+`insertCell` does neither: it takes the cell's space from a freeblock
+or the top of the gap and shifts the pointer array.
+
+| n    | total Ir    |
+|------|-------------|
+| 500  | 165,858,470 |
+| 1000 | 368,194,741 |
+| 2000 | 845,952,735 |
+
+n=2000: `index_insert_core` 268,172,710 inclusive (31.69%), of which
+`index_search_raw` 122,124,813 (14.43%) and
+`ins_balance_index_leaf_window` 49,925,207 (5.90%).
+
+Reproduce: `CARGO_PROFILE_RELEASE_DEBUG=true cargo build --release --example bolt_workload`;
+`valgrind --tool=callgrind --callgrind-out-file=cg.out target/release/examples/bolt_workload 2000`;
+`callgrind_annotate --inclusive=yes cg.out | grep -E 'index_insert_core|index_search_raw|ins_balance_index'`
+
+### After: the pin's insertCell
+
+`index_search_raw` is a plain binary search (each visited cell is
+still laid out and checked before it is compared). The leaf's free
+space comes from `index_leaf_free`, the pin's `btreeComputeFreeSpace`
+(gap + fragments + freeblocks, O(freeblocks)). A cell that fits goes
+in through `index_leaf_insert_in_place`: `allocate_space`,
+`page_find_slot` and `defragment_page` port `allocateSpace`,
+`pageFindSlot` and `defragmentPage` from the 3.54.1 `btree.c`. A cell
+that does not fit takes the balance path as before.
+
+Workload checksums are identical (176089 / 657610 / 4083309).
+
+| n    | total Ir before | total Ir after | Δ Ir        |
+|------|-----------------|----------------|-------------|
+| 500  | 165,858,470     | 136,208,742    | -17.88%     |
+| 1000 | 368,194,741     | 296,199,741    | -19.55%     |
+| 2000 | 845,952,735     | 681,355,314    | **-19.46%** |
+
+n=2000: `index_insert_core` 268,172,710 -> 103,377,216 inclusive
+(-61.5%); `index_search_raw` 122,124,813 -> 24,460,126. dhat at
+n=2000: 596,134 -> 589,033 blocks, 221,055,427 -> 215,756,808 bytes
+(-2.4%). The balance (`ins_balance_index_leaf_window`, #49) is now the
+largest part of the index build.
+
+The page bytes change, toward the pin's: `tests/index_insert_inplace_v17.rs`
+builds each file with the oracle, runs the same INSERTs through hipp
+on a copy, and requires byte-identical pages after every statement
+(random-order keys in two indexes; freeblock reuse whole, with
+fragments, and from a block's tail; both defragment paths). All three
+tests fail on 2ce282d and pass after.
+
+Size gates: tiny unchanged; full +672 B, max +592 B, xl +720 B.
