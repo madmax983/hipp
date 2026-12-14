@@ -6706,28 +6706,17 @@ pub fn real_value(r: f64) -> OwnedValue {
     }
 }
 
-/// Decode text the way the pin's `sqlite3Utf8Read` walks a
-/// LIKE / GLOB operand (v0.16): the value ends at its first
-/// NUL byte (the pin reads it as a C string); a lead byte >=
-/// 0xC0 takes every following continuation byte; overlong
-/// forms, surrogates and U+FFFE / U+FFFF read as U+FFFD;
-/// stray continuation and ASCII bytes read as themselves.
-fn pattern_chars(b: &[u8]) -> AVec<u32> {
-    let mut out = AVec::new();
-    let mut i = 0;
-    while let Some((c, n)) = pattern_char_at(b, i) {
-        out.push(c);
-        i = n;
-    }
-    out
-}
-
-/// One character of `pattern_chars` at byte `i`: the code point
-/// and the next character's byte offset; None at the end (or
-/// the first NUL). The LIKE / GLOB subject is walked with this
-/// directly rather than decoded into a list (v0.16 review fix:
-/// four bytes per character of a subject up to the 1e9-byte
-/// limit).
+/// One character of a LIKE / GLOB operand at byte `i`, decoded the
+/// way the pin's `sqlite3Utf8Read` walks it (v0.16): the code point
+/// and the next character's byte offset; None at the end. The value
+/// ends at its first NUL byte (the pin reads it as a C string); a
+/// lead byte >= 0xC0 takes every following continuation byte;
+/// overlong forms, surrogates and U+FFFE / U+FFFF read as U+FFFD;
+/// stray continuation and ASCII bytes read as themselves. Both the
+/// pattern and the subject are walked with this in place rather
+/// than decoded into a list (v0.16 review fix for the subject: four
+/// bytes per character up to the 1e9-byte limit; the pattern, once
+/// per row a LIKE filter reads).
 fn pattern_char_at(b: &[u8], i: usize) -> Option<(u32, usize)> {
     let c0 = *b.get(i)?;
     if c0 == 0 {
@@ -6782,43 +6771,46 @@ fn fold(c: u32) -> u32 {
     }
 }
 
-/// Whether the single-character pattern element at `pat[p]`
-/// matches `ch`; `Some(len)` gives the element's length in
-/// pattern characters. A lone trailing escape and an
-/// unterminated class never match (the pin's NOMATCH).
-fn element_match(pat: &[u32], p: usize, ch: Option<u32>, info: PatInfo) -> Option<usize> {
-    let c = *pat.get(p)?;
+/// Whether the single-character pattern element at byte `p` of
+/// `pat` matches `ch`; `Some(next)` gives the byte offset of the
+/// element after it. A lone trailing escape and an unterminated
+/// class never match (the pin's NOMATCH).
+fn element_match(pat: &[u8], p: usize, ch: Option<u32>, info: PatInfo) -> Option<usize> {
+    let (c, next) = pattern_char_at(pat, p)?;
     let ch = ch?;
     if info.other != 0 && c == info.other {
         if !info.set {
-            let lit = *pat.get(p + 1)?;
+            let (lit, after) = pattern_char_at(pat, next)?;
             let ok = lit == ch || (info.nocase && lit < 0x80 && ch < 0x80 && fold(lit) == fold(ch));
-            return ok.then_some(2);
+            return ok.then_some(after);
         }
         // A GLOB class `[...]`: `^` inverts, a leading `]` is a
-        // member, `a-z` is a range unless the `-` is last.
-        let at = |q: usize| pat.get(q).copied();
-        let mut q = p + 1;
+        // member, `a-z` is a range unless the `-` is last. `q` is
+        // the byte offset after the character in `c2`.
         let (mut seen, mut invert, mut prior) = (false, false, 0u32);
-        let mut c2 = at(q);
-        q += 1;
+        let step = |q: &mut usize| {
+            pattern_char_at(pat, *q).map(|(x, n)| {
+                *q = n;
+                x
+            })
+        };
+        let mut q = next;
+        let mut c2 = step(&mut q);
         if c2 == Some(u32::from(b'^')) {
             invert = true;
-            c2 = at(q);
-            q += 1;
+            c2 = step(&mut q);
         }
         if c2 == Some(u32::from(b']')) {
             seen = ch == u32::from(b']');
-            c2 = at(q);
-            q += 1;
+            c2 = step(&mut q);
         }
         while let Some(x) = c2 {
             if x == u32::from(b']') {
                 break;
             }
-            if x == u32::from(b'-') && at(q).is_some_and(|n| n != u32::from(b']')) && prior > 0 {
-                let hi = at(q).unwrap_or(0);
-                q += 1;
+            let peek = pattern_char_at(pat, q).map(|(x, _)| x);
+            if x == u32::from(b'-') && peek.is_some_and(|n| n != u32::from(b']')) && prior > 0 {
+                let hi = step(&mut q).unwrap_or(0);
                 if ch >= prior && ch <= hi {
                     seen = true;
                 }
@@ -6829,15 +6821,14 @@ fn element_match(pat: &[u32], p: usize, ch: Option<u32>, info: PatInfo) -> Optio
                 }
                 prior = x;
             }
-            c2 = at(q);
-            q += 1;
+            c2 = step(&mut q);
         }
-        return (c2.is_some() && seen != invert).then_some(q - p);
+        return (c2.is_some() && seen != invert).then_some(q);
     }
     if c == ch || (info.nocase && c < 0x80 && ch < 0x80 && fold(c) == fold(ch)) {
-        return Some(1);
+        return Some(next);
     }
-    (info.one != 0 && c == info.one).then_some(1)
+    (info.one != 0 && c == info.one).then_some(next)
 }
 
 /// The pin's `patternCompare` (v0.16; v0.4 had a recursive
@@ -6846,21 +6837,22 @@ fn element_match(pat: &[u32], p: usize, ch: Option<u32>, info: PatInfo) -> Optio
 /// all-wildcard matches exactly one character, so the classic
 /// single-backtrack-point scan decides exactly what the pin's
 /// recursive search decides, iteratively and in O(n*m).
-fn pattern_match(pat: &[u32], s: &[u8], info: PatInfo) -> bool {
-    // `i` is a byte offset into the subject, which is decoded one
-    // character at a time (`pattern_char_at`).
+fn pattern_match(pat: &[u8], s: &[u8], info: PatInfo) -> bool {
+    // `p` and `i` are byte offsets into the pattern and the
+    // subject, both decoded one character at a time
+    // (`pattern_char_at`).
     let (mut p, mut i) = (0usize, 0usize);
     let mut back: Option<(usize, usize)> = None;
     loop {
         let cur = pattern_char_at(s, i);
-        if let Some(&c) = pat.get(p) {
+        if let Some((c, after)) = pattern_char_at(pat, p) {
             if info.all != 0 && c == info.all {
-                p += 1;
+                p = after;
                 back = Some((p, i));
                 continue;
             }
             if let Some(n) = element_match(pat, p, cur.map(|(c, _)| c), info) {
-                p += n;
+                p = n;
                 i = cur.map_or(i, |(_, next)| next);
                 continue;
             }
@@ -6907,7 +6899,8 @@ pub fn like_glob<E>(
     glob: bool,
     case_sensitive: bool,
 ) -> Result<OwnedValue, E> {
-    if to_text(pat).map_or(0, |t| t.len()) > 50_000 {
+    let (pat, subject) = (like_text(pat), like_text(subject));
+    if pat.as_ref().map_or(0, |t| t.bytes().len()) > 50_000 {
         return Err(Error::Schema {
             kind: SchemaKind::PatternTooComplex,
         });
@@ -6930,28 +6923,88 @@ pub fn like_glob<E>(
         }
     };
     if let Some(e) = esc {
-        let Some(t) = to_text(e) else {
+        let Some(t) = like_text(e) else {
             return Ok(OwnedValue::Null);
         };
-        let chars = pattern_chars(t.as_slice());
-        let [c] = chars.as_slice() else {
-            return Err(Error::Schema {
-                kind: SchemaKind::EscapeNotSingleChar,
-            });
+        let t = t.bytes();
+        let c = match pattern_char_at(t, 0) {
+            Some((c, n)) if pattern_char_at(t, n).is_none() => c,
+            _ => {
+                return Err(Error::Schema {
+                    kind: SchemaKind::EscapeNotSingleChar,
+                });
+            }
         };
-        info.other = *c;
-        if *c == info.all {
+        info.other = c;
+        if c == info.all {
             info.all = 0;
         }
-        if *c == info.one {
+        if c == info.one {
             info.one = 0;
         }
     }
-    let (Some(p), Some(x)) = (to_text(pat), to_text(subject)) else {
+    let (Some(p), Some(x)) = (pat, subject) else {
         return Ok(OwnedValue::Null);
     };
-    let p = pattern_chars(p.as_slice());
-    Ok(bool_val(pattern_match(p.as_slice(), x.as_slice(), info)))
+    Ok(bool_val(pattern_match(p.bytes(), x.bytes(), info)))
+}
+
+/// A LIKE / GLOB operand's text (`to_text`), borrowed from a TEXT
+/// or BLOB value rather than copied: the operator reads both
+/// operands once per row it filters.
+enum LikeText<'a> {
+    Borrowed(&'a [u8]),
+    Rendered(AVec<u8>),
+}
+
+impl LikeText<'_> {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            LikeText::Borrowed(b) => b,
+            LikeText::Rendered(t) => t.as_slice(),
+        }
+    }
+}
+
+/// A LIKE operator's operand: a column or literal borrowed from the
+/// row or the plan rather than cloned (the operator runs once per
+/// row it filters); anything else evaluated. In a UTF-16 database
+/// every operand is evaluated and read through `text_view`.
+enum Operand<'a> {
+    Borrowed(&'a OwnedValue),
+    Owned(OwnedValue),
+}
+
+impl Operand<'_> {
+    fn get(&self) -> &OwnedValue {
+        match self {
+            Operand::Borrowed(v) => v,
+            Operand::Owned(v) => v,
+        }
+    }
+}
+
+fn like_operand<'a, E>(e: &'a RExpr, ctx: &Ctx<'a>) -> Result<Operand<'a>, E> {
+    #[cfg(feature = "utf16")]
+    if ctx.enc() != crate::record::TextEnc::Utf8 {
+        return Ok(Operand::Owned(text_view(eval_body::<E>(e, ctx)?, ctx)));
+    }
+    Ok(match e {
+        RExpr::Literal(v) | RExpr::AffLiteral(v, ..) => Operand::Borrowed(v),
+        RExpr::Column(i, ..) => match ctx.row().vals.as_slice().get(*i) {
+            Some(v) => Operand::Borrowed(v),
+            None => Operand::Owned(OwnedValue::Null),
+        },
+        _ => Operand::Owned(eval_body::<E>(e, ctx)?),
+    })
+}
+
+/// `to_text`, as a `LikeText`; None for NULL.
+fn like_text(v: &OwnedValue) -> Option<LikeText<'_>> {
+    match v {
+        OwnedValue::Text(t) | OwnedValue::Blob(t) => Some(LikeText::Borrowed(t.as_slice())),
+        _ => to_text(v).map(LikeText::Rendered),
+    }
 }
 
 /// The characters of a text as the pin's C functions walk it
@@ -8660,11 +8713,9 @@ fn eval_other<E>(e: &RExpr, ctx: &Ctx<'_>) -> Result<OwnedValue, E> {
             }
         }
         RExpr::Like(x, p, neg) => {
-            let xv = eval_body::<E>(x, ctx)?;
-            let pv = eval_body::<E>(p, ctx)?;
-            #[cfg(feature = "utf16")]
-            let (xv, pv) = (text_view(xv, ctx), text_view(pv, ctx));
-            match like_glob::<E>(&pv, &xv, None, false, case_like(ctx))? {
+            let xv = like_operand::<E>(x, ctx)?;
+            let pv = like_operand::<E>(p, ctx)?;
+            match like_glob::<E>(pv.get(), xv.get(), None, false, case_like(ctx))? {
                 OwnedValue::Integer(m) => bool_val((m != 0) != *neg),
                 other => other,
             }

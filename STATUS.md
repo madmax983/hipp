@@ -15,6 +15,35 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### Performance: LIKE without per-row copies (2026-12-14, Bolt)
+
+**Built.** `examples/bolt_reads` is a new profiling workload covering
+the `bench/` suite's `scan/*` queries over its fixture. It runs in
+`cargo xtask examples` (full, n=200, and its checksum matches Python's
+sqlite3). The LIKE matcher (`query::pattern_match` / `element_match`)
+now walks the pattern's bytes with `pattern_char_at`, so the decoded
+pattern list (`pattern_chars`) is gone. `like_glob` borrows TEXT / BLOB
+operands (`LikeText`), and the LIKE operator borrows a column or
+literal operand (`like_operand`; UTF-16 databases keep the old
+evaluate-and-transcode path).
+
+**Evidence.** On bolt_reads (dhat) allocations fall -17.21% / -14.70% /
+-13.01% at n=1000/2000/4000, and instructions (callgrind) fall -3.04% /
+-2.73% / -2.48%. At n=2000 the LIKE query makes 85,920 → 15,920 blocks
+(`docs/perf-baselines.md`). 3,589 LIKE / GLOB statements give
+byte-identical output before and after, in UTF-8 / UTF-16le / UTF-16be.
+The test pass/fail set is identical (1,433 / 35, with `HIPP_ORACLE` set
+to the baseline CLI).
+
+**Size.** tiny +0, full +288 B, max +216 B, xl +224 B (ratchets raised).
+
+**Honest gaps.** The pin was unreachable (download 403), so parity was
+checked against the baseline hipp and Python's sqlite3 3.53.x, not
+against 3.54.1. In the same workload, COUNT(*) (4.8% of Ir) still
+decodes every index entry. A B-tree count, the pin's `OP_Count`, would
+make it O(pages), but at 4.8% it is below the Bolt floor and was not
+attempted.
+
 ### Tooling: CI runs on `cargo xtask` (2026-12-11, ADR 0009)
 
 **Built.** `xtask/` (workspace member, `publish = false`, `smop` 0.4 with

@@ -1086,3 +1086,74 @@ two outputs are identical.
 
 Size gates: tiny unchanged (no `sql`), full +808 B, max +816 B,
 xl +832 B.
+
+## LIKE copies both operands and decodes the pattern on every row (baseline at e92c611)
+
+A new workload, `examples/bolt_reads.rs`, covers full-table reads. It
+loads the `bench/` fixture (`t(id INTEGER PRIMARY KEY, g, name, v)` and
+`u(id INTEGER PRIMARY KEY, t_id, w)`, n rows each, indexes `t(g)` and
+`u(t_id)`) through prepared INSERTs. Then it runs the `scan/*` queries
+5 rounds each: COUNT(*), SUM over a REAL, `name LIKE 'name-1%'`, and an
+expression filter. Each query is prepared afresh, as `bench/` does.
+
+| n    | total Ir      | dhat blocks | dhat bytes  |
+|------|---------------|-------------|-------------|
+| 1000 | 298,189,291   | 203,416     | 70,656,232  |
+| 2000 | 665,908,971   | 476,163     | 172,225,949 |
+| 4000 | 1,467,913,248 | 1,076,501   | 401,527,394 |
+
+n=2000, cost of each query over the load alone (515.5M Ir, 337,784
+blocks): COUNT(*) 31.9M Ir / 20,650 blocks; SUM 27.6M / 15,850; LIKE
+50.5M / 85,920; expression filter 40.9M / 15,980. The LIKE query makes
+**18.0% of all the workload's allocations**, about 8.6 per row against
+1.6 for the other scans. dhat attributes 70,000 of them to the LIKE
+operator itself, 7 per row:
+
+| site | blocks |
+|---|---|
+| `pattern_chars` (the pattern decoded into a `Vec<u32>`, grown twice) | 20,000 |
+| `to_text` clones in `like_glob` (pattern and subject) | 20,000 |
+| `to_text` clone for the 50,000-byte pattern check | 10,000 |
+| `eval_body` clones of the column and the literal operand | 20,000 |
+
+`like_glob` inclusive is 17,497,094 Ir (2.63%).
+
+Reproduce: `valgrind --tool=callgrind target/release/examples/bolt_reads 2000`;
+dhat: `valgrind --tool=dhat target/release/examples/bolt_reads 2000`
+
+### After: match the pattern in place, borrow the operands
+
+`pattern_match` and `element_match` walk the pattern's bytes with
+`pattern_char_at`, the decoder the subject already used, so the decoded
+pattern list (`pattern_chars`) is gone. `like_glob` borrows a TEXT or
+BLOB operand instead of copying it. It renders only a number to text,
+as `to_text` does. The LIKE operator borrows a column or literal
+operand from the row or the plan instead of cloning it. In a UTF-16
+database it still evaluates and transcodes every operand
+(`text_view`). Workload checksums are identical (2512090 / 10028785 /
+40052185). 3,589 LIKE / GLOB / `like()` / `glob()` statements give
+byte-identical output before and after, in UTF-8, UTF-16le and
+UTF-16be. They cover random patterns over wildcards, GLOB classes,
+escapes, non-ASCII and 4-byte characters, numbers, BLOBs, NULLs,
+embedded NULs, invalid UTF-8, the ESCAPE errors, the pattern-length
+limit and `case_sensitive_like`. The UTF-8 output also matches
+Python's sqlite3 (3.53.x).
+
+| n    | blocks before | blocks after | Δ blocks    | Ir before     | Ir after      | Δ Ir   |
+|------|---------------|--------------|-------------|---------------|---------------|--------|
+| 1000 | 203,416       | 168,416      | **-17.21%** | 298,189,291   | 289,113,997   | -3.04% |
+| 2000 | 476,163       | 406,163      | **-14.70%** | 665,908,971   | 647,712,763   | -2.73% |
+| 4000 | 1,076,501     | 936,501      | **-13.01%** | 1,467,913,248 | 1,431,515,839 | -2.48% |
+
+n=2000: the LIKE query's allocations fall from 85,920 to 15,920 (-81%)
+and its instructions from about 50.5M to 32.3M (-36%). `like_glob`
+inclusive goes from 17,497,094 to 4,297,750 (-75.4%). Bytes allocated
+fall 172,225,949 → 171,367,017 (-0.50%). Peak heap is unchanged.
+
+Test pass/fail set identical before and after (`cargo test --workspace
+--no-fail-fast` with `HIPP_ORACLE` set to the baseline commit's `hipp`
+CLI, the pin being unreachable from the build machine: 1,433 passed,
+35 failed on both, the same tests).
+
+Size gates: tiny unchanged, full +288 B, max +216 B, xl +224 B;
+ratchets raised by those amounts (each well under `justify_over`).

@@ -23,6 +23,20 @@ All notable changes to hipp. Versions follow the milestones in
   parsers), run by `cargo test --workspace`. The `hipp` crate is unchanged
   and keeps zero dependencies.
 
+### Performance: LIKE without per-row copies
+
+- The LIKE operator and `like()` / `glob()` match the pattern where it
+  is, character by character, instead of decoding it into a list on
+  every row, and read a TEXT or BLOB operand in place instead of
+  copying it. A column or literal operand of LIKE is no longer cloned
+  per row. The answers are unchanged, in UTF-8 and UTF-16 databases. On
+  the new `examples/bolt_reads` profiling workload (the `bench/`
+  suite's full-table reads) the change makes 17.2% / 14.7% / 13.0%
+  fewer allocations at n=1000 / 2000 / 4000. The LIKE query alone makes
+  81% fewer allocations and runs 36% fewer instructions
+  (`docs/perf-baselines.md`). Size: full +288 B, max +216 B,
+  xl +224 B, tiny unchanged.
+
 ### FROM subqueries join in SQLite's order (issue #60, second part)
 
 - A FROM subquery that is not flattened (an aggregate, a GROUP BY, a
