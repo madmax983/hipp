@@ -555,7 +555,7 @@ impl<'a, S: Storage> Namer<'a, S> {
         }
         let cfg = &self.conn.cfg;
         let arena = Arena::new(Scope::Statement, cfg.stmt_init, cfg.stmt_max);
-        let ast = crate::sql::parse::<()>(sql, &arena, self.conn.cfg.limits()).ok()?;
+        let ast = crate::sql::parse::<()>(sql, &arena, self.conn.lim()).ok()?;
         let Ast::CreateView {
             columns, select, ..
         } = &ast
@@ -679,7 +679,7 @@ impl<S: Storage> Statement<'_, S> {
         let text = handle_bytes(&self.arena, self.sql_text);
         let cfg = &self.conn.cfg;
         let arena = Arena::new(Scope::Statement, cfg.stmt_init, cfg.stmt_max);
-        let lim = self.conn.cfg.limits();
+        let lim = self.conn.lim();
         #[cfg(feature = "params")]
         let ast = crate::sql::parse_params::<()>(text, &arena, lim).map(|(a, _)| a);
         #[cfg(not(feature = "params"))]

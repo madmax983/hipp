@@ -206,7 +206,7 @@ impl<S: Storage> Connection<S> {
             mats: AVec::new(),
             nest: 0,
             max_nest: self.cfg.max_nesting,
-            lim: self.cfg.limits(),
+            lim: self.lim(),
             copies: 0,
             precounted: false,
             ctx: 0,

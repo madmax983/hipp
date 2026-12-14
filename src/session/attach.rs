@@ -615,11 +615,8 @@ impl<S: Storage> Connection<S> {
             }
             _ => text.extend_from_slice(sql),
         }
-        let parsed = crate::sql::parser::parse_with_tokens::<S::Error>(
-            text.as_slice(),
-            arena,
-            self.cfg.limits(),
-        );
+        let parsed =
+            crate::sql::parser::parse_with_tokens::<S::Error>(text.as_slice(), arena, self.lim());
         let Ok((ast, toks)) = parsed else {
             return Ok(None);
         };
@@ -1387,7 +1384,7 @@ impl<S: Storage> Connection<S> {
         };
         let sql = sql.as_slice();
         let (ast, toks) =
-            crate::sql::parser::parse_with_tokens::<S::Error>(sql, arena, self.cfg.limits())?;
+            crate::sql::parser::parse_with_tokens::<S::Error>(sql, arena, self.lim())?;
         let Ast::CreateView { name: vh, .. } = &ast else {
             return Err(Error::Unsupported);
         };
@@ -1498,9 +1495,7 @@ impl<S: Storage> Connection<S> {
                 || (tq.is_none()
                     && !nq.is_some_and(|q| eq_ci(q, b"main"))
                     && self.temp_has(handle_bytes(arena, ct.table), false));
-            if !temp
-                && !on_temp
-                && trigger_reaches::<S::Error>(ct, src, arena, self.cfg.limits(), b"main")
+            if !temp && !on_temp && trigger_reaches::<S::Error>(ct, src, arena, self.lim(), b"main")
             {
                 return Err(Error::Schema {
                     kind: SchemaKind::CrossDatabaseReference,
@@ -1526,7 +1521,7 @@ impl<S: Storage> Connection<S> {
             .as_slice()
             .get(i)
             .map_or(&[][..], |a| a.name.as_slice());
-        if trigger_reaches::<S::Error>(ct, src, arena, self.cfg.limits(), own) {
+        if trigger_reaches::<S::Error>(ct, src, arena, self.lim(), own) {
             return Err(Error::Schema {
                 kind: SchemaKind::CrossDatabaseReference,
             });
@@ -2206,19 +2201,45 @@ impl<S: Storage> Connection<S> {
         let Ok(text) = core::str::from_utf8(sql.as_slice()) else {
             return Err(Error::Unsupported);
         };
+        // A TEMP trigger's statement is prepared as one there too
+        // (v0.17, #57).
+        #[cfg(feature = "temp_triggers")]
+        let nest = self.in_trigger().then(|| self.trig.stack.clone());
+        #[cfg(feature = "temp_triggers")]
+        macro_rules! nested {
+            ($c:expr, $f:expr) => {{
+                if let Some(st) = &nest {
+                    super::trigger::xdb_enter($c, st.as_slice(), None, true);
+                }
+                let w = $f;
+                if nest.is_some() {
+                    super::trigger::xdb_leave($c);
+                }
+                w
+            }};
+        }
+        #[cfg(not(feature = "temp_triggers"))]
+        macro_rules! nested {
+            ($c:expr, $f:expr) => {
+                $f
+            };
+        }
         let width = if db == TEMP_DB {
             self.sync_temp();
             // (The route exists only while the TEMP database does.)
             let Some(c) = self.temp.as_deref_mut() else {
                 return Err(Error::Unsupported);
             };
-            width_on(c, tabs, text).await.map_err(super::temp::mem_err)
+            nested!(c, width_on(c, tabs, text).await).map_err(super::temp::mem_err)
         } else {
             let Some(a) = self.attached.as_mut_slice().get_mut(db) else {
                 return Err(Error::Unsupported);
             };
-            let f: Boxed<'_, Result<usize, S::Error>> = Box::pin(width_on(&mut a.conn, tabs, text));
-            f.await
+            nested!(&mut a.conn, {
+                let f: Boxed<'_, Result<usize, S::Error>> =
+                    Box::pin(width_on(&mut a.conn, tabs, text));
+                f.await
+            })
         };
         Ok(Plan::Att(Box::new(AttPlan {
             db,
@@ -2291,8 +2312,14 @@ async fn run_routed<T: Storage>(
         let _ = binds;
         loop {
             let step: Boxed<'_, Result<Step, T::Error>> = Box::pin(st.step());
-            if step.await? == Step::Done {
-                return Ok::<(), Error<T::Error>>(());
+            match step.await {
+                Ok(Step::Done) => return Ok::<(), Error<T::Error>>(()),
+                Ok(_) => {}
+                Err(e) => {
+                    #[cfg(feature = "temp_triggers")]
+                    st.note_program_failure(&e);
+                    return Err(e);
+                }
             }
             rows.push(st.current.clone());
             rowids.push(st.current_rowid);
@@ -2358,12 +2385,32 @@ impl<S: Storage> Statement<'_, S> {
             let Ok(text) = core::str::from_utf8(sql.as_slice()) else {
                 return Err(Error::Unsupported);
             };
+            // A TEMP trigger's statement joins the firing statement's
+            // transaction there (v0.17, #57).
+            #[cfg(feature = "temp_triggers")]
+            let nest = conn.in_trigger().then(|| {
+                conn.xdb_nest(if db == TEMP_DB {
+                    super::trigger::XDB_TEMP
+                } else {
+                    db
+                })
+            });
+            #[cfg(feature = "temp_triggers")]
+            let mut note = None;
             let (ran, r) = if db == TEMP_DB {
                 conn.sync_temp();
                 let Some(c) = conn.temp.as_deref_mut() else {
                     return Err(Error::Unsupported);
                 };
+                #[cfg(feature = "temp_triggers")]
+                let joined = nest
+                    .as_ref()
+                    .and_then(|(st, oc, j)| super::trigger::xdb_enter(c, st.as_slice(), *oc, *j));
                 let (ran, r) = run_routed(c, text, tabs, binds.as_slice(), last, changes).await;
+                #[cfg(feature = "temp_triggers")]
+                if nest.is_some() {
+                    note = Some((joined, super::trigger::xdb_leave(c)));
+                }
                 (ran, r.map_err(super::temp::mem_err))
             } else {
                 let in_main_txn = conn.explicit_txn;
@@ -2375,6 +2422,10 @@ impl<S: Storage> Statement<'_, S> {
                 if in_main_txn && lock {
                     a.used.set(true);
                 }
+                #[cfg(feature = "temp_triggers")]
+                let joined = nest.as_ref().and_then(|(st, oc, j)| {
+                    super::trigger::xdb_enter(&mut a.conn, st.as_slice(), *oc, *j)
+                });
                 let f: Boxed<'_, (Ran, Result<(), S::Error>)> = Box::pin(run_routed(
                     &mut a.conn,
                     text,
@@ -2383,8 +2434,22 @@ impl<S: Storage> Statement<'_, S> {
                     last,
                     changes,
                 ));
-                f.await
+                let out = f.await;
+                #[cfg(feature = "temp_triggers")]
+                if nest.is_some() {
+                    note = Some((joined, super::trigger::xdb_leave(&mut a.conn)));
+                }
+                out
             };
+            #[cfg(feature = "temp_triggers")]
+            if let Some((joined, resolve)) = note {
+                let id = if db == TEMP_DB {
+                    super::trigger::XDB_TEMP
+                } else {
+                    db
+                };
+                self.conn.xdb_note(id, joined, resolve, r.is_err());
+            }
             let env = &self.conn.env;
             env.last_rowid.set(ran.last);
             env.changes.set(ran.changes);

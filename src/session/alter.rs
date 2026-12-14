@@ -648,8 +648,7 @@ impl<S: Storage> Connection<S> {
     /// Plan a view's stored text `sql` against the current schema
     /// (the TEMP database's second RENAME COLUMN pass, above).
     fn plan_view_text(&self, arena: &Arena, name: &[u8], sql: &[u8]) -> Result<(), S::Error> {
-        let Ast::CreateView { select, .. } =
-            crate::sql::parse::<S::Error>(sql, arena, self.cfg.limits())?
+        let Ast::CreateView { select, .. } = crate::sql::parse::<S::Error>(sql, arena, self.lim())?
         else {
             return Err(Error::Unsupported);
         };
@@ -670,7 +669,7 @@ impl<S: Storage> Connection<S> {
         table: &[u8],
     ) -> Result<ViewTrace, S::Error> {
         let (ast, toks) =
-            crate::sql::parser::parse_with_tokens::<S::Error>(sql, arena, self.cfg.limits())?;
+            crate::sql::parser::parse_with_tokens::<S::Error>(sql, arena, self.lim())?;
         let Ast::CreateView { select, .. } = ast else {
             return Err(Error::Unsupported);
         };
@@ -794,7 +793,7 @@ impl<S: Storage> Connection<S> {
         table: &[u8],
         op: &AlterOp,
     ) -> Result<AVec<Ed>, S::Error> {
-        let lim = self.cfg.limits();
+        let lim = self.lim();
         let (ast, toks) = crate::sql::parser::parse_with_tokens::<S::Error>(sql, arena, lim)?;
         let Ast::CreateTrigger(ct) = ast else {
             return Err(Error::Unsupported);
@@ -1226,6 +1225,20 @@ impl<'c, S: Storage> Statement<'c, S> {
         if self.conn.temp_views_read(tn, &arena) {
             return Err(Error::Unsupported);
         }
+        // TEMP triggers on this main table, or (in the TEMP database)
+        // on a main table of this name (v0.17, #57): the pin edits
+        // their text too; hipp refuses (`Unsupported`).
+        #[cfg(feature = "temp_triggers")]
+        if self.conn.has_foreign(tn)
+            || self
+                .conn
+                .catalog
+                .foreign_on(&self.conn.catalog_arena, tn)
+                .next()
+                .is_some()
+        {
+            return Err(Error::Unsupported);
+        }
         // The dropped column's record layout, read before the schema
         // changes: (stored, default) per column, and its position.
         let mut layout: AVec<(bool, OwnedValue)> = AVec::new();
@@ -1271,7 +1284,7 @@ impl<'c, S: Storage> Statement<'c, S> {
                     tn,
                     &op,
                     &arena,
-                    self.conn.cfg.limits(),
+                    self.conn.lim(),
                 )?)
             } else if cfg!(feature = "triggers") && eq_ci(row.ty.as_slice(), b"trigger") {
                 #[cfg(feature = "triggers")]
@@ -1461,7 +1474,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         op: &AlterOp,
         arena: &Arena,
     ) -> Result<AVec<u8>, S::Error> {
-        let w = walk_table::<S::Error>(sql, arena, self.conn.cfg.limits())?;
+        let w = walk_table::<S::Error>(sql, arena, self.conn.lim())?;
         let mut eds = AVec::new();
         match op {
             AlterOp::Rename { new } => {
@@ -1552,7 +1565,7 @@ impl<'c, S: Storage> Statement<'c, S> {
                 out.extend_from_slice(&sql[..at]);
                 out.extend_from_slice(&sql[end.min(sql.len())..]);
                 // What remains must not use the column.
-                let nw = walk_table::<S::Error>(out.as_slice(), arena, self.conn.cfg.limits())?;
+                let nw = walk_table::<S::Error>(out.as_slice(), arena, self.conn.lim())?;
                 let uses = nw.exprs.iter().any(|(_, r)| names_col(r, tn, name))
                     || nw.fk_local.iter().any(|(_, n)| eq_ci(n.as_slice(), name));
                 if uses {

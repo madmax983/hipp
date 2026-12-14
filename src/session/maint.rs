@@ -356,6 +356,12 @@ impl<S: Storage> Statement<'_, S> {
     /// Keep what this statement changed although it failed (OR
     /// FAIL): its savepoint is released.
     pub(super) fn keep_stmt(&mut self) {
+        // (v0.17, #57: and so do the other databases its TEMP
+        // triggers wrote, `Connection::xdb_end`.)
+        #[cfg(feature = "temp_triggers")]
+        if !self.conn.in_program() {
+            self.conn.trig.xdb_keep = true;
+        }
         #[cfg(feature = "foreign_keys")]
         {
             self.conn.fk.kept = true;

@@ -33,7 +33,7 @@ default = ["std", "xl"]
 # `max`'s 1 MiB budget (ADR 0003 closed it to leaves that do not
 # fit). Std builds (the CLI, the differential tests) use it; CI
 # ratchets its size separately (budget 1.25 MiB).
-xl = ["max", "fts5_delete", "planner"]
+xl = ["max", "fts5_delete", "planner", "temp_triggers"]
 # Everything (ADR 0002): `full` plus the heavyweight leaves (window
 # functions, triggers, foreign keys, JSON, ...) that do not fit
 # `full`'s 512 KiB embedded budget. Std builds (the CLI, the
@@ -359,6 +359,19 @@ fts5 = ["vtab", "without_rowid", "math"]
 # no-op (`src/fts5/sdel.rs`, `session::fts5`). Without it those
 # writes are refused. Implies `fts5`.
 fts5_delete = ["fts5"]
+# TEMP triggers on main tables, as the pin runs them (issue #57; ADR
+# 0004: past `max`, in `xl`) -- `CREATE TEMP TRIGGER ... ON t` (or
+# `ON main.t`) binds to main's `t`, fires before main's own triggers in
+# creation order, and its body may write main, TEMP and attached tables
+# (schema-qualified targets, which only TEMP triggers may name). The
+# firing statement joins each database the body writes: a statement
+# savepoint on each inside a transaction, released or rolled back
+# together (RAISE(ABORT), a constraint error; OR FAIL keeps), and an
+# autocommit statement commits every file through one super-journal
+# (`session::trigger`'s cross-database frame). Without it such a
+# CREATE TEMP TRIGGER is refused (`Unsupported`). Implies `triggers`
+# and `attach`.
+temp_triggers = ["triggers", "attach"]
 
 # The pin's query planner past the single-table access paths (ADR
 # 0004 / 0006: past `max`'s budget, in `xl`):
