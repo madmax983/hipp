@@ -5,6 +5,25 @@ All notable changes to hipp. Versions follow the milestones in
 
 ## Unreleased (0.17)
 
+### Performance: index entries go into their leaf in place (issue #9)
+
+- An index entry whose cell fits its leaf is now inserted the way SQLite's
+  `insertCell` does it. The cell takes a freeblock or the top of the free
+  gap (the page is defragmented first when neither is big enough, with
+  SQLite's two-freeblock fast path), and the pointer array shifts by one
+  slot. Before, every such insert checked every cell on the page and then
+  rewrote the whole leaf in key order. The free space is now computed from
+  the header and freeblock chain as SQLite computes it, and the descent
+  reads only the cells its binary search visits.
+- The leaves of an index that has not split are now byte-identical to the
+  ones SQLite writes for the same statements (they were not before for
+  keys inserted out of order, after deletes, or on a defragment). Leaves
+  that a balance wrote still differ, as before.
+- `examples/bolt_workload` runs 17.9% / 19.6% / 19.5% fewer instructions
+  at n=500 / 1000 / 2000; `index_insert_core` runs 61% fewer
+  (`docs/perf-baselines.md`). Size: full +672 B, max +592 B, xl +720 B,
+  tiny unchanged.
+
 ### CI runs on `cargo xtask` (ADR 0009)
 
 - Every CI job is now one `cargo xtask <task>` call, scripted in Rust with
