@@ -4,7 +4,7 @@
 hipp = { git = "https://github.com/madmax983/hipp", default-features = false, features = ["max"] }
 ```
 
-**Budget:** 1 MiB of code on thumbv7em (ratchet 1,025,560 B). `no_std`.
+**Budget:** 1 MiB of code on thumbv7em (ratchet 1,041,616 B). `no_std`.
 **Example:** [`examples/max.rs`](../../examples/max.rs).
 
 ```bash
@@ -125,7 +125,8 @@ Triggers fire in SQLite's order with its recursion rules
 (`PRAGMA recursive_triggers`, a depth limit set by
 `Config::max_trigger_depth`). `ALTER TABLE` rewrites trigger texts as SQLite
 does. Without `triggers`, writes to a table that has a trigger are refused,
-never run without it.
+never run without it. A TEMP trigger on a main table needs the
+[xl](xl.md) leaf `temp_triggers`; max refuses it (`Error::Unsupported`).
 
 ## Foreign keys (`foreign_keys`)
 

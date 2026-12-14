@@ -343,7 +343,7 @@ impl<S: Storage> Connection<S> {
         sc: &Arena,
     ) -> Result<AVec<crate::sql::ast::ForeignKey>, S::Error> {
         let sql = handle_bytes(&self.catalog_arena, t.sql);
-        match crate::sql::parse::<S::Error>(sql, sc, self.cfg.limits()) {
+        match crate::sql::parse::<S::Error>(sql, sc, self.lim()) {
             Ok(Ast::CreateTable { mut fkeys, .. }) => {
                 fkeys.as_mut_slice().reverse();
                 Ok(fkeys)
@@ -1747,7 +1747,7 @@ impl<S: Storage> Connection<S> {
                     let mut ast = crate::sql::parser::parse_trigger_step::<S::Error>(
                         text,
                         arena,
-                        self.cfg.limits(),
+                        self.lim(),
                     )?;
                     crate::sql::trig::bind_trigger::<S::Error>(&mut ast, &bind, arena)?;
                     if let Some(c) = orconf {
@@ -2561,7 +2561,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         }
         self.fk_end()?;
         if !self.conn.explicit_txn {
-            auto_commit!(self.conn)?;
+            auto_commit_all!(self.conn)?;
         }
         Ok(())
     }
@@ -2772,7 +2772,7 @@ impl<'c, S: Storage> Statement<'c, S> {
             self.conn.cfg.stmt_init,
             self.conn.cfg.stmt_max,
         );
-        let ast = crate::sql::parse::<S::Error>(sql.as_slice(), &arena, self.conn.cfg.limits())?;
+        let ast = crate::sql::parse::<S::Error>(sql.as_slice(), &arena, self.conn.lim())?;
         self.conn.fk.ignore = true;
         let plan = self.conn.plan(&arena, &ast);
         self.conn.fk.ignore = false;

@@ -72,7 +72,7 @@ impl<S: Storage> Connection<S> {
         filter: Option<&[u8]>,
     ) -> Result<IdxExt, S::Error> {
         let ca = &self.catalog_arena;
-        let lim = self.cfg.limits();
+        let lim = self.lim();
         let mut descs = AVec::new();
         let mut affs = AVec::new();
         for c in t.columns.iter() {
@@ -2251,7 +2251,12 @@ impl<S: Storage> Connection<S> {
             let trig = self
                 .catalog
                 .triggers_on(ca, handle_bytes(ca, t.name))
-                .any(|tr| tr.event == crate::sql::ast::TrigEvent::Update);
+                .any(|tr| tr.event == crate::sql::ast::TrigEvent::Update)
+                || super::trigger::foreign_fires(
+                    self,
+                    handle_bytes(ca, t.name),
+                    crate::sql::ast::TrigEvent::Update,
+                );
             #[cfg(not(feature = "triggers"))]
             let trig = false;
             let replace = u.replaces;

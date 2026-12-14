@@ -301,6 +301,17 @@ pub struct Limits {
     /// grammar symbols (the pin: 2500; `Config::max_parser_depth`).
     #[cfg(feature = "query")]
     pub parser_depth: usize,
+    /// The trigger being parsed lives in the TEMP database (v0.17,
+    /// `triggers`, #57): its body may write schema-qualified tables
+    /// (`INSERT INTO main.t`), which the pin refuses only in the
+    /// other databases' triggers (`triggerStepAllocate`).
+    #[cfg(feature = "temp_triggers")]
+    pub temp_trigger: bool,
+    /// The statement is one of a trigger program (v0.17, #57: a TEMP
+    /// trigger's statement on a main table, prepared through the
+    /// router): `RAISE()` is legal, as in `parse_trigger_step`.
+    #[cfg(feature = "temp_triggers")]
+    pub in_trig: bool,
 }
 
 impl Limits {
@@ -311,6 +322,10 @@ impl Limits {
         expr_depth: PIN_EXPR_DEPTH,
         #[cfg(feature = "query")]
         parser_depth: PIN_PARSER_DEPTH,
+        #[cfg(feature = "temp_triggers")]
+        temp_trigger: false,
+        #[cfg(feature = "temp_triggers")]
+        in_trig: false,
     };
 
     /// The expression-height limit (the pin's without the v0.4
@@ -921,7 +936,9 @@ impl<'a> Parser<'a> {
             core_h: 0,
             #[cfg(feature = "explain")]
             row_ids: AVec::new(),
-            #[cfg(feature = "triggers")]
+            #[cfg(feature = "temp_triggers")]
+            in_trig: lim.in_trig,
+            #[cfg(all(feature = "triggers", not(feature = "temp_triggers")))]
             in_trig: false,
             #[cfg(feature = "attach")]
             last_schema: None,
@@ -7404,7 +7421,11 @@ impl<'a> Parser<'a> {
             || self.cur_is_kw(b"UPDATE")
             || self.cur_is_kw(b"DELETE")
         {
-            if qualified_target(self, self.pos + 1) {
+            #[cfg(feature = "temp_triggers")]
+            let temp = self.lim.temp_trigger;
+            #[cfg(not(feature = "temp_triggers"))]
+            let temp = false;
+            if !temp && qualified_target(self, self.pos + 1) {
                 return Err(Error::Schema {
                     kind: crate::error::SchemaKind::TriggerQualifiedTarget,
                 });

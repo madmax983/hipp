@@ -306,7 +306,7 @@ impl<S: Storage> Connection<S> {
         let ok = ty.as_slice() == b"table"
             && name.as_slice() == tbl.as_slice()
             && matches!(
-                crate::sql::parser::parse::<S::Error>(sql.as_slice(), arena, self.cfg.limits()),
+                crate::sql::parser::parse::<S::Error>(sql.as_slice(), arena, self.lim()),
                 Ok(Ast::CreateVirtual { name: h, .. }) if eq_ci(handle_bytes(arena, h), name.as_slice())
             );
         if !ok {

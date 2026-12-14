@@ -5,6 +5,26 @@ All notable changes to hipp. Versions follow the milestones in
 
 ## Unreleased (0.17)
 
+### TEMP triggers on main tables (issue #57, first part)
+
+- New leaf feature `temp_triggers` (in `xl`, the default profile; it does
+  not fit `max`'s 1 MiB budget, so `max` keeps refusing): `CREATE TEMP
+  TRIGGER ... ON t` (or `ON main.t`) on a main table now runs, as SQLite
+  does: it fires before main's own triggers, in creation order,
+  and its body may write main, TEMP and attached tables (qualified write
+  targets are allowed in TEMP triggers only, as in SQLite). A failing
+  statement, RAISE(ABORT) or a constraint error is undone in every database
+  the statement wrote; RAISE(FAIL) / OR FAIL keep the rows written so far in
+  each; an autocommit statement that writes several files commits them
+  through one super-journal. `DROP TABLE main.t` drops its TEMP triggers.
+- `CREATE TEMP TRIGGER ... ON aux.t` is no longer taken for a TEMP table
+  named `t` (every profile).
+- Still refused (`Error::Unsupported`), where SQLite answers: TEMP triggers
+  on attached tables or main views, TEMP triggers on TEMP tables writing
+  another database, `ALTER TABLE` RENAME / RENAME COLUMN / DROP COLUMN of a
+  main table that has TEMP triggers, and NEW / OLD text values holding a NUL
+  byte or invalid UTF-8 in such a trigger.
+
 ### CI runs on `cargo xtask` (ADR 0009)
 
 - Every CI job is now one `cargo xtask <task>` call, scripted in Rust with

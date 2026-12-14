@@ -10,6 +10,8 @@
 //!   EXISTS-to-join.
 //! - `fts5_delete`: FTS5 deletes on `contentless_delete=1` tables
 //!   (tombstones) and `secure-delete`.
+//! - `temp_triggers`: TEMP triggers on main tables, whose bodies may
+//!   write main, TEMP and attached tables, undone together.
 //!
 //! The planner changes how fast a query runs, never what it returns:
 //! a `max` build answers every query here identically, in FROM order.
@@ -23,9 +25,12 @@
 
 mod common;
 
-use common::{check, exec, exec_all, plan, section};
-use hipp::storage::block_on;
+use common::{check, exec, exec_all, fails, plan, section};
+use hipp::storage::{AttachTarget, block_on};
 use hipp::{Config, Connection, MemStorage};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
 
 type Db = Connection<MemStorage>;
 
@@ -45,6 +50,7 @@ fn main() {
         one_row(&mut db).await;
         compound_merge(&mut db).await;
         fts5_delete(&mut db).await;
+        temp_triggers(&mut db).await;
     });
     println!("\nxl: ok");
 }
@@ -441,4 +447,54 @@ async fn fts5_delete(db: &mut Db) {
     )
     .await;
     check(db, "PRAGMA integrity_check", &["ok"]).await;
+}
+
+async fn temp_triggers(db: &mut Db) {
+    section("TEMP triggers on main tables (feature `temp_triggers`)");
+    // Without std there is no file system: the attach hook maps the
+    // names ATTACH gives to storage. Here, shared in-memory "files".
+    let files: Rc<RefCell<HashMap<Vec<u8>, MemStorage>>> = Rc::default();
+    let hook_files = files.clone();
+    db.set_attach_hook(move |target| match target {
+        AttachTarget::File(name) => Some(
+            hook_files
+                .borrow_mut()
+                .entry(name.to_vec())
+                .or_default()
+                .clone(),
+        ),
+        AttachTarget::Memory => Some(MemStorage::memory_db()),
+        AttachTarget::Temporary => Some(MemStorage::new()),
+    });
+    // A TEMP trigger on a main table may write the attached file; a
+    // failing statement is undone in both files.
+    exec_all(
+        db,
+        &[
+            "ATTACH DATABASE 'archive.db' AS archive",
+            "CREATE TABLE todo (id INTEGER PRIMARY KEY, item TEXT)",
+            "INSERT INTO todo (item) VALUES ('pen'), ('ink'), ('map')",
+            "CREATE TABLE archive.gone (item TEXT)",
+            "CREATE TEMP TRIGGER keep_gone AFTER DELETE ON todo BEGIN
+                INSERT INTO archive.gone VALUES (OLD.item);
+                SELECT RAISE(ABORT, 'maps stay') WHERE OLD.item = 'map'; END",
+            "DELETE FROM todo WHERE item <> 'map'",
+        ],
+    )
+    .await;
+    check(db, "SELECT item FROM archive.gone", &["pen", "ink"]).await;
+    fails(db, "DELETE FROM todo").await;
+    check(
+        db,
+        "SELECT (SELECT count(*) FROM todo), (SELECT count(*) FROM archive.gone)",
+        &["1|2"],
+    )
+    .await;
+    exec(db, "DETACH archive").await;
+    // The attached file holds what the trigger wrote.
+    let image = files.borrow()[&b"archive.db"[..]].snapshot();
+    let mut other = Connection::open(MemStorage::from_bytes(image), Config::default())
+        .await
+        .expect("open archive");
+    check(&mut other, "SELECT item FROM gone", &["pen", "ink"]).await;
 }

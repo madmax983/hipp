@@ -1445,6 +1445,39 @@ fn v16_crash_attached_only_commit() {
     );
 }
 
+/// A TEMP trigger on a main table whose body writes both attached
+/// databases (v0.17 `temp_triggers`, issue #57): one autocommit INSERT
+/// writes three files through one super-journal, and every crash
+/// recovers all three to one side, as the pin recovers them.
+#[cfg(feature = "temp_triggers")]
+#[test]
+fn v17_crash_temp_trigger_writes_three_databases() {
+    multi_crash_matrix(
+        "temp-trig",
+        &[
+            "CREATE TEMP TRIGGER g AFTER INSERT ON t BEGIN \
+             INSERT INTO a.u VALUES (new.id, new.x); \
+             INSERT INTO b.w VALUES (new.id, printf('%.3000c', 'w')); END",
+            "INSERT INTO t VALUES (2, 'two')",
+        ],
+    );
+    // A failing statement in the same transaction is undone in every
+    // database; the transaction's other writes commit together.
+    multi_crash_matrix(
+        "temp-trig-txn",
+        &[
+            "CREATE TEMP TRIGGER g AFTER INSERT ON t BEGIN \
+             INSERT INTO a.u VALUES (new.id, new.x); \
+             INSERT INTO b.w VALUES (new.id, new.x); \
+             SELECT RAISE(ABORT, 'no') WHERE new.id = 3; END",
+            "BEGIN",
+            "INSERT INTO t VALUES (2, 'two')",
+            "INSERT INTO t VALUES (3, 'three')",
+            "COMMIT",
+        ],
+    );
+}
+
 /// The other direction (v0.16, `attach`): the real pin killed (by
 /// `strace`'s fault injection) on entry to each write, sync, truncate
 /// and unlink of a multi-database commit leaves journals and a

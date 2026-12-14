@@ -2339,9 +2339,15 @@ pub(super) fn describe<S: Storage>(
             let access = access.as_deref().map(|a| {
                 #[cfg(feature = "triggers")]
                 let trig = table(*root).is_some_and(|t| {
+                    let n = handle_bytes(ca, t.name);
                     conn.catalog
-                        .triggers_on(ca, handle_bytes(ca, t.name))
+                        .triggers_on(ca, n)
                         .any(|tr| tr.event == crate::sql::ast::TrigEvent::Delete)
+                        || super::trigger::foreign_fires(
+                            conn,
+                            n,
+                            crate::sql::ast::TrigEvent::Delete,
+                        )
                 });
                 #[cfg(not(feature = "triggers"))]
                 let trig = false;
@@ -2524,7 +2530,7 @@ fn fk_insert_lines<S: Storage>(
     let trig = conn.catalog.triggers_on(ca, name).any(|x| {
         x.event == crate::sql::ast::TrigEvent::Insert
             && x.time != crate::sql::ast::TrigTime::Instead
-    });
+    }) || super::trigger::foreign_fires(conn, name, crate::sql::ast::TrigEvent::Insert);
     #[cfg(not(feature = "triggers"))]
     let trig = false;
     let multi = select.is_some()

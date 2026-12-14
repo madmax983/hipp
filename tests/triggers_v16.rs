@@ -883,23 +883,36 @@ fn temp_triggers() {
     );
 }
 
-/// A TEMP trigger on a main table is refused (hipp runs a statement
-/// in one database only): an error, never a trigger that does not
-/// fire.
+/// A TEMP trigger on a main table fires (v0.17 `temp_triggers`,
+/// issue #57; refused before): it runs before main's own triggers, and
+/// its body may write main and TEMP tables. The full differential
+/// corpus is `tests/temp_triggers_v17.rs`.
+#[cfg(feature = "temp_triggers")]
 #[test]
-fn temp_trigger_on_main_table_is_refused() {
+fn temp_trigger_on_main_table_fires() {
     big(|| {
         block_on(async {
             let mut db = Connection::open(hipp::MemStorage::new(), Config::default())
                 .await
                 .expect("open");
-            let mut q = db.prepare("CREATE TABLE m(a)").await.expect("prepare");
-            q.step().await.expect("step");
-            drop(q);
-            let r = db
-                .prepare("CREATE TEMP TRIGGER x AFTER INSERT ON m BEGIN SELECT 1; END")
-                .await;
-            assert!(matches!(r, Err(hipp::Error::Unsupported)));
+            for sql in [
+                "CREATE TABLE m(a)",
+                "CREATE TABLE log(x)",
+                "CREATE TEMP TABLE tl(x)",
+                "CREATE TRIGGER mt AFTER INSERT ON m BEGIN INSERT INTO log VALUES('main'); END",
+                "CREATE TEMP TRIGGER x AFTER INSERT ON m BEGIN \
+                 INSERT INTO log VALUES('temp ' || new.a); INSERT INTO tl VALUES(new.a); END",
+                "INSERT INTO m VALUES (7)",
+            ] {
+                let mut q = db.prepare(sql).await.expect("prepare");
+                q.step().await.expect("step");
+            }
+            let mut q = db
+                .prepare("SELECT group_concat(x, ',') FROM (SELECT x FROM log UNION ALL SELECT x FROM tl)")
+                .await
+                .expect("prepare");
+            assert_eq!(q.step().await.expect("step"), hipp::Step::Row);
+            assert_eq!(q.column_bytes(0), Some(&b"temp 7,main,7"[..]));
         });
     });
 }

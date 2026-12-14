@@ -756,8 +756,11 @@ fn integrity_check_rows_and_temp() {
 }
 
 /// What hipp still refuses cleanly where the pin answers (STATUS.md's
-/// v0.17 honest gaps): a TEMP trigger on a main or attached table, and
-/// one writing a schema-qualified table. (An attached database's write
+/// v0.17 honest gaps): a TEMP trigger on an attached table or a main
+/// view, and a TEMP trigger on a TEMP table writing another database's
+/// table. (TEMP triggers on main tables run since the v0.17
+/// `temp_triggers` unit: `tests/temp_triggers_v17.rs`. An attached
+/// database's write
 /// reading another database's view runs since the v0.17 `stmt_txn`
 /// unit: `tests/stmt_txn_v17.rs`.)
 #[test]
@@ -782,7 +785,7 @@ fn documented_refusals() {
         assert!(errs.is_empty(), "{errs:?}");
         for sql in [
             "CREATE TEMP TRIGGER tg AFTER INSERT ON a.t BEGIN SELECT 1; END",
-            "CREATE TEMP TRIGGER tm AFTER INSERT ON m BEGIN SELECT 1; END",
+            "CREATE TEMP TRIGGER tv INSTEAD OF INSERT ON mv BEGIN SELECT 1; END",
             "CREATE TEMP TRIGGER tq AFTER INSERT ON tt BEGIN INSERT INTO main.m VALUES (1); END",
         ] {
             let r = db.prepare(sql).await.map(|_| ());

@@ -44,6 +44,43 @@ pub struct Binding<'x> {
     pub old: Option<RowRef<'x>>,
 }
 
+/// What one `NEW.x` / `OLD.x` reference stands for (`ref_value`).
+pub enum Ref<'x> {
+    /// The rowid (or the INTEGER PRIMARY KEY column): INTEGER
+    /// affinity, no collation.
+    Rowid(i64),
+    /// A column's value: no affinity, the column's collation.
+    Col(&'x OwnedValue, Option<Coll>),
+}
+
+/// What `q.name` stands for under `b`, when `q` is `new` / `old`
+/// (`Ok(None)` otherwise; shadowing is the caller's): the pin's "no
+/// such column" for a column the table lacks, or a row the event has
+/// not (v0.17, #57: also how a TEMP trigger's program on a main table
+/// is bound, as parameters).
+pub fn ref_value<'x, E>(b: &'x Binding<'x>, q: &[u8], name: &[u8]) -> Result<Option<Ref<'x>>, E> {
+    let row = if eq_ci(q, b"new") {
+        b.new
+    } else if eq_ci(q, b"old") {
+        b.old
+    } else {
+        return Ok(None);
+    };
+    let Some(row) = row else {
+        return Err(unknown());
+    };
+    let col = b.names.iter().position(|n| eq_ci(n.as_slice(), name));
+    match col {
+        Some(i) if Some(i) == b.alias => Ok(Some(Ref::Rowid(row.rowid))),
+        Some(i) => {
+            let v = row.vals.get(i).unwrap_or(&OwnedValue::Null);
+            Ok(Some(Ref::Col(v, b.colls.get(i).copied().flatten())))
+        }
+        None if !b.view && crate::query::is_rowid_name(name) => Ok(Some(Ref::Rowid(row.rowid))),
+        None => Err(unknown()),
+    }
+}
+
 /// Replace every `NEW.` / `OLD.` reference of `ast` (see the module
 /// docs). Text and blob values are copied into `arena`.
 pub fn bind_trigger<E>(ast: &mut Ast, b: &Binding<'_>, arena: &Arena) -> Result<(), E> {
@@ -115,31 +152,16 @@ impl Walker<'_> {
     /// The value `q.name` stands for, when `q` is `new` / `old` and
     /// no source shadows it; `Ok(None)` for any other reference.
     fn value<E>(&self, q: &[u8], name: &[u8]) -> Result<Option<Expr>, E> {
-        let row = if eq_ci(q, b"new") {
-            self.b.new
-        } else if eq_ci(q, b"old") {
-            self.b.old
-        } else {
-            return Ok(None);
-        };
         if self.shadowed(q) {
             return Ok(None);
         }
-        let Some(row) = row else {
-            return Err(unknown());
+        let Some(r) = ref_value::<E>(self.b, q, name)? else {
+            return Ok(None);
         };
-        let col = self.b.names.iter().position(|n| eq_ci(n.as_slice(), name));
-        let rowid = Expr::TrigValue(Literal::Integer(row.rowid), Some(Affinity::Integer), None);
-        match col {
-            Some(i) if Some(i) == self.b.alias => Ok(Some(rowid)),
-            Some(i) => {
-                let v = row.vals.get(i).unwrap_or(&OwnedValue::Null);
-                let coll = self.b.colls.get(i).copied().flatten();
-                Ok(Some(Expr::TrigValue(self.literal::<E>(v)?, None, coll)))
-            }
-            None if !self.b.view && crate::query::is_rowid_name(name) => Ok(Some(rowid)),
-            None => Err(unknown()),
-        }
+        Ok(Some(match r {
+            Ref::Rowid(i) => Expr::TrigValue(Literal::Integer(i), Some(Affinity::Integer), None),
+            Ref::Col(v, coll) => Expr::TrigValue(self.literal::<E>(v)?, None, coll),
+        }))
     }
 
     fn ast<E>(&mut self, ast: &mut Ast) -> Result<(), E> {

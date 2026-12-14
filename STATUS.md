@@ -15,6 +15,73 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### Parity: TEMP triggers on main tables (2026-12-14, issue #57, first part)
+
+**Built** (new `xl` leaf `temp_triggers` = `triggers` + `attach`; ADR
+0004). `CREATE TEMP TRIGGER ... ON t` / `ON main.t` / `CREATE TRIGGER
+temp.x ON t` on a main table lives in the TEMP database (its row stored
+as the pin stores it: TEMP stripped, the qualifier kept) and is bound to
+main's `t` at CREATE (`TriggerDef::foreign`, `TrigState::main_bound`; a
+later TEMP `t` does not capture it). Main's `trigger_target` puts these
+first, in creation order. Each program statement is rewritten as text
+with NEW / OLD as SQL literals of their type and collation
+(`trigger::literal`, `sql::trig::ref_value`; the rowid as `CAST(n AS
+INTEGER)`, a column collation as `(lit COLLATE x)`, the inherited
+conflict action written in) and run through main's full `prepare`, so
+names resolve temp, main, then attached and qualified targets (legal in
+TEMP triggers only, `Limits::temp_trigger`) route as statements do.
+A routed child statement run inside a trigger joins a cross-database
+frame (`TrigState::xdb`): the firing nest is copied in (depth limit,
+`in_program`), a statement savepoint opens there inside a transaction,
+or a transaction begins in autocommit; the top-level statement releases
+or rolls back every one with itself (OR FAIL keeps: `xdb_keep`), and an
+autocommit commit runs `commit_all` (one super-journal,
+`auto_commit_all!`). RAISE messages and failure resolutions come back
+to main. Errors in a body are found at prepare (`validate_foreign`, one
+level). `DROP TABLE main.t` drops its TEMP triggers; ALTER RENAME /
+RENAME COLUMN / DROP COLUMN of such a table is refused. Also, in every
+profile: `CREATE TEMP TRIGGER ... ON aux.t` is no longer routed to a
+TEMP table named `t`.
+
+**Evidence.** `tests/temp_triggers_v17.rs` (vs the live 3.54.1 pin,
+built from better-sqlite3 13.2.0's amalgamation + `shell.c.in`): firing
+order, binding and CREATE errors, WHEN / UPDATE OF / RAISE(IGNORE),
+attached tables' own triggers, savepoints, OR FAIL, RAISE(ROLLBACK),
+recursion and the depth limit, upsert, RETURNING, REPLACE, changes(),
+literal fidelity (reals, -0.0, integer extremes, blobs, Unicode,
+infinities, NOCASE, rowid aliases), FK actions, rolled-back CREATE /
+DROP, documented refusals, and 200 generated scripts (INSERT / UPDATE /
+DELETE / REPLACE under conflict clauses, transactions and savepoints;
+the corpus asserts it reaches failures and attached writes).
+`tests/crash.rs` `v17_crash_temp_trigger_writes_three_databases`: an
+autocommit INSERT whose TEMP trigger writes two attached files, killed
+at every write / sync, recovers all three to one side, as the pin does.
+`cargo test --workspace` with the pin: all green after updating
+`attach_v17::documented_refusals` and `triggers_v16`'s old refusal test.
+`examples/xl.rs` checks the documented output.
+
+**Size.** tiny +0, full -128 B (codegen), max +104 B (the step dispatch
+`step_of`, the ON-table qualifier fix, `Plan::CreateTrigger::foreign`),
+xl +14,304 B (the leaf). Justification for xl: it is the issue's
+feature, ~1.1% of xl's code, inside its 1.25 MiB budget; in `max` it
+measured +17,736 B, past the 1 MiB hard budget, so it is an xl leaf.
+
+**Honest gaps** (follow-up issues).
+- TEMP triggers on attached tables, and TEMP triggers on TEMP tables
+  whose bodies write another database, are refused (`Unsupported`).
+- TEMP INSTEAD OF triggers on main views are refused.
+- ALTER TABLE RENAME / RENAME COLUMN / DROP COLUMN of a main table with
+  TEMP triggers is refused (the pin rewrites the triggers' text).
+- NEW / OLD text holding a NUL byte or invalid UTF-8 is refused in such
+  a trigger (literal text); an explicit COLLATE on NEW.x in the body
+  stacks on the column's (the pin's precedence matches in the probed
+  cases only).
+- More than 10 TEMP triggers on one table fire in creation order (the
+  pin's hash order differs there).
+- Prepare-time validation of bodies is one level deep.
+- Item 2 of the issue (index access when an attached / TEMP write reads
+  main's tables) is not addressed here.
+
 ### Tooling: CI runs on `cargo xtask` (2026-12-11, ADR 0009)
 
 **Built.** `xtask/` (workspace member, `publish = false`, `smop` 0.4 with
@@ -2688,7 +2755,7 @@ out-of-line `att_source` and one boxed future per database measured no
 smaller and were not kept.
 
 **Honest gaps.**
-- (still open after v0.17 attach_access, its item 2) TEMP triggers on main or attached tables, and
+- (on main tables: closed in v0.17 temp_triggers, `xl`; the rest still open) TEMP triggers on main or attached tables, and
   TEMP triggers writing another database's table (qualified or not),
   are refused (`Unsupported`) or fail when they fire; see "Not closed"
   above. Non-TEMP triggers' qualified writes are the pin's error

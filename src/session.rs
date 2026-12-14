@@ -78,6 +78,27 @@ macro_rules! auto_commit {
     }};
 }
 
+/// [`auto_commit!`], first committing the attached databases a TEMP
+/// trigger wrote (v0.17, #57; `Connection::xdb_commit`). Builds
+/// without both leaves expand to `auto_commit!` itself.
+#[cfg(feature = "temp_triggers")]
+macro_rules! auto_commit_all {
+    ($c:expr) => {{
+        if $c.trig.xdb.is_empty() {
+            auto_commit!($c)
+        } else {
+            match $c.xdb_commit().await {
+                Ok(()) => auto_commit!($c),
+                Err(e) => Err(e),
+            }
+        }
+    }};
+}
+#[cfg(not(feature = "temp_triggers"))]
+macro_rules! auto_commit_all {
+    ($c:expr) => {{ auto_commit!($c) }};
+}
+
 /// A new table's or index's root page: in an auto-vacuum file
 /// (v0.16, `autovacuum`) the pin's slot after the largest root
 /// (`crate::autovac::alloc_root`), elsewhere any page. A macro, so
@@ -113,8 +134,9 @@ mod eqp;
 mod errname;
 
 /// A boxed `Connection::prepare` future (v0.16, `explain`: the
-/// EXPLAIN QUERY PLAN prepare recurses).
-#[cfg(feature = "explain")]
+/// EXPLAIN QUERY PLAN prepare recurses; v0.17, a TEMP trigger
+/// program prepares its statements while one runs).
+#[cfg(any(feature = "explain", feature = "temp_triggers"))]
 type Prep<'a, 'f, S> = core::pin::Pin<
     Box<dyn core::future::Future<Output = Result<Statement<'a, S>, <S as Storage>::Error>> + 'f>,
 >;
@@ -543,6 +565,10 @@ impl Config {
             expr_depth: self.max_expr_depth,
             #[cfg(feature = "query")]
             parser_depth: self.max_parser_depth,
+            #[cfg(feature = "temp_triggers")]
+            temp_trigger: false,
+            #[cfg(feature = "temp_triggers")]
+            in_trig: false,
         }
     }
     pub fn page_size(mut self, n: u32) -> Config {
@@ -1029,13 +1055,14 @@ enum Plan {
     /// `CREATE TRIGGER` (v0.16, `triggers`): the span of the
     /// statement text the stored text keeps (from the bare name to
     /// END), the name and the table; `skip` is the IF NOT EXISTS
-    /// no-op.
+    /// no-op; `foreign`: a TEMP trigger on a main table (v0.17, #57).
     #[cfg(feature = "triggers")]
     CreateTrigger {
         span: (usize, usize),
         name: AVec<u8>,
         table: AVec<u8>,
         skip: bool,
+        foreign: bool,
     },
     /// `DROP TRIGGER` (v0.16, `triggers`); `None` is the IF EXISTS
     /// no-op.
@@ -1655,6 +1682,21 @@ pub struct Connection<S: Storage> {
 }
 
 impl<S: Storage> Connection<S> {
+    /// The parser limits of this connection's statements: the TEMP
+    /// database's triggers may write schema-qualified tables (v0.17,
+    /// #57; `Limits::temp_trigger`).
+    #[inline]
+    pub(super) fn lim(&self) -> crate::sql::parser::Limits {
+        #[cfg_attr(not(feature = "temp_triggers"), allow(unused_mut))]
+        let mut l = self.cfg.limits();
+        #[cfg(feature = "temp_triggers")]
+        {
+            l.temp_trigger = self.is_temp;
+            l.in_trig = self.in_trigger();
+        }
+        l
+    }
+
     /// Open (creating if empty) a database on `storage`, recovering
     /// any hot journal, and build the schema catalog.
     pub async fn open(storage: S, cfg: Config) -> Result<Connection<S>, S::Error> {
@@ -1762,8 +1804,13 @@ impl<S: Storage> Connection<S> {
         {
             self.catalog = Catalog::empty(self.pager.schema_cookie().wrapping_add(1));
         }
-        self.catalog =
-            build_catalog(&mut self.pager, &self.catalog_arena, self.cfg.limits()).await?;
+        let lim = self.lim();
+        self.catalog = build_catalog(&mut self.pager, &self.catalog_arena, lim).await?;
+        // The TEMP database's triggers on main tables (v0.17, #57).
+        #[cfg(feature = "temp_triggers")]
+        if self.is_temp {
+            self.mark_foreign();
+        }
         #[cfg(feature = "without_rowid")]
         {
             let (t, i) = crate::wr::layouts(&self.catalog, &self.catalog_arena);
@@ -1862,14 +1909,26 @@ impl<S: Storage> Connection<S> {
             return kept!(eqp.await);
         }
         // A new statement reads the clock afresh (v0.16, `datetime`).
+        // (v0.17, #57: a TEMP trigger program's statement, prepared
+        // while the statement that fired it runs, shares its clock,
+        // its rows' handles and the other databases' tables it read.)
+        #[cfg(feature = "temp_triggers")]
+        let nested = self.in_trigger();
+        #[cfg(not(feature = "temp_triggers"))]
+        #[allow(unused_variables)]
+        let nested = false;
         #[cfg(feature = "datetime")]
-        let clock_id = self.env.claim_clock();
+        let clock_id = if nested {
+            self.env.now_owner.get()
+        } else {
+            self.env.claim_clock()
+        };
         if self.pager.schema_cookie() != self.catalog.cookie {
             kept!(self.rebuild_catalog().await)?;
         }
         // A new statement's rows take new handles (v0.16).
         #[cfg(feature = "without_rowid")]
-        {
+        if !nested {
             self.pager.wr.clear_handles();
             if let Some(t) = self.temp.as_mut() {
                 t.pager.wr.clear_handles();
@@ -1935,7 +1994,7 @@ impl<S: Storage> Connection<S> {
         // is routed first (`session::attach`); the tables of other
         // databases the last one read are forgotten.
         #[cfg(feature = "attach")]
-        if self.alias.is_none() && !self.is_temp {
+        if self.alias.is_none() && !self.is_temp && !nested {
             self.ext.borrow_mut().clear();
         }
         #[cfg(feature = "attach")]
@@ -1982,11 +2041,7 @@ impl<S: Storage> Connection<S> {
             #[cfg(feature = "sql")]
             Some(p) => (Ast::Begin, p),
             _ => {
-                let ast = kept!(crate::sql::parse::<S::Error>(
-                    main_text,
-                    &arena,
-                    self.cfg.limits()
-                ))?;
+                let ast = kept!(crate::sql::parse::<S::Error>(main_text, &arena, self.lim()))?;
                 let plan = kept!(self.plan(&arena, &ast))?;
                 (ast, plan)
             }
@@ -2003,11 +2058,15 @@ impl<S: Storage> Connection<S> {
                     Plan::Maint(_) => &b"SELECT 1"[..],
                     _ => return kept!(Err(Error::Unsupported)),
                 };
-                let (_, table) = kept!(crate::sql::parse_params::<S::Error>(
-                    t,
-                    &arena,
-                    self.cfg.limits()
-                ))?;
+                // (The other database's statement: a TEMP trigger's
+                // body may write qualified tables, v0.17, #57.)
+                #[cfg_attr(not(feature = "temp_triggers"), allow(unused_mut))]
+                let mut lim = self.lim();
+                #[cfg(feature = "temp_triggers")]
+                {
+                    lim.temp_trigger = true;
+                }
+                let (_, table) = kept!(crate::sql::parse_params::<S::Error>(t, &arena, lim))?;
                 let mut values = AVec::new();
                 for _ in 0..table.count {
                     values.push(OwnedValue::Null);
@@ -2035,6 +2094,15 @@ impl<S: Storage> Connection<S> {
                 kept!(self.prepare_params(main_text, lexed, &arena))?
             }
         };
+        // The TEMP triggers a write of a main table may fire resolve
+        // when it is prepared, as on the pin (v0.17, #57).
+        #[cfg(feature = "temp_triggers")]
+        if !nested && self.temp.is_some() && self.main_db() {
+            let v: core::pin::Pin<
+                Box<dyn core::future::Future<Output = Result<(), S::Error>> + '_>,
+            > = Box::pin(self.validate_foreign(&ast, &arena));
+            kept!(v.await)?;
+        }
         let row_ckpt = arena.checkpoint();
         Ok(Statement {
             #[cfg(feature = "datetime")]
@@ -2180,7 +2248,15 @@ impl<S: Storage> Connection<S> {
         let Ok(t) = core::str::from_utf8(text.as_slice()) else {
             return Err(Error::Unsupported);
         };
+        // A TEMP trigger's statement is prepared as one there too
+        // (v0.17, #57).
+        #[cfg(feature = "temp_triggers")]
+        let nest = self.in_trigger().then(|| self.trig.stack.clone());
         let c = self.temp_conn().await?;
+        #[cfg(feature = "temp_triggers")]
+        if let Some(st) = &nest {
+            trigger::xdb_enter(c, st.as_slice(), None, true);
+        }
         let prep: core::pin::Pin<
             Box<
                 dyn core::future::Future<
@@ -2191,7 +2267,12 @@ impl<S: Storage> Connection<S> {
                     > + '_,
             >,
         > = Box::pin(c.prepare(t));
-        let width = prep.await.map_err(temp::mem_err)?.column_count();
+        let width = prep.await.map(|st| st.column_count());
+        #[cfg(feature = "temp_triggers")]
+        if nest.is_some() {
+            trigger::xdb_leave(c);
+        }
+        let width = width.map_err(temp::mem_err)?;
         Ok(Plan::Temp {
             sql: text,
             width,
@@ -2219,13 +2300,10 @@ impl<S: Storage> Connection<S> {
         arena: &Arena,
     ) -> Result<(Ast, Plan, Binds), S::Error> {
         let (ast, table) = match lexed {
-            Some(l) => crate::sql::parser::parse_params_lexed::<S::Error>(
-                sql,
-                l,
-                arena,
-                self.cfg.limits(),
-            )?,
-            None => crate::sql::parse_params::<S::Error>(sql, arena, self.cfg.limits())?,
+            Some(l) => {
+                crate::sql::parser::parse_params_lexed::<S::Error>(sql, l, arena, self.lim())?
+            }
+            None => crate::sql::parse_params::<S::Error>(sql, arena, self.lim())?,
         };
         let plan_ckpt = arena.checkpoint();
         let mut binds = Binds {
@@ -2566,14 +2644,14 @@ impl<S: Storage> Connection<S> {
                     if !crate::rules::has_big_hex::<S::Error>(
                         handle_bytes(arena, *h),
                         arena,
-                        self.cfg.limits(),
+                        self.lim(),
                     )? {
                         kept.push(*h);
                     }
                 }
                 crate::rules::validate_def::<S::Error>(
                     arena,
-                    self.cfg.limits(),
+                    self.lim(),
                     handle_bytes(arena, *name),
                     columns.as_slice(),
                     pk_columns.as_slice(),
@@ -2586,7 +2664,7 @@ impl<S: Storage> Connection<S> {
                 if self.prag.like_redefined
                     && crate::rules::gen_uses_like::<S::Error>(
                         arena,
-                        self.cfg.limits(),
+                        self.lim(),
                         columns.as_slice(),
                     )?
                 {
@@ -3175,12 +3253,11 @@ impl<S: Storage> Connection<S> {
                 let new_default = match column.default_expr {
                     Some(h) if !column.generated => {
                         let dt = handle_bytes(arena, h);
-                        if crate::rules::alter_default_ok::<S::Error>(dt, arena, self.cfg.limits())?
-                        {
+                        if crate::rules::alter_default_ok::<S::Error>(dt, arena, self.lim())? {
                             crate::rules::eval_default::<S::Error>(
                                 dt,
                                 arena,
-                                self.cfg.limits(),
+                                self.lim(),
                                 &mut crate::rules::Clock::new(None),
                                 Some(&self.env),
                             )?
@@ -3223,7 +3300,7 @@ impl<S: Storage> Connection<S> {
                     #[cfg(feature = "sql")]
                     strict,
                     ..
-                } = crate::sql::parse::<S::Error>(new_sql.as_slice(), arena, self.cfg.limits())?
+                } = crate::sql::parse::<S::Error>(new_sql.as_slice(), arena, self.lim())?
                 else {
                     return Err(Error::Unsupported);
                 };
@@ -3234,7 +3311,7 @@ impl<S: Storage> Connection<S> {
                 #[allow(unused_mut)]
                 let mut rules = crate::rules::validate_def::<S::Error>(
                     arena,
-                    self.cfg.limits(),
+                    self.lim(),
                     tname,
                     ncols_def.as_slice(),
                     pk_columns.as_slice(),
@@ -3251,7 +3328,7 @@ impl<S: Storage> Connection<S> {
                 if self.prag.like_redefined
                     && crate::rules::gen_uses_like::<S::Error>(
                         arena,
-                        self.cfg.limits(),
+                        self.lim(),
                         ncols_def.as_slice(),
                     )?
                 {
@@ -3704,7 +3781,7 @@ impl<S: Storage> Connection<S> {
         #[allow(unused_mut)]
         let mut rules = crate::rules::plan_rules::<S::Error>(
             arena,
-            self.cfg.limits(),
+            self.lim(),
             handle_bytes(ca, t.name),
             specs.as_slice(),
             t.rowid_alias,
@@ -3740,7 +3817,7 @@ impl<S: Storage> Connection<S> {
             Some(h) => crate::rules::eval_default::<S::Error>(
                 handle_bytes(&self.catalog_arena, h),
                 arena,
-                self.cfg.limits(),
+                self.lim(),
                 clock,
                 Some(&self.env),
             ),
@@ -3765,7 +3842,7 @@ impl<S: Storage> Connection<S> {
         let (r, row) = crate::rules::prepare_default::<S::Error>(
             handle_bytes(&self.catalog_arena, h),
             arena,
-            self.cfg.limits(),
+            self.lim(),
             clock,
         )?;
         let v = crate::rules::eval_prepared_default::<S::Error>(&r, &row, Some(&self.env))?;
@@ -8841,6 +8918,23 @@ impl<'c, S: Storage> Statement<'c, S> {
         self.close_stmt(r.is_err()).await;
         #[cfg(feature = "foreign_keys")]
         self.fk_stmt_end(r.is_err(), was_txn);
+        // The other databases its TEMP triggers wrote end with it
+        // (v0.17, #57).
+        #[cfg(feature = "temp_triggers")]
+        let r = if self.conn.in_program() {
+            r
+        } else {
+            let keep = core::mem::take(&mut self.conn.trig.xdb_keep);
+            if self.conn.trig.xdb.is_empty() {
+                r
+            } else {
+                let end = self.conn.xdb_end(r.is_ok() || keep).await;
+                match (r, end) {
+                    (Ok(s), Err(e)) => kept!(Err(e)).map(|()| s),
+                    (r, _) => r,
+                }
+            }
+        };
         // A failure that ended the transaction (OR ROLLBACK, an
         // I/O-class error) ends the TEMP database's too.
         #[cfg(feature = "sql")]
@@ -10203,7 +10297,7 @@ impl<'c, S: Storage> Statement<'c, S> {
             let committed = if self.conn.explicit_txn {
                 Ok(())
             } else {
-                auto_commit!(self.conn)
+                auto_commit_all!(self.conn)
             };
             return match committed {
                 Ok(()) => {
@@ -10290,7 +10384,7 @@ impl<'c, S: Storage> Statement<'c, S> {
             self.fk_end_commit().await?;
             #[cfg(not(feature = "foreign_keys"))]
             if !self.conn.explicit_txn {
-                auto_commit!(self.conn)?;
+                auto_commit_all!(self.conn)?;
             }
             self.conn.env.finish(true);
             return Ok(());
@@ -10326,7 +10420,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         self.fk_end_commit().await?;
         #[cfg(not(feature = "foreign_keys"))]
         if !self.conn.explicit_txn {
-            auto_commit!(self.conn)?;
+            auto_commit_all!(self.conn)?;
         }
         #[cfg(feature = "sql")]
         self.conn.env.finish(true);
@@ -12745,7 +12839,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         self.fk_end_commit().await?;
         #[cfg(not(feature = "foreign_keys"))]
         if !self.conn.explicit_txn {
-            auto_commit!(self.conn)?;
+            auto_commit_all!(self.conn)?;
         }
         #[cfg(feature = "sql")]
         self.conn.env.finish(true);
@@ -12962,7 +13056,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         self.fk_end_commit().await?;
         #[cfg(not(feature = "foreign_keys"))]
         if !self.conn.explicit_txn {
-            auto_commit!(self.conn)?;
+            auto_commit_all!(self.conn)?;
         }
         #[cfg(feature = "sql")]
         self.conn.env.finish(true);
@@ -13029,6 +13123,9 @@ impl<'c, S: Storage> Statement<'c, S> {
         // v0.16 (`foreign_keys`): the pin's implicit DELETE first.
         #[cfg(feature = "foreign_keys")]
         self.fk_drop(name_b.as_slice()).await?;
+        // The TEMP triggers on it go with it too (v0.17, #57).
+        #[cfg(feature = "temp_triggers")]
+        self.conn.drop_foreign(name_b.as_slice()).await?;
         // Schema rowids: the table's own row plus every index
         // row it owns (explicit and implicit alike).
         let mut schema_rowids = AVec::new();
@@ -13048,6 +13145,11 @@ impl<'c, S: Storage> Statement<'c, S> {
                     // triggers go with it, as on the pin.
                     let is_index_row = matches!(&values.as_slice()[0], Value::Text(t) if eq_ci(t, b"index") || eq_ci(t, b"trigger"))
                         && matches!(&values.as_slice()[2], Value::Text(n) if eq_ci(n, name_b.as_slice()));
+                    // (Not a TEMP trigger on a main table of the name,
+                    // v0.17, #57.)
+                    #[cfg(feature = "temp_triggers")]
+                    let is_index_row = is_index_row
+                        && !matches!(&values.as_slice()[1], Value::Text(n) if self.conn.is_foreign_trigger(n));
                     if is_table_row || is_index_row {
                         schema_rowids.push(rowid);
                     }
@@ -13141,7 +13243,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         }
         #[cfg(not(feature = "foreign_keys"))]
         if !self.conn.explicit_txn {
-            auto_commit!(self.conn)?;
+            auto_commit_all!(self.conn)?;
         }
         Ok(())
     }
