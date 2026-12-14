@@ -8,6 +8,12 @@
 //! repacked, freeblocks and fragmented bytes vanish — at O(page)
 //! cost per insert. The format's logical rules (sorted pointer
 //! array, divider keys, overflow thresholds) are all honoured.
+//!
+//! The exception (#9): an index entry that fits its leaf goes in in
+//! place, as the pin's `insertCell` puts it (`index_leaf_insert_in_place`:
+//! a freeblock or the top of the gap, defragmenting first when needed,
+//! and a one-slot shift of the pointer array). Its cost does not grow
+//! with the cells on the page, and the leaf's bytes are the pin's.
 
 use crate::arena::AVec;
 use crate::error::{Error, Result, SchemaKind};
@@ -3870,12 +3876,9 @@ fn padded_cell_len(total: usize) -> usize {
 }
 
 /// `index_search_pos` over a page image: parses only the cells the
-/// binary search visits (not all of them into owned copies). Every
-/// cell is still validated (layout only, no allocation), so a corrupt
-/// page errors as when the whole page was parsed. Returns the
-/// position and the summed on-page length of the cells, and leaves
-/// each cell's `(offset, on-page length)` in `spans` (cleared first)
-/// so `write_index_leaf_inserted` need not lay the cells out again.
+/// binary search visits, as the pin's `sqlite3BtreeIndexMoveto` does
+/// (no walk over every cell; a cell the search reads is validated
+/// before it is compared).
 #[cfg(feature = "indexes")]
 #[allow(clippy::too_many_arguments)]
 async fn index_search_raw<S: Storage>(
@@ -3886,42 +3889,11 @@ async fn index_search_raw<S: Storage>(
     probe: &IndexEntry,
     nfields: usize,
     desc: &[KeyOrder],
-    spans: &mut AVec<(u16, u16)>,
-) -> Result<(usize, usize), S::Error> {
+) -> Result<usize, S::Error> {
     use core::cmp::Ordering;
     let usable = pager.usable() as usize;
     let interior = h.kind == KIND_INTERIOR_INDEX;
     let n = usize::from(h.ncell);
-    let mut sum = 0usize;
-    spans.clear();
-    spans.try_reserve(n)?;
-    // A payload under 128 bytes that stays local (`index_local`'s X)
-    // is a 1-byte length varint and its payload: lay that cell out
-    // inline. Anything else, every error included, takes
-    // `index_cell_layout`.
-    let child_len = if interior { 4 } else { 0 };
-    let max_local = index_max_local(usable);
-    for i in 0..n {
-        let ptr = cell_ptr::<S::Error>(bytes, h, i, page)?;
-        let total = match bytes.get(ptr + child_len) {
-            Some(&b)
-                if b < 0x80
-                    && usize::from(b) <= max_local
-                    && ptr + child_len + 1 + usize::from(b) <= bytes.len() =>
-            {
-                child_len + 1 + usize::from(b)
-            }
-            _ => index_cell_layout::<S::Error>(bytes, ptr, usable, page, interior)?.total,
-        };
-        sum += padded_cell_len(total);
-        // Both fit: a cell offset is a u16 on the page, and an index
-        // cell's local part is capped well below 64 KiB.
-        let span = (
-            u16::try_from(ptr).map_err(|_| Error::CorruptPage { page })?,
-            u16::try_from(total).map_err(|_| Error::CorruptPage { page })?,
-        );
-        spans.push(span);
-    }
     let (mut lo, mut hi) = (0usize, n);
     // A visited cell whose payload is all on the page is compared
     // in place (its fields borrowed from `bytes`); one that spills
@@ -3970,98 +3942,292 @@ async fn index_search_raw<S: Storage>(
             Ordering::Greater => lo = mid + 1,
         }
     }
-    Ok((lo, sum))
+    Ok(lo)
 }
 
-/// Write index leaf `page` as its image `old` with `new` inserted at
-/// `pos`: the bytes `write_index_page` would build from the parsed
-/// cells, copying each cell straight from `old`. `spans` holds each
-/// old cell's `(offset, on-page length)` as `index_search_raw`
-/// validated them.
+/// Free bytes on index leaf `page` as the pin's
+/// `btreeComputeFreeSpace` counts them: the gap between the pointer
+/// array and the cell content, the fragmented bytes and every
+/// freeblock. It walks the freeblock chain only, never the cells.
 #[cfg(feature = "indexes")]
-async fn write_index_leaf_inserted<S: Storage>(
+fn index_leaf_free<E>(bytes: &[u8], h: &PageHead, page: u32, usable: usize) -> Result<usize, E> {
+    let corrupt = || Error::CorruptPage { page };
+    if bytes.len() < usable {
+        return Err(corrupt());
+    }
+    let top = h.content_start;
+    let first = h.hdr_off + h.hdr_len + 2 * usize::from(h.ncell);
+    let mut free = usize::from(h.frag) + top;
+    let mut pc = usize::from(h.first_freeblock);
+    if pc > 0 {
+        if pc < top {
+            return Err(corrupt());
+        }
+        loop {
+            if pc + 4 > usable {
+                return Err(corrupt());
+            }
+            let next = usize::from(be_u16(bytes, pc));
+            let size = usize::from(be_u16(bytes, pc + 2));
+            if size < 4 {
+                return Err(corrupt());
+            }
+            free += size;
+            if next <= pc + size + 3 {
+                if next > 0 || pc + size > usable {
+                    return Err(corrupt());
+                }
+                break;
+            }
+            pc = next;
+        }
+    }
+    if free > usable || free < first {
+        return Err(corrupt());
+    }
+    Ok(free - first)
+}
+
+/// Insert `cell` as cell `pos` of index leaf `page` without
+/// rebuilding the page: the pin's `insertCell`. The caller checked
+/// that `nfree` (`index_leaf_free`) holds the cell and its pointer.
+/// The cell's bytes come from a freeblock or the top of the gap
+/// (`allocate_space`), and the pointer array shifts up by one slot,
+/// so the page gets the bytes the pin's insert gives it.
+#[cfg(feature = "indexes")]
+async fn index_leaf_insert_in_place<S: Storage>(
     pager: &mut Pager<S>,
     page: u32,
-    old: &[u8],
     pos: usize,
-    new: &IndexCell,
-    spans: &[(u16, u16)],
+    cell: &[u8],
+    nfree: usize,
 ) -> Result<(), S::Error> {
-    let h = head::<S::Error>(old, page)?;
+    let usable = pager.usable() as usize;
+    let idx = pager.dirty_page(page).await?;
+    let data = pager.frame_data_mut(idx);
+    let h = head::<S::Error>(data, page)?;
     let n = usize::from(h.ncell);
-    if spans.len() != n {
+    if pos > n || h.kind != KIND_LEAF_INDEX {
         return Err(Error::CorruptPage { page });
     }
-    let idx = pager.dirty_page(page).await?;
-    let out = pager.frame_data_mut(idx);
-    // The cells land back to back from the page end in key order.
-    // Old cells that already sit back to back (the next one in key
-    // order just below the last) are copied as one run, so a page
-    // written this way before costs two copies, not one per cell.
-    // The bytes are those of zeroing the page and copying each cell
-    // (its padding read from `old`, zero past the page end) in turn.
-    let mut content = out.len();
-    // The pending run: `old[run_at..run_end]`, not yet copied.
-    let (mut run_at, mut run_end) = (0usize, 0usize);
-    for j in 0..=n {
-        let ptr = if j == pos {
-            flush_run(out, old, run_at, run_end, content, page)?;
-            (run_at, run_end) = (0, 0);
-            content -= new.bytes.len();
-            out[content..content + new.bytes.len()].copy_from_slice(new.bytes.as_slice());
-            content
-        } else {
-            let src = if j < pos { j } else { j - 1 };
-            let (at, total) = (usize::from(spans[src].0), usize::from(spans[src].1));
-            let len = padded_cell_len(total);
-            if run_end == 0 || at + len != run_at {
-                flush_run(out, old, run_at, run_end, content, page)?;
-                run_end = at + len;
-            }
-            run_at = at;
-            content -= len;
-            content
-        };
-        out[8 + 2 * j] = (ptr >> 8) as u8;
-        out[9 + 2 * j] = ptr as u8;
+    let at = allocate_space::<S::Error>(data, &h, page, usable, cell.len(), nfree)?;
+    let ptrs = h.hdr_off + h.hdr_len;
+    // `allocate_space` keeps the new cell above the grown pointer
+    // array and inside the usable area.
+    if at < ptrs + 2 * (n + 1) || at + cell.len() > usable {
+        return Err(Error::CorruptPage { page });
     }
-    flush_run(out, old, run_at, run_end, content, page)?;
-    // The caller checked the cells fit, so the pointer array ends at
-    // or below `content`.
-    out.get_mut(8 + 2 * (n + 1)..content)
-        .ok_or(Error::CorruptPage { page })?
-        .fill(0);
-    out[0] = KIND_LEAF_INDEX;
-    put_be_u16(out, 1, 0);
-    put_be_u16(out, 3, (n + 1) as u16);
-    put_be_u16(out, 5, content_code(content));
-    out[7] = 0;
+    data[at..at + cell.len()].copy_from_slice(cell);
+    data.copy_within(ptrs + 2 * pos..ptrs + 2 * n, ptrs + 2 * pos + 2);
+    put_be_u16(data, ptrs + 2 * pos, at as u16);
+    put_be_u16(data, h.hdr_off + 3, (n + 1) as u16);
     Ok(())
 }
 
-/// Copy the run `old[at..end]` of `write_index_leaf_inserted` to
-/// `out[dst..]`, zero past the end of `old` (a padded cell at the
-/// page end). An empty run (`end == 0`) copies nothing.
+/// The pin's `allocateSpace`: find `nbyte` bytes for a new cell on
+/// the page `data` (whose header is `h`) and return their offset.
+/// A freeblock comes first, then the top of the gap, defragmenting
+/// the page when the gap alone is too small.
 #[cfg(feature = "indexes")]
-fn flush_run<E>(
-    out: &mut [u8],
-    old: &[u8],
-    at: usize,
-    end: usize,
-    dst: usize,
+fn allocate_space<E>(
+    data: &mut [u8],
+    h: &PageHead,
     page: u32,
-) -> Result<(), E> {
-    if end == 0 {
-        return Ok(());
+    usable: usize,
+    nbyte: usize,
+    nfree: usize,
+) -> Result<usize, E> {
+    let corrupt = || Error::CorruptPage { page };
+    let hdr = h.hdr_off;
+    let gap = hdr + h.hdr_len + 2 * usize::from(h.ncell);
+    let raw = usize::from(be_u16(data, hdr + 5));
+    let mut top = if gap > raw {
+        if raw == 0 && usable == 65536 {
+            65536
+        } else {
+            return Err(corrupt());
+        }
+    } else if raw > usable {
+        return Err(corrupt());
+    } else {
+        raw
+    };
+    if (data[hdr + 2] != 0 || data[hdr + 1] != 0)
+        && gap + 2 <= top
+        && let Some(at) = page_find_slot::<E>(data, hdr, page, usable, nbyte)?
+    {
+        if at <= gap {
+            return Err(corrupt());
+        }
+        return Ok(at);
     }
-    let have = end.min(old.len());
-    let src = old.get(at..have).ok_or(Error::CorruptPage { page })?;
-    let to = out
-        .get_mut(dst..dst + (end - at))
-        .ok_or(Error::CorruptPage { page })?;
-    let (copied, pad) = to.split_at_mut(src.len());
-    copied.copy_from_slice(src);
-    pad.fill(0);
+    if gap + 2 + nbyte > top {
+        let spare = nfree.checked_sub(2 + nbyte).ok_or_else(corrupt)?;
+        defragment_page::<E>(data, h, page, usable, spare.min(4), nfree)?;
+        top = usize::from(be_u16(data, hdr + 5));
+        if top == 0 {
+            top = 65536;
+        }
+        if gap + 2 + nbyte > top {
+            return Err(corrupt());
+        }
+    }
+    top -= nbyte;
+    put_be_u16(data, hdr + 5, content_code(top));
+    Ok(top)
+}
+
+/// The pin's `pageFindSlot`: take `nbyte` bytes from the first
+/// freeblock big enough. A block with under 4 bytes to spare leaves
+/// the chain (its spare bytes become fragments, refused past 57);
+/// a larger one keeps its front part and gives up its tail.
+#[cfg(feature = "indexes")]
+fn page_find_slot<E>(
+    data: &mut [u8],
+    hdr: usize,
+    page: u32,
+    usable: usize,
+    nbyte: usize,
+) -> Result<Option<usize>, E> {
+    let corrupt = || Error::CorruptPage { page };
+    let mut iaddr = hdr + 1;
+    let mut pc = usize::from(be_u16(data, iaddr));
+    let maxpc = usable.checked_sub(nbyte).ok_or_else(corrupt)?;
+    while pc <= maxpc {
+        if pc + 4 > data.len() {
+            return Err(corrupt());
+        }
+        let size = usize::from(be_u16(data, pc + 2));
+        if let Some(x) = size.checked_sub(nbyte) {
+            if x < 4 {
+                if data[hdr + 7] > 57 {
+                    return Ok(None);
+                }
+                data.copy_within(pc..pc + 2, iaddr);
+                data[hdr + 7] += x as u8;
+                return Ok(Some(pc));
+            }
+            if x + pc > maxpc {
+                return Err(corrupt());
+            }
+            put_be_u16(data, pc + 2, x as u16);
+            return Ok(Some(pc + x));
+        }
+        iaddr = pc;
+        pc = usize::from(be_u16(data, pc));
+        if pc <= iaddr {
+            if pc != 0 {
+                return Err(corrupt());
+            }
+            return Ok(None);
+        }
+    }
+    if pc + 4 > maxpc + nbyte {
+        return Err(corrupt());
+    }
+    Ok(None)
+}
+
+/// The pin's `defragmentPage` for an index leaf: with at most
+/// `max_frag` fragmented bytes and one or two freeblocks, slide the
+/// cells above the freeblocks up over them; otherwise lay every cell
+/// out again from the page end in pointer order. Either way the gap
+/// then holds all `nfree` bytes but the fragments, zeroed.
+#[cfg(feature = "indexes")]
+fn defragment_page<E>(
+    data: &mut [u8],
+    h: &PageHead,
+    page: u32,
+    usable: usize,
+    max_frag: usize,
+    nfree: usize,
+) -> Result<(), E> {
+    let corrupt = || Error::CorruptPage { page };
+    let hdr = h.hdr_off;
+    let ptrs = hdr + h.hdr_len;
+    let n = usize::from(h.ncell);
+    let first = ptrs + 2 * n;
+    let mut cbrk = None;
+    if usize::from(data[hdr + 7]) <= max_frag {
+        let ifree = usize::from(be_u16(data, hdr + 1));
+        if ifree + 4 > usable {
+            return Err(corrupt());
+        }
+        if ifree != 0 {
+            let ifree2 = usize::from(be_u16(data, ifree));
+            if ifree2 + 4 > usable {
+                return Err(corrupt());
+            }
+            if ifree2 == 0 || (data[ifree2] == 0 && data[ifree2 + 1] == 0) {
+                let mut sz = usize::from(be_u16(data, ifree + 2));
+                let mut sz2 = 0usize;
+                let top = usize::from(be_u16(data, hdr + 5));
+                if top >= ifree {
+                    return Err(corrupt());
+                }
+                if ifree2 != 0 {
+                    if ifree + sz > ifree2 {
+                        return Err(corrupt());
+                    }
+                    sz2 = usize::from(be_u16(data, ifree2 + 2));
+                    if ifree2 + sz2 > usable {
+                        return Err(corrupt());
+                    }
+                    data.copy_within(ifree + sz..ifree2, ifree + sz + sz2);
+                    sz += sz2;
+                } else if ifree + sz > usable {
+                    return Err(corrupt());
+                }
+                let brk = top + sz;
+                data.copy_within(top..ifree, brk);
+                for i in 0..n {
+                    let at = ptrs + 2 * i;
+                    let pc = usize::from(be_u16(data, at));
+                    if pc < ifree {
+                        put_be_u16(data, at, (pc + sz) as u16);
+                    } else if pc < ifree2 {
+                        put_be_u16(data, at, (pc + sz2) as u16);
+                    }
+                }
+                cbrk = Some(brk);
+            }
+        }
+    }
+    let cbrk = if let Some(brk) = cbrk {
+        brk
+    } else {
+        let mut brk = usable;
+        let last = usable - 4;
+        let start = usize::from(be_u16(data, hdr + 5));
+        if n > 0 {
+            let src = copy_bytes(data.get(..usable).ok_or_else(corrupt)?);
+            let src = src.as_slice();
+            for i in 0..n {
+                let at = ptrs + 2 * i;
+                let pc = usize::from(be_u16(data, at));
+                if pc > last {
+                    return Err(corrupt());
+                }
+                let size =
+                    padded_cell_len(index_cell_layout::<E>(src, pc, usable, page, false)?.total);
+                brk = brk.checked_sub(size).ok_or_else(corrupt)?;
+                if brk < start || pc + size > usable {
+                    return Err(corrupt());
+                }
+                put_be_u16(data, at, brk as u16);
+                data[brk..brk + size].copy_from_slice(&src[pc..pc + size]);
+            }
+        }
+        data[hdr + 7] = 0;
+        brk
+    };
+    if cbrk < first || usize::from(data[hdr + 7]) + cbrk - first != nfree {
+        return Err(corrupt());
+    }
+    put_be_u16(data, hdr + 5, content_code(cbrk));
+    data[hdr + 1] = 0;
+    data[hdr + 2] = 0;
+    data[first..cbrk].fill(0);
     Ok(())
 }
 
@@ -4112,9 +4278,8 @@ pub async fn index_insert_core<S: Storage>(
     // The child index counts into the page's children array
     // (cells' children in order, then the rightmost pointer).
     let mut path: AVec<(u32, usize)> = AVec::new();
-    let mut spans: AVec<(u16, u16)> = AVec::new();
     let mut page = root;
-    let (leaf_page, leaf_snap, leaf_pos, leaf_sum) = loop {
+    let (leaf_page, leaf_snap, leaf_pos) = loop {
         let idx = pager.load(page).await?;
         let snap = copy_bytes(pager.frame_data(idx));
         let h = head::<S::Error>(snap.as_slice(), page)?;
@@ -4125,33 +4290,15 @@ pub async fn index_insert_core<S: Storage>(
             // The leaf is sorted: the probe goes before the first cell
             // above it, and a duplicate can only be a cell the binary
             // search lands on (an equal cell is never excluded).
-            let (pos, sum) = index_search_raw(
-                pager,
-                snap.as_slice(),
-                &h,
-                page,
-                &probe,
-                nfields,
-                desc,
-                &mut spans,
-            )
-            .await?;
-            break (page, snap, pos, sum);
+            let pos =
+                index_search_raw(pager, snap.as_slice(), &h, page, &probe, nfields, desc).await?;
+            break (page, snap, pos);
         }
         if h.kind != KIND_INTERIOR_INDEX {
             return Err(Error::Unsupported);
         }
-        let (child_idx, _) = index_search_raw(
-            pager,
-            snap.as_slice(),
-            &h,
-            page,
-            &probe,
-            nfields,
-            desc,
-            &mut spans,
-        )
-        .await?;
+        let child_idx =
+            index_search_raw(pager, snap.as_slice(), &h, page, &probe, nfields, desc).await?;
         let child = if child_idx < usize::from(h.ncell) {
             let ptr = cell_ptr::<S::Error>(snap.as_slice(), &h, child_idx, page)?;
             be_u32(snap.as_slice(), ptr)
@@ -4190,19 +4337,19 @@ pub async fn index_insert_core<S: Storage>(
         overflow: overflow_head,
     };
 
-    // ---- merge into the leaf in key order ----
-    // The common case, the new cell fits: rebuild the leaf image
-    // straight from the page bytes, without parsing every cell.
-    let ncell = usize::from(head::<S::Error>(leaf_snap.as_slice(), leaf_page)?.ncell);
-    let hdr_off = 0usize; // index roots are never page 1
-    if hdr_off + 8 + 2 * (ncell + 1) + leaf_sum + new_cell.bytes.len() <= usable {
-        return write_index_leaf_inserted(
+    // ---- insert into the leaf ----
+    // The common case, the new cell fits: the pin's `insertCell`,
+    // which places the cell in the page's free space and shifts the
+    // pointer array, leaving every other cell where it is.
+    let leaf_head = head::<S::Error>(leaf_snap.as_slice(), leaf_page)?;
+    let nfree = index_leaf_free::<S::Error>(leaf_snap.as_slice(), &leaf_head, leaf_page, usable)?;
+    if new_cell.bytes.len() + 2 <= nfree {
+        return index_leaf_insert_in_place(
             pager,
             leaf_page,
-            leaf_snap.as_slice(),
             leaf_pos,
-            &new_cell,
-            spans.as_slice(),
+            new_cell.bytes.as_slice(),
+            nfree,
         )
         .await;
     }
@@ -6539,5 +6686,97 @@ mod split_tests {
         // An empty weight list with one group is one empty count.
         assert_eq!(split_counts(&[], 1, 100).as_slice(), &[0]);
         assert!(insert_counts(&[], 1, 100, 1).as_slice() == [0]);
+    }
+}
+
+#[cfg(all(test, feature = "indexes"))]
+mod in_place_tests {
+    //! The in-place index-leaf insert's page arithmetic (#9) on
+    //! hand-built leaves: corrupt headers and freeblock chains are
+    //! `CorruptPage`, never a panic or an out-of-bounds write.
+    use super::*;
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    const U: usize = 512;
+    type R<T> = Result<T, core::convert::Infallible>;
+
+    /// An index leaf with `ncell` pointers and its content at `top`.
+    fn leaf(ncell: u16, top: u16, first_free: u16, frag: u8) -> Vec<u8> {
+        let mut p = vec![0u8; U];
+        p[0] = KIND_LEAF_INDEX;
+        put_be_u16(&mut p, 1, first_free);
+        put_be_u16(&mut p, 3, ncell);
+        put_be_u16(&mut p, 5, top);
+        p[7] = frag;
+        p
+    }
+
+    fn free(p: &[u8]) -> R<usize> {
+        let h = head::<core::convert::Infallible>(p, 2)?;
+        index_leaf_free(p, &h, 2, U)
+    }
+
+    fn is_corrupt<T: core::fmt::Debug>(r: R<T>) -> bool {
+        matches!(r, Err(Error::CorruptPage { page: 2 }))
+    }
+
+    #[test]
+    fn free_space_counts_gap_fragments_and_freeblocks() {
+        // Empty leaf: everything past the 8-byte header.
+        assert_eq!(free(&leaf(0, U as u16, 0, 0)).unwrap(), U - 8);
+        // One freeblock of 10 at 400, three fragments, top at 300.
+        let mut p = leaf(1, 300, 400, 3);
+        put_be_u16(&mut p, 8, 300);
+        put_be_u16(&mut p, 400, 0);
+        put_be_u16(&mut p, 402, 10);
+        assert_eq!(free(&p).unwrap(), 300 - 10 + 3 + 10);
+    }
+
+    #[test]
+    fn corrupt_free_space_is_refused() {
+        // A freeblock below the content start.
+        assert!(is_corrupt(free(&leaf(0, 300, 200, 0))));
+        // A freeblock past the page end.
+        assert!(is_corrupt(free(&leaf(0, 300, 510, 0))));
+        // A freeblock smaller than 4 bytes.
+        let mut p = leaf(0, 300, 400, 0);
+        put_be_u16(&mut p, 402, 2);
+        assert!(is_corrupt(free(&p)));
+        // A chain that points backwards.
+        let mut p = leaf(0, 300, 400, 0);
+        put_be_u16(&mut p, 400, 350);
+        put_be_u16(&mut p, 402, 4);
+        assert!(is_corrupt(free(&p)));
+        // A pointer array running into the content.
+        assert!(is_corrupt(free(&leaf(200, 300, 0, 0))));
+    }
+
+    #[test]
+    fn allocation_takes_the_gap_top() {
+        let mut p = leaf(0, U as u16, 0, 0);
+        let h = head::<core::convert::Infallible>(&p, 2).unwrap();
+        let at = allocate_space::<core::convert::Infallible>(&mut p, &h, 2, U, 20, U - 8).unwrap();
+        assert_eq!(at, U - 20);
+        assert_eq!(usize::from(be_u16(&p, 5)), U - 20);
+    }
+
+    #[test]
+    fn corrupt_freeblock_chains_are_refused_on_allocation() {
+        // A freeblock whose tail runs past the page end.
+        let mut p = leaf(0, 300, 400, 0);
+        put_be_u16(&mut p, 402, 200);
+        let h = head::<core::convert::Infallible>(&p, 2).unwrap();
+        assert!(is_corrupt(allocate_space(&mut p, &h, 2, U, 20, 400)));
+        // A chain that loops back.
+        let mut p = leaf(0, 300, 400, 0);
+        put_be_u16(&mut p, 400, 300);
+        put_be_u16(&mut p, 402, 4);
+        let h = head::<core::convert::Infallible>(&p, 2).unwrap();
+        assert!(is_corrupt(allocate_space(&mut p, &h, 2, U, 20, 400)));
+        // A defragment whose free-space total disagrees with the page.
+        let mut p = leaf(0, 20, 0, 0);
+        let h = head::<core::convert::Infallible>(&p, 2).unwrap();
+        assert!(is_corrupt(allocate_space(&mut p, &h, 2, U, 20, 100)));
     }
 }
