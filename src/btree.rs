@@ -296,8 +296,10 @@ fn build_leaf_image(page: u32, page_size: usize, cells: &[LeafCell], base: &[u8]
     img
 }
 
-/// `build_leaf_image` of `metas` with `new_cell` inserted at `pos`,
-/// copying cell bytes straight from the page image `snap`.
+/// `build_leaf_image` of `metas` with `new_cell` inserted at `pos`
+/// (or, with `replace`, put in place of the cell at `pos`), copying
+/// cell bytes straight from the page image `snap`.
+#[allow(clippy::too_many_arguments)]
 fn build_leaf_image_inserted(
     page: u32,
     page_size: usize,
@@ -306,6 +308,7 @@ fn build_leaf_image_inserted(
     pos: usize,
     new_cell: &[u8],
     base: &[u8],
+    replace: bool,
 ) -> AVec<u8> {
     let mut img = vec_zeroed(page_size);
     if page == 1 {
@@ -314,10 +317,15 @@ fn build_leaf_image_inserted(
     let hdr_off = if page == 1 { 100 } else { 0 };
     let out = img.as_mut_slice();
     let mut content = page_size;
-    let total = metas.len() + 1;
+    let total = if replace {
+        metas.len()
+    } else {
+        metas.len() + 1
+    };
     let mut k = 0usize;
     for i in 0..total {
         let src: &[u8] = if i == pos {
+            k += usize::from(replace);
             new_cell
         } else {
             let m = &metas[k];
@@ -1162,6 +1170,7 @@ pub async fn btree_insert<S: Storage>(
                 insert_pos,
                 new_cell.bytes.as_slice(),
                 base.as_slice(),
+                false,
             );
             set_page_image(pager, leaf_page, img.as_slice()).await?;
             return Ok(());
@@ -2755,6 +2764,95 @@ pub async fn btree_overwrite<S: Storage>(
         rest = tail;
         ov = next;
     }
+    Ok(true)
+}
+
+/// Replace the row `rowid` of the table rooted at `root` with
+/// `payload` in one descent, when that gives the page image
+/// `btree_delete` then `btree_insert` would: the row is on a leaf
+/// other than page 1, neither its old nor its new cell spills to
+/// overflow pages, the
+/// leaf without it is not underfull (no balance on the delete) and
+/// the leaf with the new cell still fits (no split on the insert).
+/// Both rebuild the leaf compactly in rowid order, so the image is
+/// the same. Returns `false`, having changed nothing, when any of
+/// that does not hold; the caller then deletes and inserts.
+pub async fn btree_replace<S: Storage>(
+    pager: &mut Pager<S>,
+    root: u32,
+    rowid: i64,
+    payload: &[u8],
+) -> Result<bool, S::Error> {
+    #[cfg(feature = "without_rowid")]
+    if pager.wr.table_of(root).is_some() {
+        return Ok(false);
+    }
+    #[cfg(feature = "utf16")]
+    let conv = stored_record::<S::Error>(pager.text_enc(), payload)?;
+    #[cfg(feature = "utf16")]
+    let payload = conv.as_ref().map_or(payload, |c| c.as_slice());
+    let usable = pager.usable() as usize;
+    let page_size = pager.page_size() as usize;
+    if table_leaf_local(usable, payload.len()) != payload.len() {
+        return Ok(false);
+    }
+    let mut page = root;
+    let mut hops = 0u32;
+    let (metas, pos) = loop {
+        hops = hops.saturating_add(1);
+        if hops > 64 {
+            return Err(Error::CorruptPage { page });
+        }
+        let idx = pager.load(page).await?;
+        let d = pager.frame_data(idx);
+        let h = head::<S::Error>(d, page)?;
+        if h.is_leaf() {
+            if h.kind != KIND_LEAF_TABLE {
+                return Err(Error::Unsupported);
+            }
+            let metas = leaf_cells_meta::<S::Error>(d, page, usable)?;
+            let Some(pos) = metas.iter().position(|c| c.rowid == rowid) else {
+                return Ok(false);
+            };
+            break (metas, pos);
+        }
+        let (pairs, rightmost) = interior_cells::<S::Error>(d, page)?;
+        page = pairs
+            .iter()
+            .find(|(_, k)| rowid <= *k)
+            .map_or(rightmost, |(c, _)| *c);
+    };
+    let old = metas.as_slice()[pos];
+    let mut cell = AVec::new();
+    encode_varint(payload.len() as u64, &mut cell);
+    encode_varint(rowid as u64, &mut cell);
+    cell.extend_from_slice(payload);
+    // The leaf without the row, as `btree_delete` sizes it (page 1,
+    // with its file header, is left to the delete and insert).
+    let kept =
+        8 + 2 * (metas.len() - 1) + metas.iter().map(|m| m.cell_len).sum::<usize>() - old.cell_len;
+    if page == 1
+        || old.overflow != 0
+        || (page != root && page_underfull(usable.saturating_sub(kept), usable))
+        // ... and with the new cell, as `btree_insert`'s fast path.
+        || kept + 2 + cell.len() > usable
+    {
+        return Ok(false);
+    }
+    // Journaling the page leaves its bytes as they are, so the cell
+    // offsets in `metas` still hold.
+    let idx = pager.dirty_page(page).await?;
+    let img = build_leaf_image_inserted(
+        page,
+        page_size,
+        pager.frame_data(idx),
+        metas.as_slice(),
+        pos,
+        cell.as_slice(),
+        &[],
+        true,
+    );
+    pager.frame_data_mut(idx).copy_from_slice(img.as_slice());
     Ok(true)
 }
 

@@ -11218,6 +11218,18 @@ impl<'c, S: Storage> Statement<'c, S> {
                 .await?;
         #[cfg(not(feature = "wal"))]
         let same_row = false;
+        // A record that changes size under the same rowid is put in
+        // place of the old cell in one descent when the leaf needs no
+        // balance either way (the same image as delete then insert).
+        let same_row = same_row
+            || (new_rowid == old_rowid
+                && btree::btree_replace(
+                    &mut self.conn.pager,
+                    root,
+                    old_rowid,
+                    rec_bytes.as_slice(),
+                )
+                .await?);
         if !same_row {
             btree::btree_delete(&mut self.conn.pager, root, old_rowid).await?;
             btree::btree_insert(&mut self.conn.pager, root, new_rowid, rec_bytes.as_slice())
