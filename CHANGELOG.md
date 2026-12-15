@@ -25,6 +25,21 @@ All notable changes to hipp. Versions follow the milestones in
   main table that has TEMP triggers, and NEW / OLD text values holding a NUL
   byte or invalid UTF-8 in such a trigger.
 
+### Performance: a size-changing UPDATE rewrites its leaf once
+
+- An UPDATE whose row changes size but keeps its rowid now puts the new
+  cell in place of the old one in one descent, when the leaf needs no
+  balance either way and neither cell has overflow pages. Before, it
+  deleted the row and inserted it again, so it descended the tree twice
+  and rebuilt the same leaf twice. The page bytes are the ones the
+  delete-then-insert wrote (`tests/update_replace_v17.rs`); every other
+  case still deletes and inserts.
+- New profiling harness `examples/bolt_update` (prepared primary-key
+  UPDATEs). It runs 16.4% / 13.0% / 13.6% fewer instructions at
+  n=500 / 1000 / 2000, with 12.4% fewer allocations and 20.9% fewer bytes
+  allocated at n=2000 (`docs/perf-baselines.md`). Size: tiny +124 B,
+  full +1,048 B, max +1,352 B, xl +1,376 B.
+
 ### Performance: index entries go into their leaf in place (issue #9)
 
 - An index entry whose cell fits its leaf is now inserted the way SQLite's

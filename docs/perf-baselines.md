@@ -1145,3 +1145,62 @@ fragments, and from a block's tail; both defragment paths). All three
 tests fail on 2ce282d and pass after.
 
 Size gates: tiny unchanged; full +672 B, max +592 B, xl +720 B.
+
+## A size-changing UPDATE deletes and re-inserts its row (baseline at 1f45a2f)
+
+`bolt_update` (callgrind, release + debuginfo; dhat), a new harness:
+a table with one index loaded through a prepared INSERT, then n
+prepared `UPDATE ... WHERE id = ?1` each of an in-place REAL bump, a
+size-changing TEXT rewrite and an indexed-column move. When a row's
+record changes size under the same rowid, `rewrite_stored_row` ran
+`btree_delete` and then `btree_insert`. Each descends the tree, and
+each rebuilds the same leaf: the delete from one owned `LeafCell` per
+cell (two allocations each), the insert from `leaf_cells_meta`.
+
+| n    | total Ir      |
+|------|---------------|
+| 500  | 541,815,739   |
+| 1000 | 1,258,843,718 |
+| 2000 | 2,909,545,055 |
+
+n=2000: `btree_delete` 298,499,658 inclusive (10.26%, 2,071 calls,
+`leaf_cells` 105,480,210) and `btree_insert` 128,576,080 (4.42%)
+under `rewrite_stored_row`. The largest cost, `index_delete` (57.07%,
+the indexed-column move), is open PR #90's; re-planning per execution
+(`Connection::plan` 7.58%) is issue #52. dhat at n=2000: 4,746,025
+blocks, 743,612,842 bytes, peak 925,694.
+
+Reproduce: `CARGO_PROFILE_RELEASE_DEBUG=true cargo build --release --example bolt_update`;
+`valgrind --tool=callgrind --callgrind-out-file=cg.out target/release/examples/bolt_update 2000`;
+dhat: `valgrind --tool=dhat target/release/examples/bolt_update 2000`
+
+### After: put the new cell in place of the old one (`btree_replace`)
+
+`btree_replace` descends once, reads the leaf with `leaf_cells_meta`
+and, when the delete would not balance (the leaf without the row is
+the root or not underfull) and the insert would not split (the leaf
+with the new cell fits), neither cell has overflow pages and the leaf
+is not page 1, builds the leaf once from the journaled frame with the
+new cell at the old one's slot (`build_leaf_image_inserted` with
+`replace`). That is the image
+the delete-then-insert wrote, so no file byte changes; any other case
+returns `false` untouched and the caller deletes and inserts as
+before. `tests/update_replace_v17.rs` mirrors each UPDATE on a twin
+database with a DELETE and an INSERT and requires byte-identical files
+after every statement, across the fast path and each fallback.
+
+Workload checksums are identical (25500 at n=200, 2055000 at n=2000;
+Python's sqlite3 agrees).
+
+| n    | total Ir before | total Ir after | Δ Ir        |
+|------|-----------------|----------------|-------------|
+| 500  | 541,815,739     | 452,732,846    | -16.44%     |
+| 1000 | 1,258,843,718   | 1,094,748,094  | -13.04%     |
+| 2000 | 2,909,545,055   | 2,513,570,919  | **-13.61%** |
+
+dhat at n=2000: 4,746,025 -> 4,157,677 blocks (-12.40%),
+743,612,842 -> 588,334,588 bytes (-20.88%); peak unchanged (925,694).
+Of the 2,071 size-changing rewrites, 10 still take the delete-then-insert
+path (the leaf would split).
+
+Size gates: tiny +124 B, full +1,048 B, max +1,352 B, xl +1,376 B.
