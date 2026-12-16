@@ -15497,16 +15497,30 @@ impl<'c, S: Storage> Statement<'c, S> {
                     mark_matched(&mut st.matched, idx, ri);
                     #[cfg(feature = "planner")]
                     let before = out.len();
-                    self.join_step(
-                        sources,
-                        filter,
-                        src_rows,
-                        idx + 1,
-                        acc2,
-                        &mut *st,
-                        &mut *out,
-                    )
-                    .await?;
+                    if sources.get(idx + 1).is_none() || src_rows.get(idx + 1).is_none() {
+                        // The last source: the row is complete. Test it
+                        // here, as the step's own leaf case does,
+                        // rather than box a recursive step (a future
+                        // of several KiB) for every row.
+                        let keep = match filter {
+                            None => true,
+                            Some(f) => self.where_row_sub(f, &acc2).await?,
+                        };
+                        if keep {
+                            out.push(acc2);
+                        }
+                    } else {
+                        self.join_step(
+                            sources,
+                            filter,
+                            src_rows,
+                            idx + 1,
+                            acc2,
+                            &mut *st,
+                            &mut *out,
+                        )
+                        .await?;
+                    }
                     // A semi-join source (v0.17, `planner`): its first
                     // row that made a joined row ends its loop.
                     #[cfg(feature = "planner")]

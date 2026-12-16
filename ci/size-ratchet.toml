@@ -215,7 +215,10 @@ justify_over = 4096
 # -128 B (v0.17, #57): codegen shift from the `Limits` plumbing
 # (`Connection::lim`); no `full` capability changed. Merged with
 # main (#9, PR #94): measured 522,356.
-ratchet = 522356
+# +144 B (Bolt): join_step tests a row that completes the join in
+# its row loop instead of boxing a recursive step for it (dhat bytes
+# -19.5% on bolt_filter at n=2000).
+ratchet = 522500
 budget = 524288
 statics_budget = 8192
 justify_over = 16384
@@ -424,7 +427,10 @@ justify_over = 16384
 # ON-table qualifier check (`ON aux.t` is no longer taken for a TEMP
 # `t`) and `Plan::CreateTrigger::foreign`. Merged with main (#9, PR
 # #94): measured 1,042,256 (+152 B over #9's figure).
-ratchet = 1042256
+# +136 B (Bolt): join_step tests a row that completes the join in
+# its row loop instead of boxing a recursive step for it (dhat bytes
+# -19.5% on bolt_filter at n=2000).
+ratchet = 1042392
 budget = 1048576
 statics_budget = 8192
 justify_over = 32768
@@ -613,7 +619,10 @@ justify_over = 32768
 # super-journal commit, CREATE-time binding, prepare-time validation).
 # STATUS.md. Merged with main (#9, PR #94): measured 1,164,300
 # (+14,336 B over #9's figure).
-ratchet = 1164300
+# +112 B (Bolt): join_step tests a row that completes the join in
+# its row loop instead of boxing a recursive step for it (dhat bytes
+# -19.5% on bolt_filter at n=2000).
+ratchet = 1164412
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768
