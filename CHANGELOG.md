@@ -5,6 +5,14 @@ All notable changes to hipp. Versions follow the milestones in
 
 ## Unreleased (0.17)
 
+### Performance: subquery joins stop boxing a step per row
+
+- The materialising join behind subqueries, views and CTE bodies no
+  longer allocates a boxed recursive step (about 6.5 KiB) for every row
+  of its last source. On the `bolt_filter` workload (n=2000) bytes
+  allocated drop 19.5% and the `IN (SELECT ...)` query runs 15.4% fewer
+  instructions. Answers are unchanged.
+
 ### TEMP triggers on main tables (issue #57, first part)
 
 - New leaf feature `temp_triggers` (in `xl`, the default profile; it does
