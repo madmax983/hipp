@@ -1145,3 +1145,35 @@ fragments, and from a block's tail; both defragment paths). All three
 tests fail on 2ce282d and pass after.
 
 Size gates: tiny unchanged; full +672 B, max +592 B, xl +720 B.
+
+## Table interior pages allocate one vector per divider (baseline at ea54467)
+
+Workload: `examples/bolt_overflow.rs` (new). It inserts n rows through a
+bound, prepared INSERT in one transaction. Each row has a ~6 KiB TEXT
+body that spills to overflow pages, so a table leaf holds only a few
+cells and splits every few rows. The harness then reads every third body
+by rowid, sums `length(body)` and runs a `substr` filter over all rows.
+`MemStorage`, release with debuginfo:
+
+```
+CARGO_PROFILE_RELEASE_DEBUG=true cargo build --release --example bolt_overflow
+valgrind --tool=callgrind --callgrind-out-file=cg.out target/release/examples/bolt_overflow 1000
+valgrind --tool=dhat --dhat-out-file=dh.json target/release/examples/bolt_overflow 1000
+callgrind_annotate --inclusive=yes cg.out | grep -E 'write_interior_page|interior_need|build_interior_image'
+```
+
+Each leaf split rewrites the parent interior page from its parsed
+`(child, key)` pairs. `interior_need` (which measures the page) and
+`build_interior_image` (which writes it) both encode every divider's
+varint into a fresh heap `AVec`, once per pair, on every split. The
+parent holds hundreds of pairs, so this cost grows with the table.
+
+| n    | total Ir      | `write_interior_page` incl. | `interior_need` incl. | together |
+|------|---------------|-----------------------------|-----------------------|----------|
+| 500  | 529,483,059   | 25,957,680 (4.90%)          | 18,301,180 (3.46%)    | 8.36%    |
+| 1000 | 1,163,810,955 | 89,822,602 (7.72%)          | 67,408,072 (5.79%)    | 13.51%   |
+| 2000 | 2,478,591,171 | 230,260,588 (9.29%)         | 171,667,055 (6.93%)   | 16.22%   |
+
+dhat, n=1000: 787,934 blocks / 287,568,027 B, peak 9,155,842 B.
+466,126 of those blocks (59.2%) are allocated under `interior_need` or
+`build_interior_image`. Checksums: 4077654 / 8168304 / 16330451.
