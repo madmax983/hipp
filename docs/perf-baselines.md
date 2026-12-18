@@ -1177,3 +1177,34 @@ parent holds hundreds of pairs, so this cost grows with the table.
 dhat, n=1000: 787,934 blocks / 287,568,027 B, peak 9,155,842 B.
 466,126 of those blocks (59.2%) are allocated under `interior_need` or
 `build_interior_image`. Checksums: 4077654 / 8168304 / 16330451.
+
+### After: measure divider varints without allocating, encode them into one scratch vector
+
+`interior_need` (and `varint_len`, which the delete balance uses) now
+compute a varint's length arithmetically with `record::varint_size`.
+`build_interior_image` writes each cell's child pointer straight into the
+page image and encodes the key varint into a single scratch vector that
+it reuses across the page. The bytes written and their order are
+unchanged, and so are the workload checksums.
+
+| n    | Ir before     | Ir after      | Δ Ir        |
+|------|---------------|---------------|-------------|
+| 500  | 529,483,059   | 495,575,270   | **-6.40%**  |
+| 1000 | 1,163,810,955 | 1,049,249,332 | **-9.84%**  |
+| 2000 | 2,478,591,171 | 2,160,527,451 | **-12.83%** |
+
+`write_interior_page` inclusive at n=1000 falls from 89,822,602 to
+36,006,055 Ir (-59.9%). `interior_need` is now small enough to be inlined
+and no longer appears in the profile; before, it cost 67,408,072 Ir.
+
+dhat, n=1000: 787,934 → 323,079 blocks (**-59.0%**), 287,568,027 →
+283,113,364 B (-1.55%), peak 9,155,842 → 9,155,350 B.
+
+Equivalence check: `cargo test --workspace --no-fail-fast`, run with
+`HIPP_ORACLE` set to the `hipp` CLI built from the baseline commit
+(the pinned SQLite could not be downloaded in this environment). 1,449
+tests pass. The same 38 tests fail before and after the change, and all
+of them need a real SQLite oracle (pin version, parser-stack messages,
+documented differences, the pin's freeblock layout).
+
+Size gates: tiny -160 B, full -208 B, max +16 B (a codegen shift), xl -24 B.

@@ -5,6 +5,16 @@ All notable changes to hipp. Versions follow the milestones in
 
 ## Unreleased (0.17)
 
+### Performance: table interior pages are written without a per-cell allocation
+
+- Rewriting a table B-tree interior page (on every leaf split) used to
+  allocate a vector for each divider cell twice, once to measure the page
+  and once to write it. It now measures varints arithmetically and writes
+  cells straight into the page image. With rows larger than a page, so
+  leaves split every few rows, `examples/bolt_overflow` (new) runs 6.4% to
+  12.8% fewer instructions at 500 to 2,000 rows and makes 59% fewer
+  allocations. File bytes are unchanged.
+
 ### TEMP triggers on main tables (issue #57, first part)
 
 - New leaf feature `temp_triggers` (in `xl`, the default profile; it does
