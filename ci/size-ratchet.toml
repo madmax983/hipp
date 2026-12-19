@@ -220,7 +220,11 @@ justify_over = 4096
 # main (#9, PR #94): measured 522,356.
 # -208 B (Bolt): table interior pages measure and write divider
 # varints without a per-cell allocation (bolt_overflow).
-ratchet = 522148
+# +144 B (Bolt): join_step tests a row that completes the join in
+# its row loop instead of boxing a recursive step for it (dhat bytes
+# -19.5% on bolt_filter at n=2000).
+# Merged with main (bolt_overflow): measured 522,292.
+ratchet = 522292
 budget = 524288
 statics_budget = 8192
 justify_over = 16384
@@ -432,7 +436,11 @@ justify_over = 16384
 # +16 B (Bolt): table interior pages measure and write divider
 # varints without a per-cell allocation (bolt_overflow instructions
 # -9.8% at n=1000, dhat blocks -59.0%); codegen shift, tiny -160 B.
-ratchet = 1042272
+# +112 B (Bolt): join_step tests a row that completes the join in
+# its row loop instead of boxing a recursive step for it (dhat bytes
+# -19.5% on bolt_filter at n=2000).
+# Merged with main (bolt_overflow): measured 1,042,384.
+ratchet = 1042384
 budget = 1048576
 statics_budget = 8192
 justify_over = 32768
@@ -623,7 +631,11 @@ justify_over = 32768
 # (+14,336 B over #9's figure).
 # -24 B (Bolt): table interior pages measure and write divider
 # varints without a per-cell allocation (bolt_overflow).
-ratchet = 1164276
+# +104 B (Bolt): join_step tests a row that completes the join in
+# its row loop instead of boxing a recursive step for it (dhat bytes
+# -19.5% on bolt_filter at n=2000).
+# Merged with main (bolt_overflow): measured 1,164,380.
+ratchet = 1164380
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768

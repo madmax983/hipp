@@ -1208,3 +1208,48 @@ of them need a real SQLite oracle (pin version, parser-stack messages,
 documented differences, the pin's freeblock layout).
 
 Size gates: tiny -160 B, full -208 B, max +16 B (a codegen shift), xl -24 B.
+
+## A boxed join step per subquery row (baseline at 741d180)
+
+`examples/bolt_filter` (callgrind, release + debuginfo; valgrind dhat):
+the bench fixture (`t`, `u`, n rows each, two secondary indexes), then
+the bench suite's SUM, filtered scan, index range, GROUP BY, index
+join and `IN (SELECT ...)` queries, 5x each. `join_sources` (the
+materialising join every subquery, view and CTE body runs through)
+recursed through `join_step` once per row of the last source, only
+to test the WHERE and push the row. `join_step` is recursive, so each
+call is a `Box::pin`ned future: 6,624 bytes per produced row.
+
+| n    | total Ir      | dhat bytes  | dhat blocks |
+|------|---------------|-------------|-------------|
+| 1000 | 446,795,300   | 157,337,869 | 381,923     |
+| 2000 | 918,888,431   | 338,916,836 | 792,318     |
+| 4000 | 1,989,515,257 | 754,951,830 | 1,662,809   |
+
+n=2000: the `join_step` box is the largest allocation site, 10,000
+blocks / 66,240,000 bytes (19.5% of all bytes), all from the IN
+subquery's 2,000-row scan of `u`.
+
+Reproduce: `CARGO_PROFILE_RELEASE_DEBUG=true cargo build --release --example bolt_filter`;
+`valgrind --tool=callgrind --callgrind-out-file=cg.out target/release/examples/bolt_filter 2000`;
+`valgrind --tool=dhat target/release/examples/bolt_filter 2000`.
+A second argument runs one query (`5`: the IN subquery) or `load`.
+
+### After: the last source's rows are tested in the loop
+
+`join_step`'s row loop handles a row that completes the join itself
+(the leaf case's WHERE test and push) instead of recursing into a new
+boxed step. Checksums identical (2534040 / 10062125 / 40118295).
+
+| n    | Ir before     | Ir after      | Δ Ir   | bytes before | bytes after | Δ bytes    | Δ blocks |
+|------|---------------|---------------|--------|--------------|-------------|------------|----------|
+| 1000 | 446,795,300   | 439,365,994   | -1.66% | 157,337,869  | 124,217,908 | -21.1%     | -1.3%    |
+| 2000 | 918,888,431   | 903,838,812   | -1.64% | 338,916,836  | 272,676,835 | **-19.5%** | -1.3%    |
+| 4000 | 1,989,515,257 | 1,957,813,798 | -1.59% | 754,951,830  | 622,471,869 | -17.5%     | -1.2%    |
+
+The IN-subquery query alone (n=2000, x5, minus the 349,926,186 Ir /
+158,044,110 B load): 101,929,800 -> 86,183,771 Ir (-15.4%),
+102,906,446 -> 36,666,485 bytes (-64.4%). Peak heap unchanged.
+
+Size gates: tiny unchanged; full +144 B, max +112 B, xl +104 B
+(ratchets raised, each under `justify_over`).

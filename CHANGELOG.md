@@ -5,6 +5,14 @@ All notable changes to hipp. Versions follow the milestones in
 
 ## Unreleased (0.17)
 
+### Performance: subquery joins stop boxing a step per row
+
+- The materialising join behind subqueries, views and CTE bodies no
+  longer allocates a boxed recursive step (about 6.5 KiB) for every row
+  of its last source. On the `bolt_filter` workload (n=2000) bytes
+  allocated drop 19.5% and the `IN (SELECT ...)` query runs 15.4% fewer
+  instructions. Answers are unchanged.
+
 ### Performance: table interior pages are written without a per-cell allocation
 
 - Rewriting a table B-tree interior page (on every leaf split) used to

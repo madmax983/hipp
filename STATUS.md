@@ -15,6 +15,28 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### Performance: no boxed join step per subquery row (2026-12-16, Bolt)
+
+**Built.** `join_step` (the materialising join under `join_sources`:
+subqueries, views, CTE bodies) tests a row that completes the join in
+its own row loop (the WHERE, then the push) instead of recursing into a
+new `Box::pin`ned step for it. New profiling workload
+`examples/bolt_filter` (the bench suite's filter / aggregate /
+index-join / IN-subquery queries on the bench fixture), run by
+`cargo xtask examples`.
+
+**Evidence.** `bolt_filter` (n=2000): dhat bytes 338,916,836 ->
+272,676,835 (-19.5%; -21.1% at n=1000, -17.5% at n=4000), blocks
+-1.3%, instructions -1.6%; the IN-subquery query alone -15.4%
+instructions, -64.4% bytes. Checksums unchanged
+(`docs/perf-baselines.md`). Workspace tests and clippy unchanged.
+
+**Size.** tiny unchanged; full +144 B, max +112 B, xl +104 B (ratchets
+raised, each under `justify_over`).
+
+**Honest gaps.** The other recursion sites (LEFT / RIGHT padding)
+still box a step per padded row; they are off this workload's path.
+
 ### Parity: TEMP triggers on main tables (2026-12-14, issue #57, first part)
 
 **Built** (new `xl` leaf `temp_triggers` = `triggers` + `attach`; ADR
