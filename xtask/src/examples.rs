@@ -35,6 +35,7 @@ pub fn examples_for(profile: &str) -> Result<Vec<&'static str>> {
             "params",
             "bolt_workload",
             "bolt_lookup",
+            "bolt_overflow",
             "bolt_filter",
         ][..],
         "max" => &["max"][..],
@@ -76,7 +77,9 @@ pub fn run(root: &Path, profiles: &[String]) -> Result<()> {
                 };
                 match example {
                     // A profiling workload; a small n keeps it quick.
-                    "bolt_workload" | "bolt_lookup" | "bolt_filter" => run().arg("200").run(),
+                    "bolt_workload" | "bolt_lookup" | "bolt_overflow" | "bolt_filter" => {
+                        run().arg("200").run()
+                    }
                     "crash_writer" => {
                         // The crash-injection harness tests/crash.rs drives:
                         // set up a database, then commit a second row

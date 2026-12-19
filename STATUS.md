@@ -31,7 +31,7 @@ index-join / IN-subquery queries on the bench fixture), run by
 instructions, -64.4% bytes. Checksums unchanged
 (`docs/perf-baselines.md`). Workspace tests and clippy unchanged.
 
-**Size.** tiny unchanged; full +144 B, max +136 B, xl +112 B (ratchets
+**Size.** tiny unchanged; full +144 B, max +112 B, xl +104 B (ratchets
 raised, each under `justify_over`).
 
 **Honest gaps.** The other recursion sites (LEFT / RIGHT padding)

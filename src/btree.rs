@@ -18,7 +18,7 @@
 use crate::arena::AVec;
 use crate::error::{Error, Result, SchemaKind};
 use crate::pager::{Pager, be_u16, be_u32, put_be_u16, put_be_u32};
-use crate::record::{decode_varint, encode_varint};
+use crate::record::{decode_varint, encode_varint, varint_size};
 use crate::storage::Storage;
 
 #[cfg(feature = "indexes")]
@@ -350,15 +350,16 @@ fn build_interior_image(
     let hdr_off = if page == 1 { 100 } else { 0 };
     let out = img.as_mut_slice();
     let mut content = page_size;
-    let mut ptrs = AVec::new();
+    let mut ptrs = AVec::with_capacity(pairs.len());
+    // One scratch vector for every divider's varint, not one each.
+    let mut key_buf = AVec::new();
     for (child, key) in pairs {
-        let mut cell = AVec::new();
-        for b in child.to_be_bytes() {
-            cell.push(b);
-        }
-        encode_varint(*key as u64, &mut cell);
-        content -= cell.len();
-        out[content..content + cell.len()].copy_from_slice(cell.as_slice());
+        key_buf.clear();
+        encode_varint(*key as u64, &mut key_buf);
+        let key_bytes = key_buf.as_slice();
+        content -= 4 + key_bytes.len();
+        put_be_u32(out, content, *child);
+        out[content + 4..content + 4 + key_bytes.len()].copy_from_slice(key_bytes);
         ptrs.push(content as u16);
     }
     out[hdr_off] = KIND_INTERIOR_TABLE;
@@ -395,12 +396,7 @@ fn leaf_need(cells: &[LeafCell], hdr_off: usize) -> usize {
 }
 
 fn interior_need(pairs: &[(u32, i64)], hdr_off: usize) -> usize {
-    let mut content = 0usize;
-    for (_, k) in pairs {
-        let mut v = AVec::new();
-        encode_varint(*k as u64, &mut v);
-        content += 4 + v.len();
-    }
+    let content: usize = pairs.iter().map(|(_, k)| 4 + varint_size(*k as u64)).sum();
     hdr_off + 12 + 2 * pairs.len() + content
 }
 
@@ -2002,9 +1998,7 @@ async fn write_interior_page<S: Storage>(
 /// Length of the varint encoding of `v` (the divider-key cost of
 /// a table interior cell).
 fn varint_len(v: i64) -> usize {
-    let mut t = AVec::new();
-    encode_varint(v as u64, &mut t);
-    t.len()
+    varint_size(v as u64)
 }
 
 /// The pinned engine's underflow rule (v0.14, probed above): a

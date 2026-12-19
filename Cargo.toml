@@ -510,6 +510,10 @@ name = "bolt_lookup"
 required-features = ["full"]
 
 [[example]]
+name = "bolt_overflow"
+required-features = ["full"]
+
+[[example]]
 name = "bolt_filter"
 required-features = ["full"]
 
