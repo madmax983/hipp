@@ -5,6 +5,20 @@ All notable changes to hipp. Versions follow the milestones in
 
 ## Unreleased (0.17)
 
+### Performance: joined and streamed rows no longer copy a 6.5 KiB future each
+
+- A row from a streaming SELECT, and each joined row of a recursive CTE
+  or other blocking join, used to move a ~6.5 KiB async state into a new
+  heap block. Most of that space was for paths these rows never take
+  (index lookups on a lateral source). Those paths are now boxed only
+  where they run, and release builds await the row step in place. The
+  public `Statement::step` future is the same size as before. On
+  `examples/bolt_window` (new: window functions, recursive CTEs, index
+  builds) this means 13.8% fewer instructions and 71% fewer bytes
+  allocated at 2,000 rows, and 18.2% fewer instructions in the
+  recursive-CTE phase. The other profiling workloads use 6% to 7% fewer
+  bytes. Results are unchanged.
+
 ### Performance: table interior pages are written without a per-cell allocation
 
 - Rewriting a table B-tree interior page (on every leaf split) used to

@@ -15,6 +15,40 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### Performance: no 6.5 KiB future copied per row (2026-12-20, Bolt)
+
+**Built.** `join_step` (the recursive, boxed level of a blocking join)
+boxes its rare awaits (`lateral_rows`, `auto_lookup`, `access_rows`), so
+its future drops from 6,624 B to 576 B. In optimized builds, `step_query`
+awaits `stream_step` in place instead of boxing it once per row; debug
+builds still box it. `-Zprint-type-sizes` shows `step` at 7,664 B and
+`step_query` at 6,936 B, both unchanged. New profiling workload
+`examples/bolt_window` (window functions, recursive CTEs, index builds;
+in CI's max examples at n=200).
+
+**Evidence.** callgrind at n=2000: bolt_window -13.8% Ir (`cte` phase
+-18.2%), bolt_lookup -0.4%, bolt_workload -0.5%. dhat bytes: bolt_window
+-71.2%, bolt_lookup -6.3%, bolt_workload -7.4%. Checksums unchanged
+(`docs/perf-baselines.md`). Boxing `level_open` instead was rejected,
+because it cost bolt_lookup +1.4%. The pin binary was not available in
+the session, so the workspace suite ran against the `hipp` CLI built
+from the baseline commit, in debug and in release (the release run
+covers the in-place await). Debug: 1,449 pass, and the same 38 fail as
+on the baseline, all of which need a real SQLite oracle.
+
+**Size.** tiny and max unchanged; full -16 B, xl -16 B (ratchets
+lowered).
+
+**Honest gaps.**
+
+- Debug and release now take different paths through `step_query`
+  (boxed vs in place). The code is the same call either way.
+- `stream_step` is still 6,520 B, and debug builds still allocate and
+  copy it on every row. Most of its size comes from `access_rows`, whose
+  coroutine layout is mostly padding (6,216 B, while its largest awaited
+  future is 4,200 B). Shrinking `access_rows` / `access_walk` themselves
+  was left for later.
+
 ### Parity: TEMP triggers on main tables (2026-12-14, issue #57, first part)
 
 **Built** (new `xl` leaf `temp_triggers` = `triggers` + `attach`; ADR
