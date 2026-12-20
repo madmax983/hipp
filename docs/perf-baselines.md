@@ -1208,3 +1208,66 @@ of them need a real SQLite oracle (pin version, parser-stack messages,
 documented differences, the pin's freeblock layout).
 
 Size gates: tiny -160 B, full -208 B, max +16 B (a codegen shift), xl -24 B.
+
+## Per-row futures copied into fresh Boxes (baseline at 513037d)
+
+Workload: `examples/bolt_window.rs` (new). It fills a 5-column sales
+table through a bound INSERT, then builds two indexes over the populated
+table, runs five window-function queries (running sums, ranks, a moving
+average, `LAG`) and two recursive CTEs (a 20n-row counter, and an n-row
+counter joined to the table by rowid). The second argument runs one
+phase alone (`index`, `window`, `cte`, `none`). `MemStorage`, release
+with debuginfo:
+
+```
+CARGO_PROFILE_RELEASE_DEBUG=true cargo build --release --example bolt_window
+valgrind --tool=callgrind --callgrind-out-file=cg.out target/release/examples/bolt_window 2000
+valgrind --tool=dhat --dhat-out-file=dh.json target/release/examples/bolt_window 2000
+```
+
+The profile's top self cost is `memcpy` (14.5% of the `cte` phase), and
+most of it is `Box::pin` moving a large future into a new heap block:
+once per joined row per level in `join_step` (recursive, so boxed),
+and once per returned row where `step_query` boxed `stream_step`. A
+`-Zprint-type-sizes` build gives the sizes: the `join_step` future was
+6,624 B and the `stream_step` future 6,520 B. Both are that large because
+of rarely taken awaits, chiefly `access_rows` (6,216 B: the coroutine
+layout leaves most of it padding), which a non-lateral level never runs.
+
+| n=2000 (all phases) | Ir          | `memcpy` into Boxes          | dhat bytes    | dhat blocks |
+|---------------------|-------------|------------------------------|---------------|-------------|
+| baseline            | 998,981,912 | 87,017,872 (8.71%)\*        | 1,164,857,730 | 1,275,326   |
+
+\* From the profile recorded in the harness commit (999,441,989 Ir in
+that build; the rebuilt baseline differs by 0.05%).
+
+### After: box the rare awaits in `join_step`; await `stream_step` in place
+
+`join_step` boxes its `lateral_rows`, `auto_lookup` and `access_rows`
+awaits, so its own future drops to 576 B. In optimized builds,
+`step_query` awaits `stream_step` in place: its future shares space with
+`run_query`'s, so `step_query` stays at 6,936 B and `step` at 7,664 B,
+the same as before, and a row no longer allocates. Unoptimized builds
+still box it, because their frames do not overlap (the reason
+`cold_step!` exists). Rows, order and errors are unchanged.
+
+Variants measured and rejected: boxing `level_open` (or `access_rows`
+inside it) shrinks `stream_step` to 2,088 / 3,272 B, but it allocates
+once per inner-loop open, so `bolt_lookup` ran 1.4% more instructions.
+
+| workload, n=2000     | Ir before   | Ir after    | Δ Ir        | bytes before  | bytes after | Δ bytes     |
+|----------------------|-------------|-------------|-------------|---------------|-------------|-------------|
+| bolt_window (all)    | 998,981,912 | 861,427,152 | **-13.77%** | 1,164,857,730 | 335,490,370 | **-71.20%** |
+| bolt_window `cte`    | 668,029,610 | 546,419,701 | **-18.20%** |               |             |             |
+| bolt_window `window` | 290,003,484 | 279,550,647 | -3.60%      |               |             |             |
+| bolt_lookup          | 392,059,116 | 390,365,609 | -0.43%      | 112,090,706   | 105,055,642 | -6.28%      |
+| bolt_workload        | 683,190,323 | 679,657,996 | -0.52%      | 215,755,014   | 199,735,390 | -7.42%      |
+
+dhat blocks, bolt_window: 1,275,326 → 1,235,324 (-3.1%). Peak heap
+5,837,745 → 5,831,225 B. Checksums are unchanged (bolt_window 808102000).
+
+Measured on top of open PR #102 (which inlines `join_step`'s leaf level,
+and so removes part of the same per-row boxing), this change still takes
+bolt_window from 928,503,907 to 842,202,133 Ir (-9.30%; `cte` phase
+619,357,902 → 531,080,700, -14.25%) and from 820,745,862 to 305,874,486
+bytes allocated (-62.73%).

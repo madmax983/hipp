@@ -13463,7 +13463,16 @@ impl<'c, S: Storage> Statement<'c, S> {
                 self.stream = Box::pin(self.stream_open()).await?;
             }
             if let Some(mut s) = self.stream.take() {
-                match Box::pin(self.stream_step(&mut s)).await {
+                // Awaited in place in optimized builds, where its future
+                // overlaps `run_query`'s and leaves this one's size as it
+                // was: boxed, every row allocated and copied its 6.5 KiB.
+                // (Boxed in unoptimized builds, whose frames do not
+                // overlap; see `cold_step!` in `step`.)
+                #[cfg(debug_assertions)]
+                let got = Box::pin(self.stream_step(&mut s)).await;
+                #[cfg(not(debug_assertions))]
+                let got = self.stream_step(&mut s).await;
+                match got {
                     Ok(true) => {
                         self.stream = Some(s);
                         self.phase = Phase::Running;
@@ -15382,7 +15391,10 @@ impl<'c, S: Storage> Statement<'c, S> {
             let mut acc = acc;
             #[cfg(any(feature = "json", feature = "vtab"))]
             let rows = if sp.tvf & crate::query::TVF_LATERAL != 0 {
-                match self.lateral_rows(sources, idx, filter, &acc).await? {
+                // (Each of this level's rarer paths is boxed: inline,
+                // their futures made every join_step's 6.5 KiB, copied
+                // into its Box once per joined row.)
+                match alloc::boxed::Box::pin(self.lateral_rows(sources, idx, filter, &acc)).await? {
                     Some(r) => {
                         lateral = r;
                         // The left values only the call read: not
@@ -15413,9 +15425,14 @@ impl<'c, S: Storage> Statement<'c, S> {
                 Some(ai) => {
                     let mut padded = acc.clone();
                     pad_sources(&mut padded, sources.get(idx..).unwrap_or(&[]));
-                    spanned = self
-                        .auto_lookup(ai, rows, idx, &mut st.bloom, &padded)
-                        .await?;
+                    spanned = alloc::boxed::Box::pin(self.auto_lookup(
+                        ai,
+                        rows,
+                        idx,
+                        &mut st.bloom,
+                        &padded,
+                    ))
+                    .await?;
                     &spanned
                 }
                 None => rows,
@@ -15459,7 +15476,7 @@ impl<'c, S: Storage> Statement<'c, S> {
                     #[cfg(not(feature = "planner"))]
                     let pass = true;
                     looked = if pass {
-                        self.access_rows(sp, a, &padded).await?
+                        alloc::boxed::Box::pin(self.access_rows(sp, a, &padded)).await?
                     } else {
                         AVec::new()
                     };
