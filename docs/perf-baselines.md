@@ -1208,3 +1208,18 @@ of them need a real SQLite oracle (pin version, parser-stack messages,
 documented differences, the pin's freeblock layout).
 
 Size gates: tiny -160 B, full -208 B, max +16 B (a codegen shift), xl -24 B.
+
+## seek_max_rowid on every rowid-less INSERT (baseline at 0101587)
+
+`examples/bolt_events N`: an event log with two secondary indexes,
+bound `INSERT`s that leave the rowid to the engine, then indexed reads.
+`new_rowid` → `seek_max_rowid` copies every page on the table's right
+edge (`copy_bytes`) and parses all of its cells (`interior_cells` /
+`leaf_cells`, one `AVec` each plus a heap copy per leaf cell) to read
+the rightmost child and the last rowid.
+
+| n    | total Ir    | seek_max_rowid inclusive Ir | dhat blocks | dhat bytes  |
+|------|-------------|-----------------------------|-------------|-------------|
+| 1000 | 184,326,751 | 28,662,116 (15.55%)         | 237,233     | 75,150,148  |
+| 2000 | 422,007,585 | 60,854,640 (14.42%)         | 519,459     | 175,143,519 |
+| 4000 | 966,191,167 | 127,414,516 (13.19%)        | 1,136,709   | 403,849,007 |
