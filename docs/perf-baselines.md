@@ -1223,3 +1223,19 @@ the rightmost child and the last rowid.
 | 1000 | 184,326,751 | 28,662,116 (15.55%)         | 237,233     | 75,150,148  |
 | 2000 | 422,007,585 | 60,854,640 (14.42%)         | 519,459     | 175,143,519 |
 | 4000 | 966,191,167 | 127,414,516 (13.19%)        | 1,136,709   | 403,849,007 |
+
+### After: read the right edge in place
+
+Interior pages give their rightmost child from the page header; the
+leaf decodes only its last cell (`leaf_cell_meta`, the same bounds
+checks `leaf_cells_meta` runs per cell). No page copy, no cell vectors.
+
+| n    | total before | total after | Δ total | dhat blocks before → after  | dhat bytes before → after         |
+|------|--------------|-------------|---------|-----------------------------|-----------------------------------|
+| 1000 | 184,326,751  | 155,909,778 | -15.4%  | 237,233 → 183,153 (-22.8%)  | 75,150,148 → 57,861,011 (-23.0%)  |
+| 2000 | 422,007,585  | 359,133,263 | -14.9%  | 519,459 → 410,506 (-21.0%)  | 175,143,519 → 139,812,154 (-20.2%)|
+| 4000 | 966,191,167  | 839,955,490 | -13.1%  | 1,136,709 → 915,990 (-19.4%)| 403,849,007 → 330,791,465 (-18.1%)|
+
+`seek_max_rowid` inclusive Ir falls from 60,854,640 (14.42%) to
+3,019,977 (0.84%) at n=2000 (-95.0%, ~30,400 → ~1,500 Ir per call). Size: tiny -16 B,
+full -32 B, max -32 B, xl -8 B.
