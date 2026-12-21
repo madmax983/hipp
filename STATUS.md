@@ -15,6 +15,38 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### Performance: the new rowid read in place (2026-12-21, Bolt)
+
+**Built.** `btree::seek_max_rowid`, which every `INSERT` without an
+explicit rowid runs through `new_rowid`, no longer copies each page on
+the table's right edge and parses all its cells: an interior page gives
+its rightmost child from the page header, and the leaf decodes only its
+last cell (`leaf_cell_meta`, factored out of `leaf_cells_meta` with its
+bounds checks unchanged), straight from the pager frame. This is the
+pin's `sqlite3BtreeLast` walk. New profiling workload
+`examples/bolt_events` (an event log: two secondary indexes present
+while rows arrive, bound rowid-less inserts, indexed reads); its
+checksum matches Python's sqlite3 at n=2000.
+
+**Evidence.** Callgrind on `bolt_events`: total instructions -15.4% /
+-14.9% / -13.1% at n=1000 / 2000 / 4000; `seek_max_rowid` was 14.4% of
+the total at n=2000 and is now 0.84%. dhat blocks -22.8% / -21.0% /
+-19.4%, bytes -23.0% / -20.2% / -18.1% (`docs/perf-baselines.md`).
+Without a pin binary in the session (sqlite.org unreachable), the
+workspace suite ran against a Python-sqlite3 list-mode shim on the
+baseline commit and on this change: the same 853 tests pass and the same
+634 fail (shim formatting differences). Clippy and `cargo xtask
+examples full` are clean.
+
+**Size.** tiny -16 B, full -32 B, max -32 B, xl -8 B (ratchets lowered).
+
+**Honest gaps.**
+
+- Only the right edge's last leaf cell is bounds-checked now, as in the
+  pin; a corrupt cell elsewhere on those pages is found by the next read
+  or write that touches it, not by the rowid lookup.
+- Tests were not run against the 3.54.1 pin in this session.
+
 ### Parity: TEMP triggers on main tables (2026-12-14, issue #57, first part)
 
 **Built** (new `xl` leaf `temp_triggers` = `triggers` + `attach`; ADR

@@ -5,6 +5,17 @@ All notable changes to hipp. Versions follow the milestones in
 
 ## Unreleased (0.17)
 
+### Performance: a new rowid is found without copying or parsing pages
+
+- An `INSERT` that leaves the rowid to the engine looks up the table's
+  largest rowid. That lookup used to copy each page on the table's right
+  edge and parse every cell on it; it now reads each interior page's
+  rightmost child from the page header and decodes only the leaf's last
+  cell, in place. On an event-log workload with two secondary indexes,
+  `examples/bolt_events` (new) runs 13.1% to 15.4% fewer instructions at
+  1,000 to 4,000 rows and makes 19% to 23% fewer allocations. Answers and
+  file bytes are unchanged.
+
 ### Performance: table interior pages are written without a per-cell allocation
 
 - Rewriting a table B-tree interior page (on every leaf split) used to

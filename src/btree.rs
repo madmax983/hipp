@@ -179,6 +179,49 @@ pub struct CellMeta {
     pub overflow: u32,
 }
 
+/// The metadata of table-leaf cell `i` (whose header is `h`),
+/// bounds-checked against the page image.
+fn leaf_cell_meta<E>(
+    bytes: &[u8],
+    h: &PageHead,
+    i: usize,
+    page: u32,
+    usable: usize,
+) -> Result<CellMeta, E> {
+    let at = cell_ptr::<E>(bytes, h, i, page)?;
+    let cell_bytes = bytes.get(at..).ok_or(Error::CorruptPage { page })?;
+    let (plen, n1) = decode_varint::<E>(cell_bytes)?;
+    let rest = cell_bytes.get(n1..).ok_or(Error::CorruptPage { page })?;
+    let (rowid, n2) = decode_varint::<E>(rest)?;
+    let plen = plen as usize;
+    let local = table_leaf_local(usable, plen);
+    let start = at + n1 + n2;
+    let end = start
+        .checked_add(local)
+        .ok_or(Error::CorruptPage { page })?;
+    if end > bytes.len() {
+        return Err(Error::CorruptPage { page });
+    }
+    let mut overflow = 0u32;
+    let mut cell_len = n1 + n2 + local;
+    if plen > local {
+        if end + 4 > bytes.len() {
+            return Err(Error::CorruptPage { page });
+        }
+        overflow = be_u32(bytes, end);
+        cell_len += 4;
+    }
+    Ok(CellMeta {
+        cell_off: at,
+        cell_len,
+        rowid: rowid as i64,
+        payload_len: plen,
+        local_off: start,
+        local_len: local,
+        overflow,
+    })
+}
+
 /// Parse a leaf page's cell metadata (no payload copies).
 pub fn leaf_cells_meta<E>(bytes: &[u8], page: u32, usable: usize) -> Result<AVec<CellMeta>, E> {
     let h = head::<E>(bytes, page)?;
@@ -194,38 +237,7 @@ pub fn leaf_cells_meta<E>(bytes: &[u8], page: u32, usable: usize) -> Result<AVec
     let fits = bytes.len().saturating_sub(h.cell_ptrs_off()) / 2;
     let mut out = AVec::with_capacity(usize::from(h.ncell).min(fits));
     for i in 0..usize::from(h.ncell) {
-        let at = cell_ptr::<E>(bytes, &h, i, page)?;
-        let cell_bytes = bytes.get(at..).ok_or(Error::CorruptPage { page })?;
-        let (plen, n1) = decode_varint::<E>(cell_bytes)?;
-        let rest = cell_bytes.get(n1..).ok_or(Error::CorruptPage { page })?;
-        let (rowid, n2) = decode_varint::<E>(rest)?;
-        let plen = plen as usize;
-        let local = table_leaf_local(usable, plen);
-        let start = at + n1 + n2;
-        let end = start
-            .checked_add(local)
-            .ok_or(Error::CorruptPage { page })?;
-        if end > bytes.len() {
-            return Err(Error::CorruptPage { page });
-        }
-        let mut overflow = 0u32;
-        let mut cell_len = n1 + n2 + local;
-        if plen > local {
-            if end + 4 > bytes.len() {
-                return Err(Error::CorruptPage { page });
-            }
-            overflow = be_u32(bytes, end);
-            cell_len += 4;
-        }
-        out.push(CellMeta {
-            cell_off: at,
-            cell_len,
-            rowid: rowid as i64,
-            payload_len: plen,
-            local_off: start,
-            local_len: local,
-            overflow,
-        });
+        out.push(leaf_cell_meta::<E>(bytes, &h, i, page, usable)?);
     }
     Ok(out)
 }
@@ -753,24 +765,26 @@ pub async fn seek_max_rowid<S: Storage>(
     if pager.wr.table_of(root).is_some() {
         return Ok(None);
     }
+    // Only the right edge matters: each interior page's rightmost
+    // child, then the leaf's last cell, read in place from the frame.
     let usable = pager.usable() as usize;
     let mut page = root;
     loop {
         let idx = pager.load(page).await?;
-        let snap = copy_bytes(pager.frame_data(idx));
-        let h = head::<S::Error>(snap.as_slice(), page)?;
-        if h.is_leaf() {
-            if h.kind != KIND_LEAF_TABLE {
-                return Err(Error::Unsupported);
+        let bytes = pager.frame_data(idx);
+        let h = head::<S::Error>(bytes, page)?;
+        match h.kind {
+            KIND_LEAF_TABLE => {
+                let Some(last) = usize::from(h.ncell).checked_sub(1) else {
+                    return Ok(None);
+                };
+                return Ok(Some(
+                    leaf_cell_meta::<S::Error>(bytes, &h, last, page, usable)?.rowid,
+                ));
             }
-            if h.ncell == 0 {
-                return Ok(None);
-            }
-            let cells = leaf_cells::<S::Error>(snap.as_slice(), page, usable)?;
-            return Ok(Some(cells.as_slice()[cells.len() - 1].rowid));
+            KIND_INTERIOR_TABLE => page = h.rightmost,
+            _ => return Err(Error::Unsupported),
         }
-        let (_, rightmost) = interior_cells::<S::Error>(snap.as_slice(), page)?;
-        page = rightmost;
     }
 }
 
