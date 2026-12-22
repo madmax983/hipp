@@ -75,6 +75,10 @@ sequenceDiagram
   getting its page 1 when opened.
 - Any statement may now fail with `DatabaseBusy`. A failed `COMMIT` for that
   reason leaves the transaction open, to be tried again.
+- Small autocommit writes in WAL mode cost more than with a private log: each
+  takes and gives up locks and reads and writes the wal-index through system
+  calls, where SQLite reads mapped memory. STATUS.md has the measurements.
+  `locking_mode = EXCLUSIVE` avoids it, as in SQLite.
 - On network file systems the locks are as good as the file system's, which
   is SQLite's position too.
 - A platform with neither call gets a lock that is always refused, so a

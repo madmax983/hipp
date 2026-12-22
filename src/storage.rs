@@ -687,7 +687,6 @@ impl Storage for MemStorage {
 mod file_storage {
     use super::{Sidecar, SidecarFile, Storage};
     use std::fs::{File, OpenOptions};
-    use std::io::{Read, Seek, SeekFrom, Write};
     use std::path::PathBuf;
 
     #[derive(Debug)]
@@ -699,13 +698,24 @@ mod file_storage {
         }
     }
 
+    #[cfg(unix)]
     fn read_exact(f: &File, offset: u64, buf: &mut [u8]) -> Result<(), FileError> {
-        let mut f = f;
+        Ok(std::os::unix::fs::FileExt::read_exact_at(f, buf, offset)?)
+    }
+    #[cfg(unix)]
+    fn write_exact(f: &File, offset: u64, buf: &[u8]) -> Result<(), FileError> {
+        Ok(std::os::unix::fs::FileExt::write_all_at(f, buf, offset)?)
+    }
+    #[cfg(not(unix))]
+    fn read_exact(mut f: &File, offset: u64, buf: &mut [u8]) -> Result<(), FileError> {
+        use std::io::{Read, Seek, SeekFrom};
         f.seek(SeekFrom::Start(offset))?;
         f.read_exact(buf)?;
         Ok(())
     }
-    fn write_exact(f: &mut File, offset: u64, buf: &[u8]) -> Result<(), FileError> {
+    #[cfg(not(unix))]
+    fn write_exact(mut f: &File, offset: u64, buf: &[u8]) -> Result<(), FileError> {
+        use std::io::{Seek, SeekFrom, Write};
         f.seek(SeekFrom::Start(offset))?;
         f.write_all(buf)?;
         Ok(())
@@ -859,6 +869,7 @@ mod file_storage {
     /// one; so is a name that is not UTF-8 or a failed write.
     #[cfg(feature = "sql")]
     pub fn write_new_file(name: &[u8], image: &[u8]) -> bool {
+        use std::io::Write;
         let Ok(path) = core::str::from_utf8(name) else {
             return false;
         };
@@ -1045,7 +1056,7 @@ mod file_storage {
             read_exact(&self.file, offset, buf)
         }
         async fn write_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), FileError> {
-            write_exact(&mut self.file, offset, buf)
+            write_exact(&self.file, offset, buf)
         }
         async fn set_len(&mut self, len: u64) -> Result<(), FileError> {
             self.file.set_len(len)?;

@@ -57,9 +57,16 @@ shells):
 - `wal_v16`'s two refusal tests now run on storage without locks.
 
 **Size** (thumbv7em): tiny and full +0, max +96 B (1,042,368), xl
-+41,748 B (1,206,024). Past `justify_over`: it is the shared wal-index and
++41,788 B (1,206,064). Past `justify_over`: it is the shared wal-index and
 the transaction protocol, which has to exist beside the one-owner paths because storage without locks still takes them.
 Nothing smaller interoperates with SQLite, and it is in no profile but xl.
+
+**Speed** (hipp shell on files, best of 5, before / after / pin): 1,500
+autocommit inserts 30 / 37 / 26 ms with a rollback journal and 18 / 40 / 13
+ms in WAL mode, where each insert now takes 6 lock calls and about 15 small
+`-shm` reads and writes. The same inserts in one transaction 18 / 18 / 6 ms;
+1,500 point SELECTs 34 / 41 / 10 ms, in WAL mode 48 / 39 / 7 ms; a 100,000-row
+join 735 / 700 / 31 ms. `FileStorage` now uses `pread` / `pwrite` on Unix.
 
 **Still open:**
 

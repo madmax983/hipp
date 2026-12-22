@@ -474,8 +474,10 @@ impl<F: SidecarFile> Wal<F> {
             return self.opened().await;
         }
         let (mut best, mut at) = (0u32, 0u8);
+        let mut marks = [0u8; 4 * (NREADER as usize - 1)];
+        s.get(MARK0 + 4, &mut marks).await?;
         for i in 1..NREADER {
-            let m = s.get32(MARK0 + 4 * u64::from(i)).await?;
+            let m = ne32(&marks, 4 * (usize::from(i) - 1));
             if best <= m && m <= mx {
                 (best, at) = (m, i);
             }
