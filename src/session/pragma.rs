@@ -818,56 +818,107 @@ fn pin_str_hash(key: &[u8]) -> u32 {
     })
 }
 
-/// The order the pin's `Hash` (hash.c, 3.54.1) walks `keys` inserted
-/// in slice order (#66): indexes into `keys`. Each insert goes to the
-/// front of the walk, or before the head of its bucket's chain; at
-/// five or more keys and more than two per bucket the table grows to
-/// three buckets per key, at most `SQLITE_MALLOC_SOFT_LIMIT` (1024)
-/// bytes of 16-byte buckets, re-inserting the walk in order.
-pub(super) fn pin_hash_walk(keys: &[&[u8]]) -> AVec<usize> {
+/// The pin's `Hash` (hash.c, 3.54.1) as far as its walk order goes
+/// (#66). Each insert goes to the front of the walk, or before the head
+/// of its bucket's chain; at five or more keys and more than two per
+/// bucket the table grows to three buckets per key, at most
+/// `SQLITE_MALLOC_SOFT_LIMIT` (1024) bytes of 16-byte buckets,
+/// re-inserting the walk in order. Keys are numbers the caller picks,
+/// each less than the ones it has used plus one.
+#[derive(Debug, Default)]
+pub(super) struct PinHash {
+    /// By key.
+    hashes: AVec<u32>,
+    walk: AVec<usize>,
+    /// Per bucket: (count, the chain's first key).
+    buckets: AVec<(usize, usize)>,
+}
+
+impl PinHash {
     const MAX_BUCKETS: usize = 1024 / 16;
-    let mut hashes: AVec<u32> = AVec::new();
-    for k in keys {
-        hashes.push(pin_str_hash(k));
+
+    #[cfg(feature = "temp_triggers")]
+    /// The keys in walk order.
+    pub(super) fn walk(&self) -> &[usize] {
+        self.walk.as_slice()
     }
-    // Per bucket: (count, the chain's first key).
-    let mut buckets: AVec<(usize, usize)> = AVec::new();
-    let mut walk: AVec<usize> = AVec::new();
-    let place = |walk: &mut AVec<usize>, buckets: &mut AVec<(usize, usize)>, e: usize| {
-        let n = buckets.len();
+
+    fn place(&mut self, e: usize) {
+        let n = self.buckets.len();
         let head = if n == 0 {
             None
         } else {
-            let b = hashes.as_slice().get(e).map_or(0, |h| *h as usize % n);
-            buckets.as_mut_slice().get_mut(b).and_then(|slot| {
+            let b = self.hashes.as_slice().get(e).map_or(0, |h| *h as usize % n);
+            self.buckets.as_mut_slice().get_mut(b).and_then(|slot| {
                 let head = (slot.0 > 0).then_some(slot.1);
                 *slot = (slot.0 + 1, e);
                 head
             })
         };
         let at = head
-            .and_then(|h| walk.iter().position(|x| *x == h))
+            .and_then(|h| self.walk.iter().position(|x| *x == h))
             .unwrap_or(0);
-        walk.insert(at, e);
-    };
-    for e in 0..keys.len() {
-        let count = e + 1;
-        if count >= 5 && count > 2 * buckets.len() {
-            let size = (count * 3).min(MAX_BUCKETS);
-            if size != buckets.len() {
-                let old = core::mem::take(&mut walk);
-                buckets = AVec::new();
+        self.walk.insert(at, e);
+    }
+
+    /// Insert `name` as key `e` (`e` is not in the table).
+    pub(super) fn insert(&mut self, e: usize, name: &[u8]) {
+        let h = pin_str_hash(name);
+        match self.hashes.as_mut_slice().get_mut(e) {
+            Some(x) => *x = h,
+            None => self.hashes.push(h),
+        }
+        let count = self.walk.len() + 1;
+        if count >= 5 && count > 2 * self.buckets.len() {
+            let size = (count * 3).min(Self::MAX_BUCKETS);
+            if size != self.buckets.len() {
+                let old = core::mem::take(&mut self.walk);
+                self.buckets = AVec::new();
                 for _ in 0..size {
-                    buckets.push((0, 0));
+                    self.buckets.push((0, 0));
                 }
                 for x in old.iter() {
-                    place(&mut walk, &mut buckets, *x);
+                    self.place(*x);
                 }
             }
         }
-        place(&mut walk, &mut buckets, e);
+        self.place(e);
     }
-    walk
+
+    /// Remove key `e`; the buckets stay until the last key goes.
+    #[cfg(feature = "temp_triggers")]
+    pub(super) fn remove(&mut self, e: usize) {
+        let Some(i) = self.walk.iter().position(|x| *x == e) else {
+            return;
+        };
+        self.walk.remove_at(i);
+        let next = self.walk.as_slice().get(i).copied().unwrap_or(0);
+        for b in self.buckets.as_mut_slice().iter_mut() {
+            if b.0 > 0 && b.1 == e {
+                b.1 = next;
+            }
+        }
+        let n = self.buckets.len();
+        if n > 0
+            && let Some(h) = self.hashes.as_slice().get(e)
+            && let Some(b) = self.buckets.as_mut_slice().get_mut(*h as usize % n)
+        {
+            b.0 = b.0.saturating_sub(1);
+        }
+        if self.walk.is_empty() {
+            *self = PinHash::default();
+        }
+    }
+}
+
+/// The order `PinHash` walks `keys` inserted in slice order: indexes
+/// into `keys`.
+pub(super) fn pin_hash_walk(keys: &[&[u8]]) -> AVec<usize> {
+    let mut h = PinHash::default();
+    for (e, k) in keys.iter().enumerate() {
+        h.insert(e, k);
+    }
+    h.walk
 }
 
 /// A scratch arena for re-parsing stored schema text (the

@@ -54,6 +54,7 @@ and writes pages through the caller's `Storage`.
 | `session/maint` | savepoints, VACUUM, REINDEX, ANALYZE | `sql` |
 | `session/alter`, `session/temp` | ALTER TABLE, the TEMP database | `sql` |
 | `session/trigger`, `session/fkey` | trigger programs, foreign-key actions and checks | `triggers`, `foreign_keys` |
+| `session/trigger/xdb`, `session/alter/texts` | TEMP triggers that reach across databases, and ALTER TABLE's edits of the TEMP schema | `temp_triggers` |
 | `session/xindex` | the access planner for expression / partial indexes | `expr_index` |
 | `session/join`, `session/flatten` | the join planner (path solver, automatic indexes, Bloom filters, stat1), the subquery flattener, push-down | `planner` |
 | `xplan`, `xmulti`, `xjoin` | index strategies: single-table loops, MULTI-INDEX OR, skip-scans, min / max, join loops | `expr_index`, `planner` |

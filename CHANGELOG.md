@@ -15,6 +15,33 @@ All notable changes to hipp. Versions follow the milestones in
   12.8% fewer instructions at 500 to 2,000 rows and makes 59% fewer
   allocations. File bytes are unchanged.
 
+### TEMP triggers across databases (issues #96, #97, #98)
+
+- TEMP triggers (leaf `temp_triggers`, in `xl`) now work wherever SQLite
+  allows them: on attached tables, on views of any database (`INSTEAD
+  OF`), and on TEMP tables whose bodies read or write main and attached
+  tables. A failing statement is undone in every database it wrote.
+- `ALTER TABLE` RENAME TO, RENAME COLUMN, DROP COLUMN and ADD COLUMN now
+  run on a table that TEMP triggers or TEMP views name, in any database,
+  and rewrite their text and `tbl_name` as SQLite does. They fail where
+  SQLite fails. ALTER of a main table that a TEMP view reads was refused.
+- `NEW.x` / `OLD.x` values are bound as values, so text that holds a NUL
+  byte or invalid UTF-8 works, and an explicit `COLLATE` on them behaves as
+  in SQLite. Several TEMP triggers fire in SQLite's order, and errors in
+  their bodies are found when the statement is prepared, at any depth and
+  through foreign key actions.
+- A `RETURNING` clause is computed after the TEMP triggers of the table, and
+  a subquery in the firing statement sees what a trigger just wrote to
+  another database.
+- Fixes in every build with triggers: `changes()` is 0 after a statement
+  that failed at the trigger depth limit inside a transaction, and such a
+  statement keeps or undoes its rows as SQLite does when it names the
+  table as `main.t`, calls `max(x)` or sets an INTEGER PRIMARY KEY.
+- Fixes with ATTACH and TEMP: a TEMP view that reads `aux.t` works when TEMP
+  has a table `t` too, a main query may read attached tables beside such a
+  view, and a TEMP write that fails on a deferred foreign key returns its
+  `RETURNING` rows first.
+
 ### TEMP triggers on main tables (issue #57, first part)
 
 - New leaf feature `temp_triggers` (in `xl`, the default profile; it does
@@ -29,11 +56,6 @@ All notable changes to hipp. Versions follow the milestones in
   through one super-journal. `DROP TABLE main.t` drops its TEMP triggers.
 - `CREATE TEMP TRIGGER ... ON aux.t` is no longer taken for a TEMP table
   named `t` (every profile).
-- Still refused (`Error::Unsupported`), where SQLite answers: TEMP triggers
-  on attached tables or main views, TEMP triggers on TEMP tables writing
-  another database, `ALTER TABLE` RENAME / RENAME COLUMN / DROP COLUMN of a
-  main table that has TEMP triggers, and NEW / OLD text values holding a NUL
-  byte or invalid UTF-8 in such a trigger.
 
 ### Performance: index entries go into their leaf in place (issue #9)
 

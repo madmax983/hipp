@@ -336,9 +336,11 @@ fn both_databases_meet() {
 }
 
 /// The pin's ALTER TABLE of a main table also rewrites the TEMP
-/// views that read it; hipp refuses such an ALTER (so a view never
-/// silently reads a different table later), and runs it once no
-/// TEMP view reads the table.
+/// views that read it; hipp without `temp_triggers` (which does the
+/// same: `temp_triggers_v17`'s ALTER cases) refuses such an ALTER, so
+/// a view never silently reads a different table later, and runs it
+/// once no TEMP view reads the table.
+#[cfg(not(feature = "temp_triggers"))]
 #[test]
 fn main_alter_under_temp_views_refused() {
     let p = common::temp_db("v16tm-alter-views");

@@ -2701,6 +2701,19 @@ impl<S: Storage> Statement<'_, S> {
                 c.ext.borrow_mut().clear();
                 return r;
             }
+            // One whose table has TEMP triggers runs in main's place, and
+            // is explained there (v0.17, #96).
+            #[cfg(feature = "temp_triggers")]
+            if self.conn.att_crosses(db, p.sql.as_slice()).0 {
+                if let Some(a) = self.conn.attached.as_slice().get(db) {
+                    *a.conn.ext.borrow_mut() = tabs;
+                }
+                let g = super::trigger::xdb::RotIn::new(self.conn, db);
+                let fut: core::pin::Pin<
+                    Box<dyn core::future::Future<Output = Result<EqpRows, S::Error>> + '_>,
+                > = Box::pin(collect(&mut *g.0, t.as_slice()));
+                return fut.await;
+            }
             let Some(a) = self.conn.attached.as_mut_slice().get_mut(db) else {
                 return Err(Error::Schema {
                     kind: SchemaKind::NoSuchDatabase,

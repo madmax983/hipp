@@ -147,6 +147,32 @@ impl FkState {
         self.deferred.saturating_add(self.deferred_imm) != 0
     }
 
+    /// The database joins another one's statement (v0.17, #96;
+    /// `trigger::xdb`): its transaction counters then.
+    #[cfg(feature = "temp_triggers")]
+    pub(super) fn frame_start(&mut self) -> (i64, i64) {
+        self.stmt = 0;
+        (self.deferred, self.deferred_imm)
+    }
+
+    /// That statement ended (`ok`: its changes stay; `auto`: and the
+    /// transaction with it).
+    #[cfg(feature = "temp_triggers")]
+    pub(super) fn frame_end(&mut self, start: (i64, i64), ok: bool, auto: bool) {
+        self.stmt = 0;
+        if auto {
+            self.end_txn();
+        } else if !ok {
+            (self.deferred, self.deferred_imm) = start;
+        }
+    }
+
+    /// Whether its violations fail that statement.
+    #[cfg(feature = "temp_triggers")]
+    pub(super) fn frame_bad(&self, auto: bool) -> bool {
+        self.stmt != 0 || (auto && self.pending())
+    }
+
     /// The transaction ended: every counter goes.
     fn end_txn(&mut self) {
         self.stmt = 0;
@@ -1060,16 +1086,13 @@ fn insert_plan_multi(plan: &Plan) -> bool {
             rows_v,
             rows_r,
             select,
-            ipk_act,
-            indexes,
             returning,
             ..
         } => {
             select.is_some()
                 || rows_v.len() > 1
                 || rows_r.as_ref().is_some_and(|r| r.len() > 1)
-                || *ipk_act == ConflictAction::Replace
-                || indexes.iter().any(|ix| ix.act == ConflictAction::Replace)
+                || insert_replaces(plan)
                 || !returning.is_empty()
         }
         _ => true,
@@ -1190,6 +1213,13 @@ impl<S: Storage> Connection<S> {
                     .catalog
                     .triggers_on(&self.catalog_arena, name.as_slice())
                     .any(|t| t.event == crate::sql::ast::TrigEvent::Insert);
+                #[cfg(feature = "temp_triggers")]
+                let trig = trig
+                    || trigger::foreign_fires(
+                        self,
+                        name.as_slice(),
+                        crate::sql::ast::TrigEvent::Insert,
+                    );
                 #[cfg(not(feature = "triggers"))]
                 let trig = false;
                 let multi = trig
@@ -1933,6 +1963,71 @@ impl<S: Storage> Connection<S> {
     }
 }
 
+/// A write of a foreign-key action: child table, event, an UPDATE's
+/// columns.
+#[cfg(feature = "temp_triggers")]
+pub(super) type ActionWrite = (AVec<u8>, crate::sql::ast::TrigEvent, Option<AVec<AVec<u8>>>);
+
+#[cfg(feature = "temp_triggers")]
+impl<S: Storage> Connection<S> {
+    /// The writes the foreign-key actions of a DELETE of `table`
+    /// (`assigned`: of an UPDATE that sets these columns) run. The pin compiles these
+    /// programs, and the child's triggers, with the statement.
+    pub(super) fn fk_action_writes(
+        &self,
+        table: &[u8],
+        assigned: Option<&[AVec<u8>]>,
+    ) -> AVec<ActionWrite> {
+        use crate::sql::ast::TrigEvent;
+        let mut out = AVec::new();
+        let ca = &self.catalog_arena;
+        let Some(t) = self.catalog.find(ca, table) else {
+            return out;
+        };
+        let sc = Arena::new(Scope::Statement, 0, 1 << 20);
+        let sets = |n: &[u8]| assigned.is_none_or(|a| a.iter().any(|x| eq_ci(x.as_slice(), n)));
+        for c in self.catalog.tables.iter() {
+            let Ok(fks) = self.fk_clauses(c, &sc) else {
+                continue;
+            };
+            for f in fks.iter() {
+                if !eq_ci(handle_bytes(&sc, f.table), table) {
+                    continue;
+                }
+                // An UPDATE runs the action when it sets a parent key
+                // column: as written, else the PRIMARY KEY.
+                let hit = if f.to.is_empty() {
+                    t.columns.iter().enumerate().any(|(i, c)| {
+                        (Some(i) == t.rowid_alias
+                            || t.auto_sets.iter().any(|s| {
+                                s.primary_key && s.columns.iter().any(|k| k.col == Some(i))
+                            }))
+                            && sets(handle_bytes(ca, c.name))
+                    })
+                } else {
+                    f.to.iter().any(|h| sets(handle_bytes(&sc, *h)))
+                };
+                let act = match assigned {
+                    Some(_) if !hit => continue,
+                    Some(_) => f.on_update,
+                    None => f.on_delete,
+                };
+                let child = copy_vec(handle_bytes(ca, c.name));
+                if act == CASCADE && assigned.is_none() {
+                    out.push((child, TrigEvent::Delete, None));
+                } else if act == CASCADE || act == SET_NULL || act == SET_DEFAULT {
+                    let mut cols = AVec::new();
+                    for h in f.from.iter() {
+                        cols.push(copy_vec(handle_bytes(&sc, *h)));
+                    }
+                    out.push((child, TrigEvent::Update, Some(cols)));
+                }
+            }
+        }
+        out
+    }
+}
+
 /// An `OLD.` / `NEW.` value of an action program: no comparison
 /// affinity and the parent column's collation; the INTEGER PRIMARY
 /// KEY reads as the rowid (INTEGER affinity, no collation).
@@ -2537,6 +2632,11 @@ impl<'c, S: Storage> Statement<'c, S> {
     pub(super) fn fk_end(&self) -> Result<(), S::Error> {
         if self.conn.in_program() {
             return Ok(());
+        }
+        // (v0.17, #96: the databases its TEMP triggers wrote count.)
+        #[cfg(feature = "temp_triggers")]
+        if self.conn.xdb_fk_bad() {
+            return Err(violation());
         }
         // Not zero, as `pending` (the pin's
         // `sqlite3VdbeCheckFkImmediate`).

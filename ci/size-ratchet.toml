@@ -220,7 +220,11 @@ justify_over = 4096
 # main (#9, PR #94): measured 522,356.
 # -208 B (Bolt): table interior pages measure and write divider
 # varints without a per-cell allocation (bolt_overflow).
-ratchet = 522148
+# +352 B (v0.17, #98): RETURNING rows served before a deferred
+# foreign-key failure of a TEMP write, its counts seen by the
+# connection's functions, ALTER's quoting rule, the schema walk
+# order's incremental hash.
+ratchet = 522500
 budget = 524288
 statics_budget = 8192
 justify_over = 16384
@@ -432,7 +436,11 @@ justify_over = 16384
 # +16 B (Bolt): table interior pages measure and write divider
 # varints without a per-cell allocation (bolt_overflow instructions
 # -9.8% at n=1000, dhat blocks -59.0%); codegen shift, tiny -160 B.
-ratchet = 1042272
+# +2,264 B (v0.17, #96 / #98): fixes past the xl leaf, in every
+# build with `triggers` or `attach`: what a statement stopped by the
+# trigger depth limit keeps (`AbortWalk`, `table_may_abort`), TEMP
+# views read beside attached tables, REPLACE's reach (`table_replaces`).
+ratchet = 1044536
 budget = 1048576
 statics_budget = 8192
 justify_over = 32768
@@ -623,7 +631,12 @@ justify_over = 32768
 # (+14,336 B over #9's figure).
 # -24 B (Bolt): table interior pages measure and write divider
 # varints without a per-cell allocation (bolt_overflow).
-ratchet = 1164276
+# +38,940 B (v0.17, #96 / #97 / #98): `temp_triggers` across every
+# database (`trigger::xdb`: programs on TEMP and attached tables and
+# views reaching main, the frame that ends all databases together,
+# prepare-time validation, the pin's firing order) and ALTER TABLE's
+# edits of the TEMP schema (`alter::texts`). STATUS.md.
+ratchet = 1203216
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768

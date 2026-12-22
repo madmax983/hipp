@@ -1,7 +1,8 @@
-//! v0.17 `temp_triggers` unit (issue #57): TEMP triggers on main's
-//! tables, whose bodies write main, TEMP and attached tables, all
-//! rolled back together, differentially vs the pinned oracle (SQLite
-//! 3.54.1, live). Leaf `temp_triggers` (`xl`).
+//! v0.17 `temp_triggers` unit (issues #57, #96, #97, #98): TEMP
+//! triggers on the tables and views of any database, whose bodies read
+//! and write main, TEMP and attached tables, all rolled back together,
+//! and ALTER TABLE rewriting them, differentially vs the pinned oracle
+//! (SQLite 3.54.1, live). Leaf `temp_triggers` (`xl`).
 //!
 //! Probed on the pin first:
 //! - `CREATE TEMP TRIGGER tr AFTER INSERT ON t` (or `ON main.t`) binds
@@ -16,6 +17,15 @@
 //!   every database it wrote; RAISE(FAIL) / OR FAIL keep the rows
 //!   written so far, in every database.
 //! - `DROP TABLE main.t` drops the TEMP triggers on it.
+//!
+//! Read in the pin's source (`alter.c`), each with a case in
+//! `fixtures/temp_triggers/alter.txt`:
+//! - ALTER TABLE RENAME renames a trigger step's target by its bare
+//!   name, in whichever database the step's table is, so a step that
+//!   writes a same-named table elsewhere makes the ALTER fail.
+//! - RENAME COLUMN of a TEMP table reads the TEMP texts a second time
+//!   against the old columns, so a trigger that names the column
+//!   usually makes the ALTER fail.
 //!
 //! Every script runs on both engines in twin directories, statement
 //! by statement: rows (EXPLAIN QUERY PLAN as the pin shell's tree),
@@ -135,7 +145,9 @@ fn hipp_run(dir: &Path, stmts: &[String]) -> Vec<Block> {
         .spawn(move || {
             block_on(async {
                 let fs = FileStorage::open(dir.join("main.db")).expect("fs open");
-                let mut db = Connection::open(fs, Config::default()).await.expect("open");
+                let mut db = Connection::open(fs, Config::default().max_trigger_depth(1000))
+                    .await
+                    .expect("open");
                 let r = run_on(&mut db, &stmts).await;
                 db.close().await.expect("close");
                 r
@@ -651,47 +663,224 @@ SELECT * FROM d",
     );
 }
 
-/// The honest gaps (the pin answers each): a TEMP trigger on an
-/// attached table, a TEMP trigger on a TEMP table naming another
-/// database's write target, a TEMP trigger on a main view, and ALTER
-/// TABLE RENAME of a main table that has TEMP triggers. Each is
-/// refused at once and changes nothing.
+/// Every `== name` case of a fixture (one statement a line), each in
+/// its own pair of directories: every statement's answer agrees with
+/// the pin. All the cases run before the first difference is
+/// reported, so one failure shows its whole extent.
+fn same_cases(tag: &str, text: &str) {
+    let mut bad = Vec::new();
+    let mut n = 0;
+    for case in text.split("\n== ").skip(1) {
+        let (name, script) = case.split_once('\n').expect("a case has statements");
+        let stmts = lines(script);
+        let (hb, ob) = answers(&format!("{tag}{n}"), &stmts);
+        n += 1;
+        for (i, (h, o)) in hb.iter().zip(ob.iter()).enumerate() {
+            if h != o {
+                bad.push(format!(
+                    "{name}: statement {} differs: {}\n  hipp {h:?}\n  pin  {o:?}",
+                    i + 1,
+                    stmts[i]
+                ));
+            }
+        }
+    }
+    assert!(n > 20, "the fixture is read");
+    assert!(bad.is_empty(), "{} differ:\n{}", bad.len(), bad.join("\n"));
+}
+
+/// TEMP triggers on attached tables, on TEMP tables and on views of
+/// any database, whose bodies read and write every database (#96),
+/// and the fidelity cases (#98): text NEW/OLD values with NUL bytes
+/// or invalid UTF-8, COLLATE, firing order, prepare-time errors at
+/// any depth, `changes()`, foreign keys.
+#[cfg(feature = "foreign_keys")]
 #[test]
-fn documented_refusals() {
-    let mut s = lines(
-        "ATTACH '{d}/aux.db' AS aux;
-CREATE TABLE t(a);
-CREATE VIEW v AS SELECT a FROM t;
-CREATE TABLE aux.u(x);
-CREATE TEMP TABLE tt(q);
-CREATE TEMP TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO aux.u VALUES(new.a); END",
+fn cross_database_cases() {
+    same_cases("xdb", include_str!("fixtures/temp_triggers/cross_db.txt"));
+}
+
+/// ALTER TABLE rewrites the TEMP triggers and TEMP views that name the
+/// table, in whichever database it is (#97).
+#[cfg(feature = "foreign_keys")]
+#[test]
+fn alter_cases() {
+    same_cases("alt", include_str!("fixtures/temp_triggers/alter.txt"));
+}
+
+/// A cross-database write that fails leaves no database changed, on
+/// disk as well as in memory.
+#[test]
+fn a_failed_write_changes_no_file() {
+    let dir = fresh_dir("atomic");
+    let setup = lines(
+        "ATTACH '{d}/aux.db' AS aux
+CREATE TABLE t(a)
+CREATE TABLE aux.u(x UNIQUE)
+INSERT INTO aux.u VALUES(3)
+CREATE TEMP TRIGGER r AFTER INSERT ON aux.u BEGIN INSERT INTO main.t VALUES(new.x); INSERT INTO aux.u SELECT 3 WHERE new.x = 9; END
+INSERT INTO aux.u VALUES(1)
+INSERT INTO aux.u VALUES(5), (9)
+SELECT * FROM t",
     );
-    let refused = lines(
-        "CREATE TEMP TRIGGER ta AFTER INSERT ON aux.u BEGIN SELECT 1; END;
-CREATE TEMP TRIGGER tb AFTER INSERT ON tt BEGIN INSERT INTO main.t VALUES(new.q); END;
-CREATE TEMP TRIGGER tv INSTEAD OF INSERT ON v BEGIN SELECT 1; END;
-ALTER TABLE t RENAME TO t2",
-    );
-    let n = s.len();
-    s.extend(refused.iter().cloned());
-    s.push("SELECT name FROM sqlite_temp_master ORDER BY name".to_string());
-    s.push("SELECT name FROM sqlite_master ORDER BY name".to_string());
-    let (h, o) = answers("refuse", &s);
-    for (i, b) in h.iter().enumerate().take(n) {
-        assert_eq!(b, &o[i], "{}", s[i]);
-    }
-    for i in n..n + refused.len() {
-        assert_eq!(h[i], vec!["!".to_string()], "{}", s[i]);
-        assert!(!o[i].contains(&"!".to_string()), "pin answers {}", s[i]);
-    }
+    let setup: Vec<String> = setup
+        .iter()
+        .map(|s| s.replace("{d}", &dir.to_string_lossy()))
+        .collect();
+    let r = hipp_run(&dir, &setup);
+    assert_eq!(r[6], vec!["!".to_string()]);
+    assert_eq!(r[7], vec!["1".to_string()]);
+    // The files, read by the oracle after the connection closed.
+    let sql = "PRAGMA integrity_check; SELECT * FROM ";
     assert_eq!(
-        h[n + refused.len()],
-        vec!["tr".to_string(), "tt".to_string()]
+        common::cli(&dir.join("main.db"), &format!("{sql}t")).trim(),
+        "ok\n1"
     );
     assert_eq!(
-        h[n + refused.len() + 1],
-        vec!["t".to_string(), "v".to_string()]
+        common::cli(&dir.join("aux.db"), &format!("{sql}u ORDER BY x")).trim(),
+        "ok\n1\n3"
     );
+}
+
+/// One random ALTER script: tables `ta`..`td` spread over main, an
+/// attached database and TEMP, TEMP views and triggers over them, then
+/// ALTERs, each followed by the three schemas, a write to every table
+/// and its rows. (TEMP tables get no RENAME COLUMN here: the pin
+/// refuses most of those once a TEMP trigger reads the table, which
+/// `alter.txt` covers.)
+fn random_alter_script(rng: &mut Rng) -> Vec<String> {
+    let mut s = lines("ATTACH '{d}/aux.db' AS aux");
+    let mut tabs: Vec<(&str, String, Vec<String>)> = Vec::new();
+    for n in ["ta", "tb", "tc", "td"] {
+        let db = rng.pick(&["main", "aux", "temp", "main"]);
+        let cols: Vec<String> = ["a", "b", "c"][..2 + rng.int(2) as usize]
+            .iter()
+            .map(|c| (*c).to_string())
+            .collect();
+        s.push(format!("CREATE TABLE {db}.{n}({})", cols.join(",")));
+        tabs.push((db, n.to_string(), cols));
+    }
+    let name = |rng: &mut Rng, t: &(&str, String, Vec<String>)| {
+        if rng.int(2) == 0 {
+            t.1.clone()
+        } else {
+            format!("{}.{}", t.0, t.1)
+        }
+    };
+    let col = |rng: &mut Rng, t: &(&str, String, Vec<String>)| {
+        t.2[rng.int(t.2.len() as u64) as usize].clone()
+    };
+    for i in 0..rng.int(3) {
+        let t = &tabs[rng.int(4) as usize];
+        let (c, d, n) = (col(rng, t), col(rng, t), name(rng, t));
+        s.push(format!(
+            "CREATE TEMP VIEW v{i}(p, q) AS SELECT {c}, x.{d} FROM {n} AS x WHERE \"{c}\" IS NOT 77"
+        ));
+    }
+    for i in 0..rng.int(4) + 1 {
+        let on = &tabs[rng.int(4) as usize];
+        let (event, row) = *[("INSERT", "new"), ("UPDATE", "new"), ("DELETE", "old")]
+            .get(rng.int(3) as usize)
+            .expect("three events");
+        let mut body = String::new();
+        for _ in 0..rng.int(3) + 1 {
+            let t = &tabs[rng.int(4) as usize];
+            let u = &tabs[rng.int(4) as usize];
+            let (tn, un, c, d, v) = (
+                name(rng, t),
+                name(rng, u),
+                col(rng, t),
+                col(rng, u),
+                col(rng, on),
+            );
+            body.push_str(&match rng.int(5) {
+                0 => format!("INSERT INTO {tn}({c}) VALUES({row}.{v}); "),
+                1 => format!("INSERT INTO {tn}({c}) SELECT y.{d} FROM {un} AS y LIMIT 2; "),
+                2 => format!(
+                    "UPDATE {tn} SET {c} = (SELECT max({d}) FROM {un}) WHERE {c} = {row}.{v}; "
+                ),
+                3 => format!("DELETE FROM {tn} WHERE {c} = {row}.{v} + 3; "),
+                _ => format!("SELECT {c} FROM {tn} WHERE {c} IN (SELECT {d} FROM {un}); "),
+            });
+        }
+        let (n, w) = (name(rng, on), col(rng, on));
+        s.push(format!(
+            "CREATE TEMP TRIGGER r{i} AFTER {event} ON {n} WHEN {row}.{w} IS NOT 4 BEGIN {body}END"
+        ));
+    }
+    for k in 0..rng.int(4) + 2 {
+        let at = rng.int(4) as usize;
+        let n = format!("{}.{}", tabs[at].0, tabs[at].1);
+        let c = col(rng, &tabs[at]);
+        match rng.int(4) {
+            0 => {
+                s.push(format!("ALTER TABLE {n} RENAME TO n{k}"));
+                tabs[at].1 = format!("n{k}");
+            }
+            1 if tabs[at].0 != "temp" => {
+                s.push(format!("ALTER TABLE {n} RENAME COLUMN {c} TO k{k}"));
+                for x in &mut tabs[at].2 {
+                    if *x == c {
+                        *x = format!("k{k}");
+                    }
+                }
+            }
+            // (A column that a trigger reads stays, with an error.)
+            2 => s.push(format!("ALTER TABLE {n} DROP COLUMN {c}")),
+            _ => {
+                s.push(format!("ALTER TABLE {n} ADD COLUMN w{k} DEFAULT 7"));
+                tabs[at].2.push(format!("w{k}"));
+            }
+        }
+        for db in ["temp", "main", "aux"] {
+            s.push(format!(
+                "SELECT name, tbl_name, sql FROM {db}.sqlite_master"
+            ));
+        }
+        for t in &tabs {
+            let c = col(rng, t);
+            let v = rng.int(5);
+            s.push(match rng.int(3) {
+                0 => format!("UPDATE {}.{} SET {c} = {v}", t.0, t.1),
+                1 => format!("DELETE FROM {}.{} WHERE {c} = {v}", t.0, t.1),
+                _ => format!("INSERT INTO {}.{}({c}) VALUES({v})", t.0, t.1),
+            });
+        }
+        for t in &tabs {
+            s.push(format!("SELECT * FROM {}.{}", t.0, t.1));
+        }
+    }
+    s
+}
+
+/// Generated ALTER scripts agree with the pin, statement by statement
+/// (and the corpus reaches ALTERs that succeed and ALTERs that fail).
+#[test]
+fn generated_alter_scripts() {
+    let mut rng = Rng(0x97_a17e_4d5b);
+    let (mut ok, mut failed) = (0, 0);
+    for k in 0..200 {
+        let s = random_alter_script(&mut rng);
+        let (hb, ob) = answers(&format!("galt{k}"), &s);
+        for (i, (h, o)) in hb.iter().zip(ob.iter()).enumerate() {
+            assert_eq!(
+                h,
+                o,
+                "script {k}: statement {} differs: {}\n{}",
+                i + 1,
+                s[i],
+                s.join(";\n")
+            );
+            if s[i].starts_with("ALTER") {
+                if h.is_empty() {
+                    ok += 1;
+                } else {
+                    failed += 1;
+                }
+            }
+        }
+    }
+    assert!(ok >= 100 && failed >= 20, "{ok} ran, {failed} failed");
 }
 
 /// One random script: main tables with TEMP triggers that write an
