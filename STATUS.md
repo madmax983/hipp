@@ -15,6 +15,24 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### Fix: automatic index names of WITHOUT ROWID tables (2026-12-22)
+
+**Built** (`without_rowid`: max, xl). The pin makes the index of a
+WITHOUT ROWID table's single INTEGER PRIMARY KEY only when it converts
+the table, after every UNIQUE constraint's. hipp numbered it in place, so
+the constraints' `sqlite_autoindex_t_N` rows had other names and the pin
+refused the file as malformed. `dedupe_sets` now takes that key last,
+which also places it where a UNIQUE constraint repeats it.
+
+**Evidence.** `tests/without_rowid_v16.rs`
+(`integer_key_is_numbered_last`): nine table shapes, schema rows,
+`index_list`, conflicts and the pin's integrity check.
+
+**Size.** tiny +0 B, full +8 B, max +56 B, xl +64 B.
+
+**Honest gaps.** A file hipp wrote before stays unreadable to the pin
+(VACUUM keeps the stored names); `.dump` and a reload repair it.
+
 ### Parity: subquery planning (2026-12-22, issue #60, last part)
 
 **Built (`planner`: xl).**

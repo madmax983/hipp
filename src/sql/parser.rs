@@ -2173,7 +2173,11 @@ impl<'a> Parser<'a> {
     /// `a PRIMARY KEY UNIQUE` used to get two autoindexes, a
     /// schema the pin rejects as "orphan index"). A repeat of a
     /// UNIQUE set by the PRIMARY KEY makes the earlier set the
-    /// key's. The rowid-alias key (no index) never merges.
+    /// key's. The rowid-alias key (no index) never merges. In a WITHOUT
+    /// ROWID table such a key is numbered after every UNIQUE set: the
+    /// pin makes its index only once the table is converted
+    /// (`convertToWithoutRowidTable`; v0.17 fix: the other indexes were
+    /// misnumbered in `sqlite_schema`, a file the pin calls malformed).
     #[cfg(feature = "indexes")]
     fn dedupe_sets<E>(
         &self,
@@ -2184,8 +2188,7 @@ impl<'a> Parser<'a> {
     ) -> Result<AVec<ConstraintSet>, E> {
         let name = |h: ABytes| handle_bytes(self.arena, h);
         let col = |h: ABytes| columns.iter().find(|c| eq_ci(name(c.name), name(h)));
-        let alias = !without_rowid
-            && pk_columns.len() == 1
+        let integer_key = pk_columns.len() == 1
             && pk_columns
                 .as_slice()
                 .first()
@@ -2197,9 +2200,19 @@ impl<'a> Parser<'a> {
                             b"INTEGER",
                         )
                 });
+        let alias = integer_key && !without_rowid;
         let coll = |d: &IndexColumnDef| d.coll.or_else(|| col(d.name).and_then(|c| c.coll));
         let mut out: AVec<ConstraintSet> = AVec::new();
-        for s in sets.iter() {
+        // (Twice over a WITHOUT ROWID table's: the integer key last.)
+        let n = sets.len();
+        let key_last = integer_key && without_rowid;
+        for k in 0..if key_last { 2 * n } else { n } {
+            let Some(s) = sets.as_slice().get(k % n) else {
+                break;
+            };
+            if key_last && s.primary_key != (k >= n) {
+                continue;
+            }
             let indexed = |x: &ConstraintSet| !(x.primary_key && alias);
             let same = |k: &ConstraintSet| {
                 k.columns.len() == s.columns.len()

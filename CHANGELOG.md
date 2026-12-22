@@ -5,6 +5,16 @@ All notable changes to hipp. Versions follow the milestones in
 
 ## Unreleased (0.17)
 
+### Fixed: files SQLite called malformed
+
+- A WITHOUT ROWID table with a single INTEGER PRIMARY KEY column and
+  UNIQUE constraints got other index names in `sqlite_schema` than SQLite
+  gives them when the key was written before a constraint, and SQLite then
+  refused the file ("database disk image is malformed"). New tables get
+  SQLite's names. hipp still reads the files written before; to make one
+  readable by SQLite, `.dump` it with hipp and load the dump into a new
+  file. In every build with `without_rowid`.
+
 ### Subqueries are planned as SQLite plans them (issue #60, last part)
 
 - A UNION ALL subquery, view or CTE in FROM is flattened into the query
