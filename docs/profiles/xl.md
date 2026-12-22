@@ -6,7 +6,7 @@ hipp = { git = "https://github.com/madmax983/hipp" }   # default features: std +
 hipp = { git = "https://github.com/madmax983/hipp", default-features = false, features = ["xl"] }
 ```
 
-**Budget:** 1.25 MiB of code on thumbv7em (ratchet 1,164,300 B). `no_std`.
+**Budget:** 1.25 MiB of code on thumbv7em (ratchet 1,169,564 B). `no_std`.
 It is the default profile.
 **Example:** [`examples/xl.rs`](../../examples/xl.rs).
 
@@ -14,7 +14,7 @@ It is the default profile.
 cargo run --example xl --no-default-features --features xl
 ```
 
-xl is [max](max.md) plus the three leaves that do not fit max's 1 MiB
+xl is [max](max.md) plus the four leaves that do not fit max's 1 MiB
 (ADR 0004):
 
 | feature | adds |
@@ -22,6 +22,7 @@ xl is [max](max.md) plus the three leaves that do not fit max's 1 MiB
 | `planner` | SQLite's query planner past single-table access paths: cost-based join order (`wherePathSolver`), automatic indexes and Bloom filters, `sqlite_stat1` estimates, MULTI-INDEX OR, the min() / max() lookup, skip-scans, the IN operator's statistics rules, the subquery flattener, WHERE push-down, unused-column removal, EXISTS-to-join |
 | `fts5_delete` | FTS5 deletes on `contentless_delete=1` tables (tombstone pages) and `secure-delete` |
 | `temp_triggers` | TEMP triggers on main tables: bodies that write main, TEMP and attached tables, undone together, committed through one super-journal |
+| `nested_from` | parenthesised joins in a FROM clause: `a LEFT JOIN (b JOIN c USING (id)) ON ...`, `(a, b)`, `(t) AS x`, nested to any depth |
 
 **The planner changes speed, never results.** Without it (in full and max)
 joins run in FROM order, each table read by its own best access path. OR
@@ -332,6 +333,35 @@ whose body writes another database, and `ALTER TABLE` RENAME, RENAME
 COLUMN or DROP COLUMN of a main table that has TEMP triggers (ADD COLUMN
 works). Without `temp_triggers` (in max) any TEMP trigger on a main table
 is refused.
+
+## Parenthesised joins (`nested_from`)
+
+Parentheses in a FROM clause join what is inside them first. Here the
+LEFT JOIN keeps a customer without a shipped order, which `customer LEFT
+JOIN orders ... JOIN shipment ...` would drop:
+
+```sql
+CREATE TABLE shipment (order_id INTEGER PRIMARY KEY, carrier TEXT);
+INSERT INTO shipment VALUES (199, 'post'), (399, 'rail'), (1, 'post');
+```
+
+```text
+sqlite> SELECT c.name, o.id, s.carrier FROM customer c
+         LEFT JOIN (orders o JOIN shipment s ON s.order_id = o.id) ON o.customer = c.id
+         WHERE c.id IN (2, 3, 200) ORDER BY c.id, o.id
+c2|1|post
+c3||
+c200|199|post
+c200|399|rail
+sqlite> SELECT * FROM (shipment s JOIN orders o ON o.id = s.order_id) AS q WHERE q.carrier = 'rail'
+399|rail|399|200|50|5|2026-01-08
+```
+
+The tables inside stay reachable by their own names (`o.id`), and by the
+alias after the parentheses when there is one (`q.carrier`, though not
+`q.*`, which SQLite refuses too). `*` shows their columns, and a USING or NATURAL column once, as without the
+parentheses. Without `nested_from` (in max) a parenthesis in a FROM clause
+may hold only a SELECT, VALUES or WITH; a join in one is a parse error.
 
 ## Known differences
 

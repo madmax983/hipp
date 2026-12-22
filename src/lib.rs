@@ -74,6 +74,8 @@ pub mod func;
 pub mod json;
 #[cfg(feature = "math")]
 pub mod math;
+#[cfg(feature = "nested_from")]
+pub mod nested;
 pub mod pager;
 #[cfg(feature = "query")]
 pub mod query;

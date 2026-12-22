@@ -1529,7 +1529,17 @@ impl<'a> Walk<'a> {
             self.shown(sel);
             out.extend_from_slice(b"0-ROW VALUES CLAUSE");
         } else if name.is_empty() {
-            out.extend_from_slice(b"(subquery-");
+            out.extend_from_slice(b"(");
+            // A parenthesised join (v0.17).
+            #[cfg(feature = "nested_from")]
+            out.extend_from_slice(if d.nest.is_empty() {
+                b"subquery"
+            } else {
+                b"join"
+            });
+            #[cfg(not(feature = "nested_from"))]
+            out.extend_from_slice(b"subquery");
+            out.push(b'-');
             let n = self.shown(sel);
             num(out, u64::from(n), false);
             out.push(b')');

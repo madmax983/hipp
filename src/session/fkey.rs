@@ -1945,9 +1945,9 @@ fn trig_value<E>(v: &OwnedValue, ipk: bool, coll: Coll, arena: &Arena) -> Result
         OwnedValue::Blob(t) => Literal::Blob(arena.alloc_copy_handle(t.as_slice())?),
     };
     Ok(if ipk {
-        Expr::TrigValue(lit, Some(Affinity::Integer), None)
+        Expr::TrigValue(lit, Some(Affinity::Integer), None, None)
     } else {
-        Expr::TrigValue(lit, None, Some(coll))
+        Expr::TrigValue(lit, None, Some(coll), None)
     })
 }
 

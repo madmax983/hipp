@@ -52,6 +52,20 @@ pub struct RowData {
 }
 
 impl RowData {
+    /// The row with NULLs up to `end` (`RExpr::Agg::end`).
+    #[cfg(feature = "sql")]
+    pub fn extended(&self, end: (u32, u32)) -> RowData {
+        let (w, s) = to_slots(end);
+        let mut r = self.clone();
+        while r.vals.len() < w {
+            r.vals.push(OwnedValue::Null);
+        }
+        while r.rowids.len() < s {
+            r.rowids.push(None);
+        }
+        r
+    }
+
     pub fn empty() -> RowData {
         RowData {
             vals: AVec::new(),
@@ -134,6 +148,9 @@ pub struct AggParts<'a> {
     pub filter: Option<&'a RExpr>,
     pub order: &'a [SortOrder],
     pub unique: bool,
+    /// `RExpr::Agg::end`.
+    #[cfg(feature = "sql")]
+    pub end: (u32, u32),
 }
 
 impl<'a> AggParts<'a> {
@@ -142,6 +159,18 @@ impl<'a> AggParts<'a> {
     pub fn inputs(&self) -> &'a [RExpr] {
         self.inputs
     }
+}
+
+/// Column slots and rowid sources as `RExpr::Agg::end` keeps them.
+#[cfg(feature = "sql")]
+fn slot_pair(w: usize, s: usize) -> Option<(u32, u32)> {
+    Some((u32::try_from(w).ok()?, u32::try_from(s).ok()?))
+}
+
+/// `slot_pair` back.
+#[cfg(feature = "sql")]
+fn to_slots((w, s): (u32, u32)) -> (usize, usize) {
+    (w as usize, s as usize)
 }
 
 /// Take an aggregate node apart (None for any other node).
@@ -153,6 +182,8 @@ pub fn agg_parts(e: &RExpr) -> Option<AggParts<'_>> {
         args,
         #[cfg(feature = "sql")]
         ext,
+        #[cfg(feature = "sql")]
+        end,
         ..
     } = e
     else {
@@ -172,6 +203,7 @@ pub fn agg_parts(e: &RExpr) -> Option<AggParts<'_>> {
             filter: if x.filter { all.get(k) } else { None },
             order: x.order.as_slice(),
             unique: x.unique,
+            end: *end,
         });
     }
     Some(AggParts {
@@ -183,6 +215,8 @@ pub fn agg_parts(e: &RExpr) -> Option<AggParts<'_>> {
         filter: None,
         order: &[],
         unique: false,
+        #[cfg(feature = "sql")]
+        end: *end,
     })
 }
 
@@ -547,6 +581,13 @@ pub enum RExpr {
         /// None when the call had neither clause.
         #[cfg(feature = "sql")]
         ext: Option<Box<AggExt>>,
+        /// Where the rows of a subquery in the arguments start: the
+        /// column slots and rowid sources of every query in scope where
+        /// the aggregate was written (v0.17, `sql`). Its owner, fewer
+        /// levels in, evaluates the arguments against a row made this
+        /// long (`RowData::extended`).
+        #[cfg(feature = "sql")]
+        end: (u32, u32),
     },
     /// A subquery whose execution failed with an evaluation error
     /// (v0.16 review fix): `substitute` puts it where the
@@ -644,6 +685,11 @@ pub struct SourceDesc {
     /// the only argument its auxiliary functions take first.
     #[cfg(feature = "fts5")]
     pub fts_col: Option<usize>,
+    /// A parenthesised join's columns (v0.17, `nested_from`), parallel
+    /// to `columns`: which source inside each came from. Empty for
+    /// every other source.
+    #[cfg(feature = "nested_from")]
+    pub nest: AVec<crate::nested::Nest>,
 }
 
 /// What an ALTER TABLE learns from planning a view (v0.16, `sql`):
@@ -770,7 +816,35 @@ impl SourceDesc {
             vt_visible: 0,
             #[cfg(feature = "fts5")]
             fts_col: None,
+            #[cfg(feature = "nested_from")]
+            nest: AVec::new(),
         }
+    }
+
+    /// Whether `*` shows column `ci`: a table-valued function's or
+    /// virtual table's HIDDEN columns it does not.
+    pub fn shows(&self, _ci: usize) -> bool {
+        #[cfg(feature = "json")]
+        if self.json_tvf != 0 && _ci >= crate::json::TVF_VISIBLE {
+            return false;
+        }
+        #[cfg(feature = "vtab")]
+        if self.vt_visible != 0 && _ci >= self.vt_visible {
+            return false;
+        }
+        true
+    }
+
+    /// The name a parenthesised join's column keeps of this source
+    /// (`nested::Nest::table`): the schema table by its real name.
+    #[cfg(feature = "nested_from")]
+    pub fn table_name(&self) -> AVec<u8> {
+        if self.schema_table && self.db != 2 {
+            let mut n = AVec::new();
+            n.extend_from_slice(b"sqlite_master");
+            return n;
+        }
+        self.qualifier.clone()
     }
 
     /// Whether a three-part name of database `db` (0: none
@@ -1262,6 +1336,10 @@ pub struct SubPlan {
     /// `wherePathMatchSubqueryOB` (`ORDER BY 1 COLLATE BINARY`).
     #[cfg(feature = "sql")]
     pub ob_refs: AVec<usize>,
+    /// What a parenthesised join's columns stand for (v0.17,
+    /// `nested_from`; `SourceDesc::nest`).
+    #[cfg(feature = "nested_from")]
+    pub nest: AVec<crate::nested::Nest>,
     /// The pin's select number of this core (v0.16, `explain`;
     /// `SelectStmt::sel`), what EXPLAIN QUERY PLAN prints.
     #[cfg(feature = "explain")]
@@ -1538,7 +1616,7 @@ pub(crate) fn resolve_column_in_group<E>(
 /// `resolve_column_in_group`, counting (v0.16, `sql`) only the
 /// sources of database `db` when it is not 0 — a three-part name
 /// `main.t.col` / `temp.t.col` (`SourceDesc::in_db`).
-fn group_column<E>(
+pub(crate) fn group_column<E>(
     group: &ScopeGroup,
     table: Option<&[u8]>,
     name: &[u8],
@@ -1564,7 +1642,47 @@ fn group_column<E>(
     let mut cnt = 0usize;
     let mut found: Option<RExpr> = None;
     let mut full: AVec<RExpr> = AVec::new();
+    // The rowid columns of parenthesised joins the name matches (v0.17,
+    // `nested_from`), and the source the last match is in.
+    #[cfg(feature = "nested_from")]
+    let (mut inner_rowids, mut last): (AVec<RExpr>, Option<usize>) = (AVec::new(), None);
     for (si, src) in group.sources.iter().enumerate() {
+        #[cfg(feature = "nested_from")]
+        if !src.nest.is_empty() {
+            let mut hit = false;
+            for (ci, c) in src.nest.iter().enumerate() {
+                if !c.matches(table, name, db) {
+                    continue;
+                }
+                let e = src.column_ref(group, si, ci);
+                if c.kind == crate::nested::NestKind::Rowid {
+                    inner_rowids.push(e);
+                    continue;
+                }
+                if cnt > 0 {
+                    if !src.uses(name) || last == Some(si) {
+                        full.clear();
+                    } else if !src.kind.pads_left() {
+                        continue;
+                    } else if !src.kind.pads_right() {
+                        cnt = 0;
+                        full.clear();
+                    } else if let Some(prev) = found.take() {
+                        full.push(prev);
+                    }
+                }
+                cnt += 1;
+                hit = true;
+                found = Some(e);
+                last = Some(si);
+                if c.kind == crate::nested::NestKind::Using {
+                    break;
+                }
+            }
+            if hit || table.is_none() {
+                continue;
+            }
+        }
         if let Some(q) = table
             && !named(src, q)
         {
@@ -1592,6 +1710,26 @@ fn group_column<E>(
         }
         cnt += 1;
         found = Some(src.column_ref(group, si, ci));
+        #[cfg(feature = "nested_from")]
+        {
+            last = Some(si);
+        }
+    }
+    #[cfg(feature = "nested_from")]
+    if cnt == 0
+        && let Some(e) = inner_rowids.pop()
+    {
+        let tables = group
+            .sources
+            .iter()
+            .any(|s| s.has_rowid && table.is_none_or(|q| named(s, q)));
+        return Some(if tables || !inner_rowids.is_empty() {
+            Err(Error::Schema {
+                kind: SchemaKind::AmbiguousColumn,
+            })
+        } else {
+            Ok(e)
+        });
     }
     if let Some(q) = table
         && cnt == 0
@@ -1716,7 +1854,9 @@ fn resolve_column<E>(
 /// over `sum(a) AS s` (v0.16 review fix: refused, and before
 /// that the subquery re-aggregated its own rows). Where the
 /// owner cannot aggregate (WHERE, GROUP BY) the planner then
-/// reports the pin's misuse.
+/// reports the pin's misuse. An aggregate inside a subquery of the
+/// item is that misuse anywhere (v0.17 fix): the pin does not raise
+/// its level (`incrAggFunctionDepth` stops at a subquery).
 #[cfg(feature = "sql")]
 fn alias_from_outer<E>(
     e: &RExpr,
@@ -1734,115 +1874,45 @@ fn alias_from_outer<E>(
     let mut out = e.clone();
     shift_expr(&mut out, home, by);
     let up = u8::try_from(depth).map_err(|_| Error::Unsupported)?;
+    let mut misused = false;
     walk_aggs_mut(&mut out, 0, &mut |a, dd| {
-        if let RExpr::Agg { lvl, alias, .. } = a
-            && *lvl >= dd
+        if let RExpr::Agg {
+            lvl,
+            alias,
+            inert,
+            end,
+            ..
+        } = a
         {
-            *lvl = lvl.checked_add(up).ok_or(())?;
-            *alias = true;
+            misused |= dd > 0 && *lvl >= dd && !*inert;
+            // The subqueries in its arguments moved with the rest.
+            let (w, s) = if *lvl == 0 { home } else { to_slots(*end) };
+            *end = slot_pair(w.saturating_add(by.0), s.saturating_add(by.1)).ok_or(())?;
+            if *lvl >= dd {
+                *lvl = lvl.checked_add(up).ok_or(())?;
+                *alias = true;
+            }
         }
         Ok(false)
     })
     .map_err(|()| Error::Unsupported)?;
+    if misused {
+        return late::<E>(SchemaKind::MisusedAggregate, cur, enclosing);
+    }
     Ok(out)
 }
 
 /// Move every column slot at or past `at.0` by `by.0` and every
 /// rowid source at or past `at.1` by `by.1`, through nested
-/// subquery plans (v0.16, `alias_from_outer`).
+/// subquery plans (v0.16, `alias_from_outer`). (v0.17 fix, ungated: a
+/// plan's access paths move too, so an alias of a joining subquery
+/// read from another subquery no longer probes the wrong row.)
 #[cfg(feature = "sql")]
 pub(crate) fn shift_expr(e: &mut RExpr, at: (usize, usize), by: (usize, usize)) {
-    match e {
-        RExpr::Column(slot, ..) => {
-            if *slot >= at.0 {
-                *slot = slot.saturating_add(by.0);
-            }
-        }
-        RExpr::Rowid(src) => {
-            if *src >= at.1 {
-                *src = src.saturating_add(by.1);
-            }
-        }
-        RExpr::SubScalar(p) | RExpr::SubExists(p) => shift_plan(p, at, by),
-        RExpr::InSub(x, p, _) => {
-            shift_expr(x, at, by);
-            shift_plan(p, at, by);
-        }
-        RExpr::Literal(_) | RExpr::AffLiteral(..) | RExpr::Raise(_) => {}
-        RExpr::Binary(_, a, b) | RExpr::Like(a, b, _) => {
-            shift_expr(a, at, by);
-            shift_expr(b, at, by);
-        }
-        RExpr::Neg(a)
-        | RExpr::Pos(a)
-        | RExpr::Not(a)
-        | RExpr::IsNull(a, _)
-        | RExpr::Cast(a, _)
-        | RExpr::Collate(a, _) => shift_expr(a, at, by),
-        RExpr::InList(x, l, ..) => {
-            shift_expr(x, at, by);
-            for i in l.as_mut_slice() {
-                shift_expr(i, at, by);
-            }
-        }
-        RExpr::Between(x, a, b, _) => {
-            shift_expr(x, at, by);
-            shift_expr(a, at, by);
-            shift_expr(b, at, by);
-        }
-        RExpr::Case {
-            base,
-            whens,
-            otherwise,
-        } => {
-            for b in base.iter_mut().chain(otherwise.iter_mut()) {
-                shift_expr(b, at, by);
-            }
-            for (w, t) in whens.as_mut_slice() {
-                shift_expr(w, at, by);
-                shift_expr(t, at, by);
-            }
-        }
-        RExpr::Scalar(_, args) | RExpr::Agg { args, .. } | RExpr::Win(_, args) => {
-            for a in args.as_mut_slice() {
-                shift_expr(a, at, by);
-            }
-        }
-    }
-}
-
-/// `shift_expr` over every part of a plan that indexes the
-/// combined row (LIMIT / OFFSET run against an empty row of
-/// their own and are left alone).
-#[cfg(feature = "sql")]
-fn shift_plan(p: &mut SubPlan, at: (usize, usize), by: (usize, usize)) {
-    for s in p.sources.as_mut_slice() {
-        if let Some(on) = &mut s.on {
-            shift_expr(on, at, by);
-        }
-        if let Some(d) = &mut s.derived {
-            shift_plan(d, at, by);
-        }
-    }
-    let exprs = p
-        .items
-        .as_mut_slice()
-        .iter_mut()
-        .chain(p.filter.iter_mut())
-        .chain(p.group_by.as_mut_slice().iter_mut())
-        .chain(p.having.iter_mut())
-        .chain(p.order_by.as_mut_slice().iter_mut().map(|(e, _)| e));
-    for e in exprs {
-        shift_expr(e, at, by);
-    }
-    for row in p.values.as_mut_slice() {
-        for e in row.as_mut_slice() {
-            shift_expr(e, at, by);
-        }
-    }
-    for (_, t) in p.compound.as_mut_slice() {
-        shift_plan(t, at, by);
-    }
+    remap_expr(e, &|i, rowid| {
+        let (at, by) = if rowid { (at.1, by.1) } else { (at.0, by.0) };
+        if i >= at { i.saturating_add(by) } else { i }
+    });
 }
 
 /// Renumber every column slot and rowid source through `m` (v0.17,
@@ -1853,7 +1923,7 @@ fn shift_plan(p: &mut SubPlan, at: (usize, usize), by: (usize, usize)) {
 /// arguments — reads the new positions. `m` maps a slot (`false`) or
 /// a rowid source (`true`) and leaves anything outside the core as it
 /// is.
-#[cfg(feature = "planner")]
+#[cfg(feature = "sql")]
 pub(crate) fn remap_expr(e: &mut RExpr, m: &dyn Fn(usize, bool) -> usize) {
     match e {
         RExpr::Column(slot, ..) => *slot = m(*slot, false),
@@ -1949,7 +2019,7 @@ pub(crate) fn any_access_expr(
 }
 
 /// `remap_expr` over an access path's probes and bounds (v0.17).
-#[cfg(feature = "planner")]
+#[cfg(feature = "expr_index")]
 pub(crate) fn remap_access(a: &mut crate::xplan::IdxAccess, m: &dyn Fn(usize, bool) -> usize) {
     for p in a.eq.as_mut_slice() {
         for v in p.vals.as_mut_slice() {
@@ -1962,25 +2032,28 @@ pub(crate) fn remap_access(a: &mut crate::xplan::IdxAccess, m: &dyn Fn(usize, bo
     for b in a.lo.iter_mut().chain(a.hi.iter_mut()) {
         remap_expr(&mut b.e, m);
     }
-    if let Some(x) = &mut a.auto {
-        for k in x.keys.as_mut_slice() {
-            remap_expr(&mut k.val, m);
-        }
-    }
-    if let Some(o) = &mut a.or {
-        for sub in o.subs.as_mut_slice() {
-            remap_expr(&mut sub.cond, m);
-            if let Some(x) = &mut sub.acc {
-                remap_access(x, m);
+    #[cfg(feature = "planner")]
+    {
+        if let Some(x) = &mut a.auto {
+            for k in x.keys.as_mut_slice() {
+                remap_expr(&mut k.val, m);
             }
         }
-        o.base = m(o.base, false);
-        o.src = m(o.src, true);
-    }
-    if let Some(f) = &mut a.first {
-        remap_expr(&mut f.0, m);
-        f.1 = m(f.1, false);
-        f.2 = m(f.2, true);
+        if let Some(o) = &mut a.or {
+            for sub in o.subs.as_mut_slice() {
+                remap_expr(&mut sub.cond, m);
+                if let Some(x) = &mut sub.acc {
+                    remap_access(x, m);
+                }
+            }
+            o.base = m(o.base, false);
+            o.src = m(o.src, true);
+        }
+        if let Some(f) = &mut a.first {
+            remap_expr(&mut f.0, m);
+            f.1 = m(f.1, false);
+            f.2 = m(f.2, true);
+        }
     }
 }
 
@@ -1988,7 +2061,7 @@ pub(crate) fn remap_access(a: &mut crate::xplan::IdxAccess, m: &dyn Fn(usize, bo
 /// row (v0.17): its sources' ON clauses, derived plans, access paths
 /// and virtual-table OR branches, its expressions, VALUES rows and
 /// compound tails.
-#[cfg(feature = "planner")]
+#[cfg(feature = "sql")]
 pub(crate) fn remap_plan(p: &mut SubPlan, m: &dyn Fn(usize, bool) -> usize) {
     for s in p.sources.as_mut_slice() {
         // (Where EXPLAIN QUERY PLAN finds the source's columns moves
@@ -2004,6 +2077,7 @@ pub(crate) fn remap_plan(p: &mut SubPlan, m: &dyn Fn(usize, bool) -> usize) {
         if let Some(d) = &mut s.derived {
             remap_plan(d, m);
         }
+        #[cfg(feature = "expr_index")]
         if let Some(a) = &mut s.access {
             remap_access(a, m);
         }
@@ -2037,6 +2111,42 @@ pub(crate) fn remap_plan(p: &mut SubPlan, m: &dyn Fn(usize, bool) -> usize) {
     }
 }
 
+/// Source `si`'s column `ci` as `*` names it. With `several` sources
+/// the pin expands `*` to `q.col` references, looked up like any other
+/// (v0.16 fix, ungated): two sources of one name that share a column
+/// make it ambiguous (`SELECT * FROM t, t`), or read the joined one
+/// under USING (v0.17 fix: `SELECT t.* FROM t NATURAL LEFT JOIN t`
+/// showed the right side's NULLs). The pin writes `schema.q.col` for a
+/// table, so a main and a temp table of one name are told apart (v0.16
+/// review fix).
+pub(crate) fn own_column<E>(
+    cur: &ScopeGroup,
+    si: usize,
+    ci: usize,
+    several: bool,
+) -> Result<RExpr, E> {
+    let unknown = Error::Schema {
+        kind: SchemaKind::UnknownColumn,
+    };
+    let Some(src) = cur.sources.as_slice().get(si) else {
+        return Err(unknown);
+    };
+    if several
+        && !src.qualifier.is_empty()
+        && let Some((n, _)) = src.columns.as_slice().get(ci)
+    {
+        let q = Some(src.qualifier.as_slice());
+        #[cfg(feature = "sql")]
+        let r = group_column::<E>(cur, q, n.as_slice(), src.db);
+        #[cfg(not(feature = "sql"))]
+        let r = group_column::<E>(cur, q, n.as_slice());
+        if let Some(r) = r {
+            return r;
+        }
+    }
+    Ok(src.column_ref(cur, si, ci))
+}
+
 /// Expand `*` (`qual` None) or `q.*` over a scope group (v0.4;
 /// USING-aware since v0.16, the pin's `selectExpander`) into
 /// `(item, result name)` pairs; returns
@@ -2062,25 +2172,42 @@ pub fn expand_star<E>(
     let last_right = srcs.iter().rposition(|s| s.kind.pads_left());
     let mut hit = false;
     for (si, src) in srcs.iter().enumerate() {
-        if let Some(q) = qual
-            && !src.named(q)
-        {
-            continue;
+        #[cfg(feature = "nested_from")]
+        let nested = !src.nest.is_empty();
+        #[cfg(not(feature = "nested_from"))]
+        let nested = false;
+        if !nested {
+            if let Some(q) = qual
+                && !src.named(q)
+            {
+                continue;
+            }
+            hit = true;
         }
-        hit = true;
         for (ci, (cname, _)) in src.columns.iter().enumerate() {
             let n = cname.as_slice();
             if qual.is_none() && si > 0 && src.uses(n) {
                 continue;
             }
-            // A table-valued function's hidden columns (v0.16).
-            #[cfg(feature = "json")]
-            if src.json_tvf != 0 && ci >= crate::json::TVF_VISIBLE {
+            if !src.shows(ci) {
                 continue;
             }
-            #[cfg(feature = "vtab")]
-            if src.vt_visible != 0 && ci >= src.vt_visible {
-                continue;
+            // A parenthesised join answers for the sources inside; alone
+            // in the FROM clause its columns are looked up by bare name,
+            // as on the pin (one two sources share is ambiguous).
+            #[cfg(feature = "nested_from")]
+            if let Some(c) = src.nest.as_slice().get(ci) {
+                if !c.shown(qual) {
+                    continue;
+                }
+                hit = true;
+                if srcs.len() == 1 {
+                    let e = group_column::<E>(cur, None, n, 0).ok_or(Error::Schema {
+                        kind: SchemaKind::UnknownColumn,
+                    })??;
+                    out.push((e, cname.clone()));
+                    continue;
+                }
             }
             let joined = qual.is_none()
                 && last_right.is_some_and(|r| si < r)
@@ -2093,27 +2220,7 @@ pub fn expand_star<E>(
                     None => src.column_ref(cur, si, ci),
                 }
             } else {
-                // With several sources the pin expands `*` to
-                // `q.col` references, so two sources of one name
-                // sharing a column make it ambiguous (v0.16 fix,
-                // ungated: `SELECT * FROM t, t` answered).
-                // The pin writes `schema.q.col` for a table, so a main
-                // and a temp table of one name are told apart (v0.16
-                // review fix).
-                if srcs.len() > 1
-                    && !src.qualifier.is_empty()
-                    && let Some(Err(e)) = {
-                        let q = Some(src.qualifier.as_slice());
-                        #[cfg(feature = "sql")]
-                        let dup = group_column::<E>(cur, q, n, src.db);
-                        #[cfg(not(feature = "sql"))]
-                        let dup = resolve_column_in_group::<E>(cur, q, n);
-                        dup
-                    }
-                {
-                    return Err(e);
-                }
-                src.column_ref(cur, si, ci)
+                own_column::<E>(cur, si, ci, srcs.len() > 1)?
             };
             out.push((e, cname.clone()));
         }
@@ -2125,6 +2232,7 @@ fn literal_value(arena: &Arena, lit: Literal) -> OwnedValue {
     match lit {
         Literal::Null => OwnedValue::Null,
         Literal::Integer(i) => OwnedValue::Integer(i),
+        Literal::Bool(b) => OwnedValue::Integer(i64::from(b)),
         Literal::Real(f) => OwnedValue::Real(f),
         Literal::Text(h) => {
             let mut v = AVec::new();
@@ -2259,6 +2367,7 @@ fn resolve_node<E>(
     planner: SubPlanner<'_, E>,
 ) -> Result<RExpr, E> {
     Ok(match expr {
+        Expr::Literal(Literal::Bool(b)) => resolve_truth::<E>(*b, cur, enclosing)?,
         Expr::Literal(l) => RExpr::Literal(literal_value(arena, *l)),
         Expr::HexTooBig(offset) => {
             return Err(Error::Parse {
@@ -2302,7 +2411,7 @@ fn resolve_node<E>(
         #[cfg(not(feature = "sql"))]
         Expr::Column { table, name } => resolve_col_ref::<E>(*table, *name, arena, cur, enclosing)?,
         #[cfg(any(feature = "triggers", feature = "foreign_keys"))]
-        Expr::TrigValue(lit, aff, coll) => {
+        Expr::TrigValue(lit, aff, coll, _) => {
             RExpr::AffLiteral(literal_value(arena, *lit), *aff, *coll)
         }
         // Row-value comparisons (resolved out of line).
@@ -2310,11 +2419,11 @@ fn resolve_node<E>(
         Expr::Binary(op, l, r) if is_cmp_op(*op) && (is_row(l) || is_row(r)) => {
             resolve_other::<E>(expr, arena, cur, enclosing, planner)?
         }
-        Expr::Binary(op, l, r) => RExpr::Binary(
-            *op,
-            Box::new(resolve_node::<E>(l, arena, cur, enclosing, &mut *planner)?),
-            Box::new(resolve_node::<E>(r, arena, cur, enclosing, &mut *planner)?),
-        ),
+        Expr::Binary(op, l, r) => {
+            let l = resolve_node::<E>(l, arena, cur, enclosing, &mut *planner)?;
+            let e = resolve_node::<E>(r, arena, cur, enclosing, &mut *planner)?;
+            binary_or_truth(*op, l, e, r)
+        }
         Expr::Neg(e) => RExpr::Neg(Box::new(resolve_node::<E>(
             e,
             arena,
@@ -2426,6 +2535,58 @@ fn resolve_col_ref<E>(
         trace_column(cur, enclosing, table, name, arena);
     }
     Ok(r)
+}
+
+/// The bare word TRUE / FALSE: the column (or result alias) of that
+/// name when one is in scope, else the integer (`Literal::Bool`).
+#[inline(never)]
+fn resolve_truth<E>(b: bool, cur: &ScopeGroup, enclosing: &[ScopeGroup]) -> Result<RExpr, E> {
+    let name: &[u8] = if b { b"true" } else { b"false" };
+    match resolve_column::<E>(
+        cur,
+        enclosing,
+        None,
+        name,
+        #[cfg(feature = "sql")]
+        0,
+    ) {
+        Err(Error::Schema {
+            kind: SchemaKind::UnknownColumn,
+        }) => Ok(RExpr::Literal(OwnedValue::Integer(i64::from(b)))),
+        r => r,
+    }
+}
+
+/// `l op r`, `r` resolved from `src`. `x IS [NOT] TRUE / FALSE`,
+/// the word naming no column, is the pin's truth test (`TK_TRUTH`;
+/// COLLATE and parentheses skipped): any true value IS TRUE, NULL is
+/// neither. Written as the CASE it equals.
+#[inline(never)]
+fn binary_or_truth(op: BinOp, l: RExpr, r: RExpr, src: &Expr) -> RExpr {
+    #[cfg_attr(not(feature = "sql"), allow(unused_mut))]
+    let mut s = src;
+    #[cfg(feature = "sql")]
+    while let Expr::Collate(x, _) = s {
+        s = x;
+    }
+    let mut v = &r;
+    while let RExpr::Collate(x, _) = v {
+        v = x;
+    }
+    if let (BinOp::Is | BinOp::IsNot, Expr::Literal(Literal::Bool(b))) = (op, s)
+        && matches!(v, RExpr::Literal(OwnedValue::Integer(i)) if *i == i64::from(*b))
+    {
+        let int = |v: bool| RExpr::Literal(OwnedValue::Integer(i64::from(v)));
+        let test = if *b { l } else { RExpr::Not(Box::new(l)) };
+        let mut whens = AVec::new();
+        whens.push((test, int(op == BinOp::Is)));
+        return RExpr::Case {
+            base: None,
+            whens,
+            otherwise: Some(Box::new(int(op == BinOp::IsNot))),
+        };
+    }
+    RExpr::Binary(op, Box::new(l), Box::new(r))
 }
 
 /// The nodes `resolve_scoped` leaves out of its own frame.
@@ -3680,6 +3841,14 @@ fn resolve_call_body<E>(
             alias: false,
             #[cfg(feature = "sql")]
             ext,
+            #[cfg(feature = "sql")]
+            end: if lvl == 0 {
+                (0, 0)
+            } else {
+                let (cw, cs) = cur.end();
+                let (ew, es) = ScopeGroup::stack_end(enclosing);
+                slot_pair(cw.max(ew), cs.max(es)).ok_or(Error::Unsupported)?
+            },
         });
     }
     let Some(f) = scalar_fn(name) else {
@@ -3789,6 +3958,12 @@ pub fn same_expr(a: &RExpr, b: &RExpr) -> bool {
         (RExpr::Cast(x, f), RExpr::Cast(y, g)) => f == g && same_expr(x, y),
         (RExpr::Collate(x, c), RExpr::Collate(y, d)) => c == d && same_expr(x, y),
         (RExpr::Scalar(f, x), RExpr::Scalar(g, y)) => f == g && all(x.as_slice(), y.as_slice()),
+        (RExpr::Between(x, p, q, n), RExpr::Between(y, r, s, m)) => {
+            n == m && same_expr(x, y) && same_expr(p, r) && same_expr(q, s)
+        }
+        (RExpr::InList(x, l, n, _), RExpr::InList(y, r, m, _)) => {
+            n == m && same_expr(x, y) && all(l.as_slice(), r.as_slice())
+        }
         // (v0.17: CASE and LIKE too, as the pin's sqlite3ExprCompare.)
         (RExpr::Like(x1, y1, n), RExpr::Like(x2, y2, m)) => {
             n == m && same_expr(x1, x2) && same_expr(y1, y2)
@@ -4239,16 +4414,25 @@ pub fn has_owned_sub_agg(e: &RExpr) -> bool {
     any
 }
 
+/// How many aggregates of this query's sit in nested subqueries of
+/// `e`, inert ones apart (`has_owned_sub_agg`).
+#[cfg(feature = "window")]
+pub fn owned_sub_aggs(e: &RExpr) -> usize {
+    let mut n = 0;
+    visit_aggs(e, 0, &mut |a, d| n += usize::from(d > 0 && !is_inert(a)));
+    n
+}
+
 /// Whether an aggregate's arguments hold another aggregate of
 /// the same query (v0.16; the pin's "misuse of aggregate
 /// function": `sum(max(a))`, `sum((SELECT max(t.a) FROM u))`).
 pub fn has_nested_agg(e: &RExpr) -> bool {
     let mut bad = false;
     visit_aggs(e, 0, &mut |a, d| {
-        if d == 0
-            && let RExpr::Agg { args, .. } = a
-        {
-            bad |= args.iter().any(has_agg);
+        if let RExpr::Agg { args, .. } = a {
+            for x in args.iter() {
+                visit_aggs(x, d, &mut |n, _| bad |= !is_inert(n));
+            }
         }
     });
     bad
@@ -4572,7 +4756,7 @@ pub fn subs_reading(e: &RExpr, root: u32, out: &mut AVec<usize>) {
 
 /// `subs_reading` over one plan and the plans inside it.
 #[cfg(any(feature = "triggers", feature = "foreign_keys"))]
-fn plan_subs_reading(p: &SubPlan, root: u32, out: &mut AVec<usize>) {
+pub(crate) fn plan_subs_reading(p: &SubPlan, root: u32, out: &mut AVec<usize>) {
     let mut direct = false;
     let mut cores: AVec<&SubPlan> = AVec::new();
     cores.push(p);
@@ -4980,6 +5164,8 @@ pub fn substitute(e: &RExpr, values: &[SubValue], pos: &mut usize) -> RExpr {
             alias,
             #[cfg(feature = "sql")]
             ext,
+            #[cfg(feature = "sql")]
+            end,
         } => {
             let mut out = AVec::new();
             for a in args.iter() {
@@ -4995,6 +5181,8 @@ pub fn substitute(e: &RExpr, values: &[SubValue], pos: &mut usize) -> RExpr {
                 alias: *alias,
                 #[cfg(feature = "sql")]
                 ext: ext.clone(),
+                #[cfg(feature = "sql")]
+                end: *end,
             }
         }
     }
@@ -5397,8 +5585,21 @@ pub fn to_number(v: &OwnedValue) -> Option<Num> {
         OwnedValue::Null => None,
         OwnedValue::Integer(i) => Some(Num::Int(*i)),
         OwnedValue::Real(r) => Some(Num::Real(*r)),
-        OwnedValue::Text(t) => Some(parse_num_prefix(t.as_slice()).unwrap_or(Num::Int(0))),
-        OwnedValue::Blob(t) => Some(parse_num_prefix(t.as_slice()).unwrap_or(Num::Int(0))),
+        OwnedValue::Text(t) | OwnedValue::Blob(t) => {
+            let n = parse_num_prefix(t.as_slice()).unwrap_or(Num::Int(0));
+            // `computeNumericType`: an integer that ends at a NUL is a
+            // whole number to `sqlite3AtoF`, not to `sqlite3Atoi64`,
+            // so it is a REAL (`x'3500' + 0` is 5.0).
+            match n {
+                Num::Int(i)
+                    if t.as_slice().contains(&0)
+                        && crate::record::text_to_number(t.as_slice()).is_some() =>
+                {
+                    Some(Num::Real(i as f64))
+                }
+                n => Some(n),
+            }
+        }
     }
 }
 

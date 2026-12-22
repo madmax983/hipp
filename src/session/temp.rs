@@ -149,6 +149,8 @@ fn core_names(s: &SelectStmt, out: &mut AVec<(ABytes, Kind)>, ctes: &mut AVec<AB
             SelectItem::Expr(e, _, _) => expr_names(e, out, ctes),
             SelectItem::TableStar(h) => out.push((*h, Kind::Qual)),
             SelectItem::Star => {}
+            #[cfg(feature = "nested_from")]
+            SelectItem::Nested => {}
         }
     }
     for e in s
@@ -268,6 +270,8 @@ fn returning_names(items: &[SelectItem], out: &mut AVec<(ABytes, Kind)>, ctes: &
             SelectItem::Expr(e, _, _) => expr_names(e, out, ctes),
             SelectItem::TableStar(h) => out.push((*h, Kind::Qual)),
             SelectItem::Star => {}
+            #[cfg(feature = "nested_from")]
+            SelectItem::Nested => {}
         }
     }
 }

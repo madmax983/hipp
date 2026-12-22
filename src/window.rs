@@ -376,6 +376,14 @@ pub fn has_win(e: &RExpr) -> bool {
     any
 }
 
+/// Whether a subquery of `e` outside its window calls holds an
+/// aggregate of `e`'s own query.
+pub fn strands_agg(e: &RExpr) -> bool {
+    let mut n = crate::query::owned_sub_aggs(e);
+    visit(e, &mut |w| n -= crate::query::owned_sub_aggs(w).min(n));
+    n > 0
+}
+
 /// The distinct window calls of a core's result columns and ORDER
 /// BY terms (an alias or ordinal repeats a node), in slot order.
 pub fn calls<'x>(items: &'x [RExpr], order: &'x [(RExpr, SortOrder)]) -> AVec<&'x RExpr> {
@@ -1680,6 +1688,7 @@ impl<'a> Member<'a> {
             inert: false,
             alias: false,
             ext: None,
+            end: (0, 0),
         };
         let Some(p) = crate::query::agg_parts(&node) else {
             return Ok(OwnedValue::Null);

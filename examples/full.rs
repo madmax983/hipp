@@ -281,6 +281,13 @@ async fn queries(db: &mut Db) {
     )
     .await;
 
+    check(
+        db,
+        "SELECT 2 IS TRUE, 2 = TRUE, 0 IS NOT FALSE, 3 IN ((SELECT 1) + 2, 9)",
+        &["1|0|0|1"],
+    )
+    .await;
+
     section("Compound SELECTs");
     check(
         db,
@@ -298,6 +305,12 @@ async fn queries(db: &mut Db) {
         db,
         "SELECT id FROM dept INTERSECT SELECT dept FROM emp",
         &["1", "2", "3"],
+    )
+    .await;
+    check(
+        db,
+        "SELECT id * 10 FROM dept UNION SELECT dept FROM emp WHERE dept = 3 ORDER BY id * 10 DESC LIMIT 2",
+        &["40", "30"],
     )
     .await;
 }
@@ -415,6 +428,13 @@ async fn subqueries(db: &mut Db) {
         db,
         "SELECT dname, n FROM (SELECT d.name AS dname, count(e.id) AS n FROM dept d LEFT JOIN emp e ON e.dept = d.id GROUP BY d.id) WHERE n < 2",
         &["sales|1", "legal|0"],
+    )
+    .await;
+    // The aggregate belongs to the query whose column it reads: one row.
+    check(
+        db,
+        "SELECT (SELECT sum((SELECT d.id * 10)) FROM (SELECT 1)) FROM dept d",
+        &["100"],
     )
     .await;
 }

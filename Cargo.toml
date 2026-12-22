@@ -33,7 +33,7 @@ default = ["std", "xl"]
 # `max`'s 1 MiB budget (ADR 0003 closed it to leaves that do not
 # fit). Std builds (the CLI, the differential tests) use it; CI
 # ratchets its size separately (budget 1.25 MiB).
-xl = ["max", "fts5_delete", "planner", "temp_triggers"]
+xl = ["max", "fts5_delete", "planner", "temp_triggers", "nested_from"]
 # Everything (ADR 0002): `full` plus the heavyweight leaves (window
 # functions, triggers, foreign keys, JSON, ...) that do not fit
 # `full`'s 512 KiB embedded budget. Std builds (the CLI, the
@@ -372,6 +372,14 @@ fts5_delete = ["fts5"]
 # CREATE TEMP TRIGGER is refused (`Unsupported`). Implies `triggers`
 # and `attach`.
 temp_triggers = ["triggers", "attach"]
+# Parenthesised joins in a FROM clause (v0.17): `a LEFT JOIN (b JOIN c
+# USING (id)) ON ...`, `(a, b)`, `(t) AS x`, nested to any depth. The
+# list inside is joined first; its tables stay reachable by their own
+# names, and `*` shows their columns as it would without the
+# parentheses (`crate::nested`). Without it a parenthesis in a FROM
+# clause may hold only a SELECT, VALUES or WITH, and anything else is a
+# parse error. Builds on FROM subqueries, so it implies `sql`.
+nested_from = ["sql"]
 
 # The pin's query planner past the single-table access paths (ADR
 # 0004 / 0006: past `max`'s budget, in `xl`):

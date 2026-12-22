@@ -2405,9 +2405,9 @@ impl<'a> Parser<'a> {
                 if eq_ci(b, b"NULL") {
                     Literal::Null
                 } else if eq_ci(b, b"TRUE") {
-                    Literal::Integer(1)
+                    Literal::truth(true)
                 } else if eq_ci(b, b"FALSE") {
-                    Literal::Integer(0)
+                    Literal::truth(false)
                 } else {
                     return None;
                 }
@@ -2442,6 +2442,8 @@ impl<'a> Parser<'a> {
                         .checked_neg()
                         .map_or(Literal::Real(-(v as f64)), Literal::Integer),
                     Literal::Real(f) => Literal::Real(-f),
+                    #[cfg(feature = "query")]
+                    Literal::Bool(b) => Literal::Integer(-i64::from(b)),
                     _ => return None,
                 };
             }
@@ -3041,7 +3043,6 @@ impl<'a> Parser<'a> {
             b"HAVING",
             b"ORDER",
             b"LIMIT",
-            b"OFFSET",
             b"JOIN",
             b"INNER",
             b"LEFT",
@@ -3629,24 +3630,6 @@ impl<'a> Parser<'a> {
                 return self.null_test::<E>(l, neg);
             }
             self.node::<E>(lh, lk)?;
-            // `x IS [NOT] TRUE / FALSE` with the bare keyword as
-            // the whole right operand is the pin's truth test
-            // (`TK_TRUTH`): any true value IS TRUE, NULL is
-            // neither (v0.16 fix, ungated: `2 IS TRUE` was 0).
-            // Written as the CASE it equals.
-            if let Expr::Literal(Literal::Integer(v @ (0 | 1))) = r
-                && (bare(self, b"TRUE") || bare(self, b"FALSE"))
-            {
-                let test = if v == 1 { l } else { Expr::Not(Box::new(l)) };
-                let (yes, no) = if neg { (0, 1) } else { (1, 0) };
-                let mut whens = AVec::new();
-                whens.push((test, Expr::Literal(Literal::Integer(yes))));
-                return Ok(Expr::Case {
-                    base: None,
-                    whens,
-                    otherwise: Some(Box::new(Expr::Literal(Literal::Integer(no)))),
-                });
-            }
             let op = if neg { BinOp::IsNot } else { BinOp::Is };
             return Ok(Expr::Binary(op, Box::new(l), Box::new(r)));
         }
@@ -3782,10 +3765,9 @@ impl<'a> Parser<'a> {
                 #[cfg(feature = "explain")]
                 let sel0 = self.nsel.get();
                 let stmt = self.subquery::<E>(3 + extra_parens)?;
-                for _ in 0..extra_parens {
-                    self.expect::<E>(Tok::RParen)?;
-                }
-                if self.eat(Tok::RParen) {
+                // (`((SELECT 1) IN (1,6)), 9`: an operator inside.)
+                let closed = (0..extra_parens).all(|_| self.eat(Tok::RParen));
+                if closed && self.eat(Tok::RParen) {
                     self.need::<E>(5)?;
                     self.set_h::<E>(lh.max(self.sel_h) + 1, 0)?;
                     self.negated::<E>(neg)?;
@@ -3938,11 +3920,14 @@ impl<'a> Parser<'a> {
         let Some((lit, used)) = self.literal_at(self.pos) else {
             return Ok(None);
         };
-        self.need::<E>(used)?;
         let last = self.pos + used - 1;
+        // `-TRUE` negates what TRUE names (`Literal::Bool`).
+        if used > 1 && !matches!(lit, Literal::Null) && self.literal_word(last) {
+            return Ok(None);
+        }
+        self.need::<E>(used)?;
         let leaf = match lit {
-            Literal::Null => EK_CONST,
-            Literal::Integer(_) if self.literal_word(last) => EK_CONST,
+            Literal::Null | Literal::Bool(_) => EK_CONST,
             _ => EK_CONST | EK_LIT,
         };
         self.set_h::<E>(1, leaf)?;
@@ -5505,21 +5490,112 @@ impl<'a> Parser<'a> {
     /// below them on the pin's stack.
     fn source_list<E>(&mut self, fb: usize) -> Result<AVec<FromSource>, E> {
         let mut from = AVec::new();
-        from.push(self.join_source::<E>(JoinKind::Inner, false, true, fb)?);
+        self.push_source::<E>(&mut from, JoinKind::Inner, false, fb)?;
         loop {
             // `,` is the pin's plain inner join (`JT_INNER`); only
             // the CROSS keyword makes `JoinKind::Cross` (v0.17 fix:
             // the planner never reorders an explicit CROSS JOIN).
             if self.eat(Tok::Comma) {
-                from.push(self.join_source::<E>(JoinKind::Inner, false, false, fb)?);
+                self.push_source::<E>(&mut from, JoinKind::Inner, false, fb)?;
                 continue;
             }
             let Some((kind, natural)) = self.join_op::<E>()? else {
                 break;
             };
-            from.push(self.join_source::<E>(kind, natural, false, fb)?);
+            self.push_source::<E>(&mut from, kind, natural, fb)?;
         }
         Ok(from)
+    }
+
+    /// One more source of `from`, joined by `kind` (`fb` as in
+    /// `source_list`).
+    #[inline]
+    fn push_source<E>(
+        &mut self,
+        from: &mut AVec<FromSource>,
+        kind: JoinKind,
+        natural: bool,
+        fb: usize,
+    ) -> Result<(), E> {
+        #[cfg(feature = "nested_from")]
+        if matches!(self.cur().tok, Tok::LParen) && !self.query_at(self.pos + 1) {
+            return self.nested_source::<E>(from, kind, natural, fb);
+        }
+        let first = from.is_empty();
+        from.push(self.join_source::<E>(kind, natural, first, fb)?);
+        Ok(())
+    }
+
+    /// A parenthesised source list (v0.17, `nested_from`; the pin's
+    /// `stl_prefix LP seltablist RP as on_using`): with nothing before
+    /// it nor after, the FROM clause goes on from its sources; of one
+    /// source, that source under the outer alias (its own is lost); else
+    /// a FROM subquery of its own (`crate::nested`).
+    #[cfg(feature = "nested_from")]
+    #[inline(never)]
+    fn nested_source<E>(
+        &mut self,
+        from: &mut AVec<FromSource>,
+        kind: JoinKind,
+        natural: bool,
+        fb: usize,
+    ) -> Result<(), E> {
+        self.expect::<E>(Tok::LParen)?;
+        self.peak::<E>(fb + 2)?;
+        let outer = core::mem::take(&mut self.on);
+        let mut list = self.source_list::<E>(fb + 2)?;
+        self.expect::<E>(Tok::RParen)?;
+        let alias = self.opt_alias();
+        let first = from.is_empty();
+        if first && alias.is_none() {
+            *from = list;
+            return Ok(());
+        }
+        let mut src = if list.len() == 1
+            && let Some(one) = list.pop()
+        {
+            self.on = outer;
+            one
+        } else {
+            if list.len() > MAX_JOIN_TABLES {
+                return Err(Error::Schema {
+                    kind: crate::error::SchemaKind::TooManyTables,
+                });
+            }
+            // Its ON and USING terms are its own WHERE clause's.
+            let depth = self.where_depth::<E>(None)?;
+            for on in list.as_mut_slice().iter_mut().filter_map(|f| f.on.as_mut()) {
+                mark_ctx(on, depth);
+            }
+            self.on = outer;
+            let mut s = self.table_select(ABytes::EMPTY, false, false);
+            s.items.clear();
+            s.items.push(SelectItem::Nested);
+            let mut src = core::mem::replace(&mut s.from, list)
+                .pop()
+                .ok_or(perr(self.cur().offset, ParseKind::UnexpectedToken))?;
+            src.derived = Some(Box::new(s));
+            #[cfg(feature = "attach")]
+            {
+                src.schema = None;
+            }
+            src
+        };
+        // `stl_prefix LP seltablist RP as ON expr`.
+        let (on, using) = self.join_constraint::<E>(natural, first, fb + 6)?;
+        src.alias = alias;
+        src.kind = kind;
+        src.natural = natural;
+        src.on = on;
+        src.using = using;
+        from.push(src);
+        Ok(())
+    }
+
+    /// Whether a SELECT, VALUES or WITH starts at token `i`.
+    #[cfg(feature = "sql")]
+    fn query_at(&self, i: usize) -> bool {
+        self.is_kw(i, b"SELECT") || self.is_kw(i, b"VALUES") || self.with_at(i)
     }
 
     /// A join operator (v0.16, SQLite's `sqlite3JoinType`): up
@@ -5675,7 +5751,7 @@ impl<'a> Parser<'a> {
                 depth += 1;
                 i += 1;
             }
-            if self.is_kw(i, b"SELECT") || self.is_kw(i, b"VALUES") || self.with_at(i) {
+            if self.query_at(i) {
                 for _ in 0..depth {
                     self.expect::<E>(Tok::LParen)?;
                 }

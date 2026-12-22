@@ -32,6 +32,8 @@
 //! a statement that never asks pays nothing.
 
 use super::*;
+#[cfg(feature = "nested_from")]
+use crate::nested::{Nest, NestKind};
 use crate::sql::ast::{Expr, FromSource, SelectItem, SelectStmt};
 
 /// One statement's result column names and declared types.
@@ -47,6 +49,9 @@ struct Col {
     name: AVec<u8>,
     decl: Option<AVec<u8>>,
     hidden: bool,
+    /// What a parenthesised join's column stands for (v0.17).
+    #[cfg(feature = "nested_from")]
+    nest: Option<crate::nested::Nest>,
 }
 
 fn col(name: &[u8], decl: Option<AVec<u8>>) -> Col {
@@ -54,6 +59,25 @@ fn col(name: &[u8], decl: Option<AVec<u8>>) -> Col {
         name: copy_vec(name),
         decl,
         hidden: false,
+        #[cfg(feature = "nested_from")]
+        nest: None,
+    }
+}
+
+impl Col {
+    /// Whether `*` (`table` None) or `table.*` shows the column.
+    fn shown(&self, _table: Option<&[u8]>) -> bool {
+        #[cfg(feature = "nested_from")]
+        if let Some(n) = &self.nest {
+            return n.shown(_table);
+        }
+        !self.hidden
+    }
+
+    /// The column as a result column: what it stands for inside a
+    /// parenthesised join is that join's alone.
+    fn plain(&self) -> Col {
+        col(self.name.as_slice(), self.decl.clone())
     }
 }
 
@@ -108,38 +132,21 @@ fn is_rowid(n: &[u8]) -> bool {
 
 /// Make names unique as the pin's `sqlite3ColumnsFromExprList` does:
 /// a repeat (ignoring case) gets `:1`, `:2`, ... after its name (a
-/// `:N` suffix it already has replaced).
+/// `:N` suffix it already has replaced), and none is TRUE or FALSE
+/// (`columnN` instead).
 fn make_unique(cols: &mut [Col]) {
     let mut seen: AVec<AVec<u8>> = AVec::new();
-    for c in cols.iter_mut() {
-        let mut cnt = 0u32;
+    for (i, c) in cols.iter_mut().enumerate() {
+        if eq_ci(c.name.as_slice(), b"true") || eq_ci(c.name.as_slice(), b"false") {
+            c.name = copy_vec(b"column");
+            crate::record::render_int(i as i64 + 1, &mut c.name);
+        }
+        let mut cnt = 0i64;
         while seen.iter().any(|s| eq_ci(s.as_slice(), c.name.as_slice())) {
-            let n = c.name.as_slice();
-            let mut base = n.len();
-            if base > 0 {
-                let mut j = base - 1;
-                while j > 0 && n[j].is_ascii_digit() {
-                    j -= 1;
-                }
-                if n[j] == b':' {
-                    base = j;
-                }
-            }
             cnt += 1;
-            let mut v = copy_vec(&n[..base]);
+            let mut v = copy_vec(crate::rules::name_stem(c.name.as_slice()));
             v.push(b':');
-            let mut digits = AVec::new();
-            let mut k = cnt;
-            loop {
-                digits.push(b'0' + (k % 10) as u8);
-                k /= 10;
-                if k == 0 {
-                    break;
-                }
-            }
-            while let Some(d) = digits.pop() {
-                v.push(d);
-            }
+            crate::record::render_int(cnt, &mut v);
             c.name = v;
         }
         seen.push(c.name.clone());
@@ -217,6 +224,8 @@ fn lookup<T: Storage>(c: &Connection<T>, name: &[u8]) -> Option<Found> {
             name: copy_vec(text(1)),
             decl,
             hidden: is_vtab && hidden == 1,
+            #[cfg(feature = "nested_from")]
+            nest: None,
         });
     }
     let rowid = match pks.as_slice() {
@@ -349,6 +358,8 @@ impl<'a, S: Storage> Namer<'a, S> {
                     name: numbered(i),
                     decl: None,
                     hidden: false,
+                    #[cfg(feature = "nested_from")]
+                    nest: None,
                 })
                 .collect();
         }
@@ -360,30 +371,30 @@ impl<'a, S: Storage> Namer<'a, S> {
         let mut out = AVec::new();
         for it in items {
             match it {
+                #[cfg(feature = "nested_from")]
+                SelectItem::Nested => out = nested(srcs),
                 SelectItem::Star => {
                     for (k, s) in srcs.iter().enumerate() {
-                        for c in s.cols.iter().filter(|c| !c.hidden) {
-                            let shared = s
-                                .using
-                                .iter()
-                                .any(|u| eq_ci(u.as_slice(), c.name.as_slice()))
-                                || (s.natural
-                                    && srcs[..k].iter().any(|p| {
-                                        p.cols
-                                            .iter()
-                                            .any(|pc| eq_ci(pc.name.as_slice(), c.name.as_slice()))
-                                    }));
-                            if !shared {
-                                out.push(c.clone());
+                        for c in s.cols.iter().filter(|c| c.shown(None)) {
+                            if !joined(srcs, k, c.name.as_slice()) {
+                                out.push(c.plain());
                             }
                         }
                     }
                 }
                 SelectItem::TableStar(t) => {
                     let t = handle_bytes(self.arena, *t);
-                    if let Some(s) = srcs.iter().find(|s| eq_ci(s.key.as_slice(), t)) {
+                    // (Every source of the name: `a.*` over `a, a`
+                    // with USING shows both.)
+                    for s in srcs.iter().filter(|s| eq_ci(s.key.as_slice(), t)) {
                         for c in s.cols.iter().filter(|c| !c.hidden) {
-                            out.push(c.clone());
+                            out.push(c.plain());
+                        }
+                    }
+                    #[cfg(feature = "nested_from")]
+                    for c in srcs.iter().flat_map(|s| s.cols.iter()) {
+                        if c.nest.is_some() && c.shown(Some(t)) {
+                            out.push(c.plain());
                         }
                     }
                 }
@@ -397,6 +408,8 @@ impl<'a, S: Storage> Namer<'a, S> {
                         name,
                         decl,
                         hidden: false,
+                        #[cfg(feature = "nested_from")]
+                        nest: None,
                     });
                 }
             }
@@ -476,6 +489,7 @@ impl<'a, S: Storage> Namer<'a, S> {
                         self.ctes.extend_from_slice(saved.as_slice());
                         if !names.is_empty() {
                             cols = rename(cols, names.as_slice());
+                            make_unique(cols.as_mut_slice());
                         }
                         (cols, None)
                     }
@@ -593,6 +607,8 @@ fn rename(cols: AVec<Col>, names: &[AVec<u8>]) -> AVec<Col> {
                 None
             },
             hidden: false,
+            #[cfg(feature = "nested_from")]
+            nest: None,
         })
         .collect()
 }
@@ -620,13 +636,122 @@ fn resolve(srcs: &[Src], table: Option<&[u8]>, name: &[u8]) -> Option<Col> {
         .iter()
         .filter(|s| table.is_none_or(|t| eq_ci(s.key.as_slice(), t)));
     let first = pick.clone().next();
-    if let Some(c) = pick.find_map(|s| s.cols.iter().find(|c| eq_ci(c.name.as_slice(), name))) {
+    #[cfg(feature = "nested_from")]
+    let _ = &mut pick;
+    // The sources inside a parenthesised join answer first (v0.17).
+    #[cfg(feature = "nested_from")]
+    let hit = srcs.iter().find_map(|s| {
+        let inside = |c: &&Col| {
+            c.nest
+                .as_ref()
+                .is_some_and(|n| n.matches(table, name, 0) && n.kind != NestKind::Rowid)
+        };
+        let own = |c: &&Col| {
+            table.is_none_or(|t| eq_ci(s.key.as_slice(), t))
+                && (table.is_some() || c.nest.is_none())
+                && eq_ci(c.name.as_slice(), name)
+        };
+        (s.cols.iter().find(inside)).or_else(|| s.cols.iter().find(own))
+    });
+    #[cfg(not(feature = "nested_from"))]
+    let hit = pick.find_map(|s| s.cols.iter().find(|c| eq_ci(c.name.as_slice(), name)));
+    if let Some(c) = hit {
         return Some(c.clone());
     }
     if is_rowid(name) {
+        #[cfg(feature = "nested_from")]
+        if let Some(c) = srcs
+            .iter()
+            .flat_map(|s| s.cols.iter())
+            .find(|c| c.nest.as_ref().is_some_and(|n| n.matches(table, name, 0)))
+        {
+            return Some(c.clone());
+        }
         return first?.rowid.clone();
     }
     None
+}
+
+/// Whether column `name` of source `k` is a USING (or NATURAL) column
+/// joining it to the sources before it.
+fn joined(srcs: &[Src], k: usize, name: &[u8]) -> bool {
+    let has = |s: &Src| s.cols.iter().any(|c| eq_ci(c.name.as_slice(), name));
+    srcs.get(k).is_some_and(|s| {
+        s.using.iter().any(|u| eq_ci(u.as_slice(), name))
+            || (s.natural && has(s) && srcs[..k].iter().any(has))
+    })
+}
+
+/// A parenthesised join's columns (v0.17, `nested_from`), as
+/// `nested::expand` lays them out.
+#[cfg(feature = "nested_from")]
+fn nested(srcs: &[Src]) -> AVec<Col> {
+    let mut cols: AVec<Col> = AVec::new();
+    let mut nest: AVec<Nest> = AVec::new();
+    for (k, s) in srcs.iter().enumerate() {
+        if let Some(r) = srcs.get(k + 1) {
+            let names = if r.natural {
+                r.cols.iter().map(|c| c.name.clone()).collect()
+            } else {
+                r.using.clone()
+            };
+            for u in names.iter().filter(|u| joined(srcs, k + 1, u.as_slice())) {
+                let decl = resolve(&srcs[..=k], None, u.as_slice()).and_then(|c| c.decl);
+                cols.push(col(u.as_slice(), decl));
+                nest.push(Nest {
+                    table: AVec::new(),
+                    db: 0,
+                    name: u.clone(),
+                    kind: NestKind::Using,
+                    quiet: false,
+                });
+            }
+        }
+        for c in s.cols.iter().filter(|c| !c.hidden) {
+            let n = c.name.as_slice();
+            let quiet = joined(srcs, k, n) || (k + 1 < srcs.len() && joined(srcs, k + 1, n));
+            nest.push(match &c.nest {
+                Some(i) if i.kind == NestKind::Rowid => continue,
+                Some(i) => Nest {
+                    kind: NestKind::Column,
+                    quiet: i.quiet || quiet,
+                    ..i.clone()
+                },
+                None => Nest {
+                    table: s.key.clone(),
+                    db: 0,
+                    name: c.name.clone(),
+                    kind: NestKind::Column,
+                    quiet,
+                },
+            });
+            cols.push(c.plain());
+        }
+        if let Some(r) = &s.rowid
+            && let Some(n) =
+                crate::nested::rowid_alias(|n| s.cols.iter().any(|c| eq_ci(c.name.as_slice(), n)))
+        {
+            cols.push(col(n, r.decl.clone()));
+            nest.push(Nest {
+                table: s.key.clone(),
+                db: 0,
+                name: copy_vec(n),
+                kind: NestKind::Rowid,
+                quiet: false,
+            });
+        }
+    }
+    let mut names: AVec<AVec<u8>> = cols.iter().map(|c| c.name.clone()).collect();
+    crate::nested::settle(names.as_mut_slice(), nest.as_mut_slice());
+    for (c, (name, n)) in cols
+        .as_mut_slice()
+        .iter_mut()
+        .zip(names.as_slice().iter().zip(nest.as_slice()))
+    {
+        c.name = name.clone();
+        c.nest = Some(n.clone());
+    }
+    cols
 }
 
 impl<S: Storage> Statement<'_, S> {

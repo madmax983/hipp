@@ -4,7 +4,7 @@
 hipp = { git = "https://github.com/madmax983/hipp", default-features = false, features = ["max"] }
 ```
 
-**Budget:** 1 MiB of code on thumbv7em (ratchet 1,042,256 B). `no_std`.
+**Budget:** 1 MiB of code on thumbv7em (ratchet 1,043,732 B). `no_std`.
 **Example:** [`examples/max.rs`](../../examples/max.rs).
 
 ```bash
@@ -119,6 +119,20 @@ INSERT INTO totals VALUES ('west', 42);
 ```text
 sqlite> SELECT total FROM totals WHERE region = 'west'
 42
+```
+
+An INSTEAD OF UPDATE trigger takes `UPDATE ... FROM` too, and any write to
+a view may start with a WITH clause:
+
+```sql
+CREATE TRIGGER totals_upd INSTEAD OF UPDATE ON totals
+BEGIN INSERT INTO sales (region, month, amount) VALUES (NEW.region, 0, NEW.total - OLD.total); END;
+WITH goal(r, t) AS (VALUES ('west', 50)) UPDATE totals SET total = t FROM goal WHERE r = region;
+```
+
+```text
+sqlite> SELECT total FROM totals WHERE region = 'west'
+50
 ```
 
 Triggers fire in SQLite's order with its recursion rules

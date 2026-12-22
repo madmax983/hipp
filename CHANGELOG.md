@@ -5,6 +5,48 @@ All notable changes to hipp. Versions follow the milestones in
 
 ## Unreleased (0.17)
 
+### Small SQL gaps: wrong answers and refusals from the parity audit
+
+Wrong answers fixed, in every profile that has the feature involved:
+
+- `TRUE` and `FALSE` name a column when there is one (`CREATE TABLE t("true"
+  INT); SELECT true FROM t` read 1), and a view, subquery or CREATE TABLE AS
+  column of that name becomes `columnN`, as in SQLite. `x IS TRUE` tests
+  truth, so `2 IS TRUE` is 1 through COLLATE and parentheses too.
+- `INSERT INTO t SELECT last_insert_rowid() FROM s` writes each row before it
+  reads the next, so the function (and `changes()`, `total_changes()`) moves
+  with the rows. It read one value for all of them.
+- A window call beside an aggregate inside a subquery (`SELECT sum(a) OVER (),
+  (SELECT max(t.a)) FROM t`) runs over the grouped row, not over every row.
+- `CREATE TABLE x AS SELECT ... FROM sqlite_schema` sees the new table's
+  placeholder row.
+- Text or a blob with a NUL byte is a real number in arithmetic:
+  `typeof(x'3500' + 0)` is `real`.
+- A subquery in FROM whose join partner is a FULL JOIN subquery no longer
+  loses every row when it has an ON clause (`planner` builds), and `SELECT
+  a.* FROM a NATURAL LEFT JOIN a` shows SQLite's columns.
+- An alias of a subquery that joins tables, read from another subquery
+  (`SELECT (SELECT z.e FROM w y JOIN w z ON z.e = y.e) AS s FROM u WHERE
+  (SELECT s + x.c FROM u x)`), no longer loses rows (`expr_index` builds).
+- `SELECT (SELECT count(t.a)) AS s ... HAVING (SELECT s)` is "misuse of
+  aggregate", as in SQLite. It returned rows.
+
+Statements that were refused and now run:
+
+- Parenthesised joins: `a LEFT JOIN (b JOIN c USING (id)) ON ...`, `(a, b)`,
+  `(t) AS x`, nested to any depth (new leaf feature `nested_from`, in `xl`).
+- `x IN ((SELECT 1) + 0, 9)`: a list whose first item starts with a
+  parenthesised SELECT.
+- `SELECT a + 0 FROM t UNION SELECT ... ORDER BY a + 0`: a compound's ORDER BY
+  takes an expression one of its SELECTs has as a result column.
+- `SELECT (SELECT sum((SELECT t.a))) FROM t`: an enclosing query's aggregate
+  whose arguments hold subqueries.
+- `UPDATE view SET ... FROM ...` through an INSTEAD OF trigger, and a WITH
+  clause before any write to a view (`triggers`).
+- `new.k` by name out of a trigger's `(VALUES (new.k), ...)`.
+- `SELECT 1 offset` (an alias), and a FROM subquery that would fail but is
+  never read (`... WHERE 0`, `LIMIT 0`).
+
 ### Performance: table interior pages are written without a per-cell allocation
 
 - Rewriting a table B-tree interior page (on every leaf split) used to

@@ -1220,6 +1220,13 @@ pub fn ctas_sql(tname: &[u8], cols: &[(AVec<u8>, Affinity)]) -> AVec<u8> {
 /// was refused).
 pub fn unique_names<E>(names: &mut [AVec<u8>]) -> Result<(), E> {
     for i in 0..names.len() {
+        // No column is named TRUE or FALSE (`sqlite3IsTrueOrFalse`).
+        if let Some(n) = names.get_mut(i)
+            && (eq_ci(n.as_slice(), b"true") || eq_ci(n.as_slice(), b"false"))
+        {
+            *n = copy(b"column");
+            crate::record::render_int(i as i64 + 1, n);
+        }
         let mut cnt = 0u32;
         loop {
             let (done, rest) = names.split_at_mut(i);
@@ -1231,17 +1238,7 @@ pub fn unique_names<E>(names: &mut [AVec<u8>]) -> Result<(), E> {
                 return Err(Error::Unsupported);
             }
             cnt += 1;
-            let mut stem = cur.as_slice();
-            if !stem.is_empty() {
-                let mut j = stem.len() - 1;
-                while j > 0 && stem.get(j).is_some_and(|b| b.is_ascii_digit()) {
-                    j -= 1;
-                }
-                if stem.get(j) == Some(&b':') {
-                    stem = stem.get(..j).unwrap_or(&[]);
-                }
-            }
-            let mut next = copy(stem);
+            let mut next = copy(name_stem(cur.as_slice()));
             next.push(b':');
             let mut digits = AVec::new();
             crate::record::render_int(i64::from(cnt), &mut digits);
@@ -1250,6 +1247,15 @@ pub fn unique_names<E>(names: &mut [AVec<u8>]) -> Result<(), E> {
         }
     }
     Ok(())
+}
+
+/// `name` without a `:N` suffix.
+pub(crate) fn name_stem(name: &[u8]) -> &[u8] {
+    let digits = name.iter().rev().take_while(|b| b.is_ascii_digit()).count();
+    match name.get(..name.len() - digits) {
+        Some([stem @ .., b':']) => stem,
+        _ => name,
+    }
 }
 
 /// The pin's `sqlite3ExprAffinity` of one resolved result item,

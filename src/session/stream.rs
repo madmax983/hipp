@@ -100,6 +100,25 @@ struct Level {
     done: bool,
 }
 
+/// Where an INSERT's rows come from, in turn (`insert_rows`).
+pub(super) struct InsertRows<E> {
+    /// Rows computed.
+    rows: alloc::vec::IntoIter<AVec<OwnedValue>>,
+    /// VALUES rows to evaluate.
+    values: alloc::vec::IntoIter<AVec<RExpr>>,
+    /// The SELECT's cores to run, the next one last (the whole SELECT
+    /// as one unless `live`).
+    arms: AVec<Box<crate::query::SubPlan>>,
+    /// Each row is computed once the one before it is inserted.
+    live: bool,
+    /// The running core.
+    stream: Option<Box<Stream>>,
+    /// The error the rows end with (`insert_prefix`).
+    #[cfg(feature = "triggers")]
+    pub(super) failed: Option<Error<E>>,
+    err: core::marker::PhantomData<E>,
+}
+
 /// What the stream does with each joined row.
 enum Mode {
     /// Project and return it.
@@ -189,6 +208,47 @@ pub(super) struct Stream {
     row_side: (usize, usize),
 }
 
+/// Whether a core's rows are pulled one by one (`Stream`).
+fn streams(
+    sources: &AVec<SourcePlan>,
+    values: &AVec<AVec<RExpr>>,
+    items: &AVec<RExpr>,
+    order_by: &AVec<(RExpr, crate::sql::SortOrder)>,
+) -> bool {
+    #[cfg(feature = "window")]
+    if !crate::window::calls(items.as_slice(), order_by.as_slice()).is_empty() {
+        return false;
+    }
+    let _ = (items, order_by);
+    !sources.is_empty()
+        && values.is_empty()
+        && !sources.iter().any(|s| s.kind.pads_left() || s.rec != 0)
+}
+
+/// Whether `p` reads the table whose root page is `root` (or may:
+/// without the trigger leaves, through any subquery).
+fn reads_table(p: &crate::query::SubPlan, root: u32) -> bool {
+    #[cfg(any(feature = "triggers", feature = "foreign_keys"))]
+    {
+        let mut same = AVec::new();
+        crate::query::plan_subs_reading(p, root, &mut same);
+        !same.is_empty()
+    }
+    #[cfg(not(any(feature = "triggers", feature = "foreign_keys")))]
+    {
+        let core = |c: &crate::query::SubPlan| {
+            c.sources
+                .iter()
+                .any(|s| s.derived.is_some() || s.root == root)
+                || c.items
+                    .iter()
+                    .chain(c.filter.iter())
+                    .any(crate::query::has_sub)
+        };
+        core(p) || p.compound.iter().any(|(_, t)| core(t))
+    }
+}
+
 /// Whether `p` folds row by row (`Acc`).
 fn agg_streams(p: &crate::query::AggParts<'_>) -> bool {
     matches!(
@@ -223,18 +283,132 @@ impl<S: Storage> Statement<'_, S> {
         let Plan::Query(qp) = &self.plan else {
             return None;
         };
-        if qp.sources.is_empty()
-            || !qp.compound.is_empty()
-            || !qp.values.is_empty()
-            || qp.sources.iter().any(|s| s.kind.pads_left() || s.rec != 0)
-        {
-            return None;
+        (qp.compound.is_empty() && streams(&qp.sources, &qp.values, &qp.items, &qp.order_by))
+            .then(|| alloc::rc::Rc::clone(qp))
+    }
+
+    /// Where the INSERT's rows come from (`InsertRows`). `staged`: the
+    /// pin computes every row before it inserts the first.
+    ///
+    /// Such a row source is computed whole before the first row is
+    /// inserted (v0.8): an `INSERT ... SELECT` reading its own target
+    /// ends on the pre-statement rows, and subqueries in VALUES see
+    /// the pre-statement table for every row. The rest matters only
+    /// where a row reads `last_insert_rowid()`, which moves with every
+    /// row inserted (or where a VALUES row fails, after the rows
+    /// before it):
+    ///
+    /// - VALUES rows evaluate one at a time, unless `staged`;
+    /// - a SELECT is a co-routine there, unless `staged`, the SELECT
+    ///   reads the target or the statement has a RETURNING.
+    pub(super) fn insert_rows(&self, staged: bool) -> InsertRows<S::Error> {
+        let mut src = InsertRows {
+            rows: AVec::new().into_iter(),
+            values: AVec::new().into_iter(),
+            arms: AVec::new(),
+            live: false,
+            stream: None,
+            #[cfg(feature = "triggers")]
+            failed: None,
+            err: core::marker::PhantomData,
+        };
+        let Plan::Insert {
+            select,
+            root,
+            returning,
+            rows_v,
+            rows_r,
+            ..
+        } = &self.plan
+        else {
+            return src;
+        };
+        if let Some(r) = rows_r {
+            let any = |f: &dyn Fn(&RExpr) -> bool| r.iter().any(|r| r.iter().any(f));
+            src.live = !staged && (any(&reads_last_rowid) || !any(&crate::query::has_sub));
+            src.values = r.clone().into_iter();
+        } else if let Some(p) = select {
+            let mut head = p.clone();
+            let reads = |p: &crate::query::SubPlan| {
+                p.items.iter().chain(p.filter.iter()).any(reads_last_rowid)
+            };
+            // (Only UNION ALL's arms run one after the other.)
+            src.live = !staged
+                && returning.is_empty()
+                && (reads(p) || p.compound.iter().any(|(_, t)| reads(t)))
+                && !reads_table(p, *root)
+                && (p.compound.is_empty()
+                    || (p.comp_order.is_empty() && p.limit.is_none() && p.offset.is_none()))
+                && p.compound
+                    .iter()
+                    .all(|(op, _)| *op == crate::sql::CompoundOp::UnionAll);
+            if src.live {
+                while let Some((_, t)) = head.compound.pop() {
+                    src.arms.push(t);
+                }
+            }
+            src.arms.push(head);
+        } else {
+            src.rows = rows_v.clone().into_iter();
         }
-        #[cfg(feature = "window")]
-        if !crate::window::calls(qp.items.as_slice(), qp.order_by.as_slice()).is_empty() {
-            return None;
+        src
+    }
+
+    /// The INSERT's next row, as raw values parallel to the plan's
+    /// `targets`.
+    pub(super) async fn insert_next(
+        &mut self,
+        src: &mut InsertRows<S::Error>,
+    ) -> Result<Option<AVec<OwnedValue>>, S::Error> {
+        let empty = RowData::empty();
+        loop {
+            if let Some(r) = src.rows.next() {
+                return Ok(Some(r));
+            }
+            if let Some(s) = &mut src.stream {
+                if Box::pin(self.stream_step(s)).await? {
+                    return Ok(Some(core::mem::take(&mut self.current)));
+                }
+                src.stream = None;
+                self.conn.stream_left = None;
+                // (A sorted or grouped arm's rows.)
+                src.rows = core::mem::take(&mut self.query_rows).into_iter();
+                continue;
+            }
+            let mut out = AVec::new();
+            for r in src.values.by_ref() {
+                out.push(self.stream_items(r.as_slice(), &empty).await?);
+                if src.live {
+                    break;
+                }
+            }
+            if out.is_empty() {
+                let Some(a) = src.arms.pop() else {
+                    return Ok(None);
+                };
+                if src.live && streams(&a.sources, &a.values, &a.items, &a.order_by) {
+                    let window = self.limit_window(&a.limit, &a.offset).await?;
+                    let qp = alloc::rc::Rc::new(QueryPlan::from_sub(*a));
+                    src.stream = self.stream_build(qp, window)?;
+                    continue;
+                }
+                self.dest = DEST_MEM;
+                let r = self.exec_subplan(&a, &empty).await;
+                #[cfg(feature = "triggers")]
+                let r = match r {
+                    Err(e) => match self.insert_prefix().await? {
+                        Some((p, more)) => {
+                            src.failed = more.then_some(e);
+                            Ok(p)
+                        }
+                        None => Err(e),
+                    },
+                    r => r,
+                };
+                out = r?;
+            }
+            src.rows = out.into_iter();
         }
-        Some(alloc::rc::Rc::clone(qp))
     }
 
     /// Set up the stream of `qp` over the row window `window` (sync

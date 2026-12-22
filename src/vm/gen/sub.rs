@@ -578,6 +578,8 @@ fn placeholder(id: usize) -> SubPlan {
         sel: 0,
         #[cfg(feature = "planner")]
         view_names: AVec::new(),
+        #[cfg(feature = "nested_from")]
+        nest: AVec::new(),
         #[cfg(feature = "planner")]
         is_cte: false,
         #[cfg(feature = "planner")]
