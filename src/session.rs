@@ -108,14 +108,14 @@ macro_rules! alloc_root {
         #[cfg(feature = "autovacuum")]
         let r = crate::autovac::alloc_root($pager).await?;
         #[cfg(not(feature = "autovacuum"))]
-        let (r, _) = $pager.alloc_page().await?;
+        let (r, _) = $pager.alloc_page(1).await?;
         r
     }};
     ($pager:expr, $err:expr) => {{
         #[cfg(feature = "autovacuum")]
         let r = crate::autovac::alloc_root($pager).await.map_err($err)?;
         #[cfg(not(feature = "autovacuum"))]
-        let (r, _) = $pager.alloc_page().await.map_err($err)?;
+        let (r, _) = $pager.alloc_page(1).await.map_err($err)?;
         r
     }};
 }
@@ -168,6 +168,8 @@ mod temp;
 mod trigger;
 #[cfg(feature = "vtab")]
 mod vtab;
+#[cfg(all(feature = "sql", feature = "indexes"))]
+mod xfer;
 #[cfg(feature = "expr_index")]
 mod xindex;
 #[cfg(all(feature = "vm", feature = "sql"))]
@@ -5222,9 +5224,17 @@ impl<S: Storage> Connection<S> {
         }
         #[cfg(feature = "sql")]
         let returning_r = self.plan_returning(arena, t, tname, returning)?;
+        #[cfg(feature = "expr_index")]
+        let mut access = self.plan_write_access(arena, t, filter.as_ref(), None, hint)?;
+        #[cfg(feature = "expr_index")]
+        if let Some(a) = access.as_mut() {
+            a.one_pass = returning_r.is_empty()
+                && !filter.as_ref().is_some_and(crate::query::has_sub)
+                && !self.delete_programs(arena, t);
+        }
         Ok(Plan::Delete {
             #[cfg(feature = "expr_index")]
-            access: self.plan_write_access(arena, t, filter.as_ref(), None, hint)?,
+            access,
             root: t.root,
             rowid_alias: t.rowid_alias,
             ncols: t.columns.len(),
@@ -7914,6 +7924,44 @@ fn ix_key<E>(
 
 /// Encode an index key payload: the record of key values with
 /// the rowid appended (SQFMT §2.6).
+/// The `sqlite_schema` record of a table being created: five NULLs.
+#[cfg(any(feature = "write", feature = "indexes"))]
+const NO_SCHEMA_ROW: [u8; 6] = [6, 0, 0, 0, 0, 0];
+
+/// A `sqlite_schema` record.
+fn schema_record(
+    ty: &[u8],
+    name: &[u8],
+    tbl_name: &[u8],
+    root: u32,
+    sql: Option<&[u8]>,
+) -> AVec<u8> {
+    let vals = [
+        Value::Text(ty),
+        Value::Text(name),
+        Value::Text(tbl_name),
+        Value::Integer(i64::from(root)),
+        sql.map_or(Value::Null, Value::Text),
+    ];
+    let mut rec = AVec::new();
+    encode_record(&vals, &mut rec);
+    rec
+}
+
+/// The rowid of the next `sqlite_schema` row.
+async fn schema_rowid<S: Storage>(pager: &mut Pager<S>) -> Result<i64, S::Error> {
+    // At the largest rowid: `sql` takes an unused one, as the pin
+    // does; without it the insert fails as a duplicate (v0.16
+    // review fix: the next rowid was computed unchecked).
+    #[cfg(feature = "sql")]
+    return btree::new_rowid(pager, 1).await;
+    #[cfg(not(feature = "sql"))]
+    Ok(match btree::seek_max_rowid(pager, 1).await? {
+        Some(m) => m.saturating_add(1),
+        None => 1,
+    })
+}
+
 #[cfg(feature = "indexes")]
 fn encode_index_payload(key: &[OwnedValue], rowid: i64) -> AVec<u8> {
     let mut vals: AVec<Value<'_>> = AVec::new();
@@ -8377,7 +8425,8 @@ macro_rules! row_delete_fn {
     (#[$m:meta] $name:ident) => {
         /// Delete one row and every index entry it owns (v0.7): the
         /// shared tail of OR REPLACE and upsert conflict handling. A
-        /// rowid that is already gone is a no-op.
+        /// rowid that is already gone is a no-op. Without `whole`
+        /// the row itself stays, for the new one to overwrite.
         #[$m]
         async fn $name(
             &mut self,
@@ -8386,6 +8435,7 @@ macro_rules! row_delete_fn {
             ncols: usize,
             defaults: &[OwnedValue],
             rowid: i64,
+            whole: bool,
         ) -> Result<(), S::Error> {
             #[cfg(feature = "indexes")]
             {
@@ -8431,7 +8481,9 @@ macro_rules! row_delete_fn {
             {
                 let _ = (rowid_alias, ncols, defaults);
             }
-            btree::btree_delete(&mut self.conn.pager, root, rowid).await?;
+            if whole {
+                btree::btree_delete(&mut self.conn.pager, root, rowid).await?;
+            }
             Ok(())
         }
     };
@@ -9488,8 +9540,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         let rows = self.exec_subplan(&select, &RowData::empty()).await?;
         let root = alloc_root!(&mut self.conn.pager);
         btree::create_empty_root(&mut self.conn.pager, root).await?;
-        self.insert_schema_row(b"table", name, name, root, Some(sql.as_slice()))
-            .await?;
+        let row = self.hold_schema_row().await?;
         let mut rowid = 0i64;
         for row in rows.iter() {
             rowid = rowid.checked_add(1).ok_or(Error::Schema {
@@ -9505,6 +9556,8 @@ impl<'c, S: Storage> Statement<'c, S> {
             let bytes = crate::rules::encode_rec(rec.as_slice(), None, None);
             btree::btree_insert(&mut self.conn.pager, root, rowid, bytes.as_slice()).await?;
         }
+        self.fill_schema_row(row, b"table", name, name, root, Some(sql.as_slice()))
+            .await?;
         self.conn.pager.bump_schema_cookie();
         if !self.conn.explicit_txn {
             auto_commit!(self.conn)?;
@@ -9522,29 +9575,44 @@ impl<'c, S: Storage> Statement<'c, S> {
         root: u32,
         sql: Option<&[u8]>,
     ) -> Result<(), S::Error> {
-        let pager = &mut self.conn.pager;
-        // At the largest rowid: `sql` takes an unused one, as the pin
-        // does; without it the insert fails as a duplicate (v0.16
-        // review fix: the next rowid was computed unchecked).
-        #[cfg(feature = "sql")]
-        let rowid = btree::new_rowid(pager, 1).await?;
-        #[cfg(not(feature = "sql"))]
-        let rowid = match btree::seek_max_rowid(pager, 1).await? {
-            Some(m) => m.saturating_add(1),
-            None => 1,
-        };
-        let mut vals: AVec<Value<'_>> = AVec::new();
-        vals.push(Value::Text(ty));
-        vals.push(Value::Text(name));
-        vals.push(Value::Text(tbl_name));
-        vals.push(Value::Integer(i64::from(root)));
-        match sql {
-            Some(s) => vals.push(Value::Text(s)),
-            None => vals.push(Value::Null),
+        #[cfg(any(feature = "write", feature = "indexes"))]
+        if ty != b"index" && ty != b"trigger" {
+            let row = self.hold_schema_row().await?;
+            return self
+                .fill_schema_row(row, ty, name, tbl_name, root, sql)
+                .await;
         }
-        let mut rec = AVec::new();
-        encode_record(vals.as_slice(), &mut rec);
+        let rec = schema_record(ty, name, tbl_name, root, sql);
+        let pager = &mut self.conn.pager;
+        let rowid = schema_rowid(pager).await?;
         btree::btree_insert(pager, 1, rowid, rec.as_slice()).await
+    }
+
+    /// Give a new table or view its schema row, five NULLs until
+    /// `fill_schema_row`: the pin's `sqlite3StartTable`. The page is
+    /// laid out by both writes, so both are made.
+    #[cfg(any(feature = "write", feature = "indexes"))]
+    async fn hold_schema_row(&mut self) -> Result<i64, S::Error> {
+        let pager = &mut self.conn.pager;
+        let rowid = schema_rowid(pager).await?;
+        btree::btree_insert(pager, 1, rowid, &NO_SCHEMA_ROW).await?;
+        Ok(rowid)
+    }
+
+    /// Write the schema row `hold_schema_row` made room for (the pin's
+    /// `sqlite3EndTable`).
+    #[cfg(any(feature = "write", feature = "indexes"))]
+    async fn fill_schema_row(
+        &mut self,
+        rowid: i64,
+        ty: &[u8],
+        name: &[u8],
+        tbl_name: &[u8],
+        root: u32,
+        sql: Option<&[u8]>,
+    ) -> Result<(), S::Error> {
+        let rec = schema_record(ty, name, tbl_name, root, sql);
+        btree::btree_replace(&mut self.conn.pager, 1, rowid, rec.as_slice()).await
     }
 
     async fn exec_create(
@@ -9563,13 +9631,19 @@ impl<'c, S: Storage> Statement<'c, S> {
         }
         #[cfg(not(feature = "without_rowid"))]
         btree::create_empty_root(&mut self.conn.pager, root).await?;
-        self.insert_schema_row(b"table", name, name, root, Some(sql_text))
-            .await?;
         // Implicit indexes for the table's UNIQUE / PK constraint
         // sets (v0.3), in statement order, exactly as SQLite
-        // creates them.
+        // creates them: while the table's own row is still held.
         #[cfg(feature = "indexes")]
-        self.create_auto_indexes(name).await?;
+        {
+            let row = self.hold_schema_row().await?;
+            self.create_auto_indexes(name).await?;
+            self.fill_schema_row(row, b"table", name, name, root, Some(sql_text))
+                .await?;
+        }
+        #[cfg(not(feature = "indexes"))]
+        self.insert_schema_row(b"table", name, name, root, Some(sql_text))
+            .await?;
         // The first AUTOINCREMENT table brings `sqlite_sequence`
         // (v0.16, `sql`): its schema row follows the table's
         // automatic indexes, with the pin's text, as on the pin.
@@ -9772,10 +9846,6 @@ impl<'c, S: Storage> Statement<'c, S> {
             Plan::CreateIndex { ext, .. } => ext.clone(),
             _ => None,
         };
-        let mut desc = AVec::new();
-        for c in cols.iter() {
-            desc.push(c.order());
-        }
         // An index on a WITHOUT ROWID table holds the table's key
         // columns (v0.16): lay it out before it is populated.
         #[cfg(feature = "without_rowid")]
@@ -9789,71 +9859,108 @@ impl<'c, S: Storage> Statement<'c, S> {
                 .wr
                 .add_index(table_root, root, lay.as_slice());
         }
-        let mut cursor = ScanCursor::new(table_root);
-        let mut buf = AVec::new();
-        while let Some(rowid) = cursor.next_row_into(&mut self.conn.pager, &mut buf).await? {
-            let Some(key) = index_key_for_row(
+        let unique = self
+            .fill_index(
+                root,
+                table_root,
                 cols.as_slice(),
                 #[cfg(feature = "expr_index")]
                 ext.as_deref(),
                 rowid_alias,
                 defaults.as_slice(),
-                buf.as_slice(),
                 ncols,
-                rowid,
                 #[cfg(feature = "query")]
                 gcols.as_deref(),
-                #[cfg(feature = "expr_index")]
-                Some(&self.conn.env),
-            )?
-            else {
-                continue;
-            };
-            if unique && key_has_no_null(key.as_slice()) {
-                let probe: AVec<OwnedValue> = key.clone();
-                if btree::index_first_with_prefix(
-                    &mut self.conn.pager,
-                    root,
-                    desc.as_slice(),
-                    probe.as_slice(),
-                )
-                .await?
-                .is_some()
-                {
-                    // The pin's message names the key (v0.17, #54).
-                    #[cfg(feature = "sql")]
-                    {
-                        let mut kc = AVec::new();
-                        for c in cols.iter() {
-                            kc.push(c.col);
-                        }
-                        return Err(self.conn.new_index_failed(
-                            &self.arena,
-                            table_root,
-                            name_b.as_slice(),
-                            kc.as_slice(),
-                        ));
-                    }
-                    #[cfg(not(feature = "sql"))]
-                    return Err(Error::Schema {
-                        kind: SchemaKind::UniqueViolation,
-                    });
-                }
-            }
-            let payload = encode_index_payload(key.as_slice(), rowid);
-            btree::index_insert(
-                &mut self.conn.pager,
-                root,
-                payload.as_slice(),
-                desc.as_slice(),
+                unique,
             )
             .await?;
+        if !unique {
+            // The pin's message names the key (v0.17, #54).
+            #[cfg(feature = "sql")]
+            {
+                let mut kc = AVec::new();
+                for c in cols.iter() {
+                    kc.push(c.col);
+                }
+                return Err(self.conn.new_index_failed(
+                    &self.arena,
+                    table_root,
+                    name_b.as_slice(),
+                    kc.as_slice(),
+                ));
+            }
+            #[cfg(not(feature = "sql"))]
+            return Err(Error::Schema {
+                kind: SchemaKind::UniqueViolation,
+            });
         }
         self.conn.pager.bump_schema_cookie();
         if !self.conn.explicit_txn {
             auto_commit!(self.conn)?;
         }
         Ok(())
+    }
+
+    /// Fill the empty index rooted at `root` from the table rooted at
+    /// `table_root`, in key order as the pin does. `false` when it is to
+    /// be `unique` and two rows agree on its key.
+    #[cfg(feature = "indexes")]
+    #[allow(clippy::too_many_arguments)]
+    async fn fill_index(
+        &mut self,
+        root: u32,
+        table_root: u32,
+        cols: &[IdxColPlan],
+        #[cfg(feature = "expr_index")] ext: Option<&xindex::IdxExt>,
+        rowid_alias: Option<usize>,
+        defaults: &[OwnedValue],
+        ncols: usize,
+        #[cfg(feature = "query")] gcols: Option<&crate::rules::GenCols>,
+        unique: bool,
+    ) -> Result<bool, S::Error> {
+        let mut desc = AVec::new();
+        for c in cols {
+            desc.push(c.order());
+        }
+        // Past this the table is read again (see `Sorter`).
+        let cap = if cfg!(feature = "std") {
+            1 << 26
+        } else {
+            self.conn.cfg.stmt_max
+        };
+        let mut sorter = btree::Sorter::new(&self.conn.pager, root, desc.as_slice(), cap);
+        loop {
+            let mut cursor = ScanCursor::new(table_root);
+            let mut buf = AVec::new();
+            while let Some(rowid) = cursor.next_row_into(&mut self.conn.pager, &mut buf).await? {
+                let Some(key) = index_key_for_row(
+                    cols,
+                    #[cfg(feature = "expr_index")]
+                    ext,
+                    rowid_alias,
+                    defaults,
+                    buf.as_slice(),
+                    ncols,
+                    rowid,
+                    #[cfg(feature = "query")]
+                    gcols,
+                    #[cfg(feature = "expr_index")]
+                    Some(&self.conn.env),
+                )?
+                else {
+                    continue;
+                };
+                let payload = encode_index_payload(key.as_slice(), rowid);
+                sorter.add(&self.conn.pager, payload.as_slice())?;
+            }
+            match sorter
+                .store(&mut self.conn.pager, unique.then_some(cols.len()))
+                .await?
+            {
+                Some(false) => {}
+                done => return Ok(done.is_some()),
+            }
+        }
     }
 
     /// `DROP INDEX` (v0.3): free every page of the index B-tree
@@ -9909,30 +10016,11 @@ impl<'c, S: Storage> Statement<'c, S> {
                 kind: SchemaKind::UnknownIndex,
             });
         };
-        self.clear_stat_rows(1, stored.as_slice()).await?;
-        // Collect first, then free: freeing rewrites the freelist
-        // linkage the traversal is not using, but the traversal
-        // must see the intact tree.
-        // An auto-vacuum file (v0.16, `autovacuum`): the schema row
-        // first, then the tree, the largest root moving into its slot.
-        #[cfg(feature = "autovacuum")]
-        if self.conn.pager.autovac() {
-            btree::btree_delete(&mut self.conn.pager, 1, schema_rowid).await?;
-            let moved = crate::autovac::drop_tree(&mut self.conn.pager, root).await?;
-            if moved != 0 {
-                crate::autovac::schema_set_root(&mut self.conn.pager, moved, root).await?;
-            }
-            self.conn.pager.bump_schema_cookie();
-            if !self.conn.explicit_txn {
-                auto_commit!(self.conn)?;
-            }
-            return Ok(());
-        }
-        let pages = btree::collect_index_pages(&mut self.conn.pager, root).await?;
-        for p in pages.iter() {
-            self.conn.pager.free_page(*p).await?;
-        }
+        // The pin's order: the schema row, the statistics, the tree (in
+        // an auto-vacuum file the largest root then moves into its slot).
         btree::btree_delete(&mut self.conn.pager, 1, schema_rowid).await?;
+        self.clear_stat_rows(1, stored.as_slice()).await?;
+        self.drop_root(root).await?;
         self.conn.pager.bump_schema_cookie();
         if !self.conn.explicit_txn {
             auto_commit!(self.conn)?;
@@ -10065,6 +10153,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         ncols: usize,
         defaults: &[OwnedValue],
         rowid: i64,
+        whole: bool,
     ) -> Result<(), S::Error> {
         // v0.16 (`foreign_keys`): a REPLACE victim's keys, as a
         // DELETE's (the pin deletes it through `GenerateRowDelete`).
@@ -10073,7 +10162,7 @@ impl<'c, S: Storage> Statement<'c, S> {
             None => self.fk.clone(),
         };
         let r = self
-            .delete_victim(root, rowid_alias, ncols, defaults, rowid)
+            .delete_victim(root, rowid_alias, ncols, defaults, rowid, whole)
             .await;
         self.fk = fk_main;
         r
@@ -10089,6 +10178,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         ncols: usize,
         defaults: &[OwnedValue],
         rowid: i64,
+        whole: bool,
     ) -> Result<(), S::Error> {
         let fk_old = if self.fk_active() {
             let Some(r) = self.reload_write_row(root, ncols, defaults, rowid).await? else {
@@ -10101,7 +10191,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         } else {
             None
         };
-        self.delete_row_raw(root, rowid_alias, ncols, defaults, rowid)
+        self.delete_row_raw(root, rowid_alias, ncols, defaults, rowid, whole)
             .await?;
         if let Some(lrow) = &fk_old {
             self.fk_actions(lrow.as_slice(), None, None).await?;
@@ -10389,13 +10479,22 @@ impl<'c, S: Storage> Statement<'c, S> {
             self.conn.env.finish(true);
             return Ok(());
         }
+        // A copy between tables of one shape has no rows to make.
+        #[cfg(all(feature = "sql", feature = "indexes"))]
+        let copied = self.transfer().await?;
+        #[cfg(not(all(feature = "sql", feature = "indexes")))]
+        let copied = false;
         // The full row source is materialised BEFORE the first
         // row is inserted (v0.8): an INSERT ... SELECT reading
         // its own target terminates on the pre-statement rows,
         // and subqueries in VALUES observe the pre-statement
         // table for every row — both oracle-probed.
         #[cfg(feature = "triggers")]
-        let (rows, failed) = match self.insert_source_rows().await {
+        let (rows, failed) = match if copied {
+            Ok(AVec::new())
+        } else {
+            self.insert_source_rows().await
+        } {
             Ok(r) => (r, None),
             Err(e) => match self.insert_prefix().await? {
                 Some((p, true)) => (p, Some(e)),
@@ -10404,7 +10503,11 @@ impl<'c, S: Storage> Statement<'c, S> {
             },
         };
         #[cfg(not(feature = "triggers"))]
-        let rows = self.insert_source_rows().await?;
+        let rows = if copied {
+            AVec::new()
+        } else {
+            self.insert_source_rows().await?
+        };
         for values in rows.iter() {
             self.exec_insert_row(values.clone()).await?;
         }
@@ -10492,10 +10595,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         }
         let pager = &mut self.conn.pager;
         let rowid = match ai.seq_rowid {
-            Some(r) => {
-                btree::btree_delete(pager, ai.seq_root, r).await?;
-                r
-            }
+            Some(r) => r,
             None => btree::new_rowid(pager, ai.seq_root).await?,
         };
         let mut vals: AVec<Value<'_>> = AVec::new();
@@ -10503,7 +10603,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         vals.push(Value::Integer(ai.counter));
         let mut rec = AVec::new();
         encode_record(vals.as_slice(), &mut rec);
-        btree::btree_insert(pager, ai.seq_root, rowid, rec.as_slice()).await
+        btree::btree_replace(pager, ai.seq_root, rowid, rec.as_slice()).await
     }
 
     /// Produce every row an INSERT will insert, as raw value
@@ -10924,9 +11024,9 @@ impl<'c, S: Storage> Statement<'c, S> {
             (&mut self.conn.pager, root)
         };
         #[cfg(feature = "foreign_keys")]
-        let ins = btree::btree_insert(pager, root, rowid, rec.as_slice()).await;
+        let ins = btree::row_slot(pager, root, rowid, rec.as_slice(), false).await;
         #[cfg(not(feature = "foreign_keys"))]
-        let ins = btree::btree_insert(pager, *root, rowid, rec.as_slice()).await;
+        let ins = btree::row_slot(pager, *root, rowid, rec.as_slice(), false).await;
         // The pin's message names the rowid's column (v0.17, #54).
         #[cfg(feature = "sql")]
         if let Err(Error::Schema {
@@ -10938,8 +11038,8 @@ impl<'c, S: Storage> Statement<'c, S> {
             #[cfg(not(feature = "foreign_keys"))]
             return Err(self.conn.rowid_failed(&self.arena, *root));
         }
-        ins?;
-        #[cfg(all(feature = "indexes", any(feature = "foreign_keys", feature = "sql")))]
+        let slot = ins?;
+        #[cfg(any(feature = "foreign_keys", feature = "sql"))]
         let pager = &mut self.conn.pager;
         // v0.3 index work, part 2: maintain every index.
         #[cfg(feature = "indexes")]
@@ -10947,6 +11047,12 @@ impl<'c, S: Storage> Statement<'c, S> {
             let payload = encode_index_payload(key.as_slice(), rowid);
             btree::index_insert(pager, *ix_root, payload.as_slice(), desc.as_slice()).await?;
         }
+        // The row goes in after its index entries, as on the pin: the
+        // order decides which pages each tree gets.
+        #[cfg(feature = "foreign_keys")]
+        btree::store_row(pager, root, rowid, rec.as_slice(), slot).await?;
+        #[cfg(not(feature = "foreign_keys"))]
+        btree::store_row(pager, *root, rowid, rec.as_slice(), slot).await?;
         #[cfg(feature = "foreign_keys")]
         self.conn.note_insert(root, rowid);
         #[cfg(all(feature = "sql", not(feature = "foreign_keys")))]
@@ -11017,6 +11123,27 @@ impl<'c, S: Storage> Statement<'c, S> {
         Ok(())
     }
 
+    /// Whether a row REPLACE finds in the new row's way is overwritten
+    /// rather than deleted first: the row at its rowid (`at_rowid`), or
+    /// at the key of a WITHOUT ROWID table with no other index. Foreign
+    /// keys need it deleted.
+    #[cfg(feature = "sql")]
+    fn overwrites(&self, root: u32, at_rowid: bool) -> bool {
+        #[cfg(feature = "foreign_keys")]
+        if self.fk_active() {
+            return false;
+        }
+        #[cfg(feature = "without_rowid")]
+        if self.conn.pager.wr.table_of(root).is_some() {
+            return match &self.plan {
+                Plan::Insert { indexes, .. } | Plan::Update { indexes, .. } => indexes.len() == 1,
+                _ => false,
+            };
+        }
+        let _ = root;
+        at_rowid
+    }
+
     /// Insert one fully-built row with no conflict handling
     /// (v0.7): record encode, B-tree insert, index maintenance.
     /// Callers have already resolved every conflict.
@@ -11035,7 +11162,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         };
         let rules = self.plan_rules();
         let rec = crate::rules::encode_rec(row, rowid_alias, rules.as_ref().and_then(|r| r.virt()));
-        btree::btree_insert(&mut self.conn.pager, root, rowid, rec.as_slice()).await?;
+        let slot = btree::row_slot(&mut self.conn.pager, root, rowid, rec.as_slice(), true).await?;
         #[cfg(feature = "indexes")]
         for ix in indexes.iter() {
             let Some(key) = ix_key::<S::Error>(
@@ -11058,6 +11185,7 @@ impl<'c, S: Storage> Statement<'c, S> {
             )
             .await?;
         }
+        btree::store_row(&mut self.conn.pager, root, rowid, rec.as_slice(), slot).await?;
         #[cfg(feature = "sql")]
         self.conn.note_insert(root, rowid);
         Ok(())
@@ -11080,7 +11208,6 @@ impl<'c, S: Storage> Statement<'c, S> {
     ) -> Result<(), S::Error> {
         #[cfg(not(feature = "indexes"))]
         let _ = old_rec;
-        let _ = changed;
         #[cfg(feature = "indexes")]
         let indexes: AVec<IndexPlan> = match &self.plan {
             Plan::Insert { indexes, .. } => indexes.clone(),
@@ -11209,20 +11336,18 @@ impl<'c, S: Storage> Statement<'c, S> {
             )
             .await?;
         }
-        let rec_bytes =
-            crate::rules::encode_rec(new_rec, rowid_alias, rules.as_ref().and_then(|r| r.virt()));
-        #[cfg(feature = "wal")]
-        let same_row = !key_set
-            && new_rowid == old_rowid
-            && btree::btree_overwrite(&mut self.conn.pager, root, old_rowid, rec_bytes.as_slice())
-                .await?;
+        // A row whose key is assigned leaves the table before the new
+        // index entries go in, and comes back after them; any other is
+        // replaced where it is (the pin's `sqlite3Update`).
         #[cfg(not(feature = "wal"))]
-        let same_row = false;
-        if !same_row {
+        let key_set = changed.1;
+        if key_set || new_rowid != old_rowid {
             btree::btree_delete(&mut self.conn.pager, root, old_rowid).await?;
-            btree::btree_insert(&mut self.conn.pager, root, new_rowid, rec_bytes.as_slice())
-                .await?;
         }
+        let rec =
+            crate::rules::encode_rec(new_rec, rowid_alias, rules.as_ref().and_then(|r| r.virt()));
+        let pager = &mut self.conn.pager;
+        let slot = btree::row_slot(pager, root, new_rowid, rec.as_slice(), true).await?;
         #[cfg(feature = "indexes")]
         for (i, ix) in indexes.iter().enumerate() {
             #[cfg(feature = "wal")]
@@ -11251,7 +11376,7 @@ impl<'c, S: Storage> Statement<'c, S> {
             )
             .await?;
         }
-        Ok(())
+        btree::store_row(&mut self.conn.pager, root, new_rowid, rec.as_slice(), slot).await
     }
 
     /// One INSERT row under a non-default conflict clause or an
@@ -11448,17 +11573,18 @@ impl<'c, S: Storage> Statement<'c, S> {
                 let defer = conflict_action != ConflictAction::Replace && !indexes.is_empty();
                 #[cfg(not(feature = "indexes"))]
                 let defer = false;
-                let mut victims: AVec<i64> = AVec::new();
+                // An overwritten row only gives up its index entries.
+                let mut victims: AVec<(i64, bool)> = AVec::new();
                 for pass in [false, true] {
                     for c in conflicts.iter() {
-                        if (c.1 && defer) == pass && !victims.iter().any(|v| *v == c.0) {
-                            victims.push(c.0);
+                        if (c.1 && defer) == pass && !victims.iter().any(|v| v.0 == c.0) {
+                            victims.push((c.0, !self.overwrites(root, c.1)));
                         }
                     }
                 }
                 #[cfg(feature = "triggers")]
                 let mut triggered = false;
-                for v in victims.iter() {
+                for (v, whole) in victims.iter() {
                     #[cfg(feature = "triggers")]
                     {
                         let kind = if conflicts.iter().any(|c| c.0 == *v && c.1) {
@@ -11471,8 +11597,15 @@ impl<'c, S: Storage> Statement<'c, S> {
                             continue;
                         }
                     }
-                    self.delete_row_completely(root, rowid_alias, ncols, defaults.as_slice(), *v)
-                        .await?;
+                    self.delete_row_completely(
+                        root,
+                        rowid_alias,
+                        ncols,
+                        defaults.as_slice(),
+                        *v,
+                        *whole,
+                    )
+                    .await?;
                 }
                 // DELETE triggers may have written the table: the pin
                 // checks the row again, under ABORT.
@@ -12658,10 +12791,19 @@ impl<'c, S: Storage> Statement<'c, S> {
                         }
                     }
                 }
-                if let Some(v) = rowid_victim
-                    && !conflict_rows.iter().any(|r| *r == v)
-                {
-                    conflict_rows.push(v);
+                // The row at the new rowid is overwritten, unless an
+                // index conflict deleted it before the rowid's turn.
+                #[cfg(feature = "sql")]
+                let mut over = true;
+                if let Some(v) = rowid_victim {
+                    if !conflict_rows.iter().any(|r| *r == v) {
+                        conflict_rows.push(v);
+                    } else {
+                        #[cfg(feature = "sql")]
+                        {
+                            over = false;
+                        }
+                    }
                 }
                 let first_err = violated.as_slice().first().map(|(r, _, _)| {
                     if *r {
@@ -12704,6 +12846,7 @@ impl<'c, S: Storage> Statement<'c, S> {
                                         ncols,
                                         defaults.as_slice(),
                                         *v,
+                                        !(over && self.overwrites(root, *v == new_rowid)),
                                     )
                                     .await?;
                                 }
@@ -12876,9 +13019,20 @@ impl<'c, S: Storage> Statement<'c, S> {
             Plan::Delete { indexes, .. } => indexes.clone(),
             _ => unreachable!(),
         };
+        #[cfg(feature = "foreign_keys")]
+        self.fk_load(fkey::Event::Delete, true)?;
+        // Every row, with nothing to do for each: the trees are emptied
+        // whole (the pin's truncate optimization).
+        let each = filter.is_some();
+        #[cfg(feature = "sql")]
+        let each = each || self.has_returning();
+        #[cfg(feature = "triggers")]
+        let each = each || self.trig.is_some();
+        #[cfg(feature = "foreign_keys")]
+        let each = each || self.fk_active();
         let mut rows = AVec::new();
-        let scanned = self
-            .scan_write_rows_into(
+        let scanned = if each {
+            self.scan_write_rows_into(
                 root,
                 rowid_alias,
                 ncols,
@@ -12887,7 +13041,20 @@ impl<'c, S: Storage> Statement<'c, S> {
                 &filter,
                 &mut rows,
             )
-            .await;
+            .await
+        } else {
+            let n = self
+                .clear_table(
+                    root,
+                    #[cfg(feature = "indexes")]
+                    indexes.as_slice(),
+                )
+                .await?;
+            #[cfg(feature = "sql")]
+            self.conn.env.pending.set(n);
+            let _ = n;
+            Ok(())
+        };
         #[cfg(not(feature = "triggers"))]
         scanned?;
         #[cfg(feature = "sql")]
@@ -12895,8 +13062,6 @@ impl<'c, S: Storage> Statement<'c, S> {
             Plan::Delete { returning, .. } => returning.clone(),
             _ => unreachable!(),
         };
-        #[cfg(feature = "foreign_keys")]
-        self.fk_load(fkey::Event::Delete, true)?;
         // A trigger program's one-pass DELETE keeps the rows its
         // WHERE passed before failing (`one_pass`).
         #[cfg(feature = "triggers")]
@@ -12914,6 +13079,17 @@ impl<'c, S: Storage> Statement<'c, S> {
             }
             Err(e) => return Err(e),
         };
+        // The index a one-pass DELETE walks gives up a row's entry last,
+        // after the row itself (the pin's `iIdxNoSeek`).
+        #[cfg(feature = "expr_index")]
+        let walked = match &self.plan {
+            Plan::Delete {
+                access: Some(a), ..
+            } if a.one_pass => a.root,
+            _ => 0,
+        };
+        #[cfg(all(feature = "indexes", not(feature = "expr_index")))]
+        let walked = 0;
         for snap_row in rows.iter() {
             // v0.16 (`triggers`): with triggers each row is read again
             // when its turn comes (gone: skipped), BEFORE DELETE
@@ -12987,6 +13163,8 @@ impl<'c, S: Storage> Statement<'c, S> {
                 (wrow, None)
             };
             #[cfg(feature = "indexes")]
+            let mut held: Option<(&IndexPlan, AVec<u8>)> = None;
+            #[cfg(feature = "indexes")]
             for ix in indexes.iter() {
                 let Some(key) = ix_key::<S::Error>(
                     ix,
@@ -13000,6 +13178,10 @@ impl<'c, S: Storage> Statement<'c, S> {
                     continue;
                 };
                 let payload = encode_index_payload(key.as_slice(), wrow.rowid);
+                if ix.root == walked {
+                    held = Some((ix, payload));
+                    continue;
+                }
                 btree::index_delete(
                     &mut self.conn.pager,
                     ix.root,
@@ -13009,6 +13191,16 @@ impl<'c, S: Storage> Statement<'c, S> {
                 .await?;
             }
             btree::btree_delete(&mut self.conn.pager, root, wrow.rowid).await?;
+            #[cfg(feature = "indexes")]
+            if let Some((ix, payload)) = held {
+                btree::index_delete(
+                    &mut self.conn.pager,
+                    ix.root,
+                    payload.as_slice(),
+                    ix.desc.as_slice(),
+                )
+                .await?;
+            }
             #[cfg(feature = "sql")]
             self.conn.env.note_change();
             #[cfg(feature = "foreign_keys")]
@@ -13063,6 +13255,36 @@ impl<'c, S: Storage> Statement<'c, S> {
         Ok(())
     }
 
+    /// Empty the table rooted at `root` and its indexes, in the pin's
+    /// order; how many rows it held.
+    #[cfg(feature = "write")]
+    async fn clear_table(
+        &mut self,
+        root: u32,
+        #[cfg(feature = "indexes")] indexes: &[IndexPlan],
+    ) -> Result<i64, S::Error> {
+        let pager = &mut self.conn.pager;
+        let mut n = 0;
+        // A WITHOUT ROWID table (v0.16) is one of its own indexes.
+        #[cfg(feature = "without_rowid")]
+        let rows = pager.wr.table_of(root).is_none() || !indexes.iter().any(|ix| ix.root == root);
+        #[cfg(not(feature = "without_rowid"))]
+        let rows = true;
+        if rows {
+            n = btree::clear_tree(pager, root, false).await?;
+        }
+        #[cfg(feature = "indexes")]
+        for ix in indexes {
+            let held = btree::clear_tree(pager, ix.root, false).await?;
+            if ix.root == root {
+                n = held;
+            }
+        }
+        #[cfg(feature = "without_rowid")]
+        pager.wr.kill_all(root);
+        Ok(n)
+    }
+
     /// Delete the statistics rows of a dropped table (`col` 0, the
     /// `tbl` column) or index (`col` 1, `idx`) from every
     /// `sqlite_stat1` .. `sqlite_stat4` table the database has, as
@@ -13082,18 +13304,26 @@ impl<'c, S: Storage> Statement<'c, S> {
                 continue;
             };
             let root = t.root;
-            let mut gone = AVec::new();
-            let mut cursor = ScanCursor::new(root);
-            let mut buf = AVec::new();
-            while let Some(rowid) = cursor.next_row_into(&mut self.conn.pager, &mut buf).await? {
-                let values = crate::record::decode_record::<S::Error>(buf.as_slice(), col + 1)?;
-                if matches!(values.as_slice().get(col), Some(Value::Text(n)) if *n == name) {
-                    gone.push(rowid);
-                }
+            self.delete_stats(root, col, name).await?;
+        }
+        Ok(())
+    }
+
+    /// Delete the rows of the statistics table at `root` whose column
+    /// `col` is exactly `name`.
+    #[cfg(any(feature = "write", feature = "indexes"))]
+    async fn delete_stats(&mut self, root: u32, col: usize, name: &[u8]) -> Result<(), S::Error> {
+        let mut gone = AVec::new();
+        let mut cursor = ScanCursor::new(root);
+        let mut buf = AVec::new();
+        while let Some(rowid) = cursor.next_row_into(&mut self.conn.pager, &mut buf).await? {
+            let values = crate::record::decode_record::<S::Error>(buf.as_slice(), col + 1)?;
+            if matches!(values.as_slice().get(col), Some(Value::Text(n)) if *n == name) {
+                gone.push(rowid);
             }
-            for r in gone.iter() {
-                btree::btree_delete(&mut self.conn.pager, root, *r).await?;
-            }
+        }
+        for r in gone.iter() {
+            btree::btree_delete(&mut self.conn.pager, root, *r).await?;
         }
         Ok(())
     }
@@ -13129,6 +13359,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         // Schema rowids: the table's own row plus every index
         // row it owns (explicit and implicit alike).
         let mut schema_rowids = AVec::new();
+        let mut trigger_rowids = AVec::new();
         let mut stored: Option<AVec<u8>> = None;
         {
             let mut cursor = ScanCursor::new(1);
@@ -13151,65 +13382,65 @@ impl<'c, S: Storage> Statement<'c, S> {
                     let is_index_row = is_index_row
                         && !matches!(&values.as_slice()[1], Value::Text(n) if self.conn.is_foreign_trigger(n));
                     if is_table_row || is_index_row {
-                        schema_rowids.push(rowid);
+                        if matches!(&values.as_slice()[0], Value::Text(t) if eq_ci(t, b"trigger")) {
+                            trigger_rowids.push(rowid);
+                        } else {
+                            schema_rowids.push(rowid);
+                        }
                     }
                 }
             }
         }
-        // Before any page is freed: the table may be a statistics
-        // table itself.
+        // The pin's order: the statistics (the table may be one of
+        // theirs), the triggers' schema rows, newest first, the
+        // AUTOINCREMENT row, the other schema rows, then each tree,
+        // largest root first.
         if let Some(n) = &stored {
             self.clear_stat_rows(0, n.as_slice()).await?;
         }
-        // An auto-vacuum file (v0.16, `autovacuum`) drops as the pin
-        // does: the AUTOINCREMENT row and the schema rows first, then
-        // each tree, largest root first, the largest root moving into
-        // a freed slot (its schema row following it).
-        #[cfg(feature = "autovacuum")]
-        if self.conn.pager.autovac() {
-            if let Some((sroot, tname)) = &seq {
-                self.drop_seq_row(*sroot, tname.as_slice()).await?;
-            }
-            for r in schema_rowids.iter() {
-                btree::btree_delete(&mut self.conn.pager, 1, *r).await?;
-            }
-            let mut roots: AVec<u32> = AVec::new();
-            roots.push(root);
-            for ir in index_roots.iter() {
-                if *ir != root {
-                    roots.push(*ir);
-                }
-            }
-            crate::arena::sort_by(roots.as_mut_slice(), &mut |a, b| b.cmp(a));
-            for r in roots.iter() {
-                let moved = crate::autovac::drop_tree(&mut self.conn.pager, *r).await?;
-                if moved != 0 {
-                    crate::autovac::schema_set_root(&mut self.conn.pager, moved, *r).await?;
-                }
-            }
-            return self.drop_table_end().await;
-        }
-        let mut pages = btree::collect_table_pages(&mut self.conn.pager, root).await?;
-        for ir in index_roots.iter() {
-            // A WITHOUT ROWID table's key is the table's tree (v0.16).
-            if *ir == root {
-                continue;
-            }
-            let ipages = btree::collect_index_pages(&mut self.conn.pager, *ir).await?;
-            for p in ipages.iter() {
-                pages.push(*p);
-            }
-        }
-        for p in pages.iter() {
-            self.conn.pager.free_page(*p).await?;
-        }
-        for r in schema_rowids.iter() {
-            btree::btree_delete(&mut self.conn.pager, 1, *r).await?;
+        while let Some(r) = trigger_rowids.pop() {
+            btree::btree_delete(&mut self.conn.pager, 1, r).await?;
         }
         if let Some((sroot, tname)) = &seq {
             self.drop_seq_row(*sroot, tname.as_slice()).await?;
         }
+        for r in schema_rowids.iter() {
+            btree::btree_delete(&mut self.conn.pager, 1, *r).await?;
+        }
+        let mut roots: AVec<u32> = AVec::new();
+        roots.push(root);
+        for ir in index_roots.iter() {
+            // A WITHOUT ROWID table's key is the table's tree (v0.16).
+            if *ir != root {
+                roots.push(*ir);
+            }
+        }
+        crate::arena::sort_by(roots.as_mut_slice(), &mut |a, b| b.cmp(a));
+        for r in roots.iter() {
+            self.drop_root(*r).await?;
+        }
         self.drop_table_end().await
+    }
+
+    /// Free the tree rooted at `root`. In an auto-vacuum file (v0.16,
+    /// `autovacuum`) the largest root moves into its slot, its schema
+    /// row following it.
+    #[cfg(any(feature = "write", feature = "indexes"))]
+    async fn drop_root(&mut self, root: u32) -> Result<(), S::Error> {
+        let pager = &mut self.conn.pager;
+        #[cfg(feature = "autovacuum")]
+        {
+            let moved = crate::autovac::drop_tree(pager, root).await?;
+            if moved != 0 {
+                crate::autovac::schema_set_root(pager, moved, root).await?;
+            }
+            Ok(())
+        }
+        #[cfg(not(feature = "autovacuum"))]
+        {
+            btree::clear_tree(pager, root, true).await?;
+            Ok(())
+        }
     }
 
     /// Remove a dropped AUTOINCREMENT table's `sqlite_sequence` row.
@@ -16355,8 +16586,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         vals.push(Value::Text(new_sql.as_slice()));
         let mut rec = AVec::new();
         encode_record(vals.as_slice(), &mut rec);
-        btree::btree_delete(&mut self.conn.pager, 1, srowid).await?;
-        btree::btree_insert(&mut self.conn.pager, 1, srowid, rec.as_slice()).await?;
+        btree::btree_replace(&mut self.conn.pager, 1, srowid, rec.as_slice()).await?;
         // v0.16: verify existing rows under the new definition
         // (NOT NULL, STRICT, CHECK — ABORT semantics, as the
         // pin's post-ADD check raises); any failure rolls the
@@ -16544,10 +16774,10 @@ impl<'c, S: Storage> Statement<'c, S> {
                 kind: SchemaKind::UnknownView,
             });
         };
-        btree::btree_delete(&mut self.conn.pager, 1, srowid).await?;
-        for r in trigs.iter() {
-            btree::btree_delete(&mut self.conn.pager, 1, *r).await?;
+        while let Some(r) = trigs.pop() {
+            btree::btree_delete(&mut self.conn.pager, 1, r).await?;
         }
+        btree::btree_delete(&mut self.conn.pager, 1, srowid).await?;
         self.conn.pager.bump_schema_cookie();
         if !self.conn.explicit_txn {
             auto_commit!(self.conn)?;

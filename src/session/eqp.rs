@@ -2337,26 +2337,8 @@ pub(super) fn describe<S: Storage>(
             // subquery make it collect the rowids first.
             #[cfg(feature = "expr_index")]
             let access = access.as_deref().map(|a| {
-                #[cfg(feature = "triggers")]
-                let trig = table(*root).is_some_and(|t| {
-                    let n = handle_bytes(ca, t.name);
-                    conn.catalog
-                        .triggers_on(ca, n)
-                        .any(|tr| tr.event == crate::sql::ast::TrigEvent::Delete)
-                        || super::trigger::foreign_fires(
-                            conn,
-                            n,
-                            crate::sql::ast::TrigEvent::Delete,
-                        )
-                });
-                #[cfg(not(feature = "triggers"))]
-                let trig = false;
-                let two = trig
-                    || !returning.is_empty()
-                    || table(*root).is_some_and(|t| conn.fk_required(arena, t, None))
-                    || filter.as_ref().is_some_and(crate::query::has_sub);
                 let mut a = a.clone();
-                a.eqp.1 &= two;
+                a.eqp.1 &= !a.one_pass;
                 a
             });
             w.write(

@@ -594,8 +594,7 @@ impl<S: Storage> Connection<S> {
     async fn ft_put(&mut self, root: u32, k: i64, vals: &[Value<'_>]) -> Result<(), S::Error> {
         let mut rec = AVec::new();
         encode_record(vals, &mut rec);
-        btree::btree_delete(&mut self.pager, root, k).await?;
-        btree::btree_insert(&mut self.pager, root, k, rec.as_slice()).await
+        btree::btree_replace(&mut self.pager, root, k, rec.as_slice()).await
     }
 
     /// Apply an index operation's writes, in order.
@@ -1200,6 +1199,8 @@ impl<S: Storage> Statement<'_, S> {
             Some(sql.as_slice()),
         )
         .await?;
+        // A CREATE TABLE statement of its own on the pin.
+        self.conn.pager.bump_schema_cookie();
         Ok(root)
     }
 

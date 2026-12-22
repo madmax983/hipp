@@ -2522,7 +2522,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         {
             return Err(err(kind));
         }
-        self.delete_row_completely(root, alias, ncols, defaults.as_slice(), rowid)
+        self.delete_row_completely(root, alias, ncols, defaults.as_slice(), rowid, true)
             .await?;
         if after {
             self.fire(

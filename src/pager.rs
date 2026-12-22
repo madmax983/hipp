@@ -564,6 +564,10 @@ struct Frame {
     data: Vec<u8>,
     dirty: bool,
     clock_ref: bool,
+    /// A dirty page freed since it was last written to, whose bytes no
+    /// commit needs (the pin's `PGHDR_DONT_WRITE`).
+    #[cfg(any(feature = "write", feature = "indexes"))]
+    skip: bool,
 }
 
 /// One savepoint level (v0.16, `sql`): a named `SAVEPOINT`, or
@@ -632,6 +636,14 @@ pub struct Pager<S: Storage> {
     /// re-reads the header from page 1 instead.)
     txn_header: Option<DbHeader>,
     orig_page_count: u32,
+    /// The freelist leaves this transaction freed, a bit each, for the
+    /// pages up to `kept_max` (0: none freed yet): the pin's
+    /// `pHasContent`. Such a page comes back from `alloc_page` with its
+    /// old bytes; any other leaf comes back zeroed.
+    #[cfg(any(feature = "write", feature = "indexes"))]
+    kept: Vec<u8>,
+    #[cfg(any(feature = "write", feature = "indexes"))]
+    kept_max: u32,
     dirty: Vec<u32>,
     journaled: Vec<u32>,
     journal_len: u64,
@@ -907,6 +919,8 @@ impl<S: Storage> Pager<S> {
 
         let frames = (0..cache_cap)
             .map(|_| Frame {
+                #[cfg(any(feature = "write", feature = "indexes"))]
+                skip: false,
                 page: 0,
                 data: alloc::vec![0u8; header.page_size as usize],
                 dirty: false,
@@ -928,6 +942,10 @@ impl<S: Storage> Pager<S> {
                 spilled: false,
                 txn_header: None,
                 orig_page_count: header.page_count,
+                #[cfg(any(feature = "write", feature = "indexes"))]
+                kept: Vec::new(),
+                #[cfg(any(feature = "write", feature = "indexes"))]
+                kept_max: 0,
                 dirty: Vec::new(),
                 journaled: Vec::new(),
                 journal_len: 0,
@@ -1076,6 +1094,10 @@ impl<S: Storage> Pager<S> {
         }
         self.frames[vi].page = page;
         self.frames[vi].dirty = false;
+        #[cfg(any(feature = "write", feature = "indexes"))]
+        {
+            self.frames[vi].skip = false;
+        }
         self.frames[vi].clock_ref = true;
         Ok(vi)
     }
@@ -1122,13 +1144,6 @@ impl<S: Storage> Pager<S> {
     pub fn frame_data(&self, idx: usize) -> &[u8] {
         &self.frames[idx].data
     }
-    /// Mark an already-loaded frame dirty without journalling —
-    /// for pages freshly allocated by `alloc_page` (they have no
-    /// on-disk original worth preserving; rollback truncates them).
-    pub fn mark_frame_dirty(&mut self, idx: usize) {
-        self.frames[idx].dirty = true;
-    }
-
     pub fn frame_data_mut(&mut self, idx: usize) -> &mut [u8] {
         &mut self.frames[idx].data
     }
@@ -1211,6 +1226,10 @@ impl<S: Storage> Pager<S> {
         let mut x = self.nonce_seed ^ self.nonce_counter.wrapping_mul(0x9e37_79b1_85eb_ca87);
         x ^= x >> 33;
         self.nonce = (x as u32) | 1;
+        #[cfg(any(feature = "write", feature = "indexes"))]
+        {
+            self.kept_max = 0;
+        }
         self.orig_page_count = self.header.page_count;
         // WAL mode (v0.16, `wal`): no rollback journal — the log's
         // frames past the last commit frame are the transaction.
@@ -1315,6 +1334,10 @@ impl<S: Storage> Pager<S> {
         let idx = self.load(page).await?;
         #[cfg(feature = "sql")]
         self.sp_note(page, idx).await?;
+        #[cfg(any(feature = "write", feature = "indexes"))]
+        {
+            self.frames[idx].skip = false;
+        }
         if !self.frames[idx].dirty {
             self.journal_original(page, idx).await?;
             self.frames[idx].dirty = true;
@@ -1329,10 +1352,33 @@ impl<S: Storage> Pager<S> {
         (self.usable() - 8) / 4
     }
 
+    /// Whether freed bytes are zeroed (`PRAGMA secure_delete` ON or
+    /// FAST).
+    pub(crate) fn wipes(&self) -> bool {
+        #[cfg(feature = "sql")]
+        return self.secure_delete != 0;
+        #[cfg(not(feature = "sql"))]
+        false
+    }
+
+    /// Whether the file has pointer maps (auto-vacuum).
+    pub(crate) fn maps(&self) -> bool {
+        #[cfg(feature = "autovacuum")]
+        return self.ptrmaps;
+        #[cfg(not(feature = "autovacuum"))]
+        false
+    }
+
     /// Allocate a page: pop the freelist first (consuming foreign
     /// freelist pages correctly), else grow the file (SPEC §5.4).
-    /// The returned frame is zeroed, dirty, and NOT journaled (a new
-    /// page has no original; rollback truncates it away).
+    /// The returned frame is dirty; a page new to the file is NOT
+    /// journaled (it has no original; rollback truncates it away).
+    ///
+    /// Of the first trunk's leaves the one nearest to `near` is taken
+    /// (0: the first), as the pin's `allocateBtreePage` does, and the
+    /// last takes its slot. The frame is zeroed unless the pin's would
+    /// not be (a trunk page, or a leaf freed by this transaction): the
+    /// caller writes a header and does not count on the rest.
     ///
     /// Freelist hardening (v0.3): every value read out of a trunk
     /// page is untrusted input (RISKS R1/R8) — the leaf count is
@@ -1342,7 +1388,7 @@ impl<S: Storage> Pager<S> {
     /// page out twice and silently corrupt two B-trees), and a
     /// trunk chain link being followed is validated end to end
     /// (range, no cycles, per-trunk counts) before it is trusted.
-    pub async fn alloc_page(&mut self) -> Result<(u32, usize), S::Error> {
+    pub async fn alloc_page(&mut self, near: u32) -> Result<(u32, usize), S::Error> {
         self.begin_write().await?;
         if self.header.freelist_count > 0 {
             let trunk = self.header.freelist_trunk;
@@ -1358,34 +1404,28 @@ impl<S: Storage> Pager<S> {
                 return Err(Error::CorruptPage { page: trunk });
             }
             if leaf_count > 0 {
-                let leaf_off = 8 + 4 * (leaf_count as usize - 1);
-                let leaf = {
-                    let d = &self.frames[ti].data;
-                    if leaf_off + 4 > d.len() {
-                        return Err(Error::CorruptPage { page: trunk });
+                // (`leaf_count` is within the trunk's capacity.)
+                let last_off = 8 + 4 * (leaf_count as usize - 1);
+                let d = &self.frames[ti].data;
+                let moved = be_u32(d, last_off);
+                let (mut leaf_off, mut leaf, mut seen) = (8, be_u32(d, 8), 1u32);
+                for o in (12..=last_off).step_by(4) {
+                    let l = be_u32(d, o);
+                    if near > 0 && l.abs_diff(near) < leaf.abs_diff(near) {
+                        (leaf_off, leaf, seen) = (o, l, 1);
+                    } else if l == leaf {
+                        seen += 1;
                     }
-                    be_u32(d, leaf_off)
-                };
-                if leaf < 2 || leaf > self.header.page_count || leaf == trunk {
-                    return Err(Error::CorruptPage { page: leaf });
                 }
                 // The leaf must appear exactly once in this trunk's
                 // array (see the hardening note above).
-                {
-                    let d = &self.frames[ti].data;
-                    let mut seen = 0usize;
-                    for k in 0..leaf_count as usize {
-                        if be_u32(d, 8 + 4 * k) == leaf {
-                            seen += 1;
-                        }
-                    }
-                    if seen != 1 {
-                        return Err(Error::CorruptPage { page: leaf });
-                    }
+                if seen != 1 || leaf < 2 || leaf > self.header.page_count || leaf == trunk {
+                    return Err(Error::CorruptPage { page: leaf });
                 }
                 // Decrement the trunk's leaf count (a journaled,
                 // dirtying write to the trunk page).
                 let ti = self.dirty_page(trunk).await?;
+                put_be_u32(&mut self.frames[ti].data, leaf_off, moved);
                 put_be_u32(&mut self.frames[ti].data, 4, leaf_count - 1);
                 self.header.freelist_count -= 1;
                 // A leaf freed earlier in this transaction still
@@ -1398,8 +1438,8 @@ impl<S: Storage> Pager<S> {
                 #[cfg(any(feature = "write", feature = "indexes"))]
                 if leaf <= self.orig_page_count || self.dirty.contains(&leaf) {
                     let li = self.dirty_page(leaf).await?;
-                    for b in self.frames[li].data.iter_mut() {
-                        *b = 0;
+                    if !self.keeps(leaf) {
+                        self.frames[li].data.fill(0);
                     }
                     return Ok((leaf, li));
                 }
@@ -1450,9 +1490,6 @@ impl<S: Storage> Pager<S> {
             self.header.freelist_count -= 1;
             // Journal its trunk image before overwriting.
             let ti = self.dirty_page(trunk).await?;
-            for b in self.frames[ti].data.iter_mut() {
-                *b = 0;
-            }
             return Ok((trunk, ti));
         }
         // An auto-vacuum file skips its pointer-map pages (v0.16).
@@ -1466,6 +1503,27 @@ impl<S: Storage> Pager<S> {
         self.check_max_page(page)?;
         self.header.page_count = page;
         self.fresh_frame(page).await
+    }
+
+    /// Note that `page`, now a freelist leaf, has content a rollback
+    /// needs (`btreeSetHasContent`).
+    #[cfg(any(feature = "write", feature = "indexes"))]
+    fn keep(&mut self, page: u32) {
+        if self.kept_max == 0 {
+            self.kept_max = self.header.page_count;
+            self.kept.clear();
+            self.kept.resize(self.kept_max as usize / 8 + 1, 0);
+        }
+        if page <= self.kept_max {
+            self.kept[page as usize / 8] |= 1 << (page % 8);
+        }
+    }
+
+    /// `btreeGetHasContent`.
+    #[cfg(any(feature = "write", feature = "indexes"))]
+    fn keeps(&self, page: u32) -> bool {
+        self.kept_max != 0
+            && (page > self.kept_max || self.kept[page as usize / 8] & (1 << (page % 8)) != 0)
     }
 
     /// Return `page` to the freelist (SQFMT §1.3.8; v0.3 — the
@@ -1530,6 +1588,20 @@ impl<S: Storage> Pager<S> {
             put_be_u32(&mut self.frames[ti].data, 8 + 4 * leaf_count as usize, page);
             put_be_u32(&mut self.frames[ti].data, 4, leaf_count + 1);
             self.header.freelist_count += 1;
+            #[cfg(any(feature = "write", feature = "indexes"))]
+            self.keep(page);
+            // A named savepoint may still bring the page back. (So may a
+            // failing statement: `sp_rollback` then drops the marks.)
+            #[cfg(any(feature = "write", feature = "indexes"))]
+            {
+                #[cfg(feature = "sql")]
+                let hold = self.secure_delete == 1 || self.sp.iter().any(|m| m.name.is_some());
+                #[cfg(not(feature = "sql"))]
+                let hold = false;
+                if !hold && let Some(i) = self.find_frame(page) {
+                    self.frames[i].skip = self.frames[i].dirty;
+                }
+            }
             return Ok(());
         }
         // Trunk is full: the freed page becomes the new trunk.
@@ -1578,6 +1650,10 @@ impl<S: Storage> Pager<S> {
         }
         self.frames[idx].page = page;
         self.frames[idx].dirty = true;
+        #[cfg(any(feature = "write", feature = "indexes"))]
+        {
+            self.frames[idx].skip = false;
+        }
         self.frames[idx].clock_ref = true;
         if !self.dirty.contains(&page) {
             self.dirty.push(page);
@@ -1930,6 +2006,11 @@ impl<S: Storage> Pager<S> {
                     // its on-disk image is current (the spill
                     // wrote it, and nothing else writes the main
                     // file during a transaction).
+                    #[cfg(any(feature = "write", feature = "indexes"))]
+                    if self.frames.iter().any(|f| f.page == page && f.skip) {
+                        self.stage = CommitStage::WritePages { next: next + 1 };
+                        continue;
+                    }
                     let idx = self.load(page).await?;
                     let ps = self.header.page_size as u64;
                     let off = u64::from(page - 1) * ps;
@@ -2504,6 +2585,9 @@ impl<S: Storage> Pager<S> {
     /// the transaction's start.
     #[cfg(feature = "sql")]
     pub async fn sp_rollback(&mut self, level: usize) -> Result<(), S::Error> {
+        for f in &mut self.frames {
+            f.skip = false;
+        }
         let Some(m) = self.sp.as_slice().get(level) else {
             return Ok(());
         };
@@ -2553,6 +2637,7 @@ impl<S: Storage> Pager<S> {
             f.data.copy_from_slice(buf.as_slice());
             f.page = page;
             f.dirty = true;
+            f.skip = false;
             f.clock_ref = true;
             if !self.dirty.contains(&page) {
                 self.dirty.push(page);
@@ -3488,7 +3573,7 @@ mod tests {
                     Err(Error::AutoVacuumUnsupported)
                 ));
                 assert!(matches!(
-                    p.alloc_page().await,
+                    p.alloc_page(0).await,
                     Err(Error::AutoVacuumUnsupported)
                 ));
             });

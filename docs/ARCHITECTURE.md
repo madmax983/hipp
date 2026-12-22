@@ -37,7 +37,9 @@ and writes pages through the caller's `Storage`.
 | `storage` | the async `Storage` / `SidecarFile` traits, `MemStorage`, `FileStorage`, `block_on` | core (`FileStorage`: `std`) |
 | `pager` | the page pool, the rollback-journal protocol, the resumable commit machine, hot-journal recovery | core (the MEMORY / OFF / TRUNCATE / PERSIST journal modes: `journal_modes`) |
 | `wal` | the write-ahead log: frames, checksums, the heap wal-index, checkpoints | `wal` |
-| `btree` | table and index B-trees: search, insert, delete, balance, overflow chains, the freelist, cursors | core |
+| `btree` | table and index B-trees: search, cursors, overflow chains | core |
+| `btree/node`, `btree/balance`, `btree/edit` | the write side, ported from SQLite's `btree.c` so that files match byte for byte (ADR 0010): one page edited in place, siblings balanced, rows and entries stored and removed | core |
+| `btree/load` | an index filled from a whole table: a sort in bounded memory, then a bulk load | `indexes` |
 | `wr` | WITHOUT ROWID tables, as clustered index B-trees behind the rowid-shaped B-tree interface | `without_rowid` |
 | `utf16` | UTF-16 text conversion and record translation at the B-tree boundary | `utf16` |
 | `autovac` | auto-vacuum pointer maps and page moves | `autovacuum` |
@@ -52,6 +54,7 @@ and writes pages through the caller's `Storage`.
 | `session/errname` | constraint-failure messages that name the object (`UNIQUE constraint failed: t.a`), CHECK labels (ADR 0008) | `sql` |
 | `session/cte` | view and CTE expansion, the recursive-CTE queue | `sql` |
 | `session/maint` | savepoints, VACUUM, REINDEX, ANALYZE | `sql` |
+| `session/xfer` | `INSERT INTO d SELECT * FROM s` between tables of one shape, as a copy of records | `sql` |
 | `session/alter`, `session/temp` | ALTER TABLE, the TEMP database | `sql` |
 | `session/trigger`, `session/fkey` | trigger programs, foreign-key actions and checks | `triggers`, `foreign_keys` |
 | `session/xindex` | the access planner for expression / partial indexes | `expr_index` |

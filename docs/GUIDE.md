@@ -427,6 +427,9 @@ How memory works:
   shows the error). Bind large values as parameters, or raise the maximum.
 - **The page pool** holds `cache_pages` pages. A statement that needs more
   pages pinned at once than the pool holds fails with `CacheExhausted`.
+- **Index builds:** `CREATE INDEX` and `REINDEX` sort the index's entries in
+  memory: up to 64 MiB with `std`, else up to the statement arena's maximum.
+  A larger index takes more passes over the table, not more memory.
 - **Watching usage:** `db.arena_stats()` returns catalog / transaction high
   water marks, the pool size and the database's page count.
   `statement.arena_high_water()` gives the high-water mark of one statement.
