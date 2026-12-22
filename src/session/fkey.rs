@@ -334,32 +334,22 @@ impl<S: Storage> Connection<S> {
         Ok(s)
     }
 
-    /// The parsed FOREIGN KEY clauses of a table's stored text, in
-    /// the pin's list order (the last declared first); `None` when
-    /// the text does not parse (and names no REFERENCES).
-    fn fk_clauses(
+    /// The FOREIGN KEY clauses of a table, in the pin's list order
+    /// (the last declared first), parsed when the catalog was loaded;
+    /// their names are in the catalog arena.
+    fn fk_clauses<'t>(
         &self,
-        t: &crate::schema::TableDef,
-        sc: &Arena,
-    ) -> Result<AVec<crate::sql::ast::ForeignKey>, S::Error> {
-        let sql = handle_bytes(&self.catalog_arena, t.sql);
-        match crate::sql::parse::<S::Error>(sql, sc, self.lim()) {
-            Ok(Ast::CreateTable { mut fkeys, .. }) => {
-                fkeys.as_mut_slice().reverse();
-                Ok(fkeys)
-            }
-            _ => {
-                // A text hipp cannot read: its keys are never skipped
-                // silently.
-                if sql
-                    .windows(10)
-                    .any(|w| w.eq_ignore_ascii_case(b"REFERENCES"))
-                {
-                    return Err(Error::Unsupported);
-                }
-                Ok(AVec::new())
-            }
+        t: &'t crate::schema::TableDef,
+    ) -> Result<&'t [crate::sql::ast::ForeignKey], S::Error> {
+        // A text hipp cannot read: its keys are never skipped silently.
+        if t.foreign_coll
+            && handle_bytes(&self.catalog_arena, t.sql)
+                .windows(10)
+                .any(|w| w.eq_ignore_ascii_case(b"REFERENCES"))
+        {
+            return Err(Error::Unsupported);
         }
+        Ok(t.fkeys.as_slice())
     }
 
     /// The pin's `sqlite3FkLocateIndex`: the parent key of `f`
@@ -371,11 +361,10 @@ impl<S: Storage> Connection<S> {
         c: &crate::schema::TableDef,
         p: &crate::schema::TableDef,
         f: &crate::sql::ast::ForeignKey,
-        sc: &Arena,
     ) -> Option<(Option<(u32, AVec<KeyOrder>)>, AVec<usize>, AVec<usize>)> {
         let ca = &self.catalog_arena;
         let ccol = |h: crate::arena::ABytes| {
-            let n = handle_bytes(sc, h);
+            let n = handle_bytes(ca, h);
             c.columns
                 .iter()
                 .position(|x| eq_ci(handle_bytes(ca, x.name), n))
@@ -391,7 +380,7 @@ impl<S: Storage> Connection<S> {
             && let Some(a) = p.rowid_alias
         {
             let to = f.to.as_slice().first();
-            if to.is_none_or(|h| pname(a).is_some_and(|nm| eq_ci(nm, handle_bytes(sc, *h)))) {
+            if to.is_none_or(|h| pname(a).is_some_and(|nm| eq_ci(nm, handle_bytes(ca, *h)))) {
                 let mut cc = AVec::new();
                 cc.push(ccol(*f.from.as_slice().first()?)?);
                 let mut pc = AVec::new();
@@ -440,7 +429,7 @@ impl<S: Storage> Connection<S> {
                         continue 'idx;
                     }
                     let pn = handle_bytes(ca, pdef.name);
-                    let Some(j) = f.to.iter().position(|h| eq_ci(handle_bytes(sc, *h), pn)) else {
+                    let Some(j) = f.to.iter().position(|h| eq_ci(handle_bytes(ca, *h), pn)) else {
                         continue 'idx;
                     };
                     pc.push(pcol);
@@ -511,19 +500,18 @@ impl<S: Storage> Connection<S> {
             parent: AVec::new(),
             alias: t.rowid_alias,
         };
-        let sc = Arena::new(Scope::Statement, 0, 1 << 20);
         // An UPDATE changing any key "requires" foreign keys: the pin
         // then locates every key referring to the table (its
         // `sqlite3FkOldmask`), so an unusable one fails it.
         let mut required = false;
         let mut unusable = false;
         // This table as the child.
-        for (fi, f) in self.fk_clauses(t, &sc)?.iter().enumerate() {
-            let ptab = handle_bytes(&sc, f.table);
+        for (fi, f) in self.fk_clauses(t)?.iter().enumerate() {
+            let ptab = handle_bytes(ca, f.table);
             let selfref = eq_ci(ptab, handle_bytes(ca, t.name));
             let mut ccols = AVec::new();
             for h in f.from.iter() {
-                let n = handle_bytes(&sc, *h);
+                let n = handle_bytes(ca, *h);
                 if let Some(i) = t
                     .columns
                     .iter()
@@ -561,7 +549,7 @@ impl<S: Storage> Connection<S> {
                     kind: SchemaKind::UnknownTable,
                 });
             };
-            let Some((index, ccols, pcols)) = self.fk_locate(t, p, f, &sc) else {
+            let Some((index, ccols, pcols)) = self.fk_locate(t, p, f) else {
                 if ignore {
                     continue;
                 }
@@ -582,12 +570,11 @@ impl<S: Storage> Connection<S> {
         // This table as the parent: every key naming it, the most
         // recently created first.
         for c in self.catalog.tables.iter().rev() {
-            sc.reset();
-            for (fi, f) in self.fk_clauses(c, &sc)?.iter().enumerate() {
-                if !eq_ci(handle_bytes(&sc, f.table), table) {
+            for (fi, f) in self.fk_clauses(c)?.iter().enumerate() {
+                if !eq_ci(handle_bytes(ca, f.table), table) {
                     continue;
                 }
-                let Some((index, ccols, pcols)) = self.fk_locate(c, t, f, &sc) else {
+                let Some((index, ccols, pcols)) = self.fk_locate(c, t, f) else {
                     if ignore {
                         continue;
                     }
@@ -596,7 +583,7 @@ impl<S: Storage> Connection<S> {
                         let mut named = AVec::new();
                         for (i, x) in t.columns.iter().enumerate() {
                             let n = handle_bytes(ca, x.name);
-                            if f.to.iter().any(|h| eq_ci(handle_bytes(&sc, *h), n))
+                            if f.to.iter().any(|h| eq_ci(handle_bytes(ca, *h), n))
                                 || (f.to.is_empty()
                                     && (Some(i) == t.rowid_alias
                                         || t.auto_sets.iter().any(|s| {
@@ -851,19 +838,17 @@ impl<S: Storage> Connection<S> {
     ) -> Result<AVec<CheckTable>, S::Error> {
         let ca = &self.catalog_arena;
         let mut out = AVec::new();
-        let sc = Arena::new(Scope::Statement, 0, 1 << 20);
         for name in tables.iter() {
             let Some(t) = self.catalog.find(ca, name.as_slice()) else {
                 continue;
             };
-            sc.reset();
-            let fks = self.fk_clauses(t, &sc)?;
+            let fks = self.fk_clauses(t)?;
             if fks.is_empty() {
                 continue;
             }
             let mut keys = AVec::new();
             for f in fks.iter() {
-                let ptab = handle_bytes(&sc, f.table);
+                let ptab = handle_bytes(ca, f.table);
                 let parent = copy_vec(ptab);
                 match self.catalog.find(ca, ptab) {
                     None => {
@@ -872,7 +857,7 @@ impl<S: Storage> Connection<S> {
                         }
                         let mut ccols = AVec::new();
                         for h in f.from.iter() {
-                            let n = handle_bytes(&sc, *h);
+                            let n = handle_bytes(ca, *h);
                             if let Some(i) = t
                                 .columns
                                 .iter()
@@ -884,8 +869,7 @@ impl<S: Storage> Connection<S> {
                         keys.push((parent, ccols, None));
                     }
                     Some(p) => {
-                        let (index, ccols, pcols) =
-                            self.fk_locate(t, p, f, &sc).ok_or_else(mismatch)?;
+                        let (index, ccols, pcols) = self.fk_locate(t, p, f).ok_or_else(mismatch)?;
                         keys.push((
                             parent,
                             ccols,
@@ -1393,10 +1377,8 @@ struct SimAt<'x> {
 impl<S: Storage> Connection<S> {
     /// Whether some key of the schema has a SET NULL action.
     fn fk_set_null_exists(&self) -> bool {
-        let sc = Arena::new(Scope::Statement, 0, 1 << 20);
         self.catalog.tables.iter().any(|t| {
-            sc.reset();
-            self.fk_clauses(t, &sc).is_ok_and(|fks| {
+            self.fk_clauses(t).is_ok_and(|fks| {
                 fks.iter()
                     .any(|f| f.on_delete == SET_NULL || f.on_update == SET_NULL)
             })
@@ -1823,53 +1805,51 @@ impl<S: Storage> Connection<S> {
         let Some(t) = self.catalog.find(ca, table) else {
             return false;
         };
-        let sc = Arena::new(Scope::Statement, 0, 1 << 20);
-        let names_hit = |hs: &[crate::arena::ABytes], sc: &Arena| {
+        let names_hit = |hs: &[crate::arena::ABytes]| {
             assigned.is_none_or(|a| {
                 hs.iter()
-                    .any(|h| a.iter().any(|n| eq_ci(n.as_slice(), handle_bytes(sc, *h))))
+                    .any(|h| a.iter().any(|n| eq_ci(n.as_slice(), handle_bytes(ca, *h))))
             })
         };
         // The parent columns a key names: as written, else the
         // table's PRIMARY KEY (its rowid alias, or a PRIMARY KEY set).
-        let pk_names = |sc: &Arena| -> AVec<crate::arena::ABytes> {
+        let pk_names = || -> AVec<crate::arena::ABytes> {
             let mut out = AVec::new();
             for (i, c) in t.columns.iter().enumerate() {
-                if (Some(i) == t.rowid_alias
+                if Some(i) == t.rowid_alias
                     || t.auto_sets
                         .iter()
-                        .any(|s| s.primary_key && s.columns.iter().any(|k| k.col == Some(i))))
-                    && let Ok(h) = sc.alloc_copy_handle(handle_bytes(ca, c.name))
+                        .any(|s| s.primary_key && s.columns.iter().any(|k| k.col == Some(i)))
                 {
-                    out.push(h);
+                    out.push(c.name);
                 }
             }
             out
         };
-        let Ok(own) = self.fk_clauses(t, &sc) else {
+        let Ok(own) = self.fk_clauses(t) else {
             return true;
         };
         // (child table, its key) for every key naming `table`.
         let mut refs: AVec<(AVec<u8>, crate::sql::ast::ForeignKey)> = AVec::new();
         for c in self.catalog.tables.iter() {
-            let Ok(fks) = self.fk_clauses(c, &sc) else {
+            let Ok(fks) = self.fk_clauses(c) else {
                 return true;
             };
             for f in fks.iter() {
-                if eq_ci(handle_bytes(&sc, f.table), table) {
+                if eq_ci(handle_bytes(ca, f.table), table) {
                     refs.push((copy_vec(handle_bytes(ca, c.name)), f.clone()));
                 }
             }
         }
         let parent_mod = |f: &crate::sql::ast::ForeignKey| {
             if f.to.is_empty() {
-                names_hit(pk_names(&sc).as_slice(), &sc)
+                names_hit(pk_names().as_slice())
             } else {
-                names_hit(f.to.as_slice(), &sc)
+                names_hit(f.to.as_slice())
             }
         };
         if event == TrigEvent::Update {
-            let required = own.iter().any(|f| names_hit(f.from.as_slice(), &sc))
+            let required = own.iter().any(|f| names_hit(f.from.as_slice()))
                 || refs.iter().any(|(_, f)| parent_mod(f));
             if !required {
                 return false;
@@ -1883,7 +1863,7 @@ impl<S: Storage> Connection<S> {
                     a.len() == f.from.len()
                         && a.iter()
                             .zip(f.from.iter())
-                            .all(|(n, h)| eq_ci(n.as_slice(), handle_bytes(&sc, *h)))
+                            .all(|(n, h)| eq_ci(n.as_slice(), handle_bytes(ca, *h)))
                 })
         };
         if event != TrigEvent::Delete
@@ -1891,8 +1871,8 @@ impl<S: Storage> Connection<S> {
                 !f.deferred
                     && !own_null(f)
                     && (event == TrigEvent::Insert
-                        || eq_ci(handle_bytes(&sc, f.table), table)
-                        || names_hit(f.from.as_slice(), &sc))
+                        || eq_ci(handle_bytes(ca, f.table), table)
+                        || names_hit(f.from.as_slice()))
             })
         {
             return true;
@@ -1919,7 +1899,7 @@ impl<S: Storage> Connection<S> {
             } else if act == CASCADE || act == SET_NULL || act == SET_DEFAULT {
                 let mut cols = AVec::new();
                 for h in f.from.iter() {
-                    cols.push(copy_vec(handle_bytes(&sc, *h)));
+                    cols.push(copy_vec(handle_bytes(ca, *h)));
                 }
                 follow.push((
                     child.clone(),
@@ -2705,11 +2685,9 @@ impl<'c, S: Storage> Statement<'c, S> {
     /// (`None`: every table) reads a table with foreign keys.
     fn pragma_reads_keys(&self, table: Option<&[u8]>) -> bool {
         let ca = &self.conn.catalog_arena;
-        let sc = Arena::new(Scope::Statement, 0, 1 << 20);
         self.conn.catalog.tables.iter().any(|t| {
-            sc.reset();
             table.is_none_or(|n| eq_ci(handle_bytes(ca, t.name), n))
-                && self.conn.fk_clauses(t, &sc).is_ok_and(|f| !f.is_empty())
+                && self.conn.fk_clauses(t).is_ok_and(|f| !f.is_empty())
         })
     }
 
@@ -2730,24 +2708,21 @@ impl<'c, S: Storage> Statement<'c, S> {
         let Some(t) = self.conn.catalog.find(ca, name) else {
             return Ok(());
         };
-        let sc = Arena::new(Scope::Statement, 0, 1 << 20);
         let mut parent = false;
         for c in self.conn.catalog.tables.iter() {
-            sc.reset();
             if self
                 .conn
-                .fk_clauses(c, &sc)?
+                .fk_clauses(c)?
                 .iter()
-                .any(|f| eq_ci(handle_bytes(&sc, f.table), name))
+                .any(|f| eq_ci(handle_bytes(ca, f.table), name))
             {
                 parent = true;
                 break;
             }
         }
         if !parent {
-            sc.reset();
             let deferred =
-                self.conn.fk.defer || self.conn.fk_clauses(t, &sc)?.iter().any(|f| f.deferred);
+                self.conn.fk.defer || self.conn.fk_clauses(t)?.iter().any(|f| f.deferred);
             if !deferred {
                 return Ok(());
             }

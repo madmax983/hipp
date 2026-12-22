@@ -432,7 +432,11 @@ justify_over = 16384
 # +16 B (Bolt): table interior pages measure and write divider
 # varints without a per-cell allocation (bolt_overflow instructions
 # -9.8% at n=1000, dhat blocks -59.0%); codegen shift, tiny -160 B.
-ratchet = 1042272
+# +472 B (Bolt): each table keeps its parsed FOREIGN KEY clauses in the
+# catalog (`TableDef::fkeys`) instead of every write re-parsing the
+# schema's CREATE TABLE texts (bolt_fkeys instructions -89.0% at n=500,
+# dhat blocks -44.9%); tiny and full unchanged.
+ratchet = 1042744
 budget = 1048576
 statics_budget = 8192
 justify_over = 32768
@@ -623,7 +627,11 @@ justify_over = 32768
 # (+14,336 B over #9's figure).
 # -24 B (Bolt): table interior pages measure and write divider
 # varints without a per-cell allocation (bolt_overflow).
-ratchet = 1164276
+# +1,256 B (Bolt): each table keeps its parsed FOREIGN KEY clauses in the
+# catalog (`TableDef::fkeys`) instead of every write re-parsing the
+# schema's CREATE TABLE texts (bolt_fkeys instructions -89.0% at n=500,
+# dhat blocks -44.9%); tiny and full unchanged.
+ratchet = 1165532
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768

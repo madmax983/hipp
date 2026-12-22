@@ -1208,3 +1208,41 @@ of them need a real SQLite oracle (pin version, parser-stack messages,
 documented differences, the pin's freeblock layout).
 
 Size gates: tiny -160 B, full -208 B, max +16 B (a codegen shift), xl -24 B.
+
+## Every foreign-key check re-parses the schema's CREATE TABLE texts (baseline at 0101587)
+
+`examples/bolt_fkeys N` (callgrind, release + debuginfo): an order-entry
+schema with `PRAGMA foreign_keys = ON` (N orders of 3 items, N/5
+customers, N/10 products, an AFTER INSERT trigger, updates, cascading
+deletes, three reports). Checksums (8499770, 21262175, 42528850,
+85070200 at n = 100, 250, 500, 1000) match Python's sqlite3.
+
+`fk_clauses` parses a table's stored CREATE TABLE text to list its
+FOREIGN KEY clauses. `fk_target` calls it for the written table and then
+for every table of the schema, several times per write (plan,
+`fk_required`, `fk_load`), and `fk_stmt_begin` once more per table.
+
+| n   | total Ir       | `fk_clauses` inclusive Ir | calls  |
+|-----|----------------|---------------------------|--------|
+| 100 | 3,333,194,820  | 3,045,415,696 (91.37%)    | 18,218 |
+| 250 | 8,445,582,312  | 7,589,133,214 (89.86%)    | 45,425 |
+| 500 | 17,063,562,929 | 15,173,737,950 (88.92%)   | 90,770 |
+
+dhat (n=250): 1,868,015 blocks, 384,402,313 bytes; under `fk_clauses`
+838,953 blocks (44.9%), 202,205,000 bytes (52.6%).
+
+### After: the catalog keeps the clauses it parsed
+
+`catalog_from_rows` already parses each CREATE TABLE; `TableDef::fkeys`
+now keeps its FOREIGN KEY clauses (names in the catalog arena), and
+`fk_clauses` returns a slice of them. Checksums unchanged.
+
+| n   | total before   | total after   | delta total |
+|-----|----------------|---------------|-------------|
+| 100 | 3,333,194,820  | 284,057,449   | -91.5%      |
+| 250 | 8,445,582,312  | 844,051,519   | -90.0%      |
+| 500 | 17,063,562,929 | 1,871,950,969 | -89.0%      |
+
+dhat (n=250): 1,868,015 -> 1,029,142 blocks (-44.9%); 384,402,313 ->
+182,203,040 bytes (-52.6%). Peak heap 500,500 -> 501,300 bytes: the
+clauses now stay in the catalog.
