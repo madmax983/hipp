@@ -396,6 +396,14 @@ impl SchemaKind {
             Self::RowidAliasName => (C::ERROR, "cannot rename to rowid alias"),
             #[cfg(feature = "sql")]
             Self::CannotDropColumn => (C::ERROR, "cannot drop column"),
+            #[cfg(feature = "alter_constraints")]
+            Self::ConstraintFailed => (C::CONSTRAINT, "constraint failed"),
+            #[cfg(feature = "alter_constraints")]
+            Self::UnknownConstraint => (C::ERROR, "no such constraint"),
+            #[cfg(feature = "alter_constraints")]
+            Self::DuplicateConstraint => (C::ERROR, "constraint already exists"),
+            #[cfg(feature = "alter_constraints")]
+            Self::CannotDropConstraint => (C::ERROR, "constraint may not be dropped"),
             #[cfg(feature = "sql")]
             Self::DatabaseFull => (C::FULL, "database or disk is full"),
             #[cfg(feature = "sql")]

@@ -49,6 +49,8 @@
 //! altered table is itself a TEMP one, the pin reads those texts a
 //! second time against the old columns (`Second`).
 
+#[cfg(feature = "alter_constraints")]
+mod cons;
 #[cfg(feature = "temp_triggers")]
 pub(super) mod texts;
 
@@ -75,6 +77,9 @@ pub(super) enum AlterOp {
     },
     /// DROP COLUMN `name` (index `col`).
     Drop { col: usize, name: AVec<u8> },
+    /// ADD / DROP a constraint (v0.17, `cons`).
+    #[cfg(feature = "alter_constraints")]
+    Constraint(cons::Cons),
 }
 
 #[cfg(feature = "error_text")]
@@ -983,7 +988,7 @@ impl<S: Storage> Connection<S> {
                         }
                     }
                 }
-                AlterOp::Drop { .. } => {}
+                _ => {}
             }
         }
         if bare {
@@ -1135,7 +1140,7 @@ impl<S: Storage> Connection<S> {
                         }
                     }
                 }
-                AlterOp::Drop { .. } => {}
+                _ => {}
             }
         }
         Ok((eds, second))
@@ -1356,7 +1361,7 @@ fn target_edits(
                 }
             }
         }
-        AlterOp::Drop { .. } => {}
+        _ => {}
     }
     second
 }
@@ -1513,7 +1518,7 @@ fn view_edits(
                 }
             }
         }
-        AlterOp::Drop { .. } => {}
+        _ => {}
     }
     eds
 }
@@ -1546,6 +1551,10 @@ impl<'c, S: Storage> Statement<'c, S> {
         };
         let (table, op) = (table.clone(), op.clone());
         let tn = table.as_slice();
+        #[cfg(feature = "alter_constraints")]
+        if let AlterOp::Constraint(c) = &op {
+            return self.exec_constraint(tn, c).await;
+        }
         let rows = schema_rows(self.conn).await?;
         #[cfg(not(feature = "triggers"))]
         if rows.iter().any(|r| eq_ci(r.ty.as_slice(), b"trigger")) {
@@ -1854,6 +1863,8 @@ impl<'c, S: Storage> Statement<'c, S> {
                     }
                 }
             }
+            #[cfg(feature = "alter_constraints")]
+            AlterOp::Constraint(_) => {}
             AlterOp::Drop { col, name } => {
                 if !own {
                     return Ok(copy_vec(sql));
@@ -2129,6 +2140,8 @@ fn edit_index<E>(
                 }
             }
         }
+        #[cfg(feature = "alter_constraints")]
+        AlterOp::Constraint(_) => {}
         AlterOp::Drop { name, .. } => {
             if refs.iter().any(|r| names_col(r, tn, name.as_slice())) {
                 #[cfg(feature = "error_text")]

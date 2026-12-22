@@ -884,6 +884,8 @@ impl<S: Storage> Connection<S> {
             | Ast::AlterRename { table, .. }
             | Ast::AlterRenameColumn { table, .. }
             | Ast::AlterDropColumn { table, .. } => Some(*table),
+            #[cfg(feature = "alter_constraints")]
+            Ast::AlterConstraint { table, .. } => Some(*table),
             Ast::DropTable { name, .. }
             | Ast::DropView { name, .. }
             | Ast::DropIndex { name, .. } => Some(*name),
@@ -1233,6 +1235,10 @@ impl<S: Storage> Connection<S> {
                         | Ast::AlterRenameColumn { .. }
                         | Ast::AlterDropColumn { .. }
                 ) {
+                    return Ok(None);
+                }
+                #[cfg(feature = "alter_constraints")]
+                if matches!(body, Ast::AlterConstraint { .. }) {
                     return Ok(None);
                 }
                 // A query, or a write of main, reading attached

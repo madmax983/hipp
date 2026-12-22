@@ -33,7 +33,7 @@ default = ["std", "xl"]
 # `max`'s 1 MiB budget (ADR 0003 closed it to leaves that do not
 # fit). Std builds (the CLI, the differential tests) use it; CI
 # ratchets its size separately (budget 1.5 MiB).
-xl = ["max", "fts5_delete", "fts4", "planner", "temp_triggers", "pragma_tables", "pragma_settings", "functions", "json_constraints", "nested_from", "attach_index", "locking", "error_text"]
+xl = ["max", "fts5_delete", "fts4", "planner", "temp_triggers", "pragma_tables", "pragma_settings", "functions", "json_constraints", "nested_from", "attach_index", "locking", "error_text", "alter_constraints"]
 # Everything (ADR 0002): `full` plus the heavyweight leaves (window
 # functions, triggers, foreign keys, JSON, ...) that do not fit
 # `full`'s 512 KiB embedded budget. Std builds (the CLI, the
@@ -429,6 +429,12 @@ error_text = ["sql"]
 # syntax error. Builds on the function library of `sql`, so it implies
 # `sql`.
 functions = ["sql"]
+# ALTER TABLE's constraint forms (ADR 0004: in `xl`; `max` has no room):
+# `ALTER [COLUMN] c SET NOT NULL` / `DROP NOT NULL`, `ADD [CONSTRAINT n]
+# CHECK (...)` and `DROP CONSTRAINT n`. Each checks the rows and edits
+# the stored CREATE TABLE text as the pin does (`session::alter::cons`).
+# Without it they are syntax errors.
+alter_constraints = ["sql"]
 
 # Index and rowid access into other databases from a write of an
 # attached or TEMP table (issue #99; ADR 0004: past `max`, in `xl`) --

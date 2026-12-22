@@ -544,6 +544,25 @@ pub enum SchemaKind {
     /// instead (CREATE TABLE ... AS / INSERT ... SELECT).
     #[cfg(feature = "sql")]
     CannotDropColumn,
+    /// A row of the table breaks the NOT NULL or CHECK constraint an
+    /// `ALTER TABLE` adds (v0.17, `alter_constraints`; the pin's
+    /// "constraint failed"). Fix the rows first.
+    #[cfg(feature = "alter_constraints")]
+    ConstraintFailed,
+    /// `ALTER TABLE ... DROP CONSTRAINT` of a name the table has no
+    /// constraint of (v0.17, `alter_constraints`).
+    #[cfg(feature = "alter_constraints")]
+    UnknownConstraint,
+    /// `ALTER TABLE ... ADD CONSTRAINT` under a name the table's
+    /// definition uses (v0.17, `alter_constraints`).
+    #[cfg(feature = "alter_constraints")]
+    DuplicateConstraint,
+    /// `ALTER TABLE ... DROP CONSTRAINT` of a PRIMARY KEY or UNIQUE
+    /// constraint, or of one whose removal leaves a definition that
+    /// does not parse (v0.17, `alter_constraints`; the pin takes only
+    /// the text up to the `NOT` of a foreign key's `NOT DEFERRABLE`).
+    #[cfg(feature = "alter_constraints")]
+    CannotDropConstraint,
     /// An AUTOINCREMENT table has handed out rowid
     /// 9223372036854775807, or its largest rowid is that value
     /// (v0.16, `sql`; the pin's "database or disk is full"): no

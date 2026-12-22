@@ -196,6 +196,53 @@ pub struct Token {
     pub offset: usize,
 }
 
+/// One past the last byte of token `t` of `sql`, a name, a literal or
+/// one of `(`, `)` and `,`: the text of a type or a DEFAULT ends with its
+/// last token, not at a comment after it.
+pub fn token_end(sql: &[u8], t: &Token) -> usize {
+    let mut i = t.offset;
+    match t.tok {
+        Tok::Ident(h, false) => return i + h.len as usize,
+        Tok::LParen | Tok::RParen | Tok::Comma => return i + 1,
+        // (A blob's `x` comes before its quote.)
+        Tok::Blob(_) => i += 1,
+        // A number, which may have an exponent's sign.
+        #[cfg(feature = "sql")]
+        Tok::Integer(_) | Tok::Real(_) | Tok::HexTooBig => {
+            let hex = sql.get(i + 1).is_some_and(|b| b | 32 == b'x');
+            let mut last = 0;
+            while let Some(&b) = sql.get(i)
+                && (b.is_ascii_alphanumeric()
+                    || matches!(b, b'.' | b'_')
+                    || (matches!(b, b'+' | b'-') && last | 32 == b'e' && !hex))
+            {
+                last = b;
+                i += 1;
+            }
+            return i;
+        }
+        _ => {}
+    }
+    let close = match sql.get(i) {
+        Some(b'[') => b']',
+        Some(&q) => q,
+        None => return i,
+    };
+    loop {
+        i += 1;
+        match sql.get(i) {
+            None => return i,
+            Some(&b) if b == close => {
+                if close == b']' || sql.get(i + 1) != Some(&close) {
+                    return i + 1;
+                }
+                i += 1;
+            }
+            _ => {}
+        }
+    }
+}
+
 fn perr<E>(offset: usize, kind: ParseKind) -> Error<E> {
     Error::Parse { offset, kind }
 }

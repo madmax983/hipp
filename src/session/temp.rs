@@ -382,6 +382,8 @@ pub(super) fn ast_names(
         | Ast::AlterRename { table, .. }
         | Ast::AlterRenameColumn { table, .. }
         | Ast::AlterDropColumn { table, .. } => out.push((*table, Kind::Object)),
+        #[cfg(feature = "alter_constraints")]
+        Ast::AlterConstraint { table, .. } => out.push((*table, Kind::Object)),
         Ast::CreateTable {
             name, as_select, ..
         } => {

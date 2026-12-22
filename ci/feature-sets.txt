@@ -47,6 +47,7 @@ sql,functions,vm
 sql,locking
 std,sql,locking
 max,error_text,functions
+sql,alter_constraints
 sql,indexes,expr_index,planner
 query,vm
 sql,vm

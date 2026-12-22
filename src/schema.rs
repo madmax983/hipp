@@ -1232,6 +1232,11 @@ fn catalog_from_rows<E>(
                 let set = t.auto_sets.as_slice().get(pos).cloned();
                 let (unique, columns, opaque) = match &set {
                     Some(s) => (true, s.columns.clone(), false),
+                    // The pin's "orphan index". Before v0.17 hipp wrote
+                    // such files: a comment after the key's type hid
+                    // that the key is the rowid, whose value the
+                    // column's is not there.
+                    None if t.rowid_alias.is_some() => return Err(Error::CorruptRecord),
                     None => (true, AVec::new(), true),
                 };
                 catalog.indexes.push(IndexDef {

@@ -62,7 +62,7 @@ impl Key {
     }
 
     /// The key of `e`; `None` for an error no site notes.
-    fn of<E>(e: &Error<E>) -> Option<Self> {
+    pub(crate) fn of<E>(e: &Error<E>) -> Option<Self> {
         match e {
             Error::Schema { kind } => Some(Self::Schema(*kind)),
             Error::Parse { kind, .. } => Some(Self::parse(*kind)),

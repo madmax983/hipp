@@ -29,6 +29,8 @@
 //!   aggregate and window ones, the REGEXP operator, collations.
 //! - `locking`: several connections on one database at once, held
 //!   apart by SQLite's own file locks.
+//! - `alter_constraints`: ALTER TABLE adding and dropping NOT NULL and
+//!   CHECK constraints.
 //!
 //! The planner changes how fast a query runs, never what it returns:
 //! a `max` build answers every query here identically, in FROM order.
@@ -79,6 +81,7 @@ fn main() {
         error_text(&mut db).await;
         functions(&mut db).await;
         several_connections().await;
+        alter_constraints(&mut db).await;
     });
     println!("\nxl: ok");
 }
@@ -576,6 +579,42 @@ async fn nested_joins(db: &mut Db) {
         db,
         "SELECT * FROM (shipment s JOIN orders o ON o.id = s.order_id) AS q WHERE q.carrier = 'rail'",
         &["399|rail|399|200|50|5|2026-01-08"],
+    )
+    .await;
+}
+
+async fn alter_constraints(db: &mut Db) {
+    section("Adding and dropping constraints (feature `alter_constraints`)");
+    exec_all(
+        db,
+        &[
+            "CREATE TABLE stock (item TEXT, n INT)",
+            "INSERT INTO stock VALUES ('pen', 3), ('ink', 0)",
+            "ALTER TABLE stock ALTER COLUMN item SET NOT NULL",
+            "ALTER TABLE stock ADD CONSTRAINT has_n CHECK (n >= 0)",
+        ],
+    )
+    .await;
+    fails_as(
+        db,
+        "INSERT INTO stock VALUES ('map', -1)",
+        275,
+        "CHECK constraint failed: has_n",
+    )
+    .await;
+    // A row breaks the new constraint.
+    fails_as(
+        db,
+        "ALTER TABLE stock ADD CHECK (n > 0)",
+        19,
+        "constraint failed",
+    )
+    .await;
+    exec(db, "ALTER TABLE stock DROP CONSTRAINT has_n").await;
+    check(
+        db,
+        "SELECT sql FROM sqlite_schema WHERE name = 'stock'",
+        &["CREATE TABLE stock (item TEXT NOT NULL, n INT)"],
     )
     .await;
 }

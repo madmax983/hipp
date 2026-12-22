@@ -8,6 +8,8 @@ pub mod parser;
 #[cfg(feature = "triggers")]
 pub mod trig;
 
+#[cfg(feature = "alter_constraints")]
+pub use ast::ConstraintOp;
 pub use ast::{
     Ast, BinOp, ColumnDef, CompoundOp, ConflictAction, ConstraintSet, Expr, FromSource,
     IndexColumnDef, JoinKind, Literal, SelectItem, SelectList, SelectStmt, SortOrder, Upsert,
