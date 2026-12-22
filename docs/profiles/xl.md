@@ -6,7 +6,7 @@ hipp = { git = "https://github.com/madmax983/hipp" }   # default features: std +
 hipp = { git = "https://github.com/madmax983/hipp", default-features = false, features = ["xl"] }
 ```
 
-**Budget:** 1.25 MiB of code on thumbv7em (ratchet 1,164,300 B). `no_std`.
+**Budget:** 1.25 MiB of code on thumbv7em (ratchet 1,206,024 B). `no_std`.
 It is the default profile.
 **Example:** [`examples/xl.rs`](../../examples/xl.rs).
 
@@ -14,7 +14,7 @@ It is the default profile.
 cargo run --example xl --no-default-features --features xl
 ```
 
-xl is [max](max.md) plus the three leaves that do not fit max's 1 MiB
+xl is [max](max.md) plus the four leaves that do not fit max's 1 MiB
 (ADR 0004):
 
 | feature | adds |
@@ -22,6 +22,7 @@ xl is [max](max.md) plus the three leaves that do not fit max's 1 MiB
 | `planner` | SQLite's query planner past single-table access paths: cost-based join order (`wherePathSolver`), automatic indexes and Bloom filters, `sqlite_stat1` estimates, MULTI-INDEX OR, the min() / max() lookup, skip-scans, the IN operator's statistics rules, the subquery flattener, WHERE push-down, unused-column removal, EXISTS-to-join |
 | `fts5_delete` | FTS5 deletes on `contentless_delete=1` tables (tombstone pages) and `secure-delete` |
 | `temp_triggers` | TEMP triggers on main tables: bodies that write main, TEMP and attached tables, undone together, committed through one super-journal |
+| `locking` | several connections on one database file at once, in one process or many, SQLite's included: its file locks, its shared `-shm` wal-index, busy timeout and handler |
 
 **The planner changes speed, never results.** Without it (in full and max)
 joins run in FROM order, each table read by its own best access path. OR
@@ -333,7 +334,75 @@ COLUMN or DROP COLUMN of a main table that has TEMP triggers (ADD COLUMN
 works). Without `temp_triggers` (in max) any TEMP trigger on a main table
 is refused.
 
+## Several connections on one database (`locking`)
+
+Any number of connections may have one database open: in this process, in
+others, and SQLite's own (the `sqlite3` shell, Python, an application). They
+take the same locks at the same bytes SQLite does
+([ADR 0012](../adr/0012-sqlite-file-locks.md)). One writes at a time, and
+the others go on reading:
+
+```text
+b> SELECT n FROM stock
+5
+a> BEGIN IMMEDIATE
+a> UPDATE stock SET n = 4
+b> SELECT n FROM stock
+5
+b> UPDATE stock SET n = 0
+Error: DatabaseBusy
+a> COMMIT
+b> SELECT n FROM stock
+4
+```
+
+In rollback mode a commit waits until nobody reads. In WAL mode it does not,
+and a reader inside a transaction keeps its snapshot:
+
+```text
+a> PRAGMA journal_mode = WAL
+wal
+b> BEGIN
+b> SELECT n FROM stock
+4
+a> UPDATE stock SET n = 3
+b> SELECT n FROM stock
+4
+b> COMMIT
+b> SELECT n FROM stock
+3
+```
+
+- **Waiting.** A held lock fails at once with `DatabaseBusy`, unless
+  `PRAGMA busy_timeout = ms`, `Connection::set_busy_timeout` or
+  `Connection::set_busy_handler` says otherwise. The waits are SQLite's (1,
+  2, 5, 10 ... 100 ms). See [the guide](../GUIDE.md#sharing-a-database-feature-locking).
+- **Changes elsewhere** are seen at the next statement: rows, schema, journal
+  mode. `PRAGMA data_version` counts them.
+- **Crashes.** A killed process loses its locks. The next connection rolls
+  its journal back or recovers its log.
+- **ATTACH** may name one file twice, or the main file. Each name is a
+  connection of its own, as in SQLite.
+- **`locking_mode = EXCLUSIVE`** really keeps the others out, and in WAL mode
+  runs without a `-shm`.
+- `PRAGMA wal_checkpoint` reports in its first column that somebody was in
+  the way.
+
+The storage has to offer locks (`Storage::locks`). `FileStorage` does on
+Linux, Android, macOS and Windows, and `MemStorage::connect` does in memory.
+Other storage, and builds without `locking`, allow one connection per file,
+as in [max](max.md#write-ahead-logging-wal).
+
 ## Known differences
+
+With `locking`, `PRAGMA journal_mode` reads the file, so it answers the mode
+another connection has just set, where SQLite may answer the one it last saw.
+A read transaction that cannot become a write one because its snapshot is old
+fails with plain `DatabaseBusy` (`SQLITE_BUSY`, not the extended
+`SQLITE_BUSY_SNAPSHOT`). If another connection changes an *attached*
+database's schema between `prepare` and the first `step`, the step fails with
+`Schema { kind: SchemaChanged }` and the statement must be prepared again.
+SQLite prepares it again by itself, as hipp does for main.
 
 xl's plans follow SQLite 3.54.1's planner. Remaining differences are listed
 in [`STATUS.md`](../../STATUS.md) under each unit's "Still open".

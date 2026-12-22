@@ -773,7 +773,7 @@ impl Shell {
                 hipp::sql::parser::Limits::PIN,
             );
             match ast {
-                Ok(hipp::sql::ast::Ast::BeginImmediate) => {
+                Ok(hipp::sql::ast::Ast::BeginImmediate { .. }) => {
                     self.wtx.push("main".to_string());
                     let mut i = 0;
                     while let Some((n, _)) = c.attached_db(i) {
@@ -822,6 +822,7 @@ impl Shell {
                 // after the pin's commit.)
                 c.pager_mut().fix_layout();
                 c.storage().commit_empty();
+                // (With file locks the library commits it itself.)
                 continue;
             }
             let mut i = 0;

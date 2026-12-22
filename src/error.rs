@@ -722,6 +722,10 @@ pub enum SchemaKind {
     /// COMMIT or ROLLBACK first.
     #[cfg(feature = "attach")]
     DatabaseLocked,
+    /// Another connection changed an attached database's schema after
+    /// the statement was prepared (`locking`): prepare it again.
+    #[cfg(feature = "locking")]
+    SchemaChanged,
     /// ATTACH of a database whose text encoding differs from the
     /// main database's (v0.16, `attach`; the pin's "attached
     /// databases must use the same text encoding as main
@@ -1066,12 +1070,13 @@ pub enum Error<E> {
     /// at any time and never returns it.)
     #[cfg(feature = "params")]
     ResetRequired,
-    /// Another connection holds the database in WAL mode (v0.16,
-    /// `wal`): a live SQLite connection, which shares its wal-index
-    /// through the `-shm` hipp cannot take part in, or another hipp
-    /// connection (this process's too), whose heap wal-index this one
-    /// would not see. Close the other connection first
-    /// (`Storage::claim_wal` reports it).
+    /// Another connection, SQLite's or hipp's, is in the way (v0.16,
+    /// `wal`; the pin's `SQLITE_BUSY`). With `locking` it holds a lock
+    /// this statement needs: try again, or wait with
+    /// `Connection::set_busy_timeout`. Without it (or on storage that
+    /// has no locks) it holds a WAL-mode database, whose log one
+    /// connection owns: close it first (`Storage::claim_wal` reports
+    /// it).
     #[cfg(feature = "wal")]
     DatabaseBusy,
     /// A SELECT the bytecode VM does not cover yet, prepared under

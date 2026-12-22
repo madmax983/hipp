@@ -172,6 +172,14 @@ impl Storage for LazyFile {
         self.fs.file_name()
     }
 
+    fn locks(&self) -> Option<std::rc::Rc<dyn hipp::storage::FileLocks>> {
+        self.fs.locks()
+    }
+
+    async fn busy_wait(&self, ms: u32) -> bool {
+        self.fs.busy_wait(ms).await
+    }
+
     fn log_beside(&self) -> bool {
         self.fs.log_beside()
     }

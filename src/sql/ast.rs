@@ -1210,7 +1210,12 @@ pub enum Ast {
     /// a BEGIN that, like the pin's write lock taken at once, fixes
     /// an empty database's page size (`Pager::fix_layout`).
     #[cfg(feature = "sql")]
-    BeginImmediate,
+    BeginImmediate {
+        /// `EXCLUSIVE`: in rollback mode other connections may not
+        /// even read.
+        #[cfg(feature = "locking")]
+        exclusive: bool,
+    },
     /// `COMMIT [TRANSACTION]` / `END [TRANSACTION]` (v0.2).
     Commit,
     /// `ROLLBACK [TRANSACTION]` (v0.2).

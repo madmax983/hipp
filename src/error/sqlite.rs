@@ -47,6 +47,9 @@ impl ResultCode {
     pub const FULL: Self = Self(13);
     /// `SQLITE_CANTOPEN`: a database file could not be opened.
     pub const CANTOPEN: Self = Self(14);
+    /// `SQLITE_SCHEMA`: another connection changed the schema.
+    #[cfg(feature = "locking")]
+    pub const SCHEMA: Self = Self(17);
     /// `SQLITE_TOOBIG`: a string or blob past the length limit.
     pub const TOOBIG: Self = Self(18);
     /// `SQLITE_CONSTRAINT`: a constraint was violated.
@@ -104,6 +107,8 @@ impl ResultCode {
             11 => "SQLITE_CORRUPT",
             13 => "SQLITE_FULL",
             14 => "SQLITE_CANTOPEN",
+            #[cfg(feature = "locking")]
+            17 => "SQLITE_SCHEMA",
             18 => "SQLITE_TOOBIG",
             19 => "SQLITE_CONSTRAINT",
             20 => "SQLITE_MISMATCH",
@@ -469,6 +474,8 @@ impl SchemaKind {
             Self::NoSuchDatabase => (C::ERROR, "no such database"),
             #[cfg(feature = "attach")]
             Self::DatabaseLocked => (C::ERROR, "database is locked"),
+            #[cfg(feature = "locking")]
+            Self::SchemaChanged => (C::SCHEMA, "database schema has changed"),
             #[cfg(feature = "attach")]
             Self::AttachEncoding => (
                 C::ERROR,

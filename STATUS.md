@@ -15,6 +15,66 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### Parity: several connections per file (2026-12-22, issue #67, first part)
+
+**Built** (new `xl` leaf `locking` = `attach` + `params` + `wal` +
+`journal_modes`; ADR 0012). `src/lock.rs`: the pin's lock levels
+(`os.h` bytes) and the guards that end a read when a statement is
+dropped. `src/oslock.rs`: OFD locks (Linux, Android, macOS) and
+`LockFileEx` (Windows), the only foreign functions in the core.
+`src/pager/share.rs`: read and write transactions as
+`sqlite3BtreeBeginTrans` / `sqlite3PagerSharedLock` have them, hot-journal
+recovery beside live writers, cache invalidation by the change counter,
+the exclusive lock at commit (an empty write transaction takes it too, as
+`vdbeCommit` does), a cache that grows rather than spill under readers.
+`src/wal/shm.rs`: `wal.c`'s wal-index in the `-shm` file (read marks,
+recovery, log restart, checkpoints with readers in the way), by file
+reads and writes. `src/session/share.rs`: which statement needs which
+lock on which database, schema refresh before each statement, busy
+settings. ATTACH of one file twice, and of main itself. A new file stays
+empty until its first commit.
+
+**Evidence** (`tests/locking_v17.rs`, 27 tests, against live 3.54.1
+shells):
+
+- 14 scripts of two or three connections in every mode are played with
+  the pin in all seats, then with hipp in some or all: same answers,
+  errors, waits refused and files left.
+- Five processes (three hipp, two pin) write at once in DELETE, PERSIST
+  and WAL mode. Totals hold in every transaction and no row is lost.
+- Two hipp writers at a time killed (SIGKILL) at 16 moments in each of
+  DELETE, TRUNCATE and WAL mode, beside a hipp and a pin connection that
+  stay: integrity ok, every reported commit present.
+- `src/lock.rs`: all reachable states of three connections enumerated (no
+  reader beside an exclusive holder, one writer). It found SHARED going to
+  PENDING beside another's RESERVED in the first draft.
+- Windows: the hipp half of the tests, cross-built and run by hand under
+  Wine 9.0. The 14 scripts give the same transcripts, and three processes
+  writing at once passed 25 runs. This found a lost commit (a journal whose
+  deletion Windows defers stayed hot: journals are now emptied first and
+  closed when not written) and an open failing beside a delete (now
+  retried as the pin's `winRetryIoerr` does).
+- `wal_v16`'s two refusal tests now run on storage without locks.
+
+**Size** (thumbv7em): tiny and full +0, max +96 B (1,042,368), xl
++41,748 B (1,206,024). Past `justify_over`: it is the shared wal-index and
+the transaction protocol, which has to exist beside the one-owner paths because storage without locks still takes them.
+Nothing smaller interoperates with SQLite, and it is in no profile but xl.
+
+**Still open:**
+
+- An old snapshot that wants to write gets plain `SQLITE_BUSY`, not the
+  extended `SQLITE_BUSY_SNAPSHOT` (517).
+- `PRAGMA journal_mode` reads the file. The pin may answer the mode it last
+  saw.
+- An attached database's schema changed between `prepare` and the first
+  `step` gives `SchemaChanged` (17). Main's is handled at `prepare`, and a
+  statement stepped again after `reset` follows it.
+- Windows is not in CI, and there it was run without the pin beside it.
+  macOS is compiled from the same calls and has not been run.
+- Shared-cache mode, `sqlite3_unlock_notify` and `sqlite3_snapshot_*` are
+  not provided.
+
 ### Parity: TEMP triggers on main tables (2026-12-14, issue #57, first part)
 
 **Built** (new `xl` leaf `temp_triggers` = `triggers` + `attach`; ADR

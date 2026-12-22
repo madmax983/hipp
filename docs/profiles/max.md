@@ -433,10 +433,11 @@ one. `PRAGMA wal_checkpoint` (PASSIVE / FULL / RESTART / TRUNCATE), automatic
 checkpoints (`wal_autocheckpoint`), `synchronous` and `journal_size_limit`
 all work. `Connection::close` checkpoints and deletes the log.
 
-WAL here is **single-process**, as SQLite's `locking_mode=EXCLUSIVE`: the
+WAL in max is **single-process**, as SQLite's `locking_mode=EXCLUSIVE`: the
 wal-index lives in heap memory and no `-shm` is written. A `-shm` that
 another process holds is refused (`DatabaseBusy`). Without `wal`, a WAL file
-is refused at open (`WalUnsupported`) rather than read stale.
+is refused at open (`WalUnsupported`) rather than read stale. xl's
+[`locking`](xl.md#several-connections-on-one-database-locking) lifts this.
 
 ## Journal modes and locking (`journal_modes`)
 
@@ -472,8 +473,8 @@ Each mode leaves the files SQLite leaves:
 An in-memory database takes only MEMORY, and a transaction that has
 written keeps its mode, as on SQLite. `locking_mode = EXCLUSIVE` keeps a
 DELETE-mode journal (header zeroed) until close or the switch back to
-NORMAL, as SQLite's exclusive mode does. hipp has no other processes to lock
-out. Without `journal_modes`, the other modes and `locking_mode` are refused
+NORMAL, as SQLite's exclusive mode does. Without `locking`
+(xl) there are no other processes to lock out. Without `journal_modes`, the other modes and `locking_mode` are refused
 (`Unsupported`).
 
 `pragma_lists` adds `function_list`, `module_list`, `pragma_list` and

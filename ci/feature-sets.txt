@@ -32,6 +32,8 @@ sql,journal_modes
 sql,pragma_lists
 sql,triggers,attach
 sql,temp_triggers
+sql,locking
+std,sql,locking
 sql,indexes,expr_index,planner
 query,vm
 sql,vm

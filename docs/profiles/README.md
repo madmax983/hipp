@@ -58,6 +58,7 @@ identically.
 | FTS5 full-text search | `fts5` | | | ✓ | ✓ |
 | EXPLAIN QUERY PLAN | `explain` | | | ✓ | ✓ |
 | Journal modes MEMORY / TRUNCATE / PERSIST, exclusive locking mode | `journal_modes` | | | ✓ | ✓ |
+| Several connections and processes on one file, with SQLite's locks | `locking` | | | | ✓ |
 | `function_list`, `module_list`, `pragma_list`, `compile_options` | `pragma_lists` | | | ✓ | ✓ |
 | Cost-based join order, automatic indexes, Bloom filters, MULTI-INDEX OR, skip-scan, flattener | `planner` | | | | ✓ |
 | FTS5 contentless-delete tombstones, secure-delete | `fts5_delete` | | | | ✓ |

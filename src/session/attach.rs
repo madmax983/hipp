@@ -120,7 +120,7 @@ pub(super) struct ExtTab {
 pub(super) struct ExtReq {
     schema: Option<AVec<u8>>,
     name: AVec<u8>,
-    db: u8,
+    pub(super) db: u8,
 }
 
 /// A statement that runs on attached database `db`, as `sql`.
@@ -649,7 +649,7 @@ impl<S: Storage> Connection<S> {
             Ast::Attach { .. }
             | Ast::Detach { .. }
             | Ast::Begin
-            | Ast::BeginImmediate
+            | Ast::BeginImmediate { .. }
             | Ast::Commit
             | Ast::Rollback
             | Ast::Savepoint { .. }
@@ -1864,6 +1864,10 @@ impl<S: Storage> Connection<S> {
             c.prag.recursive_triggers = p.recursive_triggers;
             c.prag.ignore_checks = p.ignore_checks;
             c.prag.busy_timeout = p.busy_timeout;
+            #[cfg(feature = "locking")]
+            {
+                c.pager.share.busy = self.pager.share.busy.clone();
+            }
             c.prag.like_redefined = p.like_redefined;
             c.env.case_like.set(like);
             #[cfg(feature = "utf16")]
@@ -1976,8 +1980,15 @@ impl<S: Storage> Connection<S> {
         // A file this connection already has open is refused: two
         // pagers over one file would each cache pages the other
         // changes (the pin shares one; hipp has no shared cache).
+        // Locks keep them apart (`locking`), as they do on the pin,
+        // where each name is a connection to the file of its own.
         let f = storage.file_name();
-        if !f.is_empty()
+        #[cfg(feature = "locking")]
+        let locked = storage.locks().is_some();
+        #[cfg(not(feature = "locking"))]
+        let locked = false;
+        if !locked
+            && !f.is_empty()
             && (f == self.pager.storage().file_name()
                 || self
                     .attached
@@ -2102,6 +2113,15 @@ impl<S: Storage> Connection<S> {
         #[cfg(feature = "foreign_keys")]
         for a in self.attached.iter() {
             a.conn.fk_commit_check()?;
+        }
+        // Every file is locked for the commit before any changes, so
+        // that a reader in the way of one leaves all of them open.
+        #[cfg(feature = "locking")]
+        {
+            self.pager.lock_commit().await?;
+            for a in self.attached.as_mut_slice().iter_mut() {
+                a.conn.pager.lock_commit().await?;
+            }
         }
         let n = usize::from(self.pager.super_candidate())
             + self

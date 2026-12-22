@@ -5,6 +5,32 @@ All notable changes to hipp. Versions follow the milestones in
 
 ## Unreleased (0.17)
 
+### Several connections and processes on one database (issue #67)
+
+- New leaf feature `locking` (in `xl`, the default profile): any number of
+  connections may use one database file at once, in one process or many,
+  SQLite's own among them. hipp takes SQLite's locks at SQLite's bytes:
+  readers beside one writer in rollback mode, snapshots beside a writer in
+  WAL mode through the shared `-shm` file, and hot journals and logs recovered
+  by whoever comes next. A second connection used to be refused in WAL mode
+  and went unnoticed in rollback mode, where two writers could corrupt the
+  file.
+- `Connection::set_busy_timeout` and `Connection::set_busy_handler`.
+  `PRAGMA busy_timeout` now waits. A lock held elsewhere fails with
+  `Error::DatabaseBusy`.
+- `ATTACH` of a file that is already attached, or of the main file, works.
+- `PRAGMA data_version` counts other connections' commits.
+  `PRAGMA wal_checkpoint` reports busy, and without a schema name covers
+  the attached databases too. `locking_mode = EXCLUSIVE` keeps
+  others out.
+- For your own storage: `Storage::locks`, `Storage::busy_wait`,
+  `SidecarFile::locks`, `FileLocks`. The defaults keep one connection per
+  file. `MemStorage::connect` gives one in-memory file several connections.
+- With `locking`, a new `FileStorage` database stays an empty file until its
+  first commit, as with SQLite. It used to get its first page when opened.
+- **On Windows**, a rollback journal deleted while another connection had it
+  open could stay and undo the commit. It is now emptied first.
+
 ### Performance: table interior pages are written without a per-cell allocation
 
 - Rewriting a table B-tree interior page (on every leaf split) used to

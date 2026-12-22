@@ -160,6 +160,8 @@ mod merge;
 mod pragma;
 #[cfg(feature = "rtree")]
 mod rtree;
+#[cfg(feature = "locking")]
+mod share;
 #[cfg(feature = "sql")]
 mod stream;
 #[cfg(feature = "sql")]
@@ -884,7 +886,10 @@ enum Plan {
     /// `BEGIN IMMEDIATE | EXCLUSIVE` (v0.16, `sql`): a `Begin`
     /// that also fixes an empty database's layout.
     #[cfg(feature = "sql")]
-    BeginImmediate,
+    BeginImmediate {
+        #[cfg(feature = "locking")]
+        exclusive: bool,
+    },
     /// `COMMIT` (v0.2).
     Commit,
     /// `ROLLBACK` (v0.2).
@@ -1781,6 +1786,15 @@ impl<S: Storage> Connection<S> {
             conn.env.clock = conn.cfg.clock;
             conn.env.tz = conn.cfg.tz_offset;
         }
+        // (A locked file opens too: its schema is read by the first
+        // statement that gets in.)
+        #[cfg(feature = "locking")]
+        if conn.pager.shared() {
+            return match crate::pager::share::boxed(conn.look()).await {
+                Ok(()) | Err(Error::DatabaseBusy) => Ok(conn),
+                Err(e) => Err(e),
+            };
+        }
         conn.rebuild_catalog().await?;
         Ok(conn)
     }
@@ -1923,6 +1937,11 @@ impl<S: Storage> Connection<S> {
         } else {
             self.env.claim_clock()
         };
+        // What other connections did to the schema meanwhile.
+        #[cfg(feature = "locking")]
+        if self.any_shared() {
+            kept!(crate::pager::share::boxed(self.look()).await)?;
+        }
         if self.pager.schema_cookie() != self.catalog.cookie {
             kept!(self.rebuild_catalog().await)?;
         }
@@ -2180,6 +2199,8 @@ impl<S: Storage> Connection<S> {
             fk_skip: [None; 2],
             #[cfg(feature = "vm")]
             vm: None,
+            #[cfg(feature = "locking")]
+            guards: AVec::new(),
         })
     }
 
@@ -3170,7 +3191,13 @@ impl<S: Storage> Connection<S> {
             // OP_AutoCommit: v0.17, a step error in the CLI.)
             Ast::Begin => Ok(Plan::Begin),
             #[cfg(feature = "sql")]
-            Ast::BeginImmediate => Ok(Plan::BeginImmediate),
+            Ast::BeginImmediate {
+                #[cfg(feature = "locking")]
+                exclusive,
+            } => Ok(Plan::BeginImmediate {
+                #[cfg(feature = "locking")]
+                exclusive: *exclusive,
+            }),
             Ast::Commit => Ok(Plan::Commit),
             Ast::Rollback => Ok(Plan::Rollback),
             Ast::Select(stmt) => self.plan_select(stmt, arena),
@@ -7068,6 +7095,8 @@ impl<S: Storage> Connection<S> {
         // The resumed transaction is committed, which closes any
         // explicit bracket that contained it (v0.2).
         self.explicit_txn = false;
+        #[cfg(feature = "locking")]
+        crate::pager::share::boxed(self.settle()).await;
         Ok(true)
     }
 
@@ -7106,6 +7135,8 @@ impl<S: Storage> Connection<S> {
             self.fts5_schema_reset();
         }
         self.explicit_txn = false;
+        #[cfg(feature = "locking")]
+        crate::pager::share::boxed(self.settle()).await;
         Ok(())
     }
 
@@ -7430,6 +7461,10 @@ pub struct Statement<'c, S: Storage> {
     sql_text: crate::arena::ABytes,
     ast: Ast,
     plan: Plan,
+    /// The read transactions this execution holds open (`locking`;
+    /// `session::share`).
+    #[cfg(feature = "locking")]
+    guards: AVec<crate::lock::ReadUse>,
     /// The result columns' names and declared types (v0.17, `sql`;
     /// `session::colnames`), worked out on the first call that asks.
     #[cfg(feature = "sql")]
@@ -8534,6 +8569,8 @@ impl<'c, S: Storage> Statement<'c, S> {
             fk_skip: [None; 2],
             #[cfg(feature = "vm")]
             vm: None,
+            #[cfg(feature = "locking")]
+            guards: AVec::new(),
         }
     }
 }
@@ -8638,6 +8675,23 @@ impl<'c, S: Storage> Statement<'c, S> {
         // once another statement has run in between.
         #[cfg(feature = "datetime")]
         self.conn.env.own_clock(self.clock_id);
+        // The locks of the files it uses (`locking`). (A program's
+        // statements run under the one that fired them.)
+        #[cfg(feature = "locking")]
+        let shared = self.conn.any_shared() && {
+            #[cfg(any(feature = "triggers", feature = "foreign_keys"))]
+            {
+                !self.conn.in_program()
+            }
+            #[cfg(not(any(feature = "triggers", feature = "foreign_keys")))]
+            {
+                true
+            }
+        };
+        #[cfg(feature = "locking")]
+        if shared && self.phase == Phase::Fresh {
+            kept!(crate::pager::share::boxed(self.enter_dbs()).await)?;
+        }
         #[cfg(feature = "params")]
         if !self.binds.started {
             kept!(self.replan().await)?;
@@ -8666,7 +8720,7 @@ impl<'c, S: Storage> Statement<'c, S> {
             if self.conn.prag.query_only
                 && matches!(
                     self.plan,
-                    Plan::Insert { .. } | Plan::BeginImmediate | Plan::Maint(_)
+                    Plan::Insert { .. } | Plan::BeginImmediate { .. } | Plan::Maint(_)
                 ) | {
                     #[cfg(feature = "write")]
                     {
@@ -8862,7 +8916,7 @@ impl<'c, S: Storage> Statement<'c, S> {
             Plan::Scan { .. } => self.step_scan().await,
             Plan::Begin => self.step_begin().await,
             #[cfg(feature = "sql")]
-            Plan::BeginImmediate => {
+            Plan::BeginImmediate { .. } => {
                 let s = kept!(self.step_begin().await)?;
                 self.conn.pager.fix_layout();
                 self.conn.pager.begin_unborn();
@@ -8962,7 +9016,7 @@ impl<'c, S: Storage> Statement<'c, S> {
             && matches!(
                 self.plan,
                 Plan::Begin
-                    | Plan::BeginImmediate
+                    | Plan::BeginImmediate { .. }
                     | Plan::Commit
                     | Plan::Rollback
                     | Plan::Maint(maint::Maint::Savepoint(_))
@@ -9018,6 +9072,10 @@ impl<'c, S: Storage> Statement<'c, S> {
                     *v = OwnedValue::Text(x);
                 }
             }
+        }
+        #[cfg(feature = "locking")]
+        if shared {
+            crate::pager::share::boxed(self.leave_dbs(&r)).await;
         }
         r
     }
@@ -9198,6 +9256,8 @@ impl<'c, S: Storage> Statement<'c, S> {
         self.binds.started = false;
         self.binds.stale = true;
         self.phase = Phase::Fresh;
+        #[cfg(feature = "locking")]
+        self.guards.clear();
         // Another database's rows are read again (v0.16, `attach`).
         #[cfg(feature = "attach")]
         self.forget_ext_rows();
