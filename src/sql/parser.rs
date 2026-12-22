@@ -107,7 +107,13 @@ fn union_limit_one(s: &mut SelectStmt, sub: u8, signed: bool) {
     }
     for (op, _) in s.compound.as_mut_slice().iter_mut().rev() {
         match op {
-            CompoundOp::Union => *op = CompoundOp::UnionAll,
+            CompoundOp::Union => {
+                *op = CompoundOp::UnionAll;
+                #[cfg(feature = "planner")]
+                {
+                    s.was_union = true;
+                }
+            }
             CompoundOp::UnionAll => {}
             _ => break,
         }
@@ -412,7 +418,7 @@ fn mark_ctx(e: &mut Expr, h: usize) {
             Expr::Literal(_) | Expr::Column { .. } | Expr::HexTooBig(_) => {}
             #[cfg(feature = "params")]
             Expr::Param(..) => {}
-            #[cfg(any(feature = "triggers", feature = "foreign_keys"))]
+            #[cfg(any(feature = "triggers", feature = "foreign_keys", feature = "planner"))]
             Expr::TrigValue(..) => {}
             #[cfg(feature = "triggers")]
             Expr::Raise(_, None, _) => {}
@@ -5100,6 +5106,12 @@ impl<'a> Parser<'a> {
             #[cfg(feature = "expr_index")]
             first_row: 0,
             vchain: false,
+            #[cfg(feature = "planner")]
+            nest: AVec::new(),
+            #[cfg(feature = "planner")]
+            was_union: false,
+            #[cfg(feature = "planner")]
+            unread: AVec::new(),
         }
     }
 
@@ -5132,6 +5144,8 @@ impl<'a> Parser<'a> {
             flat: false,
             #[cfg(feature = "planner")]
             vflat: false,
+            #[cfg(feature = "planner")]
+            uflat: false,
         });
         s
     }
@@ -5263,6 +5277,12 @@ impl<'a> Parser<'a> {
             first_row: 0,
             #[cfg(feature = "sql")]
             vchain: false,
+            #[cfg(feature = "planner")]
+            nest: AVec::new(),
+            #[cfg(feature = "planner")]
+            was_union: false,
+            #[cfg(feature = "planner")]
+            unread: AVec::new(),
         })
     }
 
@@ -5471,6 +5491,8 @@ impl<'a> Parser<'a> {
             flat: false,
             #[cfg(feature = "planner")]
             vflat: false,
+            #[cfg(feature = "planner")]
+            uflat: false,
         });
         SelectStmt {
             distinct: false,
@@ -5495,6 +5517,12 @@ impl<'a> Parser<'a> {
             first_row: 0,
             #[cfg(feature = "sql")]
             vchain: false,
+            #[cfg(feature = "planner")]
+            nest: AVec::new(),
+            #[cfg(feature = "planner")]
+            was_union: false,
+            #[cfg(feature = "planner")]
+            unread: AVec::new(),
         }
     }
 
@@ -5720,6 +5748,8 @@ impl<'a> Parser<'a> {
                     flat: false,
                     #[cfg(feature = "planner")]
                     vflat: false,
+                    #[cfg(feature = "planner")]
+                    uflat: false,
                 }));
             }
         }
@@ -5800,6 +5830,8 @@ impl<'a> Parser<'a> {
             flat: false,
             #[cfg(feature = "planner")]
             vflat: false,
+            #[cfg(feature = "planner")]
+            uflat: false,
         })
     }
 

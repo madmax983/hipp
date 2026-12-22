@@ -1487,7 +1487,11 @@ impl<S: Storage> Connection<S> {
         let mut out = AVec::new();
         let ckpt = arena.checkpoint();
         let r = (|| -> Result<AVec<AVec<u8>>, S::Error> {
-            let (select, _) = self.expand_view(arena, v)?;
+            #[cfg_attr(not(feature = "planner"), allow(unused_mut))]
+            let (mut select, _) = self.expand_view(arena, v)?;
+            // (The pin types the SELECT as written, not as flattened.)
+            #[cfg(feature = "planner")]
+            super::unfold::unmark(&mut select);
             let plan = self.plan_uncoded(&select, arena, false)?;
             let mut types = AVec::new();
             let w = plan.width();

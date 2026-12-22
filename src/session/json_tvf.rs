@@ -82,6 +82,12 @@ impl<S: Storage> Connection<S> {
             values: AVec::new(),
             comp_order: AVec::new(),
             comp_sub: false,
+            #[cfg(feature = "planner")]
+            nest: AVec::new(),
+            #[cfg(feature = "planner")]
+            written: None,
+            #[cfg(feature = "planner")]
+            backwards: false,
             result_names: names,
             result_affs,
             result_named,

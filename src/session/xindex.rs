@@ -1803,7 +1803,11 @@ impl<S: Storage> Connection<S> {
                 needed.push(core_reads(info, sources, base + c));
             }
             gen_reads(t, needed.as_mut_slice());
-            let limit = match info.limit {
+            // (An aggregate core or a GROUP BY is planned without its LIMIT.)
+            let limit = match info
+                .limit
+                .filter(|_| !info.has_agg && info.group_by.is_empty())
+            {
                 Some(RExpr::Literal(OwnedValue::Integer(k))) if *k > 0 => Some(log_est(*k as u64)),
                 _ => None,
             };
@@ -1838,6 +1842,8 @@ impl<S: Storage> Connection<S> {
                 dset: dset.as_slice(),
                 #[cfg(feature = "planner")]
                 jm: None,
+                #[cfg(feature = "planner")]
+                start: if n == 1 { self.qloop.get().start() } else { 0 },
             };
             #[cfg_attr(not(feature = "planner"), allow(unused_mut))]
             let (width, mut models) = o.table_models(arena, t, &s);
@@ -1988,7 +1994,10 @@ impl<S: Storage> Connection<S> {
             if n == 1 {
                 self.plan_out.set(match &sc {
                     Some(_) => 1,
-                    None => crate::xplan::where_out(&q, &s, &tab, ts.as_slice()),
+                    None => {
+                        self.qloop.get().start()
+                            + crate::xplan::where_out(&q, &s, &tab, ts.as_slice())
+                    }
                 });
             }
             #[cfg(feature = "explain")]
@@ -2319,6 +2328,8 @@ impl<S: Storage> Connection<S> {
             dset: &[],
             #[cfg(feature = "planner")]
             jm: None,
+            #[cfg(feature = "planner")]
+            start: 0,
         };
         #[cfg(not(feature = "planner"))]
         let (width, models) = self.table_models(arena, t, &s);

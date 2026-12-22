@@ -395,6 +395,8 @@ impl<S: Storage> Connection<S> {
             flat: false,
             #[cfg(feature = "planner")]
             vflat: false,
+            #[cfg(feature = "planner")]
+            uflat: false,
         };
         x.view::<S::Error>(&mut f, v)?;
         let cols = f.cte.map(|c| c.columns).unwrap_or_default();
@@ -746,9 +748,21 @@ impl Expander<'_> {
                 .any(|(op, _)| *op != crate::sql::CompoundOp::UnionAll);
         head.omit |= n > 0 && merged && !core_win(s) && !order_reqd(s, self.arena);
         let pre = core::mem::take(&mut self.precounted);
-        self.core::<E>(s, &head, pre && n == 0)?;
+        // (A view copy's cores are numbered right to left, as the pin's
+        // walker meets them.)
+        #[cfg(feature = "explain")]
+        let back = n > 0 && !self.fixing && !self.views.is_empty();
+        #[cfg(not(feature = "explain"))]
+        let back = false;
+        if !back {
+            self.core::<E>(s, &head, pre && n == 0)?;
+        }
         let (order, limit) = (!s.order_by.is_empty(), s.limit.is_some() || implicit);
-        for (k, (_, c)) in s.compound.as_mut_slice().iter_mut().enumerate() {
+        for i in 0..n {
+            let k = if back { n - 1 - i } else { i };
+            let Some((_, c)) = s.compound.as_mut_slice().get_mut(k) else {
+                break;
+            };
             let mut o = outer_of(c, false, true, self.arena);
             o.omit |= merged && !core_win(c) && !order_reqd(c, self.arena);
             // The compound's ORDER BY / LIMIT belong to its last
@@ -758,6 +772,9 @@ impl Expander<'_> {
                 o.limit = limit;
             }
             self.core::<E>(c, &o, pre && k + 1 == n)?;
+        }
+        if back {
+            self.core::<E>(s, &head, false)?;
         }
         self.tail::<E>(s)
     }
@@ -798,6 +815,14 @@ impl Expander<'_> {
             }
         }
         self.sources::<E>(s.from.as_mut_slice(), o)?;
+        #[cfg(feature = "planner")]
+        if self.fixing
+            && !self.returning
+            && super::unfold::counts(s, self.arena)
+            && let Some(f) = s.from.as_mut_slice().first_mut()
+        {
+            f.uflat = true;
+        }
         self.items::<E>(s.items.as_mut_slice())?;
         if let Some(f) = &mut s.filter {
             self.expr::<E>(f)?;
@@ -893,9 +918,11 @@ impl Expander<'_> {
                 let next = from.get(i + 1).map(|f| f.kind);
                 let flat = ok && from.get(i).is_some_and(|f| self.flat_ok(f, o, i, next));
                 let vflat = from.get(i).is_some_and(|f| self.vflat_ok(f));
+                let uflat = ok && from.get(i).is_some_and(|f| self.uflat_ok(f, o, i, next));
                 if let Some(f) = from.get_mut(i) {
                     f.flat = flat;
                     f.vflat = vflat;
+                    f.uflat = uflat;
                 }
             }
         }
@@ -943,27 +970,22 @@ impl Expander<'_> {
     /// NULL row guards the substituted expressions).
     #[cfg(feature = "planner")]
     fn flat_ok(&self, f: &FromSource, o: &Outer, idx: usize, next: Option<JoinKind>) -> bool {
-        if self.returning || o.win || o.compound {
+        if self.returning || o.win {
             return false;
         }
         let Some(d) = f.derived.as_deref() else {
             return false;
         };
+        // (A compound's member is keyed by the compound's ORDER BY.)
+        if o.compound && !d.order_by.is_empty() {
+            return false;
+        }
         if let Some(c) = &f.cte
             && (c.mat != 0 || !matches!(c.rec, RecMark::None))
         {
             return false;
         }
-        if !d.compound.is_empty() || !d.values.is_empty() || core_win(d) {
-            return false;
-        }
-        if d.items
-            .iter()
-            .any(|it| matches!(it, SelectItem::Expr(Expr::Collate(..), ..)))
-            || d.from
-                .iter()
-                .any(|g| matches!(g.kind, JoinKind::Right | JoinKind::Full) || !self.plain_src(g))
-        {
+        if !d.compound.is_empty() || !self.arm_ok(d) {
             return false;
         }
         if f.kind == JoinKind::Left {
@@ -978,6 +1000,45 @@ impl Expander<'_> {
             }
         }
         flattens(d, o, f.kind, idx, next, self.arena)
+    }
+
+    /// Whether the pin's flattener copies a reader shaped `o` over the
+    /// arms of its FROM subquery `f`, a UNION ALL (`planner`;
+    /// restriction 17, `session::unfold`), each of which hipp's
+    /// flattener can then merge (`flat_ok`'s limits).
+    #[cfg(feature = "planner")]
+    fn uflat_ok(&self, f: &FromSource, o: &Outer, idx: usize, next: Option<JoinKind>) -> bool {
+        let Some(d) = f.derived.as_deref().filter(|d| !d.compound.is_empty()) else {
+            return false;
+        };
+        if self.returning
+            || o.win
+            || f.cte
+                .as_ref()
+                .is_some_and(|c| c.mat != 0 || !matches!(c.rec, RecMark::None))
+        {
+            return false;
+        }
+        core::iter::once(d)
+            .chain(d.compound.iter().map(|(_, c)| c))
+            .all(|c| self.arm_ok(c))
+            && flattens(d, o, f.kind, idx, next, self.arena)
+    }
+
+    /// Whether hipp's flattener can merge body `d` as far as its result
+    /// list and sources go.
+    #[cfg(feature = "planner")]
+    fn arm_ok(&self, d: &SelectStmt) -> bool {
+        d.values.is_empty()
+            && !core_win(d)
+            && !d
+                .items
+                .iter()
+                .any(|it| matches!(it, SelectItem::Expr(Expr::Collate(..), ..)))
+            && !d
+                .from
+                .iter()
+                .any(|g| matches!(g.kind, JoinKind::Right | JoinKind::Full) || !self.plain_src(g))
     }
 
     /// Whether FROM subquery `f` of a reader shaped `o` is a multi-row
@@ -1066,7 +1127,26 @@ impl Expander<'_> {
                 }
             }
             if let Some(d) = &mut f.derived {
-                return self.select::<E>(d);
+                self.select::<E>(d)?;
+                // (A recursive step's UNION ALL subqueries stay: the
+                // pin's restriction 23.)
+                #[cfg(feature = "planner")]
+                if let Some(CteUse {
+                    rec: RecMark::Body { split, .. },
+                    ..
+                }) = f.cte.as_deref()
+                {
+                    for (_, c) in d
+                        .compound
+                        .as_mut_slice()
+                        .iter_mut()
+                        .skip(split.saturating_sub(1))
+                    {
+                        for g in c.from.as_mut_slice() {
+                            g.uflat = false;
+                        }
+                    }
+                }
             }
             return Ok(());
         }
@@ -1557,7 +1637,7 @@ impl Expander<'_> {
             Expr::Literal(_) | Expr::Column { .. } | Expr::HexTooBig(_) => {}
             #[cfg(feature = "params")]
             Expr::Param(..) => {}
-            #[cfg(any(feature = "triggers", feature = "foreign_keys"))]
+            #[cfg(any(feature = "triggers", feature = "foreign_keys", feature = "planner"))]
             Expr::TrigValue(..) => {}
             #[cfg(feature = "triggers")]
             Expr::Raise(_, None, _) => {}
@@ -1734,7 +1814,7 @@ fn order_reqd(s: &SelectStmt, arena: &Arena) -> bool {
 
 /// Whether core `s`'s result list or ORDER BY calls a window
 /// function (v0.16, `window`).
-fn core_win(s: &SelectStmt) -> bool {
+pub(super) fn core_win(s: &SelectStmt) -> bool {
     #[cfg(feature = "window")]
     {
         let w = |e: &Expr| {
@@ -1768,7 +1848,7 @@ fn json_agg_name(n: &[u8]) -> bool {
 
 /// Whether a core aggregates: GROUP BY, HAVING, or an aggregate
 /// call (outside subqueries) in its result list or ORDER BY.
-fn core_is_agg(s: &SelectStmt, arena: &Arena) -> bool {
+pub(super) fn core_is_agg(s: &SelectStmt, arena: &Arena) -> bool {
     const AGGS: [&[u8]; 12] = [
         b"count",
         b"sum",
@@ -1856,8 +1936,11 @@ fn flattens(
         c.values.is_empty() && !c.from.is_empty() && !c.distinct && !core_is_agg(c, arena)
     };
     if !d.compound.is_empty() {
-        return !lim
-            && !order
+        #[cfg(feature = "planner")]
+        if d.was_union {
+            return false;
+        }
+        return !order
             && !o.agg
             && !o.distinct
             && !outer_rhs

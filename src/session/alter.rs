@@ -707,6 +707,8 @@ impl<S: Storage> Connection<S> {
                         flat: false,
                         #[cfg(feature = "planner")]
                         vflat: false,
+                        #[cfg(feature = "planner")]
+                        uflat: false,
                     });
                     probe.filter = None;
                     probe.group_by = AVec::new();

@@ -1514,6 +1514,11 @@ pub struct Query<'x> {
     /// computable (`whereLoopOutputAdjust`'s `notAllowed`).
     #[cfg(feature = "planner")]
     pub jm: Option<&'x JMask<'x>>,
+    /// The rows a lone source's loop starts from (the pin's
+    /// `nQueryLoop`, LogEst; `session::QLoop`): its sort is of that
+    /// many times more.
+    #[cfg(feature = "planner")]
+    pub start: i32,
 }
 
 /// `Query::jm` (v0.17, `planner`).
@@ -1707,6 +1712,8 @@ pub struct AutoIdx {
 
 /// The pin's `whereSortingCost`.
 pub(crate) fn sort_cost(q: &Query<'_>, n_row: i32, n_ob: usize, n_sorted: usize) -> i32 {
+    #[cfg(feature = "planner")]
+    let n_row = n_row + q.start;
     let n_col = log_est(((q.ncols_out as u64) + 59) / 30);
     let mut cost = n_row + n_col;
     if n_sorted > 0 && n_ob > 0 {
@@ -1879,7 +1886,13 @@ pub(crate) fn order_sat(
                 matches!(t.op, TOp::Eq | TOp::Is)
                     && !t.lateral
                     && same_expr(&t.key, e)
-                    && (t.isnull || s.is_rowid(e) || t.coll == o.coll)
+                    && (t.isnull
+                        || s.is_rowid(e)
+                        || (t.coll == o.coll
+                            && crate::query::holds_unconverted(
+                                crate::query::item_result_affinity(e),
+                                &t.val,
+                            )))
             })
     };
     // A GROUP BY or DISTINCT takes its terms in any order: each key
@@ -2404,13 +2417,18 @@ fn pick(q: &Query<'_>, tab: &Table<'_>, loops: &[Loop]) -> usize {
         }
     }
     if !q.order.is_empty() {
-        let n_row = bk.map_or(tab.nrow(), |b| b.1);
+        // (`nRowOut + 1`, as its second `wherePathSolver` call says.)
+        let n_row = bk.map_or(tab.nrow(), |b| b.1) + 1;
         let n_ob = q.order.len();
         let cost = |l: &Loop| {
+            #[cfg(feature = "planner")]
+            let run = l.run + q.start;
+            #[cfg(not(feature = "planner"))]
+            let run = l.run;
             if l.sorted >= n_ob {
-                l.run
+                run
             } else {
-                log_est_add(l.run, sort_cost(q, n_row, n_ob, l.sorted)) + 3
+                log_est_add(run, sort_cost(q, n_row, n_ob, l.sorted)) + 3
             }
         };
         // The pin's `wherePathSolver` order: (cost, rows, unsorted
@@ -2530,6 +2548,8 @@ pub(crate) fn best_access(
             dset: &[],
             #[cfg(feature = "planner")]
             jm: None,
+            #[cfg(feature = "planner")]
+            start: 0,
         };
         a.eqp.3 = order_sat(&d, s, tab, ts, &l, false).0 >= q.dset.len();
     }
@@ -2583,6 +2603,8 @@ pub fn natural_sat(q: &Query<'_>, s: &Src, tab: &Table<'_>, ts: &[Term]) -> (usi
         dset: &[],
         #[cfg(feature = "planner")]
         jm: None,
+        #[cfg(feature = "planner")]
+        start: 0,
     };
     let dis = !q.dset.is_empty() && order_sat(&d, s, tab, ts, &l, false).0 >= q.dset.len();
     (if rev { 0 } else { delivered(sat) }, dis)

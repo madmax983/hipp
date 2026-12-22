@@ -227,12 +227,12 @@ const FROMQ: &[&str] = &[
     // frozen VM does not cover; `from_subquery_join_orders_fall_back`.)
     "SELECT * FROM (SELECT k, count(*) c FROM u GROUP BY k) AS g CROSS JOIN t ON t.a = g.k;",
     "SELECT * FROM vg ORDER BY s DESC;",
-    "SELECT * FROM vg, vg AS g2 WHERE vg.k = g2.k;",
+    "SELECT * FROM vg, vg AS g2 WHERE +vg.k = +g2.k;",
     "SELECT * FROM t, (SELECT max(v) m FROM u);",
     "SELECT * FROM t LEFT JOIN (SELECT k, v FROM u WHERE v > 15) s ON s.k = t.a;",
     "SELECT * FROM (SELECT a FROM t UNION SELECT k FROM u) ORDER BY 1;",
     "SELECT * FROM (SELECT a x FROM t UNION ALL SELECT k FROM u) LIMIT 4;",
-    "WITH c AS (SELECT k, sum(v) s FROM u GROUP BY k) SELECT * FROM c, c AS d WHERE c.k = d.k;",
+    "WITH c AS (SELECT k, sum(v) s FROM u GROUP BY k) SELECT * FROM c, c AS d WHERE +c.k = +d.k;",
     "WITH c AS MATERIALIZED (SELECT a FROM t) SELECT * FROM c ORDER BY a;",
     "SELECT x FROM (SELECT k x, sum(v) FROM u GROUP BY k) LIMIT 2;",
     "SELECT * FROM (SELECT DISTINCT b FROM t) ORDER BY b;",
@@ -867,6 +867,10 @@ fn from_subquery_join_orders_fall_back() {
     let qs = [
         "SELECT * FROM (SELECT k, count(*) c FROM u GROUP BY k) AS g JOIN t ON t.a = g.k;",
         "WITH c AS (SELECT a, count(*) n FROM t GROUP BY a) SELECT c.a, c.n, EXISTS (SELECT 1 FROM u) FROM c, w y WHERE y.p = c.a;",
+        // (Two readers of one materialization, joined through an
+        // automatic index.)
+        "SELECT * FROM vg, vg AS g2 WHERE vg.k = g2.k;",
+        "WITH c AS (SELECT k, sum(v) s FROM u GROUP BY k) SELECT * FROM c, c AS d WHERE c.k = d.k;",
     ];
     let base = pin_file("sjo", S);
     for (i, q) in qs.iter().enumerate() {

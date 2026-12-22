@@ -820,7 +820,7 @@ pub fn expr_any(e: &Expr, f: &mut dyn FnMut(&Expr) -> bool) -> bool {
         | Expr::ExistsSubquery(_) => false,
         #[cfg(feature = "params")]
         Expr::Param(..) => false,
-        #[cfg(any(feature = "triggers", feature = "foreign_keys"))]
+        #[cfg(any(feature = "triggers", feature = "foreign_keys", feature = "planner"))]
         Expr::TrigValue(..) => false,
         #[cfg(feature = "triggers")]
         Expr::Raise(_, None, _) => false,

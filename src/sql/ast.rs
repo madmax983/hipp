@@ -301,8 +301,9 @@ pub enum Expr {
     /// collating sequence (the column's; none for the rowid). Never
     /// produced by the parser.
     /// Also the `OLD.` / `NEW.` values of a foreign-key action
-    /// program (`foreign_keys`).
-    #[cfg(any(feature = "triggers", feature = "foreign_keys"))]
+    /// program (`foreign_keys`), and a column constant propagation
+    /// fixed in a term pushed into a FROM subquery (`planner`).
+    #[cfg(any(feature = "triggers", feature = "foreign_keys", feature = "planner"))]
     TrigValue(Literal, Option<crate::record::Affinity>, Option<Coll>),
 }
 
@@ -672,6 +673,12 @@ pub struct FromSource {
     /// false from the parser.
     #[cfg(feature = "planner")]
     pub vflat: bool,
+    /// The pin's flattener copies this source's reader over the arms
+    /// of this UNION ALL subquery (`planner`; restriction 17):
+    /// `session::unfold` does before planning. Settled by the view /
+    /// CTE expansion; false from the parser.
+    #[cfg(feature = "planner")]
+    pub uflat: bool,
 }
 
 /// A FROM source's (or an UPDATE / DELETE target's) index clause
@@ -886,6 +893,21 @@ pub struct SelectStmt {
     /// (`rules::compound_affinity`).
     #[cfg(feature = "sql")]
     pub vchain: bool,
+    /// The ranges `(first, last)` of its cores that one reader became
+    /// when a UNION ALL subquery was flattened into it (`planner`,
+    /// `session::unfold`; empty from the parser): the pin codes each
+    /// as a compound of its own, as EXPLAIN QUERY PLAN shows.
+    #[cfg(feature = "planner")]
+    pub nest: AVec<(usize, usize)>,
+    /// A UNION of this compound is read as UNION ALL for its LIMIT 1
+    /// (`parser::union_limit_one`; `planner`): the pin does that after
+    /// flattening, which a UNION prevents.
+    #[cfg(feature = "planner")]
+    pub was_union: bool,
+    /// The result columns of this core of a FROM subquery its reader
+    /// never reads, once that is known (`session::flatten`'s `prune`).
+    #[cfg(feature = "planner")]
+    pub unread: AVec<usize>,
 }
 
 /// A statement conflict-resolution clause (v0.7): the `OR ...`

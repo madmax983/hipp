@@ -296,6 +296,32 @@ async fn flattening(db: &mut Db) {
         &["10"],
     )
     .await;
+    // A UNION ALL is merged too: its reader runs once per arm, each
+    // with its own access path.
+    exec(
+        db,
+        "CREATE VIEW names AS SELECT id, name FROM customer UNION ALL SELECT id, name FROM product",
+    )
+    .await;
+    let q = "SELECT name FROM names WHERE id = 7";
+    plan(
+        db,
+        q,
+        &[
+            "COMPOUND QUERY",
+            "LEFT-MOST SUBQUERY",
+            "SEARCH customer USING INTEGER PRIMARY KEY (rowid=?)",
+            "UNION ALL",
+            "SEARCH product USING INTEGER PRIMARY KEY (rowid=?)",
+        ],
+    )
+    .await;
+    check(db, q, &["c7", "p7"]).await;
+    // A materialized subquery is read backwards for the reverse of its
+    // own ORDER BY: no sorter.
+    let q = "WITH early AS MATERIALIZED (SELECT id, day FROM orders ORDER BY id LIMIT 3) SELECT id FROM early ORDER BY id DESC";
+    plan(db, q, &["MATERIALIZE early", "SCAN orders", "SCAN early"]).await;
+    check(db, q, &["3", "2", "1"]).await;
     // An aggregate subquery cannot be merged; the WHERE term is
     // pushed down into it instead, before its GROUP BY.
     plan(

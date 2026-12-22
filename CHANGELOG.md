@@ -5,6 +5,26 @@ All notable changes to hipp. Versions follow the milestones in
 
 ## Unreleased (0.17)
 
+### Subqueries are planned as SQLite plans them (issue #60, last part)
+
+- A UNION ALL subquery, view or CTE in FROM is flattened into the query
+  that reads it: the reader runs once per arm, each arm with its own index
+  and join order, and rows without an ORDER BY come in SQLite's order.
+- A compound whose ORDER BY names its columns, or carries a COLLATE, is
+  merged as SQLite merges it, and returns rows of equal keys in SQLite's
+  order.
+- A materialized subquery is read backwards when that serves the reader's
+  ORDER BY or GROUP BY, and an automatic index can be built on it.
+- A join inside a correlated subquery is planned for the number of times
+  the enclosing query runs it.
+- A WHERE term on a column another term fixes to a constant, and an inner
+  join's ON terms, are pushed into the subquery; into a window query, on
+  its PARTITION BY columns.
+- A sort after an ordered prefix sorts only the remaining terms in joins
+  and window queries.
+- EXPLAIN QUERY PLAN matches SQLite in each case, nested compounds and
+  several windows included. In `xl` (`planner`).
+
 ### Performance: table interior pages are written without a per-cell allocation
 
 - Rewriting a table B-tree interior page (on every leaf split) used to
