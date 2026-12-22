@@ -248,7 +248,14 @@ impl<S: Storage> Connection<S> {
             #[cfg(feature = "attach")]
             db: None,
             #[cfg(feature = "pragma_settings")]
-            own_temp: self.is_temp,
+            own_temp: {
+                // (An ALTER TABLE's scratch connection stands for it.)
+                #[cfg(feature = "temp_triggers")]
+                let scratch = self.trig.scratch.is_some();
+                #[cfg(not(feature = "temp_triggers"))]
+                let scratch = false;
+                self.is_temp || scratch
+            },
             #[cfg(feature = "pragma_settings")]
             trusted: self.setting(super::settings::Flag::TrustedSchema),
             #[cfg(feature = "pragma_settings")]

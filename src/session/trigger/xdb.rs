@@ -528,7 +528,7 @@ pub(in crate::session) async fn routed<S: Storage>(
 ) -> Result<Routed<super::super::attach::Ran, S::Error>, S::Error> {
     use super::super::attach::{TEMP_DB, run_routed};
     if db == TEMP_DB && main.temp_crosses(sql.as_bytes()) {
-        let mut lent = main.lend_names(reqs)?;
+        let mut lent = main.lend_names(reqs, true).await?;
         let t = alloc::string::String::from(sql);
         let f: Boxed<'_, _> = Box::pin(temp_run(main, sql.as_bytes(), move |c| {
             Box::pin(
@@ -539,7 +539,7 @@ pub(in crate::session) async fn routed<S: Storage>(
     }
     let (cross, write) = main.att_crosses(db, sql.as_bytes());
     let mut lent = if cross {
-        main.lend_names(reqs)?
+        main.lend_names(reqs, true).await?
     } else {
         main.lend_tabs(reqs, true).await?
     };

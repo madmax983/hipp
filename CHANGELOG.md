@@ -5,6 +5,40 @@ All notable changes to hipp. Versions follow the milestones in
 
 ## Unreleased (0.17)
 
+### Virtual tables: TEMP and attached databases, FTS5 options, renames
+
+- New leaf feature `vtab_db` (in `xl`): `CREATE VIRTUAL TABLE` in the TEMP
+  database and in attached ones, for every module (R*Tree, FTS5, FTS3 / FTS4,
+  `dbstat`, `fts5vocab`, `fts4aux`). Statements join them with tables of any
+  database, and a TEMP vocabulary table can name another database's table.
+- New leaf feature `fts5_options` (in `xl`): the FTS5 table options `locale`,
+  `tokendata` and `contentless_unindexed`, and `fts5_locale()`,
+  `fts5_get_locale()`, `fts5_insttoken()` and `fts5_source_id()`.
+- New leaf feature `vtab_alter` (in `xl`): `ALTER TABLE ... RENAME TO` of a
+  virtual table rewrites the views, triggers and foreign keys that name it,
+  TEMP ones included.
+  It used to be refused while the schema had a view or trigger.
+- R*Tree: `INSERT ... RETURNING` and `UPDATE ... FROM` work.
+- `PRAGMA integrity_check` and `quick_check` check R*Tree and FTS5 tables, and
+  accept a virtual table's name. Damage in one was reported as `ok`.
+- Fixed: writing an FTS table whose shadow table has an index (SQLite can make
+  one) left that index out of date. Such a write is now refused.
+- Fixed: after a write to an FTS5 table, `total_changes()` left out the
+  shadow-table rows SQLite counts, and `last_insert_rowid()` could differ
+  after a DELETE, an UPDATE or CREATE.
+- Fixed: a `RETURNING` subquery that reads the virtual table being written
+  gave the first row's answer for every row, and its MATCH missed the rows
+  just inserted.
+- Fixed: `INSERT OR IGNORE` into a contentless FTS5 table is an error on a
+  duplicate, as in SQLite. After an unknown FTS5 command fails in a
+  transaction, the terms it flushed stay flushed.
+- Fixed: `ALTER TABLE ... RENAME` was refused when the schema held a virtual
+  table made without arguments (`USING dbstat`).
+- Fixed: `ALTER TABLE` of any table failed with "no such table" while a TEMP
+  view or trigger read a virtual table.
+- Shell: `random()` and `randomblob()` differ from run to run. Every run gave
+  the same values.
+
 ### hipp writes the same file as SQLite, byte for byte (ADR 0011)
 
 - The same statements now give the same database file: every row on the

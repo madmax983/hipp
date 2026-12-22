@@ -33,7 +33,7 @@ default = ["std", "xl"]
 # `max`'s 1 MiB budget (ADR 0003 closed it to leaves that do not
 # fit). Std builds (the CLI, the differential tests) use it; CI
 # ratchets its size separately (budget 1.5 MiB).
-xl = ["max", "fts5_delete", "fts4", "planner", "temp_triggers", "pragma_tables", "pragma_settings", "functions", "json_constraints", "nested_from", "attach_index", "locking", "error_text"]
+xl = ["max", "fts5_delete", "fts4", "planner", "temp_triggers", "pragma_tables", "pragma_settings", "functions", "json_constraints", "nested_from", "attach_index", "locking", "error_text", "vtab_db", "vtab_alter", "fts5_options"]
 # Everything (ADR 0002): `full` plus the heavyweight leaves (window
 # functions, triggers, foreign keys, JSON, ...) that do not fit
 # `full`'s 512 KiB embedded budget. Std builds (the CLI, the
@@ -359,6 +359,15 @@ fts5 = ["vtab", "without_rowid", "math"]
 # no-op (`src/fts5/sdel.rs`, `session::fts5`). Without it those
 # writes are refused. Implies `fts5`.
 fts5_delete = ["fts5"]
+# The rest of FTS5's options (ADR 0004: past `max`, in `xl`) --
+# `contentless_unindexed=1` (a contentless table that keeps its
+# UNINDEXED columns), `locale=1` with fts5_locale() and
+# fts5_get_locale() (each value's locale beside it in %_content, which
+# the built-in tokenizers ignore, as on the pin), `tokendata=1`, the
+# `insttoken` setting with fts5_insttoken(), and fts5_source_id().
+# Without it the options are malformed directives and the functions "no
+# such function". Implies `fts5_delete`.
+fts5_options = ["fts5_delete"]
 # FTS3 and FTS4 full-text search as the pin's fts3 extension (issue
 # #62; ADR 0004: past `max`, in `xl`) -- CREATE VIRTUAL TABLE ... USING
 # fts3 / fts4(cols, tokenize=simple | porter | unicode61, prefix=,
@@ -429,6 +438,20 @@ error_text = ["sql"]
 # syntax error. Builds on the function library of `sql`, so it implies
 # `sql`.
 functions = ["sql"]
+# Virtual tables in the TEMP database and in attached ones (ADR 0004:
+# past `max`, in `xl`) -- `CREATE VIRTUAL TABLE temp.t` / `aux.t` of
+# every module, its shadow tables beside it, read by main's statements
+# (joins, MATCH, auxiliary functions) through its own database, and
+# dbstat, fts5vocab and fts4aux tables naming another database
+# (`session::vtab_db`). Without it such a CREATE VIRTUAL TABLE is
+# refused (`Unsupported`). Implies `vtab` and `attach`.
+vtab_db = ["vtab", "attach"]
+# `ALTER TABLE ... RENAME TO` of an R*Tree, fts5 or fts3 / fts4 table
+# while the schema has views or triggers (ADR 0004: past `max`, in
+# `xl`): their text, and a foreign key's, follows the new name as for
+# an ordinary table (`session::vtab`). Without it such a rename is
+# refused. Implies `vtab`.
+vtab_alter = ["vtab"]
 
 # Index and rowid access into other databases from a write of an
 # attached or TEMP table (issue #99; ADR 0004: past `max`, in `xl`) --

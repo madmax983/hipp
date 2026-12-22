@@ -80,7 +80,7 @@ pub(super) enum AlterOp {
 #[cfg(feature = "error_text")]
 impl AlterOp {
     /// What the pin says a text no longer reads after.
-    fn after(&self) -> &'static str {
+    pub(super) fn after(&self) -> &'static str {
         match self {
             AlterOp::Drop { .. } => "drop column",
             _ => "rename",
@@ -89,13 +89,13 @@ impl AlterOp {
 }
 
 /// One `sqlite_schema` row as stored.
-struct Row {
+pub(super) struct Row {
     rowid: i64,
-    ty: AVec<u8>,
-    name: AVec<u8>,
-    tbl: AVec<u8>,
+    pub(super) ty: AVec<u8>,
+    pub(super) name: AVec<u8>,
+    pub(super) tbl: AVec<u8>,
     root: i64,
-    sql: Option<AVec<u8>>,
+    pub(super) sql: Option<AVec<u8>>,
 }
 
 /// One text edit: replace bytes `at..end` with `text`.
@@ -740,7 +740,7 @@ impl<S: Storage> Connection<S> {
     }
 
     /// Every view and trigger must plan.
-    fn check_texts(
+    pub(super) fn check_texts(
         &mut self,
         arena: &Arena,
         #[cfg(feature = "error_text")] after: &str,
@@ -1061,9 +1061,7 @@ impl<S: Storage> Connection<S> {
             // An INSERT's target must exist (the pin resolves it).
             if let Ast::Insert { table: t, .. } = &step {
                 let n = handle_bytes(arena, *t);
-                if self.catalog.find(&self.catalog_arena, n).is_none()
-                    && self.catalog.find_view(&self.catalog_arena, n).is_none()
-                {
+                if self.catalog.taken(&self.catalog_arena, n) != Some(false) {
                     #[cfg(feature = "error_text")]
                     return Err(says!(
                         arena,
@@ -1379,7 +1377,7 @@ fn upsert_refs(u: &crate::sql::Upsert, out: &mut AVec<(Option<ABytes>, ABytes)>)
 }
 
 /// The database's `sqlite_schema` rows.
-async fn schema_rows<S: Storage>(c: &mut Connection<S>) -> Result<AVec<Row>, S::Error> {
+pub(super) async fn schema_rows<S: Storage>(c: &mut Connection<S>) -> Result<AVec<Row>, S::Error> {
     let mut rows = AVec::new();
     let mut cursor = ScanCursor::new(1);
     let mut buf = AVec::new();
@@ -1413,7 +1411,7 @@ async fn schema_rows<S: Storage>(c: &mut Connection<S>) -> Result<AVec<Row>, S::
 /// or not, and its records hold 0 and 1 as plain integers (its program
 /// writes the TEMP schema too, whose file format is the old one). RENAME
 /// sets the texts first, then the names.
-async fn write_rows<S: Storage>(
+pub(super) async fn write_rows<S: Storage>(
     c: &mut Connection<S>,
     rows: &[Row],
     changed: &[Change],
@@ -1540,6 +1538,76 @@ impl<'c, S: Storage> Statement<'c, S> {
         }
     }
 
+    /// A schema row's text edited for `op` on table `tn` (`None`:
+    /// unchanged), with the pin's checks on it. `bare`: a rename that
+    /// edits no other object's body (`PRAGMA legacy_alter_table`).
+    pub(super) fn edit_row(
+        &mut self,
+        arena: &Arena,
+        row: &Row,
+        sql: &[u8],
+        tn: &[u8],
+        op: &AlterOp,
+        bare: bool,
+    ) -> Result<Option<AVec<u8>>, S::Error> {
+        // (A virtual table's text, root page 0, names no other table.)
+        Ok(if eq_ci(row.ty.as_slice(), b"table") && row.root != 0 {
+            let own = eq_ci(row.name.as_slice(), tn);
+            Some(self.edit_table(sql, own, tn, op, bare, arena)?)
+        } else if eq_ci(row.ty.as_slice(), b"index") && eq_ci(row.tbl.as_slice(), tn) {
+            Some(edit_index::<S::Error>(
+                #[cfg(feature = "error_text")]
+                row.name.as_slice(),
+                sql,
+                tn,
+                op,
+                bare.then(|| row.name.as_slice()),
+                arena,
+                self.conn.lim(),
+            )?)
+        } else if cfg!(feature = "triggers") && eq_ci(row.ty.as_slice(), b"trigger") {
+            #[cfg(feature = "triggers")]
+            {
+                let (eds, second) = on_err!(self.conn.trace_trigger(arena, sql, tn, op, bare), e => {
+                    let n = Nm(row.name.as_slice());
+                    let notes = &self.conn.env.notes;
+                    notes.within(e, format_args!("error in trigger {n}: "));
+                })?;
+                if eds.is_empty() {
+                    None
+                } else {
+                    let out = apply(sql, eds);
+                    if self.conn.is_temp {
+                        self.conn.read_twice(arena, out.as_slice(), second)?;
+                    }
+                    Some(out)
+                }
+            }
+            #[cfg(not(feature = "triggers"))]
+            None
+        } else if !bare && eq_ci(row.ty.as_slice(), b"view") {
+            let vn = row.name.as_slice();
+            let (from, hits) = on_err!(self.conn.trace_view(arena, vn, sql, tn), e => {
+                let notes = &self.conn.env.notes;
+                notes.within(e, format_args!("error in view {}: ", Nm(vn)));
+            })?;
+            let eds = view_edits(sql, from.as_slice(), hits.as_slice(), op);
+            if eds.is_empty() {
+                None
+            } else {
+                let out = apply(sql, eds);
+                let lenient = reads_twice(sql, hits.as_slice(), op);
+                if self.conn.is_temp && !lenient {
+                    self.conn
+                        .plan_view_text(arena, row.name.as_slice(), out.as_slice())?;
+                }
+                Some(out)
+            }
+        } else {
+            None
+        })
+    }
+
     async fn exec_alter16(&mut self) -> Result<(), S::Error> {
         let Plan::Alter16 { table, op } = &self.plan else {
             return Err(Error::Unsupported);
@@ -1624,61 +1692,7 @@ impl<'c, S: Storage> Statement<'c, S> {
             }
             let sql = sql.as_slice();
             let ckpt = arena.checkpoint();
-            let new_sql = if eq_ci(row.ty.as_slice(), b"table") {
-                let own = eq_ci(row.name.as_slice(), tn);
-                Some(self.edit_table(sql, own, tn, &op, bare, &arena)?)
-            } else if eq_ci(row.ty.as_slice(), b"index") && eq_ci(row.tbl.as_slice(), tn) {
-                Some(edit_index::<S::Error>(
-                    #[cfg(feature = "error_text")]
-                    row.name.as_slice(),
-                    sql,
-                    tn,
-                    &op,
-                    bare.then(|| row.name.as_slice()),
-                    &arena,
-                    self.conn.lim(),
-                )?)
-            } else if cfg!(feature = "triggers") && eq_ci(row.ty.as_slice(), b"trigger") {
-                #[cfg(feature = "triggers")]
-                {
-                    let (eds, second) = on_err!(self.conn.trace_trigger(&arena, sql, tn, &op, bare), e => {
-                        let n = Nm(row.name.as_slice());
-                        let notes = &self.conn.env.notes;
-                        notes.within(e, format_args!("error in trigger {n}: "));
-                    })?;
-                    if eds.is_empty() {
-                        None
-                    } else {
-                        let out = apply(sql, eds);
-                        if self.conn.is_temp {
-                            self.conn.read_twice(&arena, out.as_slice(), second)?;
-                        }
-                        Some(out)
-                    }
-                }
-                #[cfg(not(feature = "triggers"))]
-                None
-            } else if !bare && eq_ci(row.ty.as_slice(), b"view") {
-                let vn = row.name.as_slice();
-                let (from, hits) = on_err!(self.conn.trace_view(&arena, vn, sql, tn), e => {
-                    let notes = &self.conn.env.notes;
-                    notes.within(e, format_args!("error in view {}: ", Nm(vn)));
-                })?;
-                let eds = view_edits(sql, from.as_slice(), hits.as_slice(), &op);
-                if eds.is_empty() {
-                    None
-                } else {
-                    let out = apply(sql, eds);
-                    let lenient = reads_twice(sql, hits.as_slice(), &op);
-                    if self.conn.is_temp && !lenient {
-                        self.conn
-                            .plan_view_text(&arena, row.name.as_slice(), out.as_slice())?;
-                    }
-                    Some(out)
-                }
-            } else {
-                None
-            };
+            let new_sql = self.edit_row(&arena, row, sql, tn, &op, bare)?;
             arena.rewind(ckpt);
             let (name, tbl) = match &op {
                 AlterOp::Rename { new } if eq_ci(row.tbl.as_slice(), tn) => {

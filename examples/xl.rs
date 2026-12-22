@@ -72,6 +72,8 @@ fn main() {
         nested_joins(&mut db).await;
         fts5_delete(&mut db).await;
         fts4(&mut db).await;
+        fts5_options(&mut db).await;
+        vtab_databases(&mut db).await;
         temp_triggers(&mut db).await;
         json_constraints(&mut db).await;
         pragmas(&mut db).await;
@@ -576,6 +578,104 @@ async fn nested_joins(db: &mut Db) {
         db,
         "SELECT * FROM (shipment s JOIN orders o ON o.id = s.order_id) AS q WHERE q.carrier = 'rail'",
         &["399|rail|399|200|50|5|2026-01-08"],
+    )
+    .await;
+}
+
+async fn fts5_options(db: &mut Db) {
+    section("FTS5 options (features `fts5_options`, `vtab_alter`)");
+    // Each value may carry the locale its tokenizer is to use.
+    exec_all(
+        db,
+        &[
+            "CREATE VIRTUAL TABLE pages USING fts5(title, locale=1)",
+            "INSERT INTO pages VALUES (fts5_locale('en_US', 'hello world')), ('bonjour')",
+        ],
+    )
+    .await;
+    check(
+        db,
+        "SELECT title, fts5_get_locale(pages, 0) FROM pages WHERE pages MATCH 'hello'",
+        &["hello world|en_US"],
+    )
+    .await;
+    // A contentless table that keeps its UNINDEXED columns.
+    exec_all(
+        db,
+        &[
+            "CREATE VIRTUAL TABLE feed USING fts5(body, url UNINDEXED, content='', contentless_unindexed=1)",
+            "INSERT INTO feed (rowid, body, url) VALUES (1, 'new release', 'https://example.org/1')",
+        ],
+    )
+    .await;
+    check(
+        db,
+        "SELECT url, body IS NULL FROM feed WHERE feed MATCH 'release'",
+        &["https://example.org/1|1"],
+    )
+    .await;
+    // A rename rewrites the views that name the table.
+    exec_all(
+        db,
+        &[
+            "CREATE VIEW titles AS SELECT title FROM pages",
+            "ALTER TABLE pages RENAME TO articles",
+        ],
+    )
+    .await;
+    check(
+        db,
+        "SELECT sql FROM sqlite_schema WHERE name = 'titles'",
+        &["CREATE VIEW titles AS SELECT title FROM \"articles\""],
+    )
+    .await;
+}
+
+async fn vtab_databases(db: &mut Db) {
+    section("Virtual tables in TEMP and attached databases (feature `vtab_db`)");
+    db.set_attach_hook(|_| Some(MemStorage::memory_db()));
+    exec_all(
+        db,
+        &[
+            "ATTACH DATABASE ':memory:' AS shelf",
+            "CREATE VIRTUAL TABLE shelf.memos USING fts5(body)",
+            "INSERT INTO shelf.memos VALUES ('buy milk'), ('call mum')",
+            "CREATE VIRTUAL TABLE temp.spots USING rtree(id, x0, x1)",
+            "INSERT INTO temp.spots VALUES (1, 0, 5), (2, 6, 9)",
+        ],
+    )
+    .await;
+    check(
+        db,
+        "SELECT body FROM shelf.memos WHERE memos MATCH 'milk'",
+        &["buy milk"],
+    )
+    .await;
+    check(
+        db,
+        "SELECT m.body FROM spots s JOIN shelf.memos m ON m.rowid = s.id WHERE s.x1 >= 6",
+        &["call mum"],
+    )
+    .await;
+    // fts5vocab in TEMP reads another database's table.
+    exec(
+        db,
+        "CREATE VIRTUAL TABLE temp.words USING fts5vocab(shelf, memos, row)",
+    )
+    .await;
+    check(
+        db,
+        "SELECT term, doc FROM words WHERE term < 'd'",
+        &["buy|1", "call|1"],
+    )
+    .await;
+    exec_all(
+        db,
+        &[
+            "DROP TABLE temp.words",
+            "DROP TABLE temp.spots",
+            "DETACH shelf",
+        ],
     )
     .await;
 }

@@ -11,7 +11,7 @@ tiny  ⊂  full  ⊂  max  ⊂  xl
 |---|---|---|---|---|
 | cargo | `default-features = false` | `features = ["full"]` | `features = ["max"]` | `features = ["xl"]` (default, with `std`) |
 | code budget (thumbv7em, `opt-level = "z"`, LTO) | 128 KiB | 512 KiB | 1 MiB | 1.5 MiB |
-| ratchet (CI fails above it) | 77,324 B | 507,032 B | 1,035,156 B | 1,473,944 B |
+| ratchet (CI fails above it) | 77,324 B | 507,016 B | 1,038,620 B | 1,496,116 B |
 | example | [`tiny.rs`](../../examples/tiny.rs) | [`full.rs`](../../examples/full.rs) | [`max.rs`](../../examples/max.rs) | [`xl.rs`](../../examples/xl.rs) |
 
 The ratchet figures are the ceilings in
@@ -67,6 +67,9 @@ identically.
 | `trusted_schema`, `count_changes`, `reverse_unordered_selects` and the other settings pragmas | `pragma_settings` | | | | ✓ |
 | Application-defined SQL functions (scalar, aggregate, window), the REGEXP operator, collations | `functions` | | | | ✓ |
 | FTS5 contentless-delete tombstones, secure-delete | `fts5_delete` | | | | ✓ |
+| FTS5 `locale`, `tokendata`, `contentless_unindexed` | `fts5_options` | | | | ✓ |
+| Virtual tables in TEMP and attached databases | `vtab_db` | | | | ✓ |
+| Renaming a virtual table that views or triggers name | `vtab_alter` | | | | ✓ |
 | FTS3 / FTS4 full-text search, `fts4aux`, `fts3tokenize` | `fts4` | | | | ✓ |
 | `FileStorage`, system clock and zone, VACUUM INTO a file | `std` | add to any profile | | | |
 

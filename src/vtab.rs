@@ -157,8 +157,7 @@ pub struct VTab {
     /// instance).
     #[cfg(feature = "fts5")]
     pub vocab: Option<alloc::boxed::Box<(AVec<u8>, u8)>>,
-    /// fts3 / fts4: the table definition (leaf `fts4`; `fts4aux`
-    /// keeps its table's name in `schema`).
+    /// fts3 / fts4: the table definition (leaf `fts4`).
     #[cfg(feature = "fts4")]
     pub fts3: Option<alloc::boxed::Box<crate::fts3::config::Config>>,
     /// fts3tokenize: the tokenizer.
@@ -229,6 +228,11 @@ impl VTab {
 pub struct VtSrc {
     pub tab: VTab,
     pub name: AVec<u8>,
+    /// The database whose table it reads, in main's numbering (0 the
+    /// statement's own, 1 TEMP, 2 + i attached database i; leaf
+    /// `vtab_db`).
+    #[cfg(feature = "vtab_db")]
+    pub db: u8,
     pub idx_num: i32,
     pub idx_str: AVec<u8>,
     /// Table-valued-function arguments written (they bind to the
@@ -262,6 +266,19 @@ pub struct VtSrc {
     /// rowid once (the pin's multi-index OR).
     #[cfg(feature = "fts5")]
     pub ors: AVec<OrBranch>,
+}
+
+#[cfg(feature = "vtab_db")]
+impl VtSrc {
+    /// Another database runs its filter (each branch of an OR is one of
+    /// these itself).
+    pub fn away(&self) -> bool {
+        #[cfg(feature = "fts5")]
+        if !self.ors.is_empty() {
+            return false;
+        }
+        self.db != 0
+    }
 }
 
 /// One branch of [`VtSrc::ors`].
@@ -558,8 +575,12 @@ impl Vtab for Module {
                     .collect();
                 let (tabname, ty) = match words.as_slice() {
                     // The three-argument form names another database's
-                    // table, which only a TEMP vocab table may (refused
-                    // with TEMP vocab tables).
+                    // table, which only a TEMP vocab table may
+                    // (`Connection::vt_scoped`).
+                    [d, t, ty] => {
+                        tab.schema = d.clone();
+                        (t, ty)
+                    }
                     [t, ty] => (t, ty),
                     _ => return Err(SchemaKind::Fts5Definition),
                 };
@@ -592,10 +613,17 @@ impl Vtab for Module {
             }
             #[cfg(feature = "fts4")]
             Module::Fts4aux => {
-                let [t] = args else {
-                    return Err(SchemaKind::Fts4Definition);
+                // (`fts4aux(db, table)`: a TEMP table's alone, as
+                // fts5vocab's.)
+                let t = match args {
+                    [t] => t,
+                    [d, t] => {
+                        tab.schema = crate::fts3::tok::dequote(d);
+                        t
+                    }
+                    _ => return Err(SchemaKind::Fts4Definition),
                 };
-                tab.schema = crate::fts3::tok::dequote(t);
+                tab.vocab = Some(alloc::boxed::Box::new((crate::fts3::tok::dequote(t), 0)));
                 for n in [&b"term"[..], b"col", b"documents", b"occurrences"] {
                     tab.cols.push(VCol::new(n, b"", false));
                 }
@@ -837,7 +865,7 @@ impl Module {
                 }
                 Ok(())
             }
-            Module::Fts4aux if args.len() != 1 => {
+            Module::Fts4aux if args.len() != 1 && args.len() != 2 => {
                 let mut m = AVec::new();
                 m.extend_from_slice(b"invalid arguments to fts4aux constructor");
                 Err(m)
@@ -1056,9 +1084,13 @@ fn fts5_best_index(tab: &VTab, info: &mut IndexInfo) -> Result<(), BestErr> {
     // FTS5_BI_ORDER_RANK (1) / FTS5_BI_ORDER_ROWID (2), and
     // FTS5_BI_ORDER_DESC (4).
     if let [(c, desc)] = info.order.as_slice() {
+        #[cfg(feature = "fts5_options")]
+        let unordered = *desc && tab.fts.as_deref().is_some_and(|f| f.tokendata);
+        #[cfg(not(feature = "fts5_options"))]
+        let unordered = false;
         let flag = if *c == ncol + 1 && s.iter().any(|b| matches!(b, b'M' | b'L' | b'G')) {
             1
-        } else if *c == -1 {
+        } else if *c == -1 && !unordered {
             2
         } else {
             0

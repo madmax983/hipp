@@ -254,6 +254,17 @@ pub enum ScalarFn {
     /// first argument is a full-text table's hidden column.
     #[cfg(feature = "fts5")]
     Fts5(crate::fts5::aux::AuxFn),
+    /// `fts5_locale(locale, text)`: a value a `locale=1` table stores
+    /// with its locale (`config::locale_value`).
+    #[cfg(feature = "fts5_options")]
+    Fts5Locale,
+    /// `fts5_insttoken(query)`: its argument (the subtype the pin gives
+    /// it is read by extension functions only).
+    #[cfg(feature = "fts5_options")]
+    Fts5Insttoken,
+    /// `fts5_source_id()`.
+    #[cfg(feature = "fts5_options")]
+    Fts5SourceId,
     /// `snippet()`, `offsets()`, `matchinfo()` and `optimize()` of an
     /// fts3 / fts4 table (leaf `fts4`).
     #[cfg(feature = "fts4")]
@@ -432,6 +443,13 @@ impl ScalarFn {
                 | ScalarFn::CompileoptionUsed
                 | ScalarFn::CompileoptionGet
         ) || {
+            #[cfg(feature = "fts5_options")]
+            {
+                matches!(self, ScalarFn::Fts5Locale | ScalarFn::Fts5Insttoken)
+            }
+            #[cfg(not(feature = "fts5_options"))]
+            false
+        } || {
             #[cfg(feature = "datetime")]
             {
                 matches!(self, ScalarFn::Date(d) if d.nondeterministic())
@@ -3610,6 +3628,16 @@ fn scalar_fn(name: &[u8]) -> Option<ScalarFn> {
         if let Some(a) = crate::fts5::aux::AuxFn::lookup(name) {
             return Some(ScalarFn::Fts5(a));
         }
+        #[cfg(feature = "fts5_options")]
+        for (n, f) in [
+            (&b"fts5_locale"[..], ScalarFn::Fts5Locale),
+            (b"fts5_insttoken", ScalarFn::Fts5Insttoken),
+            (b"fts5_source_id", ScalarFn::Fts5SourceId),
+        ] {
+            if eq_ci(name, n) {
+                return Some(f);
+            }
+        }
         #[cfg(feature = "fts4")]
         {
             if eq_ci(name, b"fts3_tokenizer") {
@@ -3651,6 +3679,12 @@ fn arity(f: ScalarFn) -> (usize, usize) {
         ScalarFn::Match => (2, 2),
         #[cfg(feature = "fts5")]
         ScalarFn::Fts5(_) => (1, usize::MAX),
+        #[cfg(feature = "fts5_options")]
+        ScalarFn::Fts5Locale => (2, 2),
+        #[cfg(feature = "fts5_options")]
+        ScalarFn::Fts5Insttoken => (1, 1),
+        #[cfg(feature = "fts5_options")]
+        ScalarFn::Fts5SourceId => (0, 0),
         #[cfg(feature = "fts4")]
         ScalarFn::Fts3(a) => match a {
             crate::fts3::aux::AuxFn::Snippet => (1, usize::MAX),
@@ -5581,6 +5615,9 @@ pub(crate) fn plan_subs_reading(p: &SubPlan, root: u32, out: &mut AVec<usize>) {
     for c in cores.iter() {
         for s in c.sources.iter() {
             match &s.derived {
+                // (A virtual table has an empty derived plan.)
+                #[cfg(feature = "vtab")]
+                Some(_) if s.vt.is_some() => direct |= root == 0,
                 Some(d) => plan_subs_reading(d, root, out),
                 None if s.rec != 0 => {}
                 None => direct |= s.root == root,
@@ -6550,6 +6587,10 @@ pub struct Env {
     pub(crate) flags: alloc::rc::Rc<core::cell::Cell<u32>>,
     #[cfg(feature = "sql")]
     pub last_rowid: core::cell::Cell<i64>,
+    /// A statement counted its changes (`finish`) since this was
+    /// cleared.
+    #[cfg(all(feature = "vtab_db", feature = "fts5"))]
+    pub counted: core::cell::Cell<bool>,
     #[cfg(feature = "sql")]
     pub changes: core::cell::Cell<i64>,
     #[cfg(feature = "sql")]
@@ -6582,6 +6623,9 @@ pub struct Env {
     /// `snippet()` read. `Statement::step` drops the ones it added.
     #[cfg(feature = "fts5")]
     pub fts_rows: crate::fts5::aux::AuxRows,
+    /// What marks this connection's `fts5_locale()` values.
+    #[cfg(feature = "fts5_options")]
+    pub locale_hdr: crate::fts5::config::LocaleHdr,
     /// The database's text encoding (v0.16, `utf16`): what the
     /// BINARY collation, hex(), CAST(... AS BLOB) and blob-to-text
     /// conversions see (`crate::utf16`).
@@ -6675,6 +6719,8 @@ impl Env {
             )),
             #[cfg(feature = "sql")]
             last_rowid: core::cell::Cell::new(0),
+            #[cfg(all(feature = "vtab_db", feature = "fts5"))]
+            counted: core::cell::Cell::new(false),
             #[cfg(feature = "sql")]
             changes: core::cell::Cell::new(0),
             #[cfg(feature = "sql")]
@@ -6691,6 +6737,19 @@ impl Env {
             json_docs: core::cell::RefCell::new(AVec::new()),
             #[cfg(feature = "fts5")]
             fts_rows: core::cell::RefCell::new(AVec::new()),
+            #[cfg(feature = "fts5_options")]
+            locale_hdr: {
+                // (Its own stream: `random()`'s draws do not move.)
+                let p = crate::func::Prng::new(seed ^ 0x6c6f_6361_6c65_6864);
+                let mut h = [0; 16];
+                for (d, s) in h
+                    .iter_mut()
+                    .zip((0..2).flat_map(|_| p.next_u64().to_le_bytes()))
+                {
+                    *d = s;
+                }
+                h
+            },
             #[cfg(feature = "utf16")]
             enc: core::cell::Cell::new(crate::record::TextEnc::Utf8),
             #[cfg(feature = "datetime")]
@@ -6742,10 +6801,10 @@ impl Env {
             .set(self.total_changes.get().saturating_add(n));
     }
 
-    /// A module's internal statement changed `n` rows (leaf `fts4`):
+    /// A module's internal statement changed `n` rows (leaf `fts5`):
     /// they join `total_changes()`, and are `changes()` too unless
     /// the statement that caused it counts its own.
-    #[cfg(feature = "fts4")]
+    #[cfg(feature = "fts5")]
     pub fn nested(&self, n: i64) {
         self.changes.set(n);
         self.total_changes
@@ -6788,6 +6847,8 @@ impl Env {
     pub fn finish(&self, ok: bool) {
         let n = if ok { self.pending.get() } else { 0 };
         self.changes.set(n);
+        #[cfg(all(feature = "vtab_db", feature = "fts5"))]
+        self.counted.set(true);
         self.total_changes
             .set(self.total_changes.get().saturating_add(n));
         self.pending.set(0);
@@ -8309,6 +8370,8 @@ fn eval_scalar16<E>(
         f,
         F::Coalesce | F::Nullif | F::Iif | F::MinN | F::MaxN | F::Likely | F::Typeof
     );
+    #[cfg(feature = "fts5_options")]
+    let pass = pass || f == F::Fts5Insttoken;
     if !pass {
         for (i, x) in vs.as_mut_slice().iter_mut().enumerate() {
             // A BLOB the function reads as bytes, or (sign() and
@@ -8503,6 +8566,21 @@ fn scalar_values<E>(
             });
         }
         ScalarFn::Fts5(a) => return fts5_aux::<E>(a, v, ctx),
+        #[cfg(feature = "fts5_options")]
+        ScalarFn::Fts5Locale => {
+            let (Some(env), [l, t]) = (ctx.env, v) else {
+                return Err(Error::Unsupported);
+            };
+            return Ok(crate::fts5::config::locale_value(&env.locale_hdr, l, t));
+        }
+        #[cfg(feature = "fts5_options")]
+        ScalarFn::Fts5Insttoken => return Ok(v.first().cloned().unwrap_or(OwnedValue::Null)),
+        #[cfg(feature = "fts5_options")]
+        ScalarFn::Fts5SourceId => {
+            let mut s: AVec<u8> = b"fts5: ".iter().copied().collect();
+            s.extend_from_slice(crate::func::SOURCE_ID);
+            return Ok(OwnedValue::Text(s));
+        }
         #[cfg(feature = "fts4")]
         ScalarFn::Fts3(a) => return fts3_aux::<E>(a, v, ctx),
         #[cfg(feature = "fts4")]

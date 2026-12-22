@@ -4,7 +4,7 @@
 hipp = { git = "https://github.com/madmax983/hipp", default-features = false, features = ["max"] }
 ```
 
-**Budget:** 1 MiB of code on thumbv7em (ratchet 1,035,156 B). `no_std`.
+**Budget:** 1 MiB of code on thumbv7em (ratchet 1,038,620 B). `no_std`.
 **Example:** [`examples/max.rs`](../../examples/max.rs).
 
 ```bash
@@ -304,7 +304,12 @@ The modules are `generate_series` (eponymous) and `dbstat` (eponymous, or
 `CREATE VIRTUAL TABLE ... USING dbstat(schema)`). A file holding a virtual
 table of a module hipp lacks still opens. Only statements touching that
 table are refused ("no such module"). `Config::max_vtab_rows` bounds how many
-rows a statement may hold in memory.
+rows a statement may hold in memory. Virtual tables in TEMP or attached
+databases are in [xl](xl.md#virtual-tables-in-temp-and-attached-databases-vtab_db).
+
+`PRAGMA integrity_check` runs each virtual table's own check. An index on a
+shadow table (SQLite can make one, hipp refuses to) blocks writes to its
+virtual table, because hipp would not keep it up to date.
 
 ## R*Tree (`rtree`)
 
@@ -324,8 +329,8 @@ ok
 `rtree` and `rtree_i32` tables take 1 to 5 dimensions and auxiliary
 `+columns`. The shadow tables are byte-compatible with SQLite's (same node
 layout, split algorithm and float32 rounding), and `rtreecheck()`,
-`rtreenode()` and `rtreedepth()` are provided. Geometry callbacks (`MATCH`)
-are refused.
+`rtreenode()` and `rtreedepth()` are provided. `INSERT ... RETURNING` and
+`UPDATE ... FROM` work. Geometry callbacks (`MATCH`) are refused.
 
 ## FTS5 full-text search (`fts5`)
 

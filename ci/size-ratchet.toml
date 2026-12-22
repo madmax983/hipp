@@ -263,7 +263,8 @@ justify_over = 4096
 # +112 B (v0.17, #65): parameters in a table-valued function's arguments
 # are bound (they read as NULL).
 # Merged (13 parity PRs, #109 to #125): measured 507,032.
-ratchet = 507032
+# -16 B (v0.17, virtual tables in every database).
+ratchet = 507016
 budget = 524288
 statics_budget = 8192
 justify_over = 16384
@@ -535,7 +536,12 @@ justify_over = 16384
 # +168 B (v0.17, #65): parameters in a table-valued function's arguments
 # are bound (they read as NULL); a failed ATTACH names the file.
 # Merged (13 parity PRs, #109 to #125): measured 1,035,156.
-ratchet = 1035156
+# +3,464 B (v0.17, virtual tables in every database, the ungated part;
+# STATUS.md): R*Tree and fts5 checks in integrity_check (~2.9 KB), fts5's
+# shadow writes counted, RETURNING over the written virtual table, R*Tree
+# RETURNING / UPDATE FROM. Renames past views and triggers went to the xl
+# leaf `vtab_alter` (-3.1 KB here).
+ratchet = 1038620
 budget = 1048576
 statics_budget = 8192
 justify_over = 32768
@@ -798,7 +804,9 @@ justify_over = 32768
 # are bound (they read as NULL); a failed ATTACH names the file.
 # Merged (13 parity PRs, #109 to #125): measured 1,473,944,
 # +270,036 B on main. Justified in STATUS.md.
-ratchet = 1473944
+# +22,172 B (v0.17; STATUS.md): the leaves `vtab_db`, `fts5_options`
+# and `vtab_alter`, and max's +3,464 B.
+ratchet = 1496116
 # (1.5 MiB since 2026-12-23, 1.25 MiB before: ADR 0004.)
 budget = 1572864
 statics_budget = 8192

@@ -2977,7 +2977,7 @@ impl<S: Storage> Statement<'_, S> {
             // is explained there (v0.17, #96).
             #[cfg(feature = "temp_triggers")]
             if self.conn.att_crosses(db, p.sql.as_slice()).0 {
-                let mut lent = self.conn.lend_names(p.ext.as_slice())?;
+                let mut lent = self.conn.lend_names(p.ext.as_slice(), false).await?;
                 let g = super::trigger::xdb::RotIn::new(self.conn, db);
                 let fut: core::pin::Pin<
                     Box<dyn core::future::Future<Output = Result<EqpRows, S::Error>> + '_>,

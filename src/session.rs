@@ -176,6 +176,8 @@ mod trust;
 mod unfold;
 #[cfg(feature = "vtab")]
 mod vtab;
+#[cfg(feature = "vtab_db")]
+mod vtab_db;
 #[cfg(all(feature = "sql", feature = "indexes"))]
 mod xfer;
 #[cfg(feature = "expr_index")]
@@ -1731,6 +1733,13 @@ pub struct Connection<S: Storage> {
     /// nothing, and so counts into the next segment's `nEntry`).
     #[cfg(feature = "fts5")]
     fts_rows: AVec<(AVec<u8>, u64)>,
+    /// A statement here opened a statement journal, which flushes the
+    /// pending terms of every database's tables (`fts_spread`).
+    #[cfg(all(feature = "vtab_db", feature = "fts5"))]
+    fts_opened: bool,
+    /// `fts5_schema_reset` ran here and not yet on the other databases.
+    #[cfg(all(feature = "vtab_db", any(feature = "fts5_delete", feature = "fts4")))]
+    fts_reset: bool,
     /// Per fts5 table, the `version` the running statement holds (the
     /// pin's `Fts5Config::iVersion`, loaded when the statement starts:
     /// a `delete-all` writes 4 under it; v0.17, `fts5_delete`).
@@ -1854,6 +1863,10 @@ impl<S: Storage> Connection<S> {
             fts: AVec::new(),
             #[cfg(feature = "fts5")]
             fts_rows: AVec::new(),
+            #[cfg(all(feature = "vtab_db", feature = "fts5"))]
+            fts_opened: false,
+            #[cfg(all(feature = "vtab_db", any(feature = "fts5_delete", feature = "fts4")))]
+            fts_reset: false,
             #[cfg(feature = "fts5_delete")]
             fts_ver: AVec::new(),
             #[cfg(feature = "fts5_delete")]
@@ -5845,6 +5858,10 @@ impl<S: Storage> Connection<S> {
         // planner.
         #[cfg(feature = "vtab")]
         if self.vtab_named(tname).is_some() {
+            return Err(Error::Unsupported);
+        }
+        #[cfg(feature = "vtab_db")]
+        if self.vt_away_from(&stmt.from.as_slice()[0], arena) {
             return Err(Error::Unsupported);
         }
         let t = match self.catalog.find(&self.catalog_arena, tname) {
@@ -10049,6 +10066,14 @@ impl<'c, S: Storage> Statement<'c, S> {
         {
             let level = self.conn.pager.sp_depth();
             kept!(self.conn.fts_savepoint(level).await)?;
+            #[cfg(feature = "vtab_db")]
+            {
+                self.conn.fts_opened = true;
+                self.conn.env.counted.set(false);
+                if self.conn.own_main() {
+                    kept!(self.conn.fts_spread(None).await)?;
+                }
+            }
             Some(self.conn.fts.clone())
         } else {
             None
@@ -10238,6 +10263,11 @@ impl<'c, S: Storage> Statement<'c, S> {
             self.conn.mirror_temp(sql.as_slice()).await;
             #[cfg(feature = "attach")]
             self.conn.mirror_att(sql.as_slice()).await;
+        }
+        // (The pin reloads every database's schema at once.)
+        #[cfg(all(feature = "vtab_db", any(feature = "fts5_delete", feature = "fts4")))]
+        if !matches!(r, Ok(Step::Row)) {
+            self.conn.fts_spread_reset();
         }
         // Outside a transaction no attached database is in use
         // (v0.16, `attach`: DETACH's "database is locked").
@@ -10600,8 +10630,8 @@ impl<'c, S: Storage> Statement<'c, S> {
         self.conn.explicit_txn = false;
         #[cfg(feature = "fts5")]
         {
+            // (The tables it wrote: `fts_rows` holds the others'.)
             self.conn.fts.clear();
-            self.conn.fts_rows.clear();
         }
         self.phase = Phase::Done;
         Ok(Step::Done)
@@ -11366,6 +11396,9 @@ impl<'c, S: Storage> Statement<'c, S> {
                 Plan::Insert { root, .. }
                 | Plan::Update { root, .. }
                 | Plan::Delete { root, .. } => Some(*root),
+                // (A virtual table's sources have root 0.)
+                #[cfg(feature = "vtab")]
+                Plan::Vtab(_) => Some(0),
                 _ => None,
             };
             let mut per_row = AVec::new();
@@ -11548,6 +11581,12 @@ impl<'c, S: Storage> Statement<'c, S> {
         &mut self,
         #[allow(unused_mut)] mut e: Error<S::Error>,
     ) -> Error<S::Error> {
+        // (The statement kept what it wrote: `exec_fts5_write`.)
+        #[cfg(feature = "fts5")]
+        if self.fts_kept {
+            self.conn.env.finish(false);
+            return e;
+        }
         #[cfg(feature = "triggers")]
         if self.trigger_failed(&mut e).await {
             return e;
@@ -18159,11 +18198,8 @@ impl<'c, S: Storage> Statement<'c, S> {
             Plan::Explain(_) => 4,
             #[cfg(all(feature = "explain", feature = "vm"))]
             Plan::Bytecode(_) => 8,
-            #[cfg(feature = "fts5")]
-            Plan::Vtab(v) => match &**v {
-                vtab::VtPlan::Fts5Write(w) => w.returning.len(),
-                _ => 0,
-            },
+            #[cfg(any(feature = "rtree", feature = "fts5"))]
+            Plan::Vtab(v) => v.returns(),
             _ => 0,
         }
     }

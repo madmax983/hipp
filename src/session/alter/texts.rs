@@ -70,6 +70,12 @@ enum What {
     View {
         sql: AVec<u8>,
     },
+    /// A virtual table: its module and what it declares.
+    #[cfg(feature = "vtab")]
+    Vtab {
+        module: AVec<u8>,
+        tab: Box<crate::vtab::VTab>,
+    },
 }
 
 /// One object a text reaches: a table or view (`Db::objs`), or a
@@ -138,6 +144,20 @@ fn db_of<T: Storage>(c: &Connection<T>, name: &[u8]) -> Db {
                 sql: copy_vec(handle_bytes(ca, v.sql)),
             },
         });
+    }
+    #[cfg(feature = "vtab")]
+    for v in c.catalog.vtabs.iter() {
+        // (`vtab_named`: with the columns an fts4 table takes from its
+        // content table.)
+        if let Some(Ok((tab, _))) = c.vtab_named(handle_bytes(ca, v.name)) {
+            objs.push(Obj {
+                name: copy_vec(handle_bytes(ca, v.name)),
+                what: What::Vtab {
+                    module: copy_vec(handle_bytes(ca, v.module)),
+                    tab: Box::new(tab),
+                },
+            });
+        }
     }
     Db {
         name: copy_vec(name),
@@ -293,7 +313,18 @@ impl Env {
                 let n = handle_bytes(arena, *h);
                 let cte = tok_index(toks, *h).is_some_and(|i| schema_tok(toks, i).is_none())
                     && ctes.iter().any(|c| eq_ci(handle_bytes(arena, *c), n));
-                if *kind == Kind::Object && !cte {
+                // (`FROM f(...)` may be a virtual table's name.)
+                let object = match kind {
+                    Kind::Object => true,
+                    #[cfg(feature = "vtab")]
+                    Kind::Func => self.find(None, n, own).is_some_and(|(d, o)| {
+                        let db = self.dbs.as_slice().get(d);
+                        let obj = db.and_then(|x| x.objs.as_slice().get(o));
+                        obj.is_some_and(|o| matches!(o.what, What::Vtab { .. }))
+                    }),
+                    _ => false,
+                };
+                if object && !cte {
                     one(*h, toks, shift);
                 }
             }
@@ -378,6 +409,9 @@ impl Env {
                 sql.extend_from_slice(if *rowid { b")" } else { b") WITHOUT ROWID" });
                 Ok((!cols.is_empty()).then_some((sql, AVec::new())))
             }
+            // `Texts::connect` declares it.
+            #[cfg(feature = "vtab")]
+            What::Vtab { .. } => Ok(None),
             What::View { sql } => {
                 let Ok(body) =
                     self.rename(sql.as_slice(), Some(d).filter(|d| *d != TEMP), arena, lim)
@@ -415,7 +449,7 @@ struct Traced {
 }
 
 /// The TEMP texts an ALTER TABLE edits, and where they resolve.
-pub(super) struct Texts {
+pub(in crate::session) struct Texts {
     env: Env,
     /// The altered table's database.
     db: usize,
@@ -483,6 +517,41 @@ impl Texts {
                 }
             }
         }
+        #[cfg(feature = "vtab")]
+        self.connect()?;
+        Ok(())
+    }
+
+    /// Declare the virtual tables among `made` in the scratch
+    /// connection: only its catalog has them (no text is run), so each
+    /// CREATE there forgets them. Their hidden columns keep their names,
+    /// an FTS table's own one included.
+    #[cfg(feature = "vtab")]
+    fn connect(&mut self) -> Result<(), MemError> {
+        for (i, d) in self.env.dbs.iter().enumerate() {
+            for o in d.objs.iter() {
+                let What::Vtab { module, tab } = &o.what else {
+                    continue;
+                };
+                let name = scratch_name(i, o.name.as_slice());
+                let c = &mut *self.scratch;
+                if !self.made.iter().any(|m| m.as_slice() == name.as_slice())
+                    || c.catalog
+                        .find_vtab(&c.catalog_arena, name.as_slice())
+                        .is_some()
+                {
+                    continue;
+                }
+                let ca = &c.catalog_arena;
+                c.catalog.vtabs.push(crate::schema::VtabDef {
+                    name: ca.alloc_copy_handle(name.as_slice())?,
+                    sql: ca.alloc_copy_handle(&[])?,
+                    module: ca.alloc_copy_handle(module.as_slice())?,
+                    args: AVec::new(),
+                    tab: Ok((**tab).clone()),
+                });
+            }
+        }
         Ok(())
     }
 
@@ -532,7 +601,7 @@ impl Texts {
 
     /// `row`, of a TEMP view or trigger, as `op` on `table` leaves it:
     /// its `tbl_name` and text.
-    pub(super) async fn edit<E>(
+    pub(in crate::session) async fn edit<E>(
         &mut self,
         row: &Row,
         table: &[u8],
@@ -627,13 +696,13 @@ async fn scratch(env: &Env) -> Result<Box<Connection<MemStorage>>, MemError> {
 }
 
 /// Whether a schema row is a view's or a trigger's.
-pub(super) fn is_text(row: &Row) -> bool {
+pub(in crate::session) fn is_text(row: &Row) -> bool {
     row.sql.is_some() && (eq_ci(row.ty.as_slice(), b"view") || eq_ci(row.ty.as_slice(), b"trigger"))
 }
 
 /// The TEMP schema's side of an ALTER TABLE of another database's
 /// table: its rows, and those the ALTER changed.
-pub(super) struct TempSide {
+pub(in crate::session) struct TempSide {
     texts: Texts,
     rows: AVec<Row>,
     changed: AVec<Change>,
@@ -684,7 +753,7 @@ impl<S: Storage> Connection<S> {
 
     /// Before an ALTER TABLE of this database's `table`: every TEMP
     /// view and trigger must resolve, and its text is edited.
-    pub(super) async fn alter_temp(
+    pub(in crate::session) async fn alter_temp(
         &mut self,
         table: &[u8],
         op: &AlterOp,
@@ -718,7 +787,7 @@ impl<S: Storage> Connection<S> {
 
     /// After it: every TEMP view and trigger must still resolve. Then
     /// the TEMP schema's rows are written, in the statement's frame.
-    pub(super) async fn alter_temp_end(
+    pub(in crate::session) async fn alter_temp_end(
         &mut self,
         t: TempSide,
         op: &AlterOp,
@@ -763,13 +832,16 @@ impl<S: Storage> Connection<S> {
 
     /// The TEMP database's own texts, for an ALTER TABLE of its table
     /// (`TrigState::env`, which main gave it).
-    pub(super) async fn own_texts(&mut self, legacy: bool) -> Result<Option<Texts>, S::Error> {
+    pub(in crate::session) async fn own_texts(
+        &mut self,
+        legacy: bool,
+    ) -> Result<Option<Texts>, S::Error> {
         let env = self.trig.env.take();
         Texts::open(env.filter(|_| self.is_temp), None, legacy).await
     }
 
     /// After it: they must still resolve.
-    pub(super) async fn own_texts_end(
+    pub(in crate::session) async fn own_texts_end(
         &mut self,
         mut texts: Texts,
         op: &AlterOp,

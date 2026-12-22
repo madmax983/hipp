@@ -47,6 +47,8 @@ sql,functions,vm
 sql,locking
 std,sql,locking
 max,error_text,functions
+sql,vtab,attach,vtab_db
+sql,vtab,attach,rtree,without_rowid,math,fts5,vtab_db
 sql,indexes,expr_index,planner
 query,vm
 sql,vm
@@ -66,3 +68,8 @@ max
 std,max
 xl
 std,xl
+sql,vtab,without_rowid,math,fts5,fts5_delete,fts5_options
+sql,vtab,rtree,triggers,vtab_alter
+sql,vtab,rtree,temp_triggers,vtab_alter
+sql,vtab,fts4,temp_triggers,vtab_db,pragma_settings
+sql,vtab,rtree,vtab_db

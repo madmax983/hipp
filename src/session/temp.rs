@@ -394,6 +394,8 @@ pub(super) fn ast_names(
             select_names(select, out, ctes);
             return Some((*name, false));
         }
+        #[cfg(feature = "vtab")]
+        Ast::CreateVirtual { name, .. } => return Some((*name, false)),
         Ast::CreateIndex { name, table, .. } => {
             out.push((*table, Kind::Object));
             return Some((*name, true));
@@ -498,6 +500,18 @@ pub(super) fn eponymous(n: &[u8]) -> bool {
     cfg!(feature = "vtab") && eq_ci(n, b"dbstat")
 }
 
+/// `n` is a table-valued function of a module (the pin ignores its
+/// qualifier).
+fn eponymous_fn(n: &[u8]) -> bool {
+    #[cfg(feature = "vtab_db")]
+    return crate::vtab::Module::lookup(n).is_some_and(|m| crate::vtab::Vtab::eponymous(&m));
+    #[cfg(not(feature = "vtab_db"))]
+    {
+        let _ = n;
+        false
+    }
+}
+
 /// `n` names `pragma_integrity_check` / `pragma_quick_check` (v0.17,
 /// with `vtab` and `attach`): main runs every statement reading one,
 /// whatever its qualifier or arguments, since its check reads every
@@ -535,6 +549,20 @@ pub(super) fn view_head(t: &[Token], vh: ABytes, arena: &Arena) -> Option<(usize
         t.get(as_at)?.offset,
         t.get(as_at + 1)?.offset,
     ))
+}
+
+/// Whether `ast` reads its tables (and does not drop or alter one).
+#[cfg(feature = "vtab_db")]
+fn created_or_read(ast: &Ast) -> bool {
+    matches!(
+        ast,
+        Ast::Select(_)
+            | Ast::With { .. }
+            | Ast::Insert { .. }
+            | Ast::Update { .. }
+            | Ast::Delete { .. }
+            | Ast::CreateTable { .. }
+    )
 }
 
 pub(super) fn is_temp_schema_name(n: &[u8]) -> bool {
@@ -912,7 +940,9 @@ impl<S: Storage> Connection<S> {
             let on_main = ic_fn(n) || (main_reads && prag_fn(n));
             if *kind == Kind::Func || ic_fn(n) || prag_fn(n) {
                 // (Its `temp.` qualifier is ignored on main.)
-                if on_main && let Some(i) = i {
+                if (on_main || eponymous_fn(n))
+                    && let Some(i) = i
+                {
                     routed.push(i);
                 }
                 main += usize::from(
@@ -954,6 +984,12 @@ impl<S: Storage> Connection<S> {
             };
             if let (Some(true), Some(c)) = (q, i.and_then(|i| qual_cut(t, i))) {
                 cuts.push(c);
+            }
+            // One that reads another database is read by main
+            // (`session::vtab_db`).
+            #[cfg(feature = "vtab_db")]
+            if in_temp && self.vt_in(1, n).1 && created_or_read(&ast) {
+                main += 1;
             }
             if in_temp && *kind == Kind::Object && self.temp_view(n).is_some() {
                 views.push(copy_vec(n));
@@ -1118,6 +1154,10 @@ impl<S: Storage> Connection<S> {
             if let Some(f) = self.fed_route(&ast, &text, t, create_temp, arena)? {
                 return Ok(Route::TempFed(Box::new(f)));
             }
+        }
+        #[cfg(feature = "vtab_db")]
+        if create_temp {
+            self.vt_check(&ast, arena)?;
         }
         let to_temp = create_temp || (temp > 0 && main == 0 && created.is_none());
         if !to_temp {
@@ -1615,6 +1655,10 @@ impl<S: Storage> Connection<S> {
             c.prag.foreign_keys = p.foreign_keys;
             c.prag.recursive_triggers = p.recursive_triggers;
             c.prag.ignore_checks = p.ignore_checks;
+            #[cfg(feature = "vtab_db")]
+            {
+                c.prag.writable_schema = p.writable_schema;
+            }
             c.prag.busy_timeout = p.busy_timeout;
             c.prag.like_redefined = p.like_redefined;
             c.env.case_like.set(like);
@@ -1634,7 +1678,16 @@ impl<S: Storage> Connection<S> {
     /// database to the temp database too.
     pub(super) async fn mirror_temp(&mut self, sql: &[u8]) {
         if let Some(c) = self.temp.as_deref_mut() {
+            #[cfg(all(feature = "vtab_db", feature = "fts5"))]
+            let mut tally = super::vtab_db::Tally::new(&self.env);
+            #[cfg(all(feature = "vtab_db", feature = "fts5"))]
+            tally.enter(&c.env);
             let _ = run_temp(c, sql).await;
+            #[cfg(all(feature = "vtab_db", feature = "fts5"))]
+            {
+                tally.leave(&c.env);
+                tally.apply(&self.env);
+            }
         }
     }
 }
@@ -1875,6 +1928,8 @@ impl<'c, S: Storage> Statement<'c, S> {
                 env.changes.set(ran.changes);
                 env.total_changes.set(total.saturating_add(ran.added));
             }
+            #[cfg(all(feature = "vtab_db", feature = "fts5"))]
+            self.conn.fts_spread(Some(last)).await?;
             // A failure that ended the temp database's transaction
             // (OR ROLLBACK, an I/O-class error) ends the main one.
             if r.is_err() && ran.ended && self.conn.explicit_txn {
