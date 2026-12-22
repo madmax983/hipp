@@ -672,6 +672,13 @@ pub struct FromSource {
     /// false from the parser.
     #[cfg(feature = "planner")]
     pub vflat: bool,
+    /// The pin's query flattener merges this FROM subquery into its
+    /// reader (v0.17, `json`; `session::cte`'s `flattens`, whether or
+    /// not hipp's own flattener follows): a column that is a
+    /// `json_each` value keeps its JSON subtype there
+    /// (`jsub::mark_derived`). False from the parser.
+    #[cfg(feature = "json")]
+    pub merged: bool,
 }
 
 /// A FROM source's (or an UPDATE / DELETE target's) index clause

@@ -16,6 +16,7 @@ sql,window
 sql,triggers
 sql,foreign_keys
 sql,json
+sql,json_constraints
 sql,expr_index
 sql,without_rowid
 sql,utf16

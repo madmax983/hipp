@@ -235,6 +235,14 @@ async fn json(db: &mut Db) {
         &["4B13311761|[1,\"a\"]"],
     )
     .await;
+    // A nested JSON value stays JSON through a subquery, an aggregate
+    // or a compound, as `subtype()` shows.
+    check(
+        db,
+        "SELECT json_array(max(v)), subtype(max(v)), subtype('[1]') FROM (SELECT value v FROM json_each('[[1],[2]]'))",
+        &["[[2]]|74|0"],
+    )
+    .await;
 }
 
 async fn expr_index(db: &mut Db) {

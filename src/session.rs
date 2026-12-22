@@ -1323,8 +1323,12 @@ fn plan_using<E>(
                 break;
             };
             if s.natural {
-                for (c, _) in src.columns.iter() {
-                    if left.iter().any(|l| l.column_index(c.as_slice()).is_some()) {
+                for (ci, (c, _)) in src.columns.iter().enumerate() {
+                    let on_left = |l: &crate::query::SourceDesc| {
+                        l.column_index(c.as_slice())
+                            .is_some_and(|k| !l.is_hidden(k))
+                    };
+                    if !src.is_hidden(ci) && left.iter().any(on_left) {
                         names.push(c.clone());
                     }
                 }
@@ -4875,6 +4879,14 @@ impl<S: Storage> Connection<S> {
                 Some(and_expr(hoisted, r))
             }
         };
+        #[cfg(feature = "json")]
+        let filter = {
+            let mut f = filter;
+            // (The pin's FROM clause of several sources is a subquery,
+            // which hides the columns: not told apart here.)
+            json_tvf::plan_json_cons(from_plans.as_mut_slice(), &fscope, (0, 0), &mut f)?;
+            f
+        };
         // (A row-value IN on the target's index: the pin's vector IN
         // loop, `mark_in_loops`.)
         #[cfg(feature = "planner")]
@@ -5048,6 +5060,8 @@ impl<S: Storage> Connection<S> {
             flat: false,
             #[cfg(feature = "planner")]
             vflat: false,
+            #[cfg(feature = "json")]
+            merged: false,
         };
         let mut descs = AVec::new();
         let mut offs = AVec::new();
@@ -5743,6 +5757,13 @@ impl<S: Storage> Connection<S> {
                 Some(and_expr(hoisted, r))
             }
         };
+        #[cfg(feature = "json")]
+        json_tvf::plan_json_cons(
+            sources.as_mut_slice(),
+            &cur,
+            (base_width, cur.first_src),
+            &mut filter,
+        )?;
         // v0.17 (`planner`): a join the planner orders asks its
         // virtual tables' xBestIndex once the order is known (below).
         #[cfg(all(feature = "vtab", feature = "planner"))]
@@ -6307,6 +6328,33 @@ impl<S: Storage> Connection<S> {
         {
             order_by.clear();
         }
+        // v0.17 (`json`): the pin stores the rows of a window query, and
+        // of a GROUP BY its loops do not deliver, which keep no JSON
+        // subtype.
+        #[cfg(feature = "json")]
+        {
+            #[cfg(feature = "window")]
+            let win = !crate::window::calls(items.as_slice(), order_by.as_slice()).is_empty();
+            #[cfg(not(feature = "window"))]
+            let win = false;
+            let sorted = !group_by.is_empty()
+                && !groups_delivered(sources.as_slice(), group_by.as_slice(), &cur);
+            if win || sorted {
+                let band = crate::query::RefRange {
+                    w: (base_width, cur.end().0),
+                    s: (0, 0),
+                };
+                for e in items
+                    .as_mut_slice()
+                    .iter_mut()
+                    .chain(group_by.as_mut_slice())
+                    .chain(having.iter_mut())
+                    .chain(order_by.as_mut_slice().iter_mut().map(|(e, _)| e))
+                {
+                    crate::jsub::drop_subtypes(e, band, win, sorted);
+                }
+            }
+        }
         // v0.16 (`json`, `vtab`): what a lateral `json_each` or
         // virtual table may drop from the rows it joins onto; and
         // (`vtab`) each virtual table's constraints (its xBestIndex).
@@ -6556,6 +6604,15 @@ impl<S: Storage> Connection<S> {
         {
             desc.colls
                 .push(crate::query::expr_coll(v).unwrap_or_default());
+        }
+        #[cfg(feature = "json")]
+        {
+            if json_tvf::wants_reader_cons(&dplan) {
+                return Err(Error::Unsupported);
+            }
+            if s.merged {
+                desc.marked = crate::jsub::mark_derived(&mut dplan);
+            }
         }
         descs.push(desc);
         #[cfg(feature = "planner")]
@@ -18410,6 +18467,48 @@ fn groups_adjacent(sources: &[SourcePlan], group_by: &[RExpr], base: usize) -> b
         return true;
     }
     groups_arrive_ordered(sources)
+}
+
+/// Whether the pin's loops over `sources` deliver the GROUP BY without
+/// a sorter (v0.17, `json`), as far as the plan says: `groups_adjacent`,
+/// a natural order EXPLAIN QUERY PLAN knows of, or (without the join
+/// planner) the first table's rowid with columns of that table after
+/// it.
+#[cfg(feature = "json")]
+fn groups_delivered(
+    sources: &[SourcePlan],
+    group_by: &[RExpr],
+    cur: &crate::query::ScopeGroup,
+) -> bool {
+    let base = cur.offsets.as_slice().first().copied().unwrap_or(0);
+    if groups_adjacent(sources, group_by, base) {
+        return true;
+    }
+    let Some(s) = sources.first() else {
+        return true;
+    };
+    #[cfg(feature = "planner")]
+    let known = sources.len() == 1 || s.eqp.joined;
+    #[cfg(not(feature = "planner"))]
+    let known = sources.len() == 1;
+    #[cfg(feature = "explain")]
+    if known && s.eqp.natural >= group_by.len() {
+        return true;
+    }
+    let rowid = |e: &RExpr| match skip_coll(e) {
+        RExpr::Rowid(r) => *r == cur.first_src,
+        _ => false,
+    };
+    let rest = crate::query::RefRange {
+        w: (base + s.ncols, cur.end().0),
+        s: (cur.first_src + 1, cur.first_src + sources.len()),
+    };
+    !known
+        && s.derived.is_none()
+        && group_by.first().is_some_and(rowid)
+        && !group_by
+            .iter()
+            .any(|e| crate::query::expr_refs_range(e, &rest))
 }
 
 /// Whether a query's rows arrive in its GROUP BY order

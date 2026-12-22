@@ -12,6 +12,8 @@
 //!   (tombstones) and `secure-delete`.
 //! - `temp_triggers`: TEMP triggers on main tables, whose bodies may
 //!   write main, TEMP and attached tables, undone together.
+//! - `json_constraints`: `FROM json_each WHERE json = ...`, the call's
+//!   arguments given by constraints on its hidden columns.
 //!
 //! The planner changes how fast a query runs, never what it returns:
 //! a `max` build answers every query here identically, in FROM order.
@@ -51,6 +53,7 @@ fn main() {
         compound_merge(&mut db).await;
         fts5_delete(&mut db).await;
         temp_triggers(&mut db).await;
+        json_constraints(&mut db).await;
     });
     println!("\nxl: ok");
 }
@@ -497,4 +500,28 @@ async fn temp_triggers(db: &mut Db) {
         .await
         .expect("open archive");
     check(&mut other, "SELECT item FROM gone", &["pen", "ink"]).await;
+}
+
+async fn json_constraints(db: &mut Db) {
+    section("Hidden columns of json_each (feature `json_constraints`)");
+    exec_all(
+        db,
+        &[
+            "CREATE TABLE note (id INTEGER PRIMARY KEY, tags TEXT)",
+            "INSERT INTO note (tags) VALUES ('[\"red\",\"big\"]'), ('[\"blue\"]')",
+        ],
+    )
+    .await;
+    check(
+        db,
+        "SELECT note.id, value FROM note JOIN json_each ON json = tags",
+        &["1|red", "1|big", "2|blue"],
+    )
+    .await;
+    check(
+        db,
+        "SELECT fullkey, value FROM json_each WHERE json = '{\"a\":[5,6]}' AND root = '$.a'",
+        &["$.a[0]|5", "$.a[1]|6"],
+    )
+    .await;
 }

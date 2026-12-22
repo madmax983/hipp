@@ -432,7 +432,12 @@ justify_over = 16384
 # +16 B (Bolt): table interior pages measure and write divider
 # varints without a per-cell allocation (bolt_overflow instructions
 # -9.8% at n=1000, dhat blocks -59.0%); codegen shift, tiny -160 B.
-ratchet = 1042272
+# +4,688 B (v0.17, JSON parity; ungated wrong answers): the subtype
+# through flattened FROM subqueries, min() / max() and scalar subqueries
+# (`jsub`), lost by a GROUP BY's sorter and windows; `subtype()`; the
+# refusal of hidden-column constraints, which are the `xl` leaf
+# `json_constraints`.
+ratchet = 1046960
 budget = 1048576
 statics_budget = 8192
 justify_over = 32768
@@ -623,7 +628,9 @@ justify_over = 32768
 # (+14,336 B over #9's figure).
 # -24 B (Bolt): table interior pages measure and write divider
 # varints without a per-cell allocation (bolt_overflow).
-ratchet = 1164276
+# +7,216 B (v0.17, JSON parity): most of max's +4,688 B, and the leaf
+# `json_constraints` (`json_tvf::plan_json_cons`, the IN calls).
+ratchet = 1171492
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768

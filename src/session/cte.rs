@@ -395,6 +395,8 @@ impl<S: Storage> Connection<S> {
             flat: false,
             #[cfg(feature = "planner")]
             vflat: false,
+            #[cfg(feature = "json")]
+            merged: false,
         };
         x.view::<S::Error>(&mut f, v)?;
         let cols = f.cte.map(|c| c.columns).unwrap_or_default();
@@ -884,6 +886,26 @@ impl Expander<'_> {
                 }
             }
         }
+        // The subqueries the pin merges into this reader, whose
+        // `json_each` values keep their subtype (v0.17, `json`).
+        #[cfg(feature = "json")]
+        if self.fixing && !self.returning {
+            for i in 0..n {
+                let next = from.get(i + 1).map(|f| f.kind);
+                if let Some(f) = from.get_mut(i) {
+                    f.merged = f
+                        .cte
+                        .as_ref()
+                        .is_none_or(|c| c.mat == 0 && matches!(c.rec, RecMark::None))
+                        && f.derived.as_deref().is_some_and(|d| {
+                            !core_win(d)
+                                && !d.compound.iter().any(|(_, c)| core_win(c))
+                                && flattens(d, o, f.kind, i, next, self.arena)
+                        });
+                    remerge(f, o, self.arena);
+                }
+            }
+        }
         // The flattener's choice, once every source's
         // materialization is settled (v0.17, `planner`).
         #[cfg(feature = "planner")]
@@ -1162,6 +1184,14 @@ impl Expander<'_> {
                     u32::MAX
                 };
             }
+            return Ok(());
+        }
+        // `FROM json_each WHERE json = ...` (v0.17, `json`): a call of
+        // no arguments, which the hidden columns' constraints give it
+        // (`json_tvf::plan_json_cons`).
+        #[cfg(feature = "json")]
+        if crate::json::tvf_kind(name.as_slice()) != 0 {
+            f.args = Some(AVec::new());
         }
         Ok(())
     }
@@ -1856,7 +1886,7 @@ fn flattens(
         c.values.is_empty() && !c.from.is_empty() && !c.distinct && !core_is_agg(c, arena)
     };
     if !d.compound.is_empty() {
-        return !lim
+        return !(lim && o.order)
             && !order
             && !o.agg
             && !o.distinct
@@ -1880,6 +1910,42 @@ fn flattens(
         return false;
     }
     true
+}
+
+/// Take `FromSource::merged` from what merged source `f` of reader `o`
+/// merged itself, when the pin, which flattens `f` first, then finds a
+/// reader it cannot merge that into (a LIMIT under an aggregate).
+#[cfg(feature = "json")]
+fn remerge(f: &mut crate::sql::FromSource, o: &Outer, arena: &Arena) {
+    let Some(d) = f.derived.as_deref_mut().filter(|_| f.merged) else {
+        return;
+    };
+    let limit = o.limit || d.limit.is_some();
+    let order = o.order || !d.order_by.is_empty();
+    let core = |c: &mut SelectStmt| {
+        let o = Outer {
+            nsrc: (o.nsrc + c.from.len()).saturating_sub(1),
+            filter: o.filter || c.filter.is_some(),
+            limit,
+            order,
+            ..*o
+        };
+        for j in 0..c.from.len() {
+            let next = c.from.as_slice().get(j + 1).map(|g| g.kind);
+            if let Some(g) = c.from.as_mut_slice().get_mut(j) {
+                let kind = g.kind;
+                g.merged &= g
+                    .derived
+                    .as_deref()
+                    .is_some_and(|d| flattens(d, &o, kind, j, next, arena));
+                remerge(g, &o, arena);
+            }
+        }
+    };
+    core(d);
+    for (_, c) in d.compound.as_mut_slice() {
+        core(c);
+    }
 }
 
 /// Whether the pin pushes a WHERE term of core `s` down into its

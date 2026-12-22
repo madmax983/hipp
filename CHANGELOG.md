@@ -5,6 +5,24 @@ All notable changes to hipp. Versions follow the milestones in
 
 ## Unreleased (0.17)
 
+### JSON parity: nested values, hidden columns, `subtype()`
+
+- Fixed wrong answers (every profile with `json`): a nested JSON value stays
+  JSON, not a quoted string, where SQLite keeps it: a `json_each` value read
+  through a FROM subquery, view or CTE that SQLite flattens, `min()` /
+  `max()` of any JSON value, and scalar subqueries, compound ones included
+  (`json_array((SELECT json('[1]') UNION ALL SELECT 'x'))` is `[[1]]`). It
+  becomes a string where SQLite loses it: after a GROUP BY that sorts, and
+  in a query with window functions.
+- NATURAL JOIN no longer matches the hidden columns of a table-valued
+  function or virtual table.
+- New function `subtype(X)`.
+- `t RIGHT JOIN json_each(t.a)` and `FULL JOIN` run (they were refused).
+- New leaf feature `json_constraints` (in `xl`, the default profile; `max`
+  has no room for it): `FROM json_each WHERE json = X`, `root = X`,
+  `json IN (...)`, and the same in ON, USING and `UPDATE ... FROM`. Without
+  it such a clause is refused. `FROM json_each` without one has no rows.
+
 ### Performance: table interior pages are written without a per-cell allocation
 
 - Rewriting a table B-tree interior page (on every leaf split) used to

@@ -6,7 +6,7 @@ hipp = { git = "https://github.com/madmax983/hipp" }   # default features: std +
 hipp = { git = "https://github.com/madmax983/hipp", default-features = false, features = ["xl"] }
 ```
 
-**Budget:** 1.25 MiB of code on thumbv7em (ratchet 1,164,300 B). `no_std`.
+**Budget:** 1.25 MiB of code on thumbv7em (ratchet 1,171,492 B). `no_std`.
 It is the default profile.
 **Example:** [`examples/xl.rs`](../../examples/xl.rs).
 
@@ -14,7 +14,7 @@ It is the default profile.
 cargo run --example xl --no-default-features --features xl
 ```
 
-xl is [max](max.md) plus the three leaves that do not fit max's 1 MiB
+xl is [max](max.md) plus the four leaves that do not fit max's 1 MiB
 (ADR 0004):
 
 | feature | adds |
@@ -22,6 +22,7 @@ xl is [max](max.md) plus the three leaves that do not fit max's 1 MiB
 | `planner` | SQLite's query planner past single-table access paths: cost-based join order (`wherePathSolver`), automatic indexes and Bloom filters, `sqlite_stat1` estimates, MULTI-INDEX OR, the min() / max() lookup, skip-scans, the IN operator's statistics rules, the subquery flattener, WHERE push-down, unused-column removal, EXISTS-to-join |
 | `fts5_delete` | FTS5 deletes on `contentless_delete=1` tables (tombstone pages) and `secure-delete` |
 | `temp_triggers` | TEMP triggers on main tables: bodies that write main, TEMP and attached tables, undone together, committed through one super-journal |
+| `json_constraints` | `FROM json_each WHERE json = X`: the JSON table-valued functions take their arguments from constraints on their hidden columns |
 
 **The planner changes speed, never results.** Without it (in full and max)
 joins run in FROM order, each table read by its own best access path. OR
@@ -332,6 +333,34 @@ whose body writes another database, and `ALTER TABLE` RENAME, RENAME
 COLUMN or DROP COLUMN of a main table that has TEMP triggers (ADD COLUMN
 works). Without `temp_triggers` (in max) any TEMP trigger on a main table
 is refused.
+
+## Hidden columns of `json_each` (`json_constraints`)
+
+`json_each`, `json_tree` and their `jsonb_` forms have two hidden columns,
+`json` and `root`. An equality (or `IN` list) on one of them in WHERE, ON or
+USING gives the call the argument it left out:
+
+```sql
+CREATE TABLE note (id INTEGER PRIMARY KEY, tags TEXT);
+INSERT INTO note (tags) VALUES ('["red","big"]'), ('["blue"]');
+```
+
+```text
+sqlite> SELECT note.id, value FROM note JOIN json_each ON json = tags
+1|red
+1|big
+2|blue
+sqlite> SELECT fullkey, value FROM json_each WHERE json = '{"a":[5,6]}' AND root = '$.a'
+$.a[0]|5
+$.a[1]|6
+```
+
+Without a constraint on `json` there are no rows, as on SQLite. Still
+refused (`Error::Unsupported`), where SQLite answers: a constraint on the
+hidden columns of a FROM subquery or view that shows them (`SELECT value
+FROM (SELECT json, value FROM json_each) WHERE json = X`), and a `root`
+constraint in the ON clause of a RIGHT or FULL join whose call has its JSON
+argument. Without `json_constraints` (in max) all of them are refused.
 
 ## Known differences
 
