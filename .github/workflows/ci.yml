@@ -107,6 +107,30 @@ jobs:
         run: cargo xtask oracle
       - run: cargo xtask test --vm
 
+  capi:
+    # ADR 0010: C programs linked to hipp's sqlite3_* interface print what
+    # they print linked to SQLite's own library.
+    name: C interface (vs pinned SQLite 3.54.1)
+    needs: fmt
+    runs-on: ubuntu-24.04
+    env:
+      HIPP_ORACLE: ${{ github.workspace }}/../hipp-design/oracle/sqlite3
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: capi
+      - name: Cache the pinned oracle
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/../hipp-design/oracle
+          key: sqlite-oracle-3540100-${{ runner.os }}-${{ hashFiles('xtask/src/oracle.rs') }}
+      - name: Build the pinned oracle (SQLite 3.54.1, SHA3-verified)
+        run: cargo xtask oracle
+      - run: cargo xtask capi
+
   examples:
     # Every example runs in its own profile and in every larger one. The
     # profile examples check each answer they print, so

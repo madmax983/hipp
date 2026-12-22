@@ -220,7 +220,10 @@ justify_over = 4096
 # main (#9, PR #94): measured 522,356.
 # -208 B (Bolt): table interior pages measure and write divider
 # varints without a per-cell allocation (bolt_overflow).
-ratchet = 522148
+# -272 B (v0.17, #67): `Storage::read_only` (a write to such a database
+# is refused before it starts) and no result columns for a PRAGMA that
+# sets a value. The step's write check, regrouped, is smaller. STATUS.md.
+ratchet = 521876
 budget = 524288
 statics_budget = 8192
 justify_over = 16384
@@ -432,7 +435,10 @@ justify_over = 16384
 # +16 B (Bolt): table interior pages measure and write divider
 # varints without a per-cell allocation (bolt_overflow instructions
 # -9.8% at n=1000, dhat blocks -59.0%); codegen shift, tiny -160 B.
-ratchet = 1042272
+# +168 B (v0.17, #67): `Storage::read_only` (a write to such a database
+# is refused before it starts) and no result columns for a PRAGMA that
+# sets a value. STATUS.md.
+ratchet = 1042440
 budget = 1048576
 statics_budget = 8192
 justify_over = 32768
@@ -623,7 +629,10 @@ justify_over = 32768
 # (+14,336 B over #9's figure).
 # -24 B (Bolt): table interior pages measure and write divider
 # varints without a per-cell allocation (bolt_overflow).
-ratchet = 1164276
+# +176 B (v0.17, #67): `Storage::read_only` (a write to such a database
+# is refused before it starts) and no result columns for a PRAGMA that
+# sets a value. STATUS.md.
+ratchet = 1164452
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768

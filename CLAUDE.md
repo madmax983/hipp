@@ -13,6 +13,9 @@ reference is [`docs/profiles/`](docs/profiles/README.md).
   executor) is the centre, and `src/session/*` holds its feature-gated parts.
 - `hipp-cli/`: the `sqlite3`-compatible shell (`hipp` binary), used for
   differential tests.
+- `hipp-capi/`: SQLite's C interface over hipp (ADR 0010), a `libsqlite3`.
+  `probes/*.c` run against the pin and against hipp (`cargo xtask capi`); an
+  entry point whose feature the engine lacks is in `src/unsupported.rs`.
 - `runtimes/`: `hipp-runtimes`, the tokio / smol / embassy examples. It is a
   separate crate so the core stays dependency-free. Don't add dependencies
   (dev-dependencies included) to the root `hipp` package (the `xtask`
@@ -65,7 +68,7 @@ cargo xtask ci --quick
 ```
 
 Single gates: `cargo xtask fmt | clippy | features | test [--vm] | no-std |
-size [profile] | miri | coverage | bench smoke | flip-probe`.
+size [profile] | capi | miri | coverage | bench smoke | flip-probe`.
 
 The oracle tests need `HIPP_ORACLE` or `../hipp-design/oracle/sqlite3`
 (`cargo xtask oracle` builds it). Python's `sqlite3` module (3.53.x) works
@@ -83,7 +86,7 @@ as a quick sanity check when the pin is unavailable, but it is not the pin.
   commit. Growth needs a ratchet comment, and `STATUS.md` justification past
   `justify_over`. Tiny does not grow for dialect work.
 - **No panics** on caller input or exhausted memory: return an `Error`. No new
-  `unsafe` outside `arena`.
+  `unsafe` outside `arena` (`hipp-capi`, the C boundary, excepted).
 - **Docs move with code:** a new or changed capability updates its profile
   page and, for SQL, a `check` in that profile's example (CI runs the
   examples, so the documented output stays true). API changes update

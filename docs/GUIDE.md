@@ -131,6 +131,9 @@ let mut db = Connection::open(storage, Config::default()).await?;
 
 Sidecars are named as SQLite names them: `app.db-journal`, and with `wal`
 `app.db-wal`. `FileStorage::anonymous(memory)` is a private temporary file.
+`FileStorage::open_read_only(path)` opens an existing file for reading: a
+statement that writes to it fails with `SQLITE_READONLY` before it starts, and
+TEMP tables still work.
 See [`examples/file_db.rs`](../examples/file_db.rs).
 
 ### Your own
@@ -206,6 +209,10 @@ assert_eq!(db.changes(), 2);
 let id = db.last_insert_rowid();       // after an INSERT
 let all = db.total_changes();          // since open
 ```
+
+`db.set_last_insert_rowid(id)` changes what `last_insert_rowid()` returns until
+the next insert. While a statement is alive it borrows the connection: read
+these from `stmt.connection()`.
 
 `INSERT ... RETURNING` / `UPDATE ... RETURNING` / `DELETE ... RETURNING`
 return rows through `step` like a SELECT.
@@ -507,7 +514,7 @@ pub trait Storage {
     async fn set_len(&mut self, len: u64) -> Result<(), Self::Error>;
     async fn sync(&mut self) -> Result<(), Self::Error>;
     async fn sidecar(&mut self, kind: Sidecar) -> Result<Self::Sidecar, Self::Error>;
-    // ...plus methods with defaults: file_name, log_beside, is_memory,
+    // ...plus methods with defaults: file_name, log_beside, is_memory, read_only,
     // open_attached, open_named, claim_wal / release_wal
 }
 
@@ -548,6 +555,8 @@ small header, and makes `sync` wait for program completion.
 Optional methods worth knowing:
 
 - `file_name()`: what `PRAGMA database_list` shows.
+- `read_only()` (feature `sql`): the database cannot be written, so writing
+  statements are refused before they start.
 - `open_attached(target)` (feature `attach`): how `ATTACH 'name'` finds
   storage when no hook is set. See also [§12](#12-clocks-time-zones-vacuum-into-attach).
 - `open_named(name)`: a named sidecar, used for the super-journal of a
@@ -648,6 +657,20 @@ table-valued forms (`SELECT * FROM pragma_table_info('t')`),
   and collation rules, the same row order where SQLite defines one. Error
   values are hipp's own enum rather than SQLite's messages. The CLI prints
   SQLite's messages.
+
+### From C, or in place of libsqlite3
+
+[`hipp-capi`](../hipp-capi/README.md) builds a `libsqlite3` whose `sqlite3_*`
+functions run on hipp:
+
+```bash
+cargo xtask capi --install /opt/hipp
+cc app.c $(PKG_CONFIG_PATH=/opt/hipp/lib/pkgconfig pkg-config --cflags --libs sqlite3)
+LD_LIBRARY_PATH=/opt/hipp/lib ./a.out
+```
+
+What the engine lacks returns an error there. The table is in
+[ADR 0010](adr/0010-a-sqlite3-c-interface.md).
 
 ## 15. The CLI
 
