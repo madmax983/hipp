@@ -247,6 +247,27 @@ pub async fn row_slot<S: Storage>(
     })
 }
 
+/// A WITHOUT ROWID table is one of its own indexes, and the pin writes
+/// them newest first. When a row's index entries reach the table's own
+/// tree (`index` is `root`), the row goes in there, before the older
+/// indexes' entries, and [`store_row`] has nothing left to do.
+#[cfg(feature = "without_rowid")]
+pub async fn store_in_turn<S: Storage>(
+    pager: &mut Pager<S>,
+    root: u32,
+    index: u32,
+    payload: &[u8],
+    slot: &mut RowSlot,
+) -> Result<(), S::Error> {
+    if index == root
+        && let Some(t) = pager.wr.table_of(root)
+    {
+        crate::wr::put(pager, t, payload).await?;
+        slot.hit = true;
+    }
+    Ok(())
+}
+
 /// Store (rowid, payload) at `slot` of the table rooted at `root`, whose
 /// page number never changes. A row there is overwritten when the payload
 /// is of the same length, else replaced, which never rebalances for the
@@ -262,6 +283,9 @@ pub async fn store_row<S: Storage>(
     // tree under its key.
     #[cfg(feature = "without_rowid")]
     if let Some(t) = pager.wr.table_of(root) {
+        if slot.hit {
+            return Ok(());
+        }
         return crate::wr::put(pager, t, payload).await;
     }
     let _ = root;

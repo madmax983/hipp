@@ -11038,12 +11038,19 @@ impl<'c, S: Storage> Statement<'c, S> {
             #[cfg(not(feature = "foreign_keys"))]
             return Err(self.conn.rowid_failed(&self.arena, *root));
         }
-        let slot = ins?;
+        #[cfg_attr(not(feature = "without_rowid"), allow(unused_mut))]
+        let mut slot = ins?;
         #[cfg(any(feature = "foreign_keys", feature = "sql"))]
         let pager = &mut self.conn.pager;
+        #[cfg(all(feature = "without_rowid", feature = "foreign_keys"))]
+        let table_root = root;
+        #[cfg(all(feature = "without_rowid", not(feature = "foreign_keys")))]
+        let table_root = *root;
         // v0.3 index work, part 2: maintain every index.
         #[cfg(feature = "indexes")]
         for (ix_root, desc, key) in pending_keys.iter() {
+            #[cfg(feature = "without_rowid")]
+            btree::store_in_turn(pager, table_root, *ix_root, rec.as_slice(), &mut slot).await?;
             let payload = encode_index_payload(key.as_slice(), rowid);
             btree::index_insert(pager, *ix_root, payload.as_slice(), desc.as_slice()).await?;
         }
@@ -11162,9 +11169,20 @@ impl<'c, S: Storage> Statement<'c, S> {
         };
         let rules = self.plan_rules();
         let rec = crate::rules::encode_rec(row, rowid_alias, rules.as_ref().and_then(|r| r.virt()));
-        let slot = btree::row_slot(&mut self.conn.pager, root, rowid, rec.as_slice(), true).await?;
+        #[cfg_attr(not(feature = "without_rowid"), allow(unused_mut))]
+        let mut slot =
+            btree::row_slot(&mut self.conn.pager, root, rowid, rec.as_slice(), true).await?;
         #[cfg(feature = "indexes")]
         for ix in indexes.iter() {
+            #[cfg(feature = "without_rowid")]
+            btree::store_in_turn(
+                &mut self.conn.pager,
+                root,
+                ix.root,
+                rec.as_slice(),
+                &mut slot,
+            )
+            .await?;
             let Some(key) = ix_key::<S::Error>(
                 ix,
                 row,
@@ -11347,9 +11365,19 @@ impl<'c, S: Storage> Statement<'c, S> {
         let rec =
             crate::rules::encode_rec(new_rec, rowid_alias, rules.as_ref().and_then(|r| r.virt()));
         let pager = &mut self.conn.pager;
-        let slot = btree::row_slot(pager, root, new_rowid, rec.as_slice(), true).await?;
+        #[cfg_attr(not(feature = "without_rowid"), allow(unused_mut))]
+        let mut slot = btree::row_slot(pager, root, new_rowid, rec.as_slice(), true).await?;
         #[cfg(feature = "indexes")]
         for (i, ix) in indexes.iter().enumerate() {
+            #[cfg(feature = "without_rowid")]
+            btree::store_in_turn(
+                &mut self.conn.pager,
+                root,
+                ix.root,
+                rec.as_slice(),
+                &mut slot,
+            )
+            .await?;
             #[cfg(feature = "wal")]
             if keep.as_slice().get(i).copied().unwrap_or(false) {
                 continue;

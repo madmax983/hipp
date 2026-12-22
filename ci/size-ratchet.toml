@@ -438,8 +438,10 @@ justify_over = 16384
 # +16 B (Bolt): table interior pages measure and write divider
 # varints without a per-cell allocation (bolt_overflow instructions
 # -9.8% at n=1000, dhat blocks -59.0%); codegen shift, tiny -160 B.
-# 1,042,272 -> 1,019,752 (v0.17 file layout): -22,520 B, as full.
-ratchet = 1019752
+# 1,042,272 -> 1,020,344 (v0.17 file layout): -21,928 B, as full (of
+# which +592 B: a WITHOUT ROWID row is written in its key's turn among
+# the table's indexes, `btree::store_in_turn`).
+ratchet = 1020344
 budget = 1048576
 statics_budget = 8192
 justify_over = 32768
@@ -630,8 +632,9 @@ justify_over = 32768
 # (+14,336 B over #9's figure).
 # -24 B (Bolt): table interior pages measure and write divider
 # varints without a per-cell allocation (bolt_overflow).
-# 1,164,276 -> 1,143,132 (v0.17 file layout): -21,144 B, as full.
-ratchet = 1143132
+# 1,164,276 -> 1,143,740 (v0.17 file layout): -20,536 B, as full (of
+# which +608 B: `btree::store_in_turn`, as max).
+ratchet = 1143740
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768

@@ -119,6 +119,41 @@ fn all_same(cases: &[(&str, &[&str])]) {
     }
 }
 
+/// A WITHOUT ROWID table is written in its key's turn among its indexes,
+/// newest first.
+#[test]
+fn without_rowid_keys_among_other_indexes() {
+    let create = [
+        ("wrkey2", "a INTEGER, b UNIQUE, c, PRIMARY KEY(a)"),
+        ("wrkey5", "a INT PRIMARY KEY, b UNIQUE, c"),
+        ("wrkey6", "a INT, b UNIQUE, c, PRIMARY KEY(a)"),
+        (
+            "wrkey7",
+            "a INT, b UNIQUE, c UNIQUE, PRIMARY KEY(a), UNIQUE(c,b)",
+        ),
+    ];
+    for (tag, cols) in create {
+        let sql = format!("CREATE TABLE t({cols}) WITHOUT ROWID");
+        all_same(&[(
+            tag,
+            &[
+                &sql,
+                "INSERT INTO t VALUES (3,'x',1),(1,'y',2),(2,'z',3)",
+                "WITH RECURSIVE n(i) AS (SELECT 4 UNION ALL SELECT i+1 FROM n WHERE i<400) \
+                 INSERT INTO t SELECT i, 'k'||(i*37%401), i FROM n",
+                "UPDATE t SET b=b||'longer' WHERE a%4=0",
+                "UPDATE t SET a=a+1000, b=b||'moved' WHERE a%5=0",
+                "REPLACE INTO t SELECT a, b||'q', c FROM t WHERE a%7=0",
+                "INSERT INTO t SELECT a, b, c FROM t WHERE a%6=0 \
+                 ON CONFLICT(a) DO UPDATE SET b=b||'again'",
+                "CREATE INDEX i ON t(c, b)",
+                "INSERT OR IGNORE INTO t SELECT a+5000, b||'n', c+5000 FROM t",
+                "DELETE FROM t WHERE a%3=0",
+            ],
+        )]);
+    }
+}
+
 #[test]
 fn schema_statements() {
     let mut many = vec![T.to_string()];

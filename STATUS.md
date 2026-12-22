@@ -39,7 +39,8 @@ touches the trees in the pin's order:
   where the pin does, in the walked index's order, that index's entry last.
 - REPLACE overwrites the row at the new row's key, unless foreign keys or
   DELETE triggers need it deleted; UPDATE of WITHOUT ROWID rows replaces in
-  place.
+  place. A WITHOUT ROWID row is written in its key's turn among the
+  table's indexes, newest first (`btree::store_in_turn`).
 - ALTER TABLE rewrites the schema rows the pin rewrites, in its two passes.
 - A new root in an auto-vacuum file keeps the page's old bytes, and the
   pointer maps keep the entries of pages the file lost.
@@ -47,7 +48,7 @@ touches the trees in the pin's order:
   (`rtree::Put`), not collected and sorted.
 
 **Evidence.** `tests/file_layout_v17.rs` compares whole files with the live
-3.54.1 pin (built from its GitHub tag with `xtask`'s defines) for 55
+3.54.1 pin (built from its GitHub tag with `xtask`'s defines) for 59
 statement scripts at page sizes 512, 1024 and 4096 (12 of them in
 auto-vacuum files) and 36 random insert / update / delete histories. It also
 edits 400 damaged files six ways each without a panic. The five
@@ -69,7 +70,7 @@ of the audit's multi-page files differed, 10 in page count.
 | insert 60k, grow every row | 2427 | 325 |
 | insert 200k, delete all | 3694 | 756 |
 
-**Size.** tiny -140 B, full -16,376 B, max -22,520 B, xl -21,144 B.
+**Size.** tiny -140 B, full -16,376 B, max -21,928 B, xl -20,536 B.
 
 **Honest gaps.**
 
