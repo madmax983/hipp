@@ -5,7 +5,7 @@ All notable changes to hipp. Versions follow the milestones in
 
 ## Unreleased (0.17)
 
-### hipp writes the same file as SQLite, byte for byte (ADR 0010)
+### hipp writes the same file as SQLite, byte for byte (ADR 0011)
 
 - The same statements now give the same database file: every row on the
   same page at the same offset, the same page numbers and freelist, and the

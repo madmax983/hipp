@@ -1,4 +1,4 @@
-# ADR 0010: hipp writes the pin's file, byte for byte
+# ADR 0011: hipp writes the pin's file, byte for byte
 
 - **Status:** accepted (2026-12-22), in v0.17
 - **Context:** hipp's B-tree code was written against the file *format*:

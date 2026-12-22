@@ -38,7 +38,7 @@ and writes pages through the caller's `Storage`.
 | `pager` | the page pool, the rollback-journal protocol, the resumable commit machine, hot-journal recovery | core (the MEMORY / OFF / TRUNCATE / PERSIST journal modes: `journal_modes`) |
 | `wal` | the write-ahead log: frames, checksums, the heap wal-index, checkpoints | `wal` |
 | `btree` | table and index B-trees: search, cursors, overflow chains | core |
-| `btree/node`, `btree/balance`, `btree/edit` | the write side, ported from SQLite's `btree.c` so that files match byte for byte (ADR 0010): one page edited in place, siblings balanced, rows and entries stored and removed | core |
+| `btree/node`, `btree/balance`, `btree/edit` | the write side, ported from SQLite's `btree.c` so that files match byte for byte (ADR 0011): one page edited in place, siblings balanced, rows and entries stored and removed | core |
 | `btree/load` | an index filled from a whole table: a sort in bounded memory, then a bulk load | `indexes` |
 | `wr` | WITHOUT ROWID tables, as clustered index B-trees behind the rowid-shaped B-tree interface | `without_rowid` |
 | `utf16` | UTF-16 text conversion and record translation at the B-tree boundary | `utf16` |

@@ -31,7 +31,7 @@
 # varints without a per-cell allocation (bolt_overflow instructions
 # -9.8% at n=1000, dhat blocks -59.0%).
 # 77,480 -> 77,340 (v0.17 file layout): -140 B, the page editor and balancer are ports of
-# btree.c (ADR 0010); tiny leaves out the freeblock search and in-place
+# btree.c (ADR 0011); tiny leaves out the freeblock search and in-place
 # page edit.
 ratchet = 77340
 # Hard gate (SPEC §4.1): 128 KiB.
@@ -224,7 +224,7 @@ justify_over = 4096
 # -208 B (Bolt): table interior pages measure and write divider
 # varints without a per-cell allocation (bolt_overflow).
 # 522,148 -> 505,772 (v0.17 file layout): -16,376 B, one B-tree write path, ported from btree.c,
-# replaces the fitted ones (ADR 0010); it pays for sorted index builds
+# replaces the fitted ones (ADR 0011); it pays for sorted index builds
 # and the INSERT ... SELECT copy.
 ratchet = 505772
 budget = 524288

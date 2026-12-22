@@ -15,7 +15,7 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
-### Parity: the file itself, byte for byte (2026-12-22, ADR 0010)
+### Parity: the file itself, byte for byte (2026-12-22, ADR 0011)
 
 **Built.** The same statements give the file the pin writes. The write side
 of the B-tree is a port of `btree.c` (`btree/node.rs`, `btree/balance.rs`,
