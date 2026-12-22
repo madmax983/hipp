@@ -44,8 +44,14 @@ impl<S: Storage> Connection<S> {
         }
         let mut cols = AVec::new();
         let mut names = AVec::new();
-        for n in crate::json::TVF_COLUMNS {
-            cols.push((copy_vec(n), crate::record::Affinity::Blob));
+        for (i, n) in crate::json::TVF_COLUMNS.iter().enumerate() {
+            // (`json` and `root` are declared `HIDDEN`: NUMERIC.)
+            let aff = if i < 8 {
+                crate::record::Affinity::Blob
+            } else {
+                crate::record::Affinity::Numeric
+            };
+            cols.push((copy_vec(n), aff));
             names.push(copy_vec(n));
         }
         let qual = copy_vec(handle_bytes(arena, s.alias.unwrap_or(s.table)));

@@ -1489,17 +1489,9 @@ pub fn item_result_affinity(r: &RExpr) -> Option<Affinity> {
         // over INTEGER i was 0).
         RExpr::SubScalar(p) => result_affinity(p),
         #[cfg(feature = "json")]
-        x if each_column(x) => Some(Affinity::Blob),
+        RExpr::Scalar(ScalarFn::Json(f), _) => f.op.each_affinity(),
         _ => None,
     }
-}
-
-/// Whether `e` reads a `json_each` / `json_tree` column through its
-/// decoding call (`ScopeSource::column_ref`): a typeless table
-/// column to a comparison (BLOB), not an expression (#89).
-#[cfg(feature = "json")]
-fn each_column(e: &RExpr) -> bool {
-    matches!(e, RExpr::Scalar(ScalarFn::Json(f), _) if f.op.is_each_column())
 }
 
 /// `item_result_affinity`, telling a FROM subquery's affinity-less
@@ -5952,7 +5944,10 @@ fn cmp_class(e: &RExpr) -> CmpClass {
         // column (oracle-probed: `rowid = '1'` matches rowid 1).
         RExpr::Rowid(_) => CmpClass::Numeric,
         #[cfg(feature = "json")]
-        x if each_column(x) => CmpClass::Blob,
+        RExpr::Scalar(ScalarFn::Json(f), _) => {
+            f.op.each_affinity()
+                .map_or(CmpClass::None, class_of_affinity)
+        }
         _ => CmpClass::None,
     }
 }
@@ -6239,7 +6234,9 @@ pub fn expr_coll(e: &RExpr) -> Option<Coll> {
             RExpr::Cast(x, _) | RExpr::Pos(x) => p = x,
             // (A table column's, declared without one.)
             #[cfg(feature = "json")]
-            x if each_column(x) => return Some(Coll::Binary),
+            RExpr::Scalar(ScalarFn::Json(f), _) if f.op.is_each_column() => {
+                return Some(Coll::Binary);
+            }
             _ if has_explicit_coll(p) => p = explicit_child(p)?,
             _ => return None,
         }

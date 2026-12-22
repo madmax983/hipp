@@ -3007,6 +3007,17 @@ impl Op {
     pub fn is_each_column(self) -> bool {
         matches!(self, Op::EachValue | Op::EachKey | Op::EachJson)
     }
+
+    /// The affinity of the table column such a read stands for (#89):
+    /// typeless, so BLOB, but the hidden `json`'s is NUMERIC, as its
+    /// declared type is `HIDDEN`. `None` for any other call.
+    pub fn each_affinity(self) -> Option<crate::record::Affinity> {
+        match self {
+            Op::EachValue | Op::EachKey => Some(crate::record::Affinity::Blob),
+            Op::EachJson => Some(crate::record::Affinity::Numeric),
+            _ => None,
+        }
+    }
 }
 
 impl JsonFn {

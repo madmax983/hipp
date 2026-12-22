@@ -163,8 +163,8 @@ const CASES: &[(&str, &[&str])] = &[
 /// `(query, the pin's rows, sorted)`.
 #[cfg(feature = "json")]
 const JSON_CASES: &[(&str, &[&str])] = &[
-    // A `json_each` column is a typeless table column (BLOB,
-    // BINARY), read directly or through a subquery.
+    // A `json_each` column is a table column: BINARY and typeless (BLOB),
+    // but for the hidden `json` and `root` (NUMERIC).
     (
         r#"SELECT j.value, w.f FROM json_each('[2,"2"]') j, w WHERE j.value = w.f"#,
         &["2|2"],
@@ -192,6 +192,18 @@ const JSON_CASES: &[(&str, &[&str])] = &[
     (
         r#"SELECT j.value, n.k FROM json_each('["a","A"]') j, n WHERE n.k = j.value"#,
         &["A|A", "a|A"],
+    ),
+    (
+        "SELECT json = 5, json = '5', root = '$' FROM json_each('5')",
+        &["1|1|1"],
+    ),
+    (
+        "SELECT s.a = 5, s.b = '$' FROM (SELECT json a, root b FROM json_each('5')) s",
+        &["1|1"],
+    ),
+    (
+        "SELECT key = '0', value = '5', fullkey = '$[0]' FROM json_each('[5]')",
+        &["0|0|1"],
     ),
     (
         r#"SELECT count(*) FROM json_each('[2,"2"]') j WHERE j.key = '1'"#,

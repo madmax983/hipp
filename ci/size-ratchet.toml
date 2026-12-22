@@ -434,10 +434,10 @@ justify_over = 16384
 # +16 B (Bolt): table interior pages measure and write divider
 # varints without a per-cell allocation (bolt_overflow instructions
 # -9.8% at n=1000, dhat blocks -59.0%); codegen shift, tiny -160 B.
-# +168 B (v0.17, #89): a wrong answer fixed ungated: a computed
+# +208 B (v0.17, #89): a wrong answer fixed ungated: a computed
 # subquery column has no affinity (`Affinity::None`), and `json_each`
-# columns compare as BLOB / BINARY table columns.
-ratchet = 1042440
+# columns compare as the table columns they are.
+ratchet = 1042480
 budget = 1048576
 statics_budget = 8192
 justify_over = 32768
@@ -628,11 +628,11 @@ justify_over = 32768
 # (+14,336 B over #9's figure).
 # -24 B (Bolt): table interior pages measure and write divider
 # varints without a per-cell allocation (bolt_overflow).
-# +32 B (v0.17, #89): a wrong answer fixed ungated: a computed
+# +64 B (v0.17, #89): a wrong answer fixed ungated: a computed
 # subquery column has no affinity (`Affinity::None`), `json_each` columns
 # compare as BLOB / BINARY table columns, a merged LEFT JOIN keeps a
 # CAST column's affinity.
-ratchet = 1164308
+ratchet = 1164340
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768

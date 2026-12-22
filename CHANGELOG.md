@@ -17,8 +17,8 @@ All notable changes to hipp. Versions follow the milestones in
   keeps its type affinity and collation when the subquery is merged into
   the join: `... LEFT JOIN (SELECT CAST(x AS INTEGER) n FROM t) s ON s.n =
   w.g` missed matches.
-- `json_each` / `json_tree` columns (`key`, `value`, `atom`, `json`)
-  compare as the typeless BINARY columns they are: the number 2 no longer
+- `json_each` / `json_tree` columns compare as the BINARY table columns
+  they are, typeless but for the hidden `json` and `root` (NUMERIC): the number 2 no longer
   equals a TEXT column's `'2'`, nor `'a'` a NOCASE column's `'A'` in
   `j.value = t.c`.
 
