@@ -443,7 +443,10 @@ justify_over = 16384
 # +2,096 B (v0.17): other databases' and TEMP views read by CREATE
 # TABLE ... AS and beside CTEs of their name, CTE scopes in the name
 # walk (wrong answers), and `full`'s +464 B.
-ratchet = 1046288
+# +304 B (v0.17): a scalar subquery's affinity in an index probe (a
+# wrong answer), UPDATE / DELETE targets sought by one, and EXPLAIN
+# QUERY PLAN's changes() and whole-table DELETE.
+ratchet = 1046592
 budget = 1048576
 statics_budget = 8192
 justify_over = 32768
@@ -642,7 +645,8 @@ justify_over = 32768
 # UPDATE ... FROM flattened (`flatten_update`, +496 B)
 # and `max`'s +1,920 B.
 # +2,160 B (v0.17): `max`'s views and CTEs across databases.
-ratchet = 1175004
+# +392 B (v0.17): `max`'s scalar subquery probes.
+ratchet = 1175396
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768

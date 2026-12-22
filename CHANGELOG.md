@@ -5,6 +5,21 @@ All notable changes to hipp. Versions follow the milestones in
 
 ## Unreleased (0.17)
 
+### Index lookups with a scalar subquery
+
+- **Fixed a wrong answer** (`max`, `xl`): `WHERE a = (SELECT i FROM m ...)`
+  could lose or add rows when `a` had an index and the types of the two
+  columns differ (`a` untyped and `i` INTEGER, or `a` TEXT and `i`
+  untyped). The index was probed with a value converted the wrong way.
+- `UPDATE` and `DELETE` with `WHERE col = (SELECT ...)` (also `<`, `>`,
+  `BETWEEN`) look the rows up by an index on `col` or by rowid, as SQLite
+  does; they scanned the whole table.
+- `changes()` is 0 after an `EXPLAIN QUERY PLAN` of an INSERT, UPDATE or
+  DELETE, as in SQLite; it kept the count of the statement before.
+- `EXPLAIN QUERY PLAN DELETE FROM t` with no WHERE prints no plan, as in
+  SQLite, which clears the table whole, unless a trigger, RETURNING or a
+  foreign key needs the rows.
+
 ### Views and CTEs across databases
 
 - `CREATE TABLE aux.c AS SELECT ...` reads views of main and of other

@@ -15,6 +15,39 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### Parity: index probes with a scalar subquery (2026-12-22)
+
+**Fixed, a silent wrong answer** (`expr_index`, so `max` and `xl`; lower
+profiles have no such probe). The planner took a scalar subquery as
+having no affinity (`query::cmp_class`), so with an index on an untyped
+`a`, `a = (SELECT i FROM m ...)` over INTEGER `i` probed it with the bare
+number and missed the text `'2'`, and a TEXT key was probed with a number
+an untyped subquery column holds turned into text. It now compares as
+its result column does, as evaluation always did.
+
+**Built.** An UPDATE's or DELETE's target loop takes terms on
+uncorrelated scalar subqueries (`plan_write_access`: the band of columns
+a term may not read is the table's own, not the subquery's), and EXPLAIN
+QUERY PLAN lists the subqueries a loop probes with as a query's does
+(`Eqp::probe_subs`), leaves `changes()` 0 when it described a write, and
+prints nothing for a DELETE that clears its table whole.
+
+**Evidence.** `hipp-cli/tests/cli_v17_subquery_probe.rs`: 450
+comparisons of five key affinities with six subquery affinities, their
+plans, and 20 writes, against the live pin, and the EXPLAIN cases above. Of 3,000 generated UPDATEs
+and DELETEs none wrote other rows than the pin; plans that differ went
+from 1,271 to 183. Of 4,000 generated SELECTs, 26 gave a different
+result before and 3 now, all in row order only.
+
+**Size.** tiny +0, full +0, max +304 B, xl +392 B.
+
+**Honest gaps** (all older).
+- After ANALYZE on tables of a few rows, a MULTI-INDEX OR, a rowid lookup
+  or a walk of a partial index can lose to a scan where the pin's costs
+  choose it.
+- `x BETWEEN (SELECT ...) AND ...`: the pin's plan can list the first
+  subquery twice.
+
 ### Parity: views and CTEs across databases (2026-12-22)
 
 **Built** (`attach`; ungated where the answer was wrong).
@@ -91,8 +124,9 @@ leaf.
 **Honest gaps.**
 - `max` keeps the whole-table reads: the same values, but rows (and the
   rowids an unordered INSERT ... SELECT gives) in rowid / key order.
-- `UPDATE` / `DELETE ... WHERE col = (SELECT ...)` scans the written table
-  where the pin seeks it by an index on `col` (in one database too).
+- (closed, 2026-12-22) `UPDATE` / `DELETE ... WHERE col = (SELECT ...)`
+  scans the written table where the pin seeks it by an index on `col` (in
+  one database too).
 - A main view written into a statement of another database takes a
   subquery number, so a later `SCALAR SUBQUERY n` can print one higher.
 

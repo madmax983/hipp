@@ -2199,9 +2199,13 @@ impl<S: Storage> Connection<S> {
         let mut truth: AVec<i32> = AVec::new();
         #[cfg(feature = "planner")]
         crate::xplan::conj_truth(f, &mut truth);
+        // The written table's own columns (v0.17: a subquery's own
+        // lie past them, so an uncorrelated one is a constant here);
+        // with a FROM, its sources' too.
+        let from = update.as_ref().is_some_and(|u| u.from);
         let all = RefRange {
-            w: (0, usize::MAX),
-            s: (0, usize::MAX),
+            w: (0, if from { usize::MAX } else { s.ncols }),
+            s: (0, if from { usize::MAX } else { 1 }),
         };
         let avail = |e: &RExpr| -> Option<bool> {
             // An uncorrelated `IN (SELECT ...)` (v0.16 review fix):
@@ -2209,7 +2213,7 @@ impl<S: Storage> Connection<S> {
             if let RExpr::InSub(_, p, _) = e
                 && p.uncorrelated
                 && p.id != 0
-                && !update.as_ref().is_some_and(|u| u.from)
+                && !from
             {
                 return Some(false);
             }

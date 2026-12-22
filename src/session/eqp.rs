@@ -1306,19 +1306,7 @@ impl<'a> Walk<'a> {
             let _ = (id, multi);
             #[cfg(feature = "expr_index")]
             if let Some(a) = sp.access.as_deref() {
-                for p in a.eq.iter() {
-                    // A scalar subquery a probe's value or bound holds
-                    // is coded with the loop too (v0.17 review fix).
-                    self.exprs(p.vals.as_slice(), parent, &[]);
-                    if let Some(e) = &p.sub {
-                        self.probing = true;
-                        self.exprs(core::slice::from_ref(e), parent, &[]);
-                        self.probing = false;
-                    }
-                }
-                for b in a.lo.iter().chain(a.hi.iter()) {
-                    self.exprs(core::slice::from_ref(&b.e), parent, &[]);
-                }
+                self.probe_subs(a, parent);
             }
             // A table-valued function's arguments' subqueries (v0.17
             // review fix: an IN argument's LIST SUBQUERY was lost).
@@ -1987,6 +1975,24 @@ impl<'a> Walk<'a> {
         out.push(b')');
     }
 
+    /// The subqueries access path `a` probes with, coded with its
+    /// loop: a scalar one in a probe's value or bound (v0.17 review
+    /// fix), an IN's.
+    #[cfg(feature = "expr_index")]
+    fn probe_subs(&mut self, a: &crate::xplan::IdxAccess, parent: i64) {
+        for p in a.eq.iter() {
+            self.exprs(p.vals.as_slice(), parent, &[]);
+            if let Some(e) = &p.sub {
+                self.probing = true;
+                self.exprs(core::slice::from_ref(e), parent, &[]);
+                self.probing = false;
+            }
+        }
+        for b in a.lo.iter().chain(a.hi.iter()) {
+            self.exprs(core::slice::from_ref(&b.e), parent, &[]);
+        }
+    }
+
     /// The subqueries of `es`, each where it is evaluated (once per
     /// statement when uncorrelated), skipping those in `skip`.
     fn exprs(&mut self, es: &[RExpr], parent: i64, skip: &[usize]) {
@@ -2083,16 +2089,12 @@ impl<'a> Walk<'a> {
         let mut probes: AVec<usize> = AVec::new();
         #[cfg(feature = "expr_index")]
         if let Some(a) = access {
-            self.probing = true;
             for p in a.eq.iter() {
-                if let Some(e) = &p.sub {
-                    if let RExpr::InSub(_, s, _) = e {
-                        probes.push(s.id);
-                    }
-                    self.exprs(core::slice::from_ref(e), 0, &[]);
+                if let Some(RExpr::InSub(_, s, _)) = &p.sub {
+                    probes.push(s.id);
                 }
             }
-            self.probing = false;
+            self.probe_subs(a, 0);
         }
         if !from.is_empty() {
             self.update_from = true;
@@ -2337,31 +2339,31 @@ pub(super) fn describe<S: Storage>(
             returning,
             ..
         } => {
+            #[cfg(feature = "triggers")]
+            let complex = table(*root).is_some_and(|t| {
+                let n = handle_bytes(ca, t.name);
+                conn.catalog
+                    .triggers_on(ca, n)
+                    .any(|tr| tr.event == crate::sql::ast::TrigEvent::Delete)
+                    || super::trigger::foreign_fires(conn, n, crate::sql::ast::TrigEvent::Delete)
+            });
+            #[cfg(not(feature = "triggers"))]
+            let complex = false;
+            // (RETURNING is a trigger.)
+            let complex = complex || !returning.is_empty();
+            #[cfg(feature = "expr_index")]
+            let complex = complex || table(*root).is_some_and(|t| conn.fk_required(arena, t, None));
+            // With no WHERE and none of these the pin clears the B-trees
+            // whole: no loop.
+            if filter.is_none() && !complex {
+                return;
+            }
             // The pin deletes in one pass, reading whole rows, unless
-            // triggers (RETURNING is one), foreign keys or a WHERE
-            // subquery make it collect the rowids first.
+            // they or a WHERE subquery make it collect the rowids first.
             #[cfg(feature = "expr_index")]
             let access = access.as_deref().map(|a| {
-                #[cfg(feature = "triggers")]
-                let trig = table(*root).is_some_and(|t| {
-                    let n = handle_bytes(ca, t.name);
-                    conn.catalog
-                        .triggers_on(ca, n)
-                        .any(|tr| tr.event == crate::sql::ast::TrigEvent::Delete)
-                        || super::trigger::foreign_fires(
-                            conn,
-                            n,
-                            crate::sql::ast::TrigEvent::Delete,
-                        )
-                });
-                #[cfg(not(feature = "triggers"))]
-                let trig = false;
-                let two = trig
-                    || !returning.is_empty()
-                    || table(*root).is_some_and(|t| conn.fk_required(arena, t, None))
-                    || filter.as_ref().is_some_and(crate::query::has_sub);
                 let mut a = a.clone();
-                a.eqp.1 &= two;
+                a.eqp.1 &= complex || filter.as_ref().is_some_and(crate::query::has_sub);
                 a
             });
             w.write(
@@ -2789,7 +2791,22 @@ impl<S: Storage> Statement<'_, S> {
             self.query_loaded = true;
             self.query_pos = 0;
         }
-        self.step_query().await
+        let r = self.step_query().await;
+        // The pin's EXPLAIN of a write ends as one that changed no
+        // row: `changes()` is 0 after it.
+        if matches!(r, Ok(Step::Done)) {
+            let w = match &self.ast {
+                Ast::With { body, .. } => &**body,
+                a => a,
+            };
+            if matches!(
+                w,
+                Ast::Insert { .. } | Ast::Update { .. } | Ast::Delete { .. }
+            ) {
+                self.conn.env.changes.set(0);
+            }
+        }
+        r
     }
 }
 

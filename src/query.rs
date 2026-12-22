@@ -5941,6 +5941,12 @@ fn cmp_class(e: &RExpr) -> CmpClass {
         // A rowid reference behaves as an INTEGER-affinity
         // column (oracle-probed: `rowid = '1'` matches rowid 1).
         RExpr::Rowid(_) => CmpClass::Numeric,
+        // A subquery compares as its result column (v0.17 fix: planned
+        // as having no affinity, `a = (SELECT i ...)` probed an index
+        // on `a` with the wrong conversion). Evaluation meets it as
+        // an `AffLiteral`.
+        #[cfg(feature = "expr_index")]
+        RExpr::SubScalar(p) => result_affinity(p).map_or(CmpClass::None, class_of_affinity),
         _ => CmpClass::None,
     }
 }
