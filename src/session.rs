@@ -8702,7 +8702,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         let was_txn = self.conn.explicit_txn;
         // The schema cookie the statement starts from: a rollback that
         // moves it back undid a schema change (v0.17, `fts5_delete`).
-        #[cfg(feature = "fts5_delete")]
+        #[cfg(any(feature = "fts5_delete", feature = "fts4"))]
         let ck0 = self.conn.pager.schema_cookie();
         let ddl_or_txn = matches!(self.plan, Plan::CreateTable | Plan::Commit | Plan::Rollback)
             || {
