@@ -142,6 +142,8 @@ type Prep<'a, 'f, S> = core::pin::Pin<
 >;
 #[cfg(feature = "vm")]
 mod drive;
+#[cfg(feature = "attach")]
+mod far;
 #[cfg(feature = "foreign_keys")]
 mod fkey;
 #[cfg(feature = "planner")]
@@ -1656,6 +1658,11 @@ pub struct Connection<S: Storage> {
     /// (v0.16, `attach`; `attach::ExtTab`).
     #[cfg(feature = "attach")]
     ext: core::cell::RefCell<AVec<attach::ExtTab>>,
+    /// The databases of `ext`'s tables, lent to this attached or TEMP
+    /// database for the statement it runs (v0.17, `attach_index`;
+    /// `session::far`).
+    #[cfg(feature = "attach_index")]
+    far: AVec<far::Far>,
     /// The fts5 tables written in the open transaction: their
     /// pending terms and totals (v0.16, `fts5`).
     #[cfg(feature = "fts5")]
@@ -1764,6 +1771,8 @@ impl<S: Storage> Connection<S> {
             attach_hook: None,
             #[cfg(feature = "attach")]
             ext: core::cell::RefCell::new(AVec::new()),
+            #[cfg(feature = "attach_index")]
+            far: AVec::new(),
             #[cfg(feature = "fts5")]
             fts: AVec::new(),
             #[cfg(feature = "fts5")]
@@ -1996,6 +2005,15 @@ impl<S: Storage> Connection<S> {
         #[cfg(feature = "attach")]
         if self.alias.is_none() && !self.is_temp && !nested {
             self.ext.borrow_mut().clear();
+            // (A routed statement dropped part-way leaves its own.)
+            #[cfg(feature = "attach_index")]
+            if let Some(c) = self.temp.as_deref_mut() {
+                far::give_back(c);
+            }
+            #[cfg(feature = "attach_index")]
+            for a in self.attached.as_mut_slice().iter_mut() {
+                far::give_back(&mut a.conn);
+            }
         }
         #[cfg(feature = "attach")]
         let (att_plan, temp_route) = match kept!(self.route_attach(text, pre_toks, &arena))? {
@@ -2217,7 +2235,7 @@ impl<S: Storage> Connection<S> {
         let temp_att = matches!(&st.plan, Plan::Att(p) if p.db == attach::TEMP_DB);
         #[cfg(not(feature = "attach"))]
         let temp_att = false;
-        if matches!(st.plan, Plan::Temp { .. }) || temp_att {
+        if matches!(st.plan, Plan::Temp { feed: None, .. }) || temp_att {
             eqp::requalify::<S::Error>(&mut rows, rest.as_bytes(), b"temp", true, &st.arena);
         }
         #[cfg(feature = "attach")]

@@ -128,7 +128,12 @@ pub(super) fn source_names(s: &crate::sql::FromSource, arena: &Arena) -> (AVec<u
         None => {
             let mut v = AVec::new();
             #[cfg(feature = "attach")]
-            let schema = s.schema.map(|h| handle_bytes(arena, h));
+            let schema = s
+                .schema
+                // (As written: the view expansion names the database
+                // of a stored view's tables, which the pin leaves out.)
+                .filter(|_| s.qualified)
+                .map(|h| handle_bytes(arena, h));
             #[cfg(not(feature = "attach"))]
             let schema: Option<&[u8]> = None;
             let schema = match schema {
@@ -2423,6 +2428,9 @@ pub(super) fn describe<S: Storage>(
         Plan::CreateTableAs {
             select: Some(p), ..
         } => w.select_sub(p, 0),
+        // A TEMP INSERT ... SELECT or CREATE ... AS SELECT that main
+        // feeds (v0.17 fix, #99: nothing was shown).
+        Plan::Temp { feed: Some(f), .. } => w.select_sub(&f.select, 0),
         // A write of a view through INSTEAD OF triggers: the rows are
         // computed, then each is handed to the triggers.
         #[cfg(feature = "triggers")]
@@ -2668,6 +2676,19 @@ pub(super) async fn collect<T: Storage>(
     }
 }
 
+/// `collect` on `c` with other databases' tables `lent`.
+#[cfg(feature = "attach")]
+async fn collect_lent<T: Storage>(
+    c: &mut Connection<T>,
+    lent: &mut super::far::Lent,
+    text: &[u8],
+) -> Result<EqpRows, T::Error> {
+    lent.install(c);
+    let r = collect(c, text).await;
+    super::far::give_back(c);
+    r
+}
+
 impl<S: Storage> Statement<'_, S> {
     /// The EXPLAIN QUERY PLAN rows of this statement's plan (v0.16,
     /// `explain`). A statement routed to the TEMP or an attached
@@ -2682,7 +2703,10 @@ impl<S: Storage> Statement<'_, S> {
             t.extend_from_slice(sql);
             t
         };
-        if let Plan::Temp { sql, .. } = &self.plan {
+        if let Plan::Temp {
+            sql, feed: None, ..
+        } = &self.plan
+        {
             let t = text(sql.as_slice());
             let c = self.conn.temp_conn().await?;
             return collect(c, t.as_slice()).await.map_err(temp::mem_err);
@@ -2690,27 +2714,26 @@ impl<S: Storage> Statement<'_, S> {
         #[cfg(feature = "attach")]
         if let Plan::Att(p) = &self.plan {
             let (db, t) = (p.db, text(p.sql.as_slice()));
-            let tabs = self.conn.ext_tabs(p.ext.as_slice())?;
-            // A TEMP write reading other databases (v0.17).
-            if db == super::attach::TEMP_DB {
-                let Some(c) = self.conn.temp.as_deref_mut() else {
-                    return Err(Error::Unsupported);
-                };
-                *c.ext.borrow_mut() = tabs;
-                let r = collect(c, t.as_slice()).await.map_err(temp::mem_err);
-                c.ext.borrow_mut().clear();
-                return r;
-            }
-            let Some(a) = self.conn.attached.as_mut_slice().get_mut(db) else {
+            let mut lent = self.conn.lend_tabs(p.ext.as_slice(), false).await?;
+            let Some((target, mut host)) = self.conn.apart(db, &lent) else {
                 return Err(Error::Schema {
                     kind: SchemaKind::NoSuchDatabase,
                 });
             };
-            *a.conn.ext.borrow_mut() = tabs;
-            let fut: core::pin::Pin<
-                Box<dyn core::future::Future<Output = Result<EqpRows, S::Error>> + '_>,
-            > = Box::pin(collect(&mut a.conn, t.as_slice()));
-            return fut.await;
+            let mut r = Err(Error::Unsupported);
+            let served = host
+                .serve(Box::pin(async {
+                    r = match target {
+                        super::far::Target::Temp(c) => collect_lent(c, &mut lent, t.as_slice())
+                            .await
+                            .map_err(temp::mem_err),
+                        super::far::Target::Att(c) => {
+                            collect_lent(c, &mut lent, t.as_slice()).await
+                        }
+                    };
+                }))
+                .await;
+            return served.and(r);
         }
         let conn = &*self.conn;
         #[cfg_attr(not(feature = "attach"), allow(unused_mut))]
@@ -2726,6 +2749,17 @@ impl<S: Storage> Statement<'_, S> {
             }
             for e in conn.ext.borrow().iter() {
                 walk.exts.push(e.db);
+            }
+        }
+        #[cfg(feature = "attach_index")]
+        if conn.alias.is_some() || conn.is_temp {
+            // What main lent it (`session::far`), in `ext`'s order.
+            walk.dbs.push(None);
+            for e in conn.ext.borrow().iter() {
+                walk.exts
+                    .push(u8::try_from(walk.dbs.len()).unwrap_or(u8::MAX));
+                walk.dbs
+                    .push(conn.lent(e.db).map(|c| (&c.catalog, &c.catalog_arena)));
             }
         }
         let (plan, ast, arena) = (&self.plan, &self.ast, &self.arena);
@@ -2891,6 +2925,8 @@ pub(super) fn requalify<E>(
             5
         } else if d.as_slice().starts_with(b"SEARCH ") {
             7
+        } else if cfg!(feature = "planner") && d.as_slice().starts_with(b"BLOOM FILTER ON ") {
+            16
         } else {
             continue;
         };

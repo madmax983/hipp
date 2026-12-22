@@ -4,7 +4,7 @@
 hipp = { git = "https://github.com/madmax983/hipp", default-features = false, features = ["max"] }
 ```
 
-**Budget:** 1 MiB of code on thumbv7em (ratchet 1,042,256 B). `no_std`.
+**Budget:** 1 MiB of code on thumbv7em (ratchet 1,044,192 B). `no_std`.
 **Example:** [`examples/max.rs`](../../examples/max.rs).
 
 ```bash
@@ -407,7 +407,10 @@ south
 
 SQLite's limit of 10 attached databases applies, as does its name lookup
 order (temp, main, then attached in attach order). Schema-qualified names
-work everywhere SQLite takes them. Under `std`, `FileStorage` opens attached
+work everywhere SQLite takes them. A query of main uses the indexes of the
+attached tables it reads. A write of an attached or TEMP table reads the
+other databases' tables whole first; the [xl](xl.md) leaf `attach_index`
+uses their indexes. Under `std`, `FileStorage` opens attached
 files itself.
 
 ## Write-ahead logging (`wal`)

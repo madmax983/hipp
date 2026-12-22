@@ -15,6 +15,56 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### Parity: index access into main from attached / TEMP writes (2026-12-22, issue #99)
+
+**Built** (new `xl` leaf `attach_index` = `attach` + `expr_index`; ADR
+0004). A write of an attached or TEMP table runs on that database's own
+connection, which cannot reach the others' pagers, so their tables were
+read whole beforehand. Now each database it reads is *lent* to it
+(`session::far`): a read-only connection with a copy of the catalog
+entries and statistics of the tables read, over a storage that asks for
+pages (`MemStorage::far`, `FarLink`). A request suspends the statement's
+future; `Host::serve`, which polls it, reads the page through the lending
+database's own pager (an open transaction's changes included) and polls
+on. The planner and executor treat a lent database as main treats the TEMP
+one (`xindex::Own`, `Pg`), so rowid and index seeks, covering, partial and
+expression indexes, `INDEXED BY`, automatic indexes, statistics and join
+order all apply. A storage error while serving is the statement's error; a
+statement dropped part-way leaves nothing to undo.
+
+Also: FROM subqueries, views and CTEs over other databases' tables flatten
+(`Expander::foreign_table`; in main's queries too); a TEMP `INSERT ...
+SELECT` that reads main takes parameters (refused before) by running on
+the TEMP database; EXPLAIN QUERY PLAN describes the TEMP writes main feeds
+(it printed nothing) and prints a stored view's table names as the pin does.
+
+**Evidence.** `tests/attach_index_v17.rs`, 11 tests against the live
+3.54.1 pin: 32 write shapes on five targets (file, `:memory:`, TEMP;
+qualified and not), each comparing the plan, the rows and the written
+table with its rowids; the same on a WAL, UTF-16, 1 KiB-page main with
+uncommitted changes; plans after ANALYZE, DROP INDEX and DROP TABLE;
+subqueries, views and CTEs; parameters; storage that waits, fails at
+every read in turn, and statements dropped at every point. Correlated
+lookups over 2,000 rows stay within 60 device reads. About 50,000
+generated statements were compared with the pin and with the build before.
+
+**Size.** tiny +0, full +0, max +1,920 B, xl +8,072 B. In `max` the leaf
+measured +6,288 B, which left 16 B of its 1 MiB budget, so it is an `xl`
+leaf.
+
+**Honest gaps.**
+- `max` keeps the whole-table reads: the same values, but rows (and the
+  rowids an unordered INSERT ... SELECT gives) in rowid / key order.
+- UPDATE ... FROM a view or subquery is still not flattened, in one
+  database or across several (v0.17's note below). When several source
+  rows match one target row, the one that wins can differ from the pin's.
+  Before this unit such an update across databases read its sources in
+  rowid order, which happened to agree more often.
+- `UPDATE` / `DELETE ... WHERE col = (SELECT ...)` scans the written table
+  where the pin seeks it by an index on `col` (in one database too).
+- A main view written into a statement of another database takes a
+  subquery number, so a later `SCALAR SUBQUERY n` can print one higher.
+
 ### Parity: TEMP triggers on main tables (2026-12-14, issue #57, first part)
 
 **Built** (new `xl` leaf `temp_triggers` = `triggers` + `attach`; ADR
@@ -79,8 +129,8 @@ measured +17,736 B, past the 1 MiB hard budget, so it is an xl leaf.
 - More than 10 TEMP triggers on one table fire in creation order (the
   pin's hash order differs there).
 - Prepare-time validation of bodies is one level deep.
-- Item 2 of the issue (index access when an attached / TEMP write reads
-  main's tables) is not addressed here.
+- (closed in v0.17: #99) Item 2 of the issue (index access when an
+  attached / TEMP write reads main's tables) is not addressed here.
 
 ### Performance: in-place index-leaf inserts (2026-12-14, issue #9)
 
@@ -2235,7 +2285,8 @@ found in the code the unit touches.
   (and a WITHOUT ROWID TEMP table, refused in a mixed statement as
   before) is still read whole with no access path; a join with an
   attached one keeps FROM order.
-- A write of an attached or TEMP table reading *main's* (or a third
+- (closed in v0.17 for `xl`: #99) A write of an attached or TEMP table
+  reading *main's* (or a third
   database's) tables still gets them as external sources read whole
   (the child connection has no route to the other pagers); only
   statements of main seek into other databases.

@@ -59,6 +59,7 @@ and writes pages through the caller's `Storage`.
 | `xplan`, `xmulti`, `xjoin` | index strategies: single-table loops, MULTI-INDEX OR, skip-scans, min / max, join loops | `expr_index`, `planner` |
 | `session/eqp` | EXPLAIN QUERY PLAN | `explain` |
 | `session/attach` | ATTACH / DETACH, cross-database statements, the super-journal | `attach` |
+| `session/far` | other databases lent to a write of an attached or TEMP table, read a page at a time | `attach`, `attach_index` |
 | `session/vtab`, `vtab` | the virtual-table module abstraction, `generate_series`, `dbstat` | `vtab` |
 | `session/json_tvf` | `json_each` / `json_tree` | `json` |
 | `rtree`, `session/rtree` | the R*Tree module | `rtree` |

@@ -12,6 +12,8 @@
 //!   (tombstones) and `secure-delete`.
 //! - `temp_triggers`: TEMP triggers on main tables, whose bodies may
 //!   write main, TEMP and attached tables, undone together.
+//! - `attach_index`: writes of attached and TEMP tables that read
+//!   other databases through their indexes.
 //!
 //! The planner changes how fast a query runs, never what it returns:
 //! a `max` build answers every query here identically, in FROM order.
@@ -51,6 +53,7 @@ fn main() {
         compound_merge(&mut db).await;
         fts5_delete(&mut db).await;
         temp_triggers(&mut db).await;
+        attach_index(&mut db).await;
     });
     println!("\nxl: ok");
 }
@@ -497,4 +500,41 @@ async fn temp_triggers(db: &mut Db) {
         .await
         .expect("open archive");
     check(&mut other, "SELECT item FROM gone", &["pen", "ink"]).await;
+}
+
+async fn attach_index(db: &mut Db) {
+    section("Index access across databases (feature `attach_index`)");
+    exec_all(
+        db,
+        &[
+            "CREATE TABLE price (sku INTEGER PRIMARY KEY, name TEXT, cents INT)",
+            "CREATE INDEX price_name ON price(name)",
+            "INSERT INTO price VALUES (1, 'pen', 120), (2, 'ink', 450), (3, 'map', 900)",
+            // (Storage by the attach hook of the section above.)
+            "ATTACH DATABASE 'orders.db' AS sales",
+            "CREATE TABLE sales.line (id INTEGER PRIMARY KEY, item TEXT, cents INT)",
+            "INSERT INTO sales.line (item) VALUES ('map'), ('pen')",
+        ],
+    )
+    .await;
+    // The write runs on the attached database; its read of main seeks
+    // by main's index.
+    let update = "UPDATE sales.line SET cents = (SELECT cents FROM price WHERE name = line.item)";
+    plan(
+        db,
+        update,
+        &[
+            "SCAN sales.line",
+            "CORRELATED SCALAR SUBQUERY 1",
+            "SEARCH price USING INDEX price_name (name=?)",
+        ],
+    )
+    .await;
+    exec(db, update).await;
+    check(
+        db,
+        "SELECT item, cents FROM sales.line",
+        &["map|900", "pen|120"],
+    )
+    .await;
 }
