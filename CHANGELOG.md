@@ -5,6 +5,14 @@ All notable changes to hipp. Versions follow the milestones in
 
 ## Unreleased (0.17)
 
+### Joins: a constant-false ON before a RIGHT / FULL JOIN keeps its rows
+
+- `SELECT * FROM a JOIN b ON 0 RIGHT JOIN c ON 1` returned no rows; it now
+  returns every row of `c` padded with NULLs, as SQLite does. The same held
+  for any inner join whose ON clause was false without reading a column
+  (`ON NULL`, `ON 1=2`), before or after a RIGHT or FULL JOIN. Every profile
+  had it.
+
 ### Performance: table interior pages are written without a per-cell allocation
 
 - Rewriting a table B-tree interior page (on every leaf split) used to

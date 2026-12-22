@@ -225,6 +225,8 @@ sqlite> SELECT d.name, e.name FROM emp e RIGHT JOIN dept d ON d.id = e.dept WHER
 legal|
 sqlite> SELECT count(*) FROM emp e FULL OUTER JOIN dept d ON d.id = e.dept
 7
+sqlite> SELECT count(*), count(e.id) FROM emp e JOIN emp f ON 0 RIGHT JOIN dept d ON 1
+4|0
 sqlite> SELECT count(*) FROM dept a CROSS JOIN dept b
 16
 sqlite> SELECT name, city FROM emp JOIN loc USING (dept) ORDER BY name

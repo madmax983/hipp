@@ -15,6 +15,36 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### Parity: constant ON beside a RIGHT / FULL JOIN (2026-12-22)
+
+**Built** (ungated, ADR 0001: a silent wrong answer).
+`query::join_constants_hold` tests the constant terms once, ahead of the
+join, and took every inner join's ON clause for one, so `a JOIN b ON 0
+RIGHT JOIN c ON 1` ended before `c`'s unmatched rows. The pin's
+False-WHERE-Term-Bypass (`sqlite3WhereBegin`, condition 3) leaves ON
+terms out when the FROM clause has a RIGHT / FULL JOIN; they are now
+tested per row there. The WHERE clause's constants now propagate beside
+a RIGHT / FULL JOIN too (`propagateConstants`' `mExcludeOn` leaves out
+only the ON clauses), which closes that part of the older gap.
+
+**Evidence.** `query_shape_v16` (`constant_on_beside_a_right_join_keeps_
+its_rows`, `where_constants_propagate_beside_a_right_join`). Random joins
+over tables and views, two to four sources, against the 3.54.1 library
+(apsw): 3,267 of 135,750 queries had wrong row sets on main, 0 of 257,000
+now. Size: full -8 B, max -32 B, xl -24 B, tiny unchanged.
+
+**Honest gaps.**
+- RIGHT / FULL joins still take no index path (the pin scans a covering
+  index or searches one), so an unordered query's rows can come in another
+  order and EXPLAIN QUERY PLAN differs: about 1.5% of the same queries.
+- The pin's `OP_IfEmpty` (a third or later source that is empty ends the
+  join first) is not modelled: an ON clause that fails to compute raises
+  in hipp where the pin returns no row.
+- The other way round, the pin computes a constant operand of a WHERE
+  clause ahead of the RIGHT / FULL JOIN's second pass (`a RIGHT JOIN b ON 1
+  WHERE x=2 OR json('[') IS NULL` fails over empty tables); hipp returns
+  no row.
+
 ### Parity: TEMP triggers on main tables (2026-12-14, issue #57, first part)
 
 **Built** (new `xl` leaf `temp_triggers` = `triggers` + `attach`; ADR

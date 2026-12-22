@@ -328,6 +328,12 @@ async fn joins(db: &mut Db) {
         &["7"],
     )
     .await;
+    check(
+        db,
+        "SELECT count(*), count(e.id) FROM emp e JOIN emp f ON 0 RIGHT JOIN dept d ON 1",
+        &["4|0"],
+    )
+    .await;
     check(db, "SELECT count(*) FROM dept a CROSS JOIN dept b", &["16"]).await;
     exec(db, "CREATE TABLE loc (dept INTEGER, city TEXT)").await;
     exec(db, "INSERT INTO loc VALUES (1, 'oslo'), (2, 'lima')").await;

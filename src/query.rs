@@ -8410,7 +8410,9 @@ fn prop_eq(t: &RExpr) -> Option<(&RExpr, &RExpr, bool)> {
 /// `constant_terms_hold` for a SELECT core: the WHERE clause
 /// `filter`, then the ON clause of each inner-joined source (the
 /// pin moves those into WHERE; an outer join's ON is tested per
-/// row), after the pin's constant propagation (`propagateConstants`):
+/// row, and so is every ON beside a RIGHT / FULL JOIN, whose
+/// unmatched rows a false one still leaves), after the pin's
+/// constant propagation (`propagateConstants`):
 /// a term `column = constant` (BINARY, the constant of no affinity;
 /// the last such term of a column, the pin scanning right to left;
 /// the rowid and its alias included; `column IN (constant)` too)
@@ -8432,29 +8434,25 @@ pub fn join_constants_hold<E>(
     if let Some(f) = filter {
         and_terms(f, &mut terms);
     }
-    let right_join = sources.iter().any(|s| s.kind.pads_left());
-    for s in sources {
-        if let Some(on) = &s.on
-            && !s.kind.pads_left()
-            && !s.kind.pads_right()
-        {
-            and_terms(on, &mut terms);
+    if !sources.iter().any(|s| s.kind.pads_left()) {
+        for s in sources {
+            if let Some(on) = &s.on
+                && !s.kind.pads_right()
+            {
+                and_terms(on, &mut terms);
+            }
         }
     }
-    let binds = if right_join {
-        AVec::new()
-    } else {
-        prop_binds(terms.as_slice(), &mut |v, aff, coll| {
-            match match v {
-                RExpr::Literal(x) => Ok(x.clone()),
-                _ => eval::<E>(v, ctx),
-            } {
-                Ok(x) => RExpr::AffLiteral(crate::record::apply_affinity(x, aff), Some(aff), coll),
-                // It fails again wherever a term reads it.
-                Err(_) => v.clone(),
-            }
-        })
-    };
+    let binds = prop_binds(terms.as_slice(), &mut |v, aff, coll| {
+        match match v {
+            RExpr::Literal(x) => Ok(x.clone()),
+            _ => eval::<E>(v, ctx),
+        } {
+            Ok(x) => RExpr::AffLiteral(crate::record::apply_affinity(x, aff), Some(aff), coll),
+            // It fails again wherever a term reads it.
+            Err(_) => v.clone(),
+        }
+    });
     for (i, t) in terms.iter().enumerate() {
         let mut t2;
         let t: &RExpr = if binds.is_empty() {
