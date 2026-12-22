@@ -138,6 +138,11 @@ pub struct TableDef {
     /// `keyConf`); `None` when it has none.
     #[cfg(feature = "sql")]
     pub ipk_conflict: Option<crate::sql::ConflictAction>,
+    /// The FOREIGN KEY clauses in the pin's list order (the last
+    /// declared first), handles in the catalog arena. Empty for a
+    /// `foreign_coll` table, whose text did not parse.
+    #[cfg(feature = "foreign_keys")]
+    pub fkeys: AVec<crate::sql::ast::ForeignKey>,
 }
 
 impl TableDef {
@@ -532,6 +537,33 @@ fn intern(arena: &Arena, bytes: &[u8]) -> core::result::Result<ABytes, crate::er
     arena.alloc_copy_handle(bytes)
 }
 
+/// A table's FOREIGN KEY clauses in the pin's list order (the last
+/// declared first), their names copied into the catalog arena.
+#[cfg(feature = "foreign_keys")]
+fn intern_fkeys(
+    arena: &Arena,
+    fkeys: &AVec<crate::sql::ast::ForeignKey>,
+    src_arena: &Arena,
+) -> core::result::Result<AVec<crate::sql::ast::ForeignKey>, crate::error::ArenaError> {
+    let names = |hs: &AVec<ABytes>| {
+        let mut out = AVec::new();
+        for h in hs.iter() {
+            out.push(intern(arena, handle_bytes(src_arena, *h))?);
+        }
+        Ok(out)
+    };
+    let mut out = AVec::new();
+    for f in fkeys.iter().rev() {
+        out.push(crate::sql::ast::ForeignKey {
+            from: names(&f.from)?,
+            table: intern(arena, handle_bytes(src_arena, f.table))?,
+            to: names(&f.to)?,
+            ..*f
+        });
+    }
+    Ok(out)
+}
+
 fn intern_literal(
     arena: &Arena,
     lit: Literal,
@@ -787,6 +819,8 @@ fn catalog_from_rows<E>(
             #[cfg(feature = "without_rowid")]
             without_rowid: false,
             ipk_conflict: None,
+            #[cfg(feature = "foreign_keys")]
+            fkeys: AVec::new(),
         });
     }
     // Scratch arena for parse trees (names are interned out of it
@@ -887,6 +921,8 @@ fn catalog_from_rows<E>(
                     without_rowid: false,
                     #[cfg(feature = "sql")]
                     ipk_conflict: None,
+                    #[cfg(feature = "foreign_keys")]
+                    fkeys: AVec::new(),
                 });
                 continue;
             }
@@ -902,6 +938,8 @@ fn catalog_from_rows<E>(
             strict,
             #[cfg(feature = "without_rowid")]
             without_rowid,
+            #[cfg(feature = "foreign_keys")]
+            fkeys,
             ..
         } = ast
         else {
@@ -1062,6 +1100,8 @@ fn catalog_from_rows<E>(
             without_rowid,
             #[cfg(feature = "sql")]
             ipk_conflict,
+            #[cfg(feature = "foreign_keys")]
+            fkeys: intern_fkeys(catalog_arena, &fkeys, &scratch)?,
         });
     }
 

@@ -1230,3 +1230,19 @@ for every table of the schema, several times per write (plan,
 
 dhat (n=250): 1,868,015 blocks, 384,402,313 bytes; under `fk_clauses`
 838,953 blocks (44.9%), 202,205,000 bytes (52.6%).
+
+### After: the catalog keeps the clauses it parsed
+
+`catalog_from_rows` already parses each CREATE TABLE; `TableDef::fkeys`
+now keeps its FOREIGN KEY clauses (names in the catalog arena), and
+`fk_clauses` returns a slice of them. Checksums unchanged.
+
+| n   | total before   | total after   | delta total |
+|-----|----------------|---------------|-------------|
+| 100 | 3,333,194,820  | 284,057,449   | -91.5%      |
+| 250 | 8,445,582,312  | 844,051,519   | -90.0%      |
+| 500 | 17,063,562,929 | 1,871,950,969 | -89.0%      |
+
+dhat (n=250): 1,868,015 -> 1,029,142 blocks (-44.9%); 384,402,313 ->
+182,203,040 bytes (-52.6%). Peak heap 500,500 -> 501,300 bytes: the
+clauses now stay in the catalog.

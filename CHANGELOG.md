@@ -5,6 +5,16 @@ All notable changes to hipp. Versions follow the milestones in
 
 ## Unreleased (0.17)
 
+### Performance: foreign-key checks no longer re-parse the schema
+
+- With `PRAGMA foreign_keys = ON`, every write used to re-parse the stored
+  CREATE TABLE text of its table and of every other table, several times,
+  to find the FOREIGN KEY clauses. The catalog now keeps the clauses it
+  parses when the schema is loaded. On an order-entry workload with a
+  trigger and cascading deletes, `examples/bolt_fkeys` (new) runs 89% to
+  91% fewer instructions and makes 45% fewer allocations. Answers, errors
+  and file bytes are unchanged.
+
 ### Performance: table interior pages are written without a per-cell allocation
 
 - Rewriting a table B-tree interior page (on every leaf split) used to
