@@ -15,6 +15,68 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### Parity: the rest of the error messages (2026-12-22, issue #54)
+
+**Built** (new `xl` leaf `error_text`, implies `sql`; ADR 0008's
+amendment). `Connection::error_message` / `error_offset` give the pin's
+`sqlite3_errmsg()` / `sqlite3_error_offset()` at the sites that gave a
+plain message: column and value counts, STRICT types, `[db.]name` as
+written or as routed (`main.t`, `temp.t`, `aux.t`), result-term and
+row-value errors, aggregate and window misuse, parser errors that are
+not a syntax error, ALTER's `error in <kind> x [after ...]: ...`,
+trigger, foreign-key, WITH, PRAGMA, ATTACH, collation, JSON path,
+printf / date, virtual-table, FTS5 (configuration and query) and R*Tree
+errors, and `RAISE()`. A statement routed to the TEMP or an attached
+database reports offsets in the caller's text (`Notes::set_outer`). CREATE
+TABLE / INDEX / VIEW of a taken name now fails at prepare under the leaf.
+
+**Fixed on the way.** `CREATE TRIGGER ... ON nosuch.t` (no such
+database) was stored (`attach`). `REINDEX nosuch.x` is
+`UnknownDatabase`, not `ReindexTarget` (same result code). An FTS5
+`NEAR(a b, "3")` was accepted.
+
+**Evidence.** Of 896 probed statements (435 of them the main list, where
+277 differed on main), 70 still differ in message, offset or in whether
+they fail, most of them probes that lack a set-up statement in one of the
+two engines. `tests/fixtures/error_text_v17.tsv` holds the 740 statements
+that agree, with the 3.54.1 amalgamation's message and offset (through
+apsw 3.54.1.0); `tests/error_text_v17.rs` runs each on hipp, and each on
+the pin's shell. Also there: a note never outlives its error, routed
+offsets, the trigger fix. `hipp-cli/tests/cli_v17_errors.rs` compares the
+shell's lines, context included, with the pin's byte for byte.
+`tests/error_names_v17.rs`' four gaps are full matches under the leaf.
+`cargo test --workspace` against the pin (3.54.1 built from its GitHub
+source with `xtask/src/oracle.rs`'s options): all green, after
+`tests/query.rs` took the duplicate view's error at prepare.
+
+**Size.** tiny -16 B, full +144 B, max +652 B (the
+trigger and REINDEX fixes, codegen), xl +48,960 B. Justification for xl: over
+200 messages, each a format string and its call; the leaf is past what
+`max` has left (6 KB), so it is xl's, which stays 95 KB inside its
+1.25 MiB budget. Two helpers
+that parsed with an error type of `()` had added a second copy of the
+parser (24 KB); they use the caller's now.
+
+**Honest gaps.**
+- Offsets: an out-of-range ORDER BY term has none; a misuse or unknown
+  column in JOIN ON, and a cross-database name in a trigger body, have one
+  the pin lacks; statements with a TEMP keyword have none.
+- Another text: `CREATE INDEX i ON x.t(a)` and `main.x.*` (the token named
+  in the syntax error), `a REGEXP b` (a syntax error, not `no such
+  function: REGEXP`), `unknown function: f()` in a DEFAULT or an added
+  CHECK, an aggregate in VACUUM INTO / ATTACH / DEFAULT, the hint for a
+  name holding a quote (`"it""s"`), `CREATE VIEW` reading a database that
+  does not exist, `CREATE INDEX temp.i`, `CREATE TRIGGER ... ON temp.t`,
+  writes to dbstat, `pragma_foreign_key_check()`, `PRAGMA
+  x.integrity_check(t)` for a table of another database, and the order of
+  two errors in one CREATE TABLE.
+- Accepted where the pin refuses: `UNIQUE(a,(a))`, `ON CONFLICT DO UPDATE
+  SET` of a generated column, ADD COLUMN `b AS (b)`. Refused where the pin
+  accepts: `INSERT` into a table whose VIRTUAL column calls `date('now')`
+  (the pin fails when it is read).
+- Phase: a module argument's error and ALTER's `after add column` errors
+  come from `prepare` in hipp and from the first `step` on the pin.
+
 ### Parity: TEMP triggers on main tables (2026-12-14, issue #57, first part)
 
 **Built** (new `xl` leaf `temp_triggers` = `triggers` + `attach`; ADR
@@ -526,7 +588,8 @@ inline, not through a wrapper future: wrapping `step` overflowed the
 layout depth of the embassy example's task, and a wrapper cost tiny
 168 to 320 B.)
 
-**Honest gaps.**
+**Honest gaps** (closed in `xl` by `error_text`, 2026-12-22; they stand
+in `full` and `max`).
 - A schema qualifier the router or parser dropped is missing: `DROP TABLE
   main.x`, `SELECT * FROM temp.x` (routed to TEMP), `main.t.b`, and an
   unknown schema (`nosuch.t` gives the plain `no such table`).

@@ -13,6 +13,8 @@ mod sqlite;
 pub use sqlite::{MessageIn, ResultCode};
 #[cfg(feature = "sql")]
 mod note;
+#[cfg(feature = "error_text")]
+pub(crate) use note::Key;
 #[cfg(feature = "sql")]
 pub(crate) use note::Notes;
 
@@ -1289,6 +1291,129 @@ macro_rules! named_err {
     }};
 }
 pub(crate) use named_err;
+
+/// Bytes of a name, shown in a message (`says!`).
+#[derive(Clone, Copy)]
+pub(crate) struct Nm<'a>(pub(crate) &'a [u8]);
+
+impl core::fmt::Display for Nm<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        for c in self.0.utf8_chunks() {
+            f.write_str(c.valid())?;
+            if !c.invalid().is_empty() {
+                f.write_str("\u{fffd}")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `[db.]name`, shown in a message.
+#[derive(Clone, Copy)]
+pub(crate) struct Qn<'a>(pub(crate) Option<&'a [u8]>, pub(crate) &'a [u8]);
+
+impl core::fmt::Display for Qn<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        if let Some(d) = self.0 {
+            write!(f, "{}.", Nm(d))?;
+        }
+        Nm(self.1).fmt(f)
+    }
+}
+
+/// `1st`, `2nd`, `3rd`, `11th`: the pin's `%r`.
+#[cfg_attr(not(feature = "error_text"), allow(dead_code))]
+pub(crate) struct Nth(pub(crate) usize);
+
+impl core::fmt::Display for Nth {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let sfx = match (self.0 / 10 % 10, self.0 % 10) {
+            (1, _) => "th",
+            (_, 1) => "st",
+            (_, 2) => "nd",
+            (_, 3) => "rd",
+            _ => "th",
+        };
+        write!(f, "{}{sfx}", self.0)
+    }
+}
+
+/// `Error::Schema { kind: SchemaKind::$kind }`, whose full message is
+/// the format string's (v0.17, #54, `error_text`): noted in `$arena`
+/// (an `Arena` or `error::Notes`), placed at `$at` when given. `=> $e`
+/// gives another error than a schema one. Without `error_text` the
+/// arguments are type-checked and never evaluated, so the smaller
+/// profiles compile the plain error.
+macro_rules! says {
+    (@at $at:expr; $arena:expr, $kind:ident, $($f:tt)+) => {{
+        #[cfg(feature = "error_text")]
+        $arena.say(
+            $crate::error::Key::Schema($crate::error::SchemaKind::$kind),
+            Some($at),
+            format_args!($($f)+),
+        );
+        #[cfg(not(feature = "error_text"))]
+        if false {
+            let _ = (&$arena, &$at, format_args!($($f)+));
+        }
+        $crate::error::Error::Schema {
+            kind: $crate::error::SchemaKind::$kind,
+        }
+    }};
+    (@key $key:ident $(($k:expr))?, $e:expr; $arena:expr, $($f:tt)+) => {{
+        #[cfg(feature = "error_text")]
+        $arena.say($crate::error::Key::$key $(($k))?, None, format_args!($($f)+));
+        #[cfg(not(feature = "error_text"))]
+        if false {
+            let _ = (&$arena, format_args!($($f)+));
+        }
+        $e
+    }};
+    ($arena:expr, $kind:ident, $($f:tt)+) => {
+        $crate::error::says!(@key Schema($crate::error::SchemaKind::$kind),
+            $crate::error::Error::Schema { kind: $crate::error::SchemaKind::$kind };
+            $arena, $($f)+)
+    };
+}
+pub(crate) use says;
+
+/// `$r`, a `Result`: with `error_text`, `$note` runs first when it is an
+/// error matching `$p`. Without the feature it is `$r` alone, which
+/// costs a build nothing.
+#[cfg(feature = "error_text")]
+macro_rules! on_err {
+    ($r:expr, $p:pat => $note:expr) => {{
+        let r = $r;
+        if let Err($p) = &r {
+            $note;
+        }
+        r
+    }};
+}
+#[cfg(all(feature = "sql", not(feature = "error_text")))]
+macro_rules! on_err {
+    ($r:expr, $p:pat => $note:expr) => {
+        $r
+    };
+}
+#[cfg(feature = "sql")]
+pub(crate) use on_err;
+
+/// `named_err!` with the message `$what` and name `$n` (handle `$h`),
+/// which `error_text` qualifies with its database (`Connection::qn`).
+macro_rules! named_q {
+    ($arena:expr, $kind:ident, $what:literal, $conn:expr, $h:expr, $n:expr $(,)?) => {{
+        #[cfg(feature = "error_text")]
+        let e = {
+            let _ = &$n;
+            $crate::error::says!($arena, $kind, concat!($what, "{}"), $conn.qn($arena, $h))
+        };
+        #[cfg(not(feature = "error_text"))]
+        let e = $crate::error::named_err!($arena, $kind, $what.as_bytes(), $n);
+        e
+    }};
+}
+pub(crate) use named_q;
 
 /// Arena exhaustion in isolation (arena.rs returns this; it converts
 /// into `Error::ArenaExhausted` for any storage error type).

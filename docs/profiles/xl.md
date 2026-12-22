@@ -6,7 +6,7 @@ hipp = { git = "https://github.com/madmax983/hipp" }   # default features: std +
 hipp = { git = "https://github.com/madmax983/hipp", default-features = false, features = ["xl"] }
 ```
 
-**Budget:** 1.25 MiB of code on thumbv7em (ratchet 1,164,300 B). `no_std`.
+**Budget:** 1.25 MiB of code on thumbv7em (ratchet 1,213,236 B). `no_std`.
 It is the default profile.
 **Example:** [`examples/xl.rs`](../../examples/xl.rs).
 
@@ -14,7 +14,7 @@ It is the default profile.
 cargo run --example xl --no-default-features --features xl
 ```
 
-xl is [max](max.md) plus the three leaves that do not fit max's 1 MiB
+xl is [max](max.md) plus the four leaves that do not fit max's 1 MiB
 (ADR 0004):
 
 | feature | adds |
@@ -22,6 +22,7 @@ xl is [max](max.md) plus the three leaves that do not fit max's 1 MiB
 | `planner` | SQLite's query planner past single-table access paths: cost-based join order (`wherePathSolver`), automatic indexes and Bloom filters, `sqlite_stat1` estimates, MULTI-INDEX OR, the min() / max() lookup, skip-scans, the IN operator's statistics rules, the subquery flattener, WHERE push-down, unused-column removal, EXISTS-to-join |
 | `fts5_delete` | FTS5 deletes on `contentless_delete=1` tables (tombstone pages) and `secure-delete` |
 | `temp_triggers` | TEMP triggers on main tables: bodies that write main, TEMP and attached tables, undone together, committed through one super-journal |
+| `error_text` | SQLite's full error messages and error offsets, for every error (max names only missing and duplicate objects and failed constraints) |
 
 **The planner changes speed, never results.** Without it (in full and max)
 joins run in FROM order, each table read by its own best access path. OR
@@ -333,7 +334,37 @@ COLUMN or DROP COLUMN of a main table that has TEMP triggers (ADD COLUMN
 works). Without `temp_triggers` (in max) any TEMP trigger on a main table
 is refused.
 
+## Error messages (`error_text`)
+
+`Connection::error_message()` and `error_offset()` answer as
+`sqlite3_errmsg()` and `sqlite3_error_offset()` do. max gives the full text
+for missing and duplicate names and for UNIQUE, NOT NULL and CHECK failures;
+xl gives it for the rest too, and names an object's database as SQLite does.
+
+```text
+sqlite> INSERT INTO pair VALUES (1)
+Error: table pair has 2 columns but 1 values were supplied (1 SQLITE_ERROR)
+sqlite> INSERT INTO pair VALUES ('x', 2)
+Error: cannot store TEXT value in INT column pair.a (3091 SQLITE_CONSTRAINT_DATATYPE)
+sqlite> SELECT * FROM main.missing
+Error: no such table: main.missing (1 SQLITE_ERROR)
+sqlite> SELECT a, b FROM pair ORDER BY 3
+Error: 1st ORDER BY term out of range - should be between 1 and 2 (1 SQLITE_ERROR)
+sqlite> SELECT sum(count(*)) FROM pair
+Error: misuse of aggregate function count() (1 SQLITE_ERROR)
+sqlite> ALTER TABLE pair DROP COLUMN a
+Error: error in view pairs after drop column: no such column: a (1 SQLITE_ERROR)
+```
+
+Without the feature the same errors have the same kind and result code, and
+a shorter message that names nothing (`ORDER BY term out of range`).
+
 ## Known differences
+
+A few messages still differ: see "Parity: the rest of the error messages" in
+[`STATUS.md`](../../STATUS.md). hipp has no double-quoted strings, so an
+unknown `"name"` is an error with SQLite's hint (`should this be a string
+literal in single-quotes?`), where SQLite's default build reads a string.
 
 xl's plans follow SQLite 3.54.1's planner. Remaining differences are listed
 in [`STATUS.md`](../../STATUS.md) under each unit's "Still open".

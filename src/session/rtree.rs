@@ -14,6 +14,7 @@
 
 use super::vtab::VtPlan;
 use super::*;
+use crate::error::{Nm, says};
 use crate::rtree::{Fail, Found, Geom, Miss, NewRow, Search, Store, Tree};
 use crate::vtab::{Module, VTab, VtSrc};
 
@@ -109,7 +110,7 @@ impl<S: Storage> Connection<S> {
             if eq_ci(n, b"rowid") || eq_ci(n, b"oid") || eq_ci(n, b"_rowid_") {
                 return Ok(None);
             }
-            Err(rt_err(SchemaKind::UnknownColumn))
+            Err(no_such_col(arena, ast, name, n))
         };
         let (conflict, kind) = match ast {
             Ast::Insert {
@@ -142,13 +143,20 @@ impl<S: Storage> Connection<S> {
                 let mut planner = self.sub_planner(arena);
                 for row in rows.iter() {
                     if row.len() != targets.len() && !(row.is_empty() && columns.is_none()) {
-                        return Err(rt_err(SchemaKind::ColumnCountMismatch));
+                        return Err(width_err!(
+                            arena,
+                            columns.is_some(),
+                            Qn(None, name),
+                            targets.len(),
+                            row.len(),
+                            rows.as_slice(),
+                        ));
                     }
                     let mut out = AVec::new();
                     for e in row.iter() {
                         let r = resolve_scoped::<S::Error>(e, arena, &cur, &[], &mut planner)?;
                         if has_agg(&r) {
-                            return Err(rt_err(SchemaKind::MisusedAggregate));
+                            return Err(agg_unsupported(arena, e, &[], false));
                         }
                         out.push(r);
                     }
@@ -158,7 +166,14 @@ impl<S: Storage> Connection<S> {
                     Some(s) => {
                         let p = self.plan_subquery(s, arena, &[])?;
                         if p.result_names.len() != targets.len() {
-                            return Err(rt_err(SchemaKind::ColumnCountMismatch));
+                            return Err(width_err!(
+                                arena,
+                                columns.is_some(),
+                                Qn(None, name),
+                                targets.len(),
+                                p.result_names.len(),
+                                &[] as &[AVec<crate::sql::Expr>],
+                            ));
                         }
                         Some(Box::new(p))
                     }
@@ -618,8 +633,22 @@ impl<S: Storage> Statement<'_, S> {
                     ) {
                         Ok(c) => c,
                         Err(_) if conflict == ConflictAction::Ignore => continue,
-                        Err(_) => {
-                            result = Err(rt_err(SchemaKind::RtreeConstraint));
+                        Err(k) => {
+                            let col = |i: usize| {
+                                Nm(tab
+                                    .cols
+                                    .as_slice()
+                                    .get(i)
+                                    .map_or(&[][..], |c| c.name.as_slice()))
+                            };
+                            result = Err(says!(
+                                self.conn.env.notes,
+                                RtreeConstraint,
+                                "rtree constraint failed: {}.({}<={})",
+                                Nm(name.as_slice()),
+                                col(2 * k + 1),
+                                col(2 * k + 2)
+                            ));
                             break;
                         }
                     };
@@ -657,6 +686,22 @@ impl<S: Storage> Statement<'_, S> {
                     kind: SchemaKind::UniqueViolation,
                 }) if conflict == ConflictAction::Ignore => {}
                 Err(e) => {
+                    if let Error::Schema {
+                        kind: SchemaKind::UniqueViolation,
+                    } = e
+                    {
+                        let _: Error<S::Error> = says!(
+                            self.conn.env.notes,
+                            UniqueViolation,
+                            "UNIQUE constraint failed: {}.{}",
+                            Nm(name.as_slice()),
+                            Nm(tab
+                                .cols
+                                .as_slice()
+                                .first()
+                                .map_or(&[][..], |c| c.name.as_slice()))
+                        );
+                    }
                     result = Err(e);
                     break;
                 }

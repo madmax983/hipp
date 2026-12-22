@@ -5,6 +5,31 @@ All notable changes to hipp. Versions follow the milestones in
 
 ## Unreleased (0.17)
 
+### Error messages are SQLite's (rest of issue #54)
+
+- New leaf feature `error_text` (in `xl`, the default profile):
+  `Connection::error_message()` and `error_offset()` now give
+  `sqlite3_errmsg()`'s and `sqlite3_error_offset()`'s answers for nearly
+  every error SQL can raise, not only for missing and duplicate names:
+  `table t has 2 columns but 1 values were supplied`, `cannot store TEXT
+  value in INT column t.a`, `no such table: main.x`, `1st ORDER BY term out
+  of range - should be between 1 and 2`, `error in view v after rename: no
+  such column: a`, `misuse of aggregate: sum()`, `bad JSON path: 'x'`,
+  `fts5: syntax error near "AND"`, and so on. A name in a statement run on
+  the TEMP or an attached database is placed in the text you gave. A
+  trigger's `RAISE()` message is the connection's message too. `tiny`,
+  `full` and `max` keep the shorter text; error kinds and result codes are
+  the same in every profile.
+- The shell prints these messages, with SQLite's `^--- error here` lines.
+- Fixed: `CREATE TRIGGER ... ON nosuch.t`, naming a database that does not
+  exist, was stored; it is refused, as in SQLite (`attach`: max, xl).
+- Fixed: `REINDEX nosuch.x` reports the unknown database (every profile
+  with REINDEX; the result code is unchanged), and the FTS5 query
+  `NEAR(a b, "3")` is an error, as in SQLite: a quoted distance is no
+  number.
+- Changed (`error_text`): CREATE TABLE / INDEX / VIEW of a name in use fails
+  in `prepare`, as in SQLite, rather than in the first `step`.
+
 ### Performance: table interior pages are written without a per-cell allocation
 
 - Rewriting a table B-tree interior page (on every leaf split) used to

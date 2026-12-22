@@ -64,6 +64,7 @@
 
 use super::temp::{Kind, apply_cuts, ast_names, tok_index};
 use super::*;
+use crate::error::{Nm, Qn, says};
 use crate::record::{Affinity, Coll};
 use crate::sql::lexer::{Tok, Token};
 use crate::storage::{AttachTarget, SidecarFile};
@@ -194,7 +195,8 @@ struct Ref {
 /// rule for a view or trigger stored in database `own`. Table-valued
 /// functions count (`main.pragma_table_info(...)`); a column's
 /// qualifiers (`aux.t.c`) do not, as on the pin.
-fn foreign_names(ast: &Ast, t: &[Token], arena: &Arena, own: &[u8]) -> bool {
+/// (The other schema is returned, as the message names it.)
+fn foreign_names<'a>(ast: &Ast, t: &[Token], arena: &'a Arena, own: &[u8]) -> Option<&'a [u8]> {
     let mut names = AVec::new();
     let mut ctes = AVec::new();
     let _ = ast_names(ast, &mut names, &mut ctes);
@@ -216,14 +218,30 @@ fn foreign_names(ast: &Ast, t: &[Token], arena: &Arena, own: &[u8]) -> bool {
         if let Some(i) = i {
             placed.push(i);
         }
-        if i.and_then(|i| schema_tok(t, i))
+        let q = i
+            .and_then(|i| schema_tok(t, i))
             .and_then(|k| ident(t, k, arena))
-            .is_some_and(|q| !eq_ci(q, own))
-        {
-            return true;
+            .filter(|q| !eq_ci(q, own));
+        if q.is_some() {
+            return q;
         }
     }
-    false
+    None
+}
+
+/// The pin's `sqlite3FixSrcList` error: a `what` (view, trigger) named
+/// `name` reads database `q`.
+#[inline(always)]
+fn cross_ref<E>(arena: &Arena, what: &str, name: crate::arena::ABytes, q: &[u8]) -> Error<E> {
+    let n = handle_bytes(arena, name);
+    says!(
+        @at n;
+        arena,
+        CrossDatabaseReference,
+        "{what} {} cannot reference objects in database {}",
+        Nm(n),
+        Nm(q)
+    )
 }
 
 /// Whether trigger `ct`'s WHEN clause or a statement of its body
@@ -231,13 +249,13 @@ fn foreign_names(ast: &Ast, t: &[Token], arena: &Arena, own: &[u8]) -> bool {
 /// other than `own` (`foreign_names`). A part that does not parse is
 /// left to the statement's own parse to report.
 #[cfg(feature = "triggers")]
-fn trigger_reaches<E>(
+fn trigger_reaches<'a, E>(
     ct: &crate::sql::ast::CreateTrigger,
     src: &[u8],
-    arena: &Arena,
+    arena: &'a Arena,
     lim: crate::sql::parser::Limits,
     own: &[u8],
-) -> bool {
+) -> Option<&'a [u8]> {
     let mut parts: AVec<AVec<u8>> = AVec::new();
     if let Some((a, b)) = ct.when {
         let mut w = copy_vec(b"SELECT 1 WHERE ");
@@ -247,9 +265,10 @@ fn trigger_reaches<E>(
     for &(a, b) in ct.steps.iter() {
         parts.push(copy_vec(src.get(a..b).unwrap_or_default()));
     }
-    parts.iter().any(|p| {
+    parts.iter().find_map(|p| {
         crate::sql::parser::parse_trigger_step_tokens::<E>(p.as_slice(), arena, lim)
-            .is_ok_and(|(ast, toks)| foreign_names(&ast, toks.as_slice(), arena, own))
+            .ok()
+            .and_then(|(ast, toks)| foreign_names(&ast, toks.as_slice(), arena, own))
     })
 }
 
@@ -615,13 +634,18 @@ impl<S: Storage> Connection<S> {
             }
             _ => text.extend_from_slice(sql),
         }
-        let parsed =
-            crate::sql::parser::parse_with_tokens::<S::Error>(text.as_slice(), arena, self.lim());
+        // (`error_text` reads the statement itself where it can: a name
+        // out of the copy has no place in it.)
+        let src = if cfg!(feature = "error_text") && !temp_kw {
+            sql
+        } else {
+            text.as_slice()
+        };
+        let parsed = crate::sql::parser::parse_with_tokens::<S::Error>(src, arena, self.lim());
         let Ok((ast, toks)) = parsed else {
             return Ok(None);
         };
         let t = toks.as_slice();
-        let src = text.as_slice();
         let body = match &ast {
             Ast::With { body, .. } => body.as_ref(),
             a => a,
@@ -675,9 +699,7 @@ impl<S: Storage> Connection<S> {
                             return Ok(None);
                         }
                         let Some(i) = self.att_index(q) else {
-                            return Err(Error::Schema {
-                                kind: SchemaKind::UnknownDatabase,
-                            });
+                            return Err(unknown_db(arena, q));
                         };
                         let k = tok_index(t, *h).unwrap_or(0);
                         // The pin reads no page for these (v0.16 review
@@ -761,9 +783,12 @@ impl<S: Storage> Connection<S> {
                         return match self.att_index(q) {
                             Some(i) => on(i, cut(&[k.unwrap_or(0)]), AVec::new()),
                             None if *if_exists => Ok(Some(AttRoute::Nothing)),
-                            None => Err(Error::Schema {
-                                kind: SchemaKind::UnknownTrigger,
-                            }),
+                            None => Err(says!(
+                                arena,
+                                UnknownTrigger,
+                                "no such trigger: {}",
+                                Qn(Some(q), n)
+                            )),
                         };
                     }
                     None => {}
@@ -857,9 +882,12 @@ impl<S: Storage> Connection<S> {
             if schema.is_some_and(|q| self.att_index(q).is_some())
                 && super::temp::is_temp_schema_name(n)
             {
-                return Err(Error::Schema {
-                    kind: SchemaKind::UnknownTable,
-                });
+                return Err(says!(
+                    arena,
+                    UnknownTable,
+                    "no such table: {}",
+                    Qn(schema, n)
+                ));
             }
             let loc = match self.locate(schema, n, *kind == Kind::Index) {
                 Ok(l) => l,
@@ -880,12 +908,15 @@ impl<S: Storage> Connection<S> {
                     if if_exists {
                         return Ok(Some(AttRoute::Nothing));
                     }
-                    return Err(Error::Schema {
-                        kind: if *kind == Kind::Index {
-                            SchemaKind::UnknownIndex
-                        } else {
-                            SchemaKind::UnknownTable
-                        },
+                    let q = Qn(schema, n);
+                    return Err(if *kind == Kind::Index {
+                        says!(arena, UnknownIndex, "no such index: {q}")
+                    } else {
+                        let what = match body {
+                            Ast::DropView { .. } => "view",
+                            _ => "table",
+                        };
+                        says!(arena, UnknownTable, "no such {what}: {q}")
                     });
                 }
             };
@@ -939,11 +970,7 @@ impl<S: Storage> Connection<S> {
                 Some(q) if eq_ci(q, b"temp") => Loc::Temp,
                 Some(q) => match self.att_index(q) {
                     Some(i) => Loc::Att(i),
-                    None => {
-                        return Err(Error::Schema {
-                            kind: SchemaKind::UnknownDatabase,
-                        });
-                    }
+                    None => return Err(unknown_db(arena, q)),
                 },
                 None if temp_kw => Loc::Temp,
                 // An index of a TEMP table is the temp database's
@@ -957,13 +984,11 @@ impl<S: Storage> Connection<S> {
         // qualifier (table-valued pragma functions included; three-part
         // column names are not checked, as on the pin); unqualified,
         // they bind to main (stored, and read later as the pin does).
-        if matches!(body, Ast::CreateView { .. })
+        if let Ast::CreateView { name, .. } = body
             && created_loc == Some(Loc::Main)
-            && foreign_names(&ast, t, arena, b"main")
+            && let Some(q) = foreign_names(&ast, t, arena, b"main")
         {
-            return Err(Error::Schema {
-                kind: SchemaKind::CrossDatabaseReference,
-            });
+            return Err(cross_ref(arena, "view", *name, q));
         }
         let any_att = refs.iter().any(|r| matches!(r.loc, Loc::Att(_)))
             || matches!(created_loc, Some(Loc::Att(_)))
@@ -1171,18 +1196,16 @@ impl<S: Storage> Connection<S> {
             }
             Loc::Att(i) => {
                 if temp_kw {
-                    return Err(Error::Schema {
-                        kind: SchemaKind::UnknownDatabase,
-                    });
+                    return Err(super::temp::unqualified(arena));
                 }
                 match body {
-                    Ast::CreateView { .. } => {
+                    Ast::CreateView { name, .. } => {
                         // Its names bind to its own database; a
                         // qualifier naming another is the pin's error.
-                        if foreign_names(&ast, t, arena, att_name(i).unwrap_or_default()) {
-                            return Err(Error::Schema {
-                                kind: SchemaKind::CrossDatabaseReference,
-                            });
+                        if let Some(q) =
+                            foreign_names(&ast, t, arena, att_name(i).unwrap_or_default())
+                        {
+                            return Err(cross_ref(arena, "view", *name, q));
                         }
                         let ks: AVec<usize> = opt_vec(created_tok);
                         return on(i, cut(ks.as_slice()), AVec::new());
@@ -1467,26 +1490,32 @@ impl<S: Storage> Connection<S> {
         let nq = nk.and_then(|k| ident(t, k, arena));
         let tq = tk.and_then(|k| ident(t, k, arena));
         let n_att = nq.and_then(|q| self.att_index(q));
+        // (An ON table of no database: main has none of that name.)
+        if let Some(q) = tq
+            && nq.is_none()
+            && !temp_kw
+            && self.att_index(q).is_none()
+            && !eq_ci(q, b"main")
+            && !eq_ci(q, b"temp")
+        {
+            return Err(cross_ref(arena, "trigger", ct.name, q));
+        }
         let t_att = tq.and_then(|q| self.att_index(q));
         if let Some(q) = nq
             && n_att.is_none()
             && !eq_ci(q, b"main")
             && !eq_ci(q, b"temp")
         {
-            return Err(Error::Schema {
-                kind: SchemaKind::UnknownDatabase,
-            });
+            return Err(unknown_db(arena, q));
         }
         let Some(i) = n_att else {
             let temp = temp_kw || nq.is_some_and(|q| eq_ci(q, b"temp"));
             // A main or TEMP trigger on an attached table.
-            if t_att.is_some() {
+            if let (Some(_), Some(q)) = (t_att, tq) {
                 if temp {
                     return Err(Error::Unsupported);
                 }
-                return Err(Error::Schema {
-                    kind: SchemaKind::CrossDatabaseReference,
-                });
+                return Err(cross_ref(arena, "trigger", ct.name, q));
             }
             // A main trigger (not one on a TEMP table, which is the
             // temp database's) may name only main's objects, in its
@@ -1495,23 +1524,25 @@ impl<S: Storage> Connection<S> {
                 || (tq.is_none()
                     && !nq.is_some_and(|q| eq_ci(q, b"main"))
                     && self.temp_has(handle_bytes(arena, ct.table), false));
-            if !temp && !on_temp && trigger_reaches::<S::Error>(ct, src, arena, self.lim(), b"main")
+            if !temp
+                && !on_temp
+                && let Some(q) = trigger_reaches::<S::Error>(ct, src, arena, self.lim(), b"main")
             {
-                return Err(Error::Schema {
-                    kind: SchemaKind::CrossDatabaseReference,
-                });
+                return Err(cross_ref(arena, "trigger", ct.name, q));
             }
             return Ok(None);
         };
         if temp_kw {
-            return Err(Error::Schema {
-                kind: SchemaKind::UnknownDatabase,
-            });
+            return Err(says!(
+                arena,
+                UnknownDatabase,
+                "temporary trigger may not have qualified name"
+            ));
         }
-        if tq.is_some() && t_att != Some(i) {
-            return Err(Error::Schema {
-                kind: SchemaKind::CrossDatabaseReference,
-            });
+        if let Some(q) = tq
+            && t_att != Some(i)
+        {
+            return Err(cross_ref(arena, "trigger", ct.name, q));
         }
         // The WHEN clause and the body may not name another database
         // (the pin's "trigger X cannot reference objects in database
@@ -1521,10 +1552,8 @@ impl<S: Storage> Connection<S> {
             .as_slice()
             .get(i)
             .map_or(&[][..], |a| a.name.as_slice());
-        if trigger_reaches::<S::Error>(ct, src, arena, self.lim(), own) {
-            return Err(Error::Schema {
-                kind: SchemaKind::CrossDatabaseReference,
-            });
+        if let Some(q) = trigger_reaches::<S::Error>(ct, src, arena, self.lim(), own) {
+            return Err(cross_ref(arena, "trigger", ct.name, q));
         }
         let mut cuts = AVec::new();
         if let Some(k) = nk
@@ -1953,9 +1982,12 @@ impl<S: Storage> Connection<S> {
             });
         }
         if eq_ci(name, b"main") || eq_ci(name, b"temp") || self.att_index(name).is_some() {
-            return Err(Error::Schema {
-                kind: SchemaKind::DatabaseInUse,
-            });
+            return Err(says!(
+                self.env.notes,
+                DatabaseInUse,
+                "database {} is already in use",
+                Nm(name)
+            ));
         }
         let target = if file.is_empty() {
             AttachTarget::Temporary
@@ -1969,9 +2001,12 @@ impl<S: Storage> Connection<S> {
             None => self.pager.storage().open_attached(target),
         };
         let Some(storage) = storage else {
-            return Err(Error::Schema {
-                kind: SchemaKind::CannotOpenDatabase,
-            });
+            return Err(says!(
+                self.env.notes,
+                CannotOpenDatabase,
+                "unable to open database: {}",
+                Nm(file)
+            ));
         };
         // A file this connection already has open is refused: two
         // pagers over one file would each cache pages the other
@@ -2680,9 +2715,12 @@ impl<S: Storage> Statement<'_, S> {
             Some(s) => match self.conn.locate(Some(s.as_slice()), b"", false) {
                 Ok(l) => Some(l),
                 Err(()) => {
-                    return Err(Error::Schema {
-                        kind: SchemaKind::UnknownDatabase,
-                    });
+                    return Err(says!(
+                        self.conn.env.notes,
+                        UnknownDatabase,
+                        "unknown database {}",
+                        Nm(s.as_slice())
+                    ));
                 }
             },
         };
@@ -2714,9 +2752,12 @@ impl<S: Storage> Statement<'_, S> {
                 Some(_) => Loc::Nowhere,
             };
             if l == Loc::Nowhere {
-                return Err(Error::Schema {
-                    kind: SchemaKind::UnknownTable,
-                });
+                return Err(says!(
+                    conn.env.notes,
+                    UnknownTable,
+                    "no such table: {}",
+                    Qn(schema.as_ref().map(AVec::as_slice), a)
+                ));
             }
             view = l != Loc::Main && conn.is_view_in(l, a);
             db = Some(l);

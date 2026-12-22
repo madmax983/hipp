@@ -44,3 +44,25 @@
 - full / max / xl grow by 5.2–5.5 KB for the recording and the
   constraint helpers. Tiny grows only by an
   unrelated correctness fix in the same unit (duplicate column names).
+
+## Amendment (2026-12-22): every message, in `xl`
+
+The gaps above are closed under a new leaf, **`error_text`** (implies
+`sql`). Naming every site measured about 49 KB, past what `full` and `max`
+have left, so the leaf is in `xl` (ADR 0004). The decision is unchanged:
+errors carry no strings, and a note speaks only for an error of its own
+kind.
+
+- `says!(arena, Kind, "text {}", Nm(name))` raises `Kind` and notes the
+  text. Without the leaf it is the plain error, and its arguments are not
+  evaluated. `on_err!` adds to an error on its way out, and is its operand
+  without the leaf.
+- A message about a schema object's own text is put around the inner one
+  (`Notes::within`: `error in view v after rename: ...`), which then has no
+  offset, as on the pin.
+- A statement routed to the TEMP or an attached database runs there as a
+  text of its own. `Notes::set_outer` gives the caller's text while it
+  prepares, so offsets are the caller's.
+- An error whose enum is string-free by design (the FTS5 configuration and
+  query parsers) is read a second time to word it (`config::fault`,
+  `Expr::fault`), only after it failed.

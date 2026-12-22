@@ -46,6 +46,7 @@
 
 use super::*;
 use crate::arena::ABytes;
+use crate::error::on_err;
 use crate::query::AlterTrace;
 use crate::sql::lexer::{Tok, Token};
 use crate::sql::parser::Limits;
@@ -66,6 +67,17 @@ pub(super) enum AlterOp {
     },
     /// DROP COLUMN `name` (index `col`).
     Drop { col: usize, name: AVec<u8> },
+}
+
+#[cfg(feature = "error_text")]
+impl AlterOp {
+    /// What the pin says a text no longer reads after.
+    fn after(&self) -> &'static str {
+        match self {
+            AlterOp::Drop { .. } => "drop column",
+            _ => "rename",
+        }
+    }
 }
 
 /// One `sqlite_schema` row as stored.
@@ -540,6 +552,12 @@ fn walk_index<E>(sql: &[u8], arena: &Arena, lim: Limits) -> Result<(Named, AVec<
     Ok((table, refs))
 }
 
+/// A column reference as a message gives it.
+#[cfg(feature = "error_text")]
+fn ref_text(r: &ColRef) -> crate::error::Qn<'_> {
+    crate::error::Qn(r.0.as_ref().map(|(_, q)| q.as_slice()), r.2.as_slice())
+}
+
 /// Whether a column reference of an expression in `table`'s own
 /// text (or its index) names column `col`.
 fn names_col(r: &ColRef, table: &[u8], col: &[u8]) -> bool {
@@ -551,35 +569,56 @@ impl<S: Storage> Connection<S> {
     /// (v0.16, `sql`): the checks the pin makes when it prepares
     /// the statement.
     pub(super) fn plan_alter16(&self, arena: &Arena, ast: &Ast) -> Result<Plan, S::Error> {
-        let table = match ast {
+        let th = match ast {
             Ast::AlterRename { table, .. }
             | Ast::AlterRenameColumn { table, .. }
-            | Ast::AlterDropColumn { table, .. } => handle_bytes(arena, *table),
+            | Ast::AlterDropColumn { table, .. } => table,
             _ => return Err(Error::Unsupported),
         };
+        let table = handle_bytes(arena, *th);
         let Some(t) = self.catalog.find(&self.catalog_arena, table) else {
             return Err(if Catalog::is_schema_name(table) {
-                err(SchemaKind::SystemTable)
+                says!(arena, SystemTable, "table {} may not be altered", Nm(table))
             } else if self.catalog.find_view(&self.catalog_arena, table).is_some() {
-                err(SchemaKind::IsView)
+                let v = Nm(self.view_name(arena, table));
+                match ast {
+                    Ast::AlterRename { .. } => {
+                        says!(arena, IsView, "view {v} may not be altered")
+                    }
+                    Ast::AlterRenameColumn { .. } => {
+                        says!(arena, IsView, "cannot rename columns of view \"{v}\"")
+                    }
+                    _ => says!(arena, IsView, "cannot drop column from view \"{v}\""),
+                }
             } else {
-                crate::error::named(
-                    arena,
-                    SchemaKind::UnknownTable,
-                    &[b"no such table: ", table],
-                )
+                crate::error::named_q!(arena, UnknownTable, "no such table: ", self, *th, table)
             });
         };
         if table.get(..7).is_some_and(|p| eq_ci(p, b"sqlite_")) {
-            return Err(err(SchemaKind::SystemTable));
+            return Err(says!(
+                arena,
+                SystemTable,
+                "table {} may not be altered",
+                Nm(table)
+            ));
         }
         let t = t.usable()?;
         let ca = &self.catalog_arena;
-        let col_of = |n: &[u8]| {
+        let col_of = |h: ABytes| {
+            let n = handle_bytes(arena, h);
             t.columns
                 .iter()
                 .position(|c| eq_ci(handle_bytes(ca, c.name), n))
                 .ok_or_else(|| {
+                    #[cfg(feature = "error_text")]
+                    return says!(
+                        @at n;
+                        arena,
+                        UnknownColumn,
+                        "no such column: \"{}\"",
+                        Nm(arena.written(h))
+                    );
+                    #[cfg(not(feature = "error_text"))]
                     crate::error::named::<S::Error>(
                         arena,
                         SchemaKind::UnknownColumn,
@@ -590,9 +629,9 @@ impl<S: Storage> Connection<S> {
         let op = match ast {
             Ast::AlterRename { to, .. } => {
                 let new = handle_bytes(arena, *to);
-                reserved_name::<S::Error>(new)?;
+                reserved_name::<S::Error>(arena, new)?;
                 #[cfg(feature = "vtab")]
-                self.shadow_name_free(new)?;
+                self.shadow_name_free(arena, new)?;
                 if self.catalog.taken(ca, new).is_some() {
                     return Err(crate::error::named(
                         arena,
@@ -608,17 +647,28 @@ impl<S: Storage> Connection<S> {
             Ast::AlterRenameColumn {
                 from, to, quoted, ..
             } => {
-                let col = col_of(handle_bytes(arena, *from))?;
+                let col = col_of(*from)?;
                 let new = handle_bytes(arena, *to);
                 if crate::query::is_rowid_name(new) {
-                    return Err(err(SchemaKind::RowidAliasName));
+                    return Err(says!(
+                        arena,
+                        RowidAliasName,
+                        "cannot rename to rowid alias: {}",
+                        Nm(new)
+                    ));
                 }
                 if t.columns
                     .iter()
                     .enumerate()
                     .any(|(j, c)| j != col && eq_ci(handle_bytes(ca, c.name), new))
                 {
-                    return Err(err(SchemaKind::DuplicateColumn));
+                    return Err(says!(
+                        arena,
+                        DuplicateColumn,
+                        "error in table {} after rename: duplicate column name: {}",
+                        Nm(handle_bytes(ca, t.name)),
+                        Nm(new)
+                    ));
                 }
                 AlterOp::RenameCol {
                     col,
@@ -628,9 +678,40 @@ impl<S: Storage> Connection<S> {
                 }
             }
             Ast::AlterDropColumn { column, .. } => {
-                let col = col_of(handle_bytes(arena, *column))?;
+                let col = col_of(*column)?;
                 if t.columns.len() < 2 || t.rowid_alias == Some(col) {
+                    #[cfg(not(feature = "error_text"))]
                     return Err(err(SchemaKind::CannotDropColumn));
+                    #[cfg(feature = "error_text")]
+                    let n = Nm(handle_bytes(arena, *column));
+                    #[cfg(feature = "error_text")]
+                    let key = |pk: bool| {
+                        t.auto_sets.iter().any(|s| {
+                            s.primary_key == pk
+                                && (pk || s.columns.len() == 1)
+                                && s.columns.iter().any(|k| k.col == Some(col))
+                        })
+                    };
+                    #[cfg(feature = "error_text")]
+                    return Err(if t.rowid_alias == Some(col) || key(true) {
+                        says!(
+                            arena,
+                            CannotDropColumn,
+                            "cannot drop PRIMARY KEY column: \"{n}\""
+                        )
+                    } else if key(false) {
+                        says!(
+                            arena,
+                            CannotDropColumn,
+                            "cannot drop UNIQUE column: \"{n}\""
+                        )
+                    } else {
+                        says!(
+                            arena,
+                            CannotDropColumn,
+                            "cannot drop column \"{n}\": no other columns exist"
+                        )
+                    });
                 }
                 AlterOp::Drop {
                     col,
@@ -761,7 +842,11 @@ impl<S: Storage> Connection<S> {
 impl<S: Storage> Connection<S> {
     /// Every trigger must still read as the pin reads it after an
     /// ALTER TABLE (`trace_trigger` with no table to edit).
-    fn check_triggers(&mut self, arena: &Arena) -> Result<(), S::Error> {
+    fn check_triggers(
+        &mut self,
+        arena: &Arena,
+        #[cfg(feature = "error_text")] after: &str,
+    ) -> Result<(), S::Error> {
         let ca = &self.catalog_arena;
         let mut texts: AVec<AVec<u8>> = AVec::new();
         for t in self.catalog.triggers.iter() {
@@ -778,6 +863,16 @@ impl<S: Storage> Connection<S> {
                     name: AVec::new(),
                 },
             );
+            #[cfg(feature = "error_text")]
+            if let Err(e) = &r
+                && let Ok(Ast::CreateTrigger(ct)) =
+                    crate::sql::parse::<S::Error>(t.as_slice(), arena, self.lim())
+            {
+                let n = Nm(handle_bytes(arena, ct.name));
+                self.env
+                    .notes
+                    .within(e, format_args!("error in trigger {n} after {after}: "));
+            }
             arena.rewind(ckpt);
             r?;
         }
@@ -1221,6 +1316,8 @@ impl<'c, S: Storage> Statement<'c, S> {
             self.conn.cfg.stmt_init,
             self.conn.cfg.stmt_max,
         );
+        #[cfg(feature = "error_text")]
+        let arena = arena.with_notes(&self.conn.env.notes);
         // TEMP views reading this main table (`temp_views_read`).
         if self.conn.temp_views_read(tn, &arena) {
             return Err(Error::Unsupported);
@@ -1280,6 +1377,8 @@ impl<'c, S: Storage> Statement<'c, S> {
                 Some(self.edit_table(sql, own, tn, &op, &arena)?)
             } else if eq_ci(row.ty.as_slice(), b"index") && eq_ci(row.tbl.as_slice(), tn) {
                 Some(edit_index::<S::Error>(
+                    #[cfg(feature = "error_text")]
+                    row.name.as_slice(),
                     sql,
                     tn,
                     &op,
@@ -1289,7 +1388,11 @@ impl<'c, S: Storage> Statement<'c, S> {
             } else if cfg!(feature = "triggers") && eq_ci(row.ty.as_slice(), b"trigger") {
                 #[cfg(feature = "triggers")]
                 {
-                    let eds = self.conn.trace_trigger(&arena, sql, tn, &op)?;
+                    let eds = on_err!(self.conn.trace_trigger(&arena, sql, tn, &op), e => {
+                        let n = Nm(row.name.as_slice());
+                        let notes = &self.conn.env.notes;
+                        notes.within(e, format_args!("error in trigger {n}: "));
+                    })?;
                     if eds.is_empty() {
                         None
                     } else {
@@ -1299,7 +1402,11 @@ impl<'c, S: Storage> Statement<'c, S> {
                 #[cfg(not(feature = "triggers"))]
                 None
             } else if eq_ci(row.ty.as_slice(), b"view") {
-                let (from, hits) = self.conn.trace_view(&arena, row.name.as_slice(), sql, tn)?;
+                let vn = row.name.as_slice();
+                let (from, hits) = on_err!(self.conn.trace_view(&arena, vn, sql, tn), e => {
+                    let notes = &self.conn.env.notes;
+                    notes.within(e, format_args!("error in view {}: ", Nm(vn)));
+                })?;
                 let mut eds = AVec::new();
                 match &op {
                     AlterOp::Rename { new } => {
@@ -1443,15 +1550,28 @@ impl<'c, S: Storage> Statement<'c, S> {
                 .find_view(&self.conn.catalog_arena, vn.as_slice())
             {
                 let v = v.clone();
-                let (select, _) = self.conn.expand_view(&arena, &v)?;
-                self.conn.plan_uncoded(&select, &arena, true)?;
+                macro_rules! named {
+                    ($r:expr) => {
+                        on_err!($r, e => {
+                            let (n, after) = (Nm(vn.as_slice()), op.after());
+                            let notes = &self.conn.env.notes;
+                            notes.within(e, format_args!("error in view {n} after {after}: "));
+                        })?
+                    };
+                }
+                let (select, _) = named!(self.conn.expand_view(&arena, &v));
+                named!(self.conn.plan_uncoded(&select, &arena, true));
             }
             arena.rewind(ckpt);
         }
         // Every trigger must still plan ("error in trigger t after
         // rename", v0.16, `triggers`).
         #[cfg(feature = "triggers")]
-        self.conn.check_triggers(&arena)?;
+        self.conn.check_triggers(
+            &arena,
+            #[cfg(feature = "error_text")]
+            op.after(),
+        )?;
         // Phase 4: DROP COLUMN rewrites every row without it.
         if let AlterOp::Drop { col, .. } = &op
             && layout.as_slice().get(*col).is_some_and(|l| l.0)
@@ -1535,6 +1655,8 @@ impl<'c, S: Storage> Statement<'c, S> {
                     return Err(err(SchemaKind::UnknownColumn));
                 };
                 if *pk_uniq || w.keys.iter().any(|(_, n)| eq_ci(n.as_slice(), name)) {
+                    #[cfg(feature = "error_text")]
+                    self.note_key_drop(arena, tn, *col, name, *pk_uniq);
                     return Err(err(SchemaKind::CannotDropColumn));
                 }
                 // A column's definition goes up to the next column;
@@ -1569,12 +1691,69 @@ impl<'c, S: Storage> Statement<'c, S> {
                 let uses = nw.exprs.iter().any(|(_, r)| names_col(r, tn, name))
                     || nw.fk_local.iter().any(|(_, n)| eq_ci(n.as_slice(), name));
                 if uses {
+                    #[cfg(feature = "error_text")]
+                    {
+                        let t = Nm(tn);
+                        let hit = nw.exprs.iter().find(|(_, r)| names_col(r, tn, name));
+                        let _: Error<()> = match hit {
+                            Some((_, r)) => says!(
+                                arena,
+                                UnknownColumn,
+                                "error in table {t} after drop column: no such column: {}",
+                                ref_text(r)
+                            ),
+                            None => says!(
+                                arena,
+                                UnknownColumn,
+                                "error in table {t} after drop column: \
+                                 unknown column \"{}\" in foreign key definition",
+                                Nm(name)
+                            ),
+                        };
+                    }
                     return Err(err(SchemaKind::UnknownColumn));
                 }
                 return Ok(out);
             }
         }
         Ok(apply(sql, eds))
+    }
+
+    /// Note the message of dropping `name`, column `col` of `tn` and one
+    /// of its keys': `own` when its definition says so.
+    #[cfg(feature = "error_text")]
+    fn note_key_drop(&self, arena: &Arena, tn: &[u8], col: usize, name: &[u8], own: bool) {
+        let n = Nm(name);
+        let pk = self
+            .conn
+            .catalog
+            .find(&self.conn.catalog_arena, tn)
+            .is_some_and(|t| {
+                t.rowid_alias == Some(col)
+                    || t.auto_sets
+                        .iter()
+                        .any(|s| s.primary_key && s.columns.iter().any(|k| k.col == Some(col)))
+            });
+        let _: Error<()> = if pk {
+            says!(
+                arena,
+                CannotDropColumn,
+                "cannot drop PRIMARY KEY column: \"{n}\""
+            )
+        } else if own {
+            says!(
+                arena,
+                CannotDropColumn,
+                "cannot drop UNIQUE column: \"{n}\""
+            )
+        } else {
+            let t = Nm(tn);
+            says!(
+                arena,
+                CannotDropColumn,
+                "error in table {t} after drop column: no such column: {n}"
+            )
+        };
     }
 
     /// Rewrite every row of the table rooted at `root` without
@@ -1686,6 +1865,7 @@ fn auto_index_name(name: &[u8], old: &[u8], new: &[u8]) -> AVec<u8> {
 
 /// An index's text edited for `op` on its table `tn`.
 fn edit_index<E>(
+    #[cfg(feature = "error_text")] iname: &[u8],
     sql: &[u8],
     tn: &[u8],
     op: &AlterOp,
@@ -1716,6 +1896,16 @@ fn edit_index<E>(
         }
         AlterOp::Drop { name, .. } => {
             if refs.iter().any(|r| names_col(r, tn, name.as_slice())) {
+                #[cfg(feature = "error_text")]
+                if let Some(r) = refs.iter().find(|r| names_col(r, tn, name.as_slice())) {
+                    let _: Error<()> = says!(
+                        arena,
+                        UnknownColumn,
+                        "error in index {} after drop column: no such column: {}",
+                        Nm(iname),
+                        ref_text(r)
+                    );
+                }
                 return Err(err(SchemaKind::UnknownColumn));
             }
         }

@@ -32,6 +32,9 @@ sql,journal_modes
 sql,pragma_lists
 sql,triggers,attach
 sql,temp_triggers
+sql,error_text
+sql,triggers,foreign_keys,error_text
+max,error_text
 sql,indexes,expr_index,planner
 query,vm
 sql,vm

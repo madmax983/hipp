@@ -48,6 +48,9 @@
 
 use super::*;
 use crate::arena::ABytes;
+#[cfg(feature = "triggers")]
+use crate::error::Nm;
+use crate::error::{Qn, says};
 use crate::sql::lexer::{Tok, Token};
 use crate::storage::{MemError, MemStorage};
 
@@ -550,6 +553,30 @@ pub(super) fn is_temp_schema_name(n: &[u8]) -> bool {
     eq_ci(n, b"sqlite_temp_schema") || eq_ci(n, b"sqlite_temp_master")
 }
 
+/// `CREATE TEMP TABLE main.t` (or a view).
+#[inline(always)]
+pub(super) fn unqualified<E>(arena: &Arena) -> Error<E> {
+    says!(
+        arena,
+        UnknownDatabase,
+        "temporary table name must be unqualified"
+    )
+}
+
+/// A main trigger named `name` that reads the temp database.
+#[cfg(feature = "triggers")]
+#[inline(always)]
+fn temp_ref<E>(arena: &Arena, name: ABytes) -> Error<E> {
+    let n = handle_bytes(arena, name);
+    says!(
+        @at n;
+        arena,
+        TriggerTempReference,
+        "trigger {} cannot reference objects in database temp",
+        Nm(n)
+    )
+}
+
 impl<S: Storage> Connection<S> {
     /// Route `sql` (see the module docs).
     pub(super) fn route(&self, sql: &[u8], arena: &Arena) -> Result<Route, S::Error> {
@@ -614,13 +641,18 @@ impl<S: Storage> Connection<S> {
         }
         #[cfg_attr(not(feature = "temp_triggers"), allow(unused_mut))]
         let mut lim = self.lim();
+        // (As in `route_attach`.)
+        let written = if cfg!(feature = "error_text") && !temp_kw {
+            sql
+        } else {
+            text.as_slice()
+        };
         #[cfg(feature = "temp_triggers")]
         {
             lim.temp_trigger = temp_kw;
         }
         #[cfg_attr(not(feature = "temp_triggers"), allow(unused_mut))]
-        let mut parsed =
-            crate::sql::parser::parse_with_tokens::<S::Error>(text.as_slice(), arena, lim);
+        let mut parsed = crate::sql::parser::parse_with_tokens::<S::Error>(written, arena, lim);
         // A TEMP trigger may write schema-qualified tables (v0.17,
         // #57; the pin refuses them only in the other databases'
         // triggers): so may one of the TEMP database without the
@@ -637,7 +669,7 @@ impl<S: Storage> Connection<S> {
         #[cfg(feature = "temp_triggers")]
         if qual_err {
             lim.temp_trigger = true;
-            parsed = crate::sql::parser::parse_with_tokens::<S::Error>(text.as_slice(), arena, lim);
+            parsed = crate::sql::parser::parse_with_tokens::<S::Error>(written, arena, lim);
         }
         let (ast, toks) = match parsed {
             Ok(a) => a,
@@ -653,7 +685,7 @@ impl<S: Storage> Connection<S> {
         if let (true, Ast::CreateTable { name, .. } | Ast::CreateView { name, .. }) =
             (temp_kw, &ast)
         {
-            self.shadow_name_free(handle_bytes(arena, *name))?;
+            self.shadow_name_free(arena, handle_bytes(arena, *name))?;
         }
         // Triggers (v0.16, `triggers`): one on a TEMP table (TEMP or
         // not, as on the pin) lives in the temp database; a main
@@ -682,9 +714,7 @@ impl<S: Storage> Connection<S> {
                     if tq == Some(true)
                         || (0..t.len()).any(|i| qualifier(t, i, arena) == Some(true))
                     {
-                        return Err(Error::Schema {
-                            kind: SchemaKind::TriggerTempReference,
-                        });
+                        return Err(temp_ref(arena, ct.name));
                     }
                     return Ok(Route::Main);
                 }
@@ -702,9 +732,11 @@ impl<S: Storage> Connection<S> {
                     || (tq.is_none() && other_q.is_none() && self.temp_has(tn, false));
                 let named_temp = nq.is_some();
                 if temp_kw && named_temp {
-                    return Err(Error::Schema {
-                        kind: SchemaKind::TriggerTempReference,
-                    });
+                    return Err(says!(
+                        arena,
+                        TriggerTempReference,
+                        "temporary trigger may not have qualified name"
+                    ));
                 }
                 #[cfg(feature = "temp_triggers")]
                 let in_temp = temp_kw || nq == Some(true) || on_temp;
@@ -722,9 +754,7 @@ impl<S: Storage> Connection<S> {
                         return Err(Error::Unsupported);
                     }
                     if (0..t.len()).any(|i| qualifier(t, i, arena) == Some(true)) {
-                        return Err(Error::Schema {
-                            kind: SchemaKind::TriggerTempReference,
-                        });
+                        return Err(temp_ref(arena, ct.name));
                     }
                     return Ok(Route::Main);
                 }
@@ -898,9 +928,12 @@ impl<S: Storage> Connection<S> {
             }
             // The temp schema table is never main's.
             if q == Some(false) && is_temp_schema_name(n) {
-                return Err(Error::Schema {
-                    kind: SchemaKind::UnknownTable,
-                });
+                return Err(says!(
+                    arena,
+                    UnknownTable,
+                    "no such table: {}",
+                    Qn(Some(b"main"), n)
+                ));
             }
             let in_temp = match q {
                 Some(true) => true,
@@ -942,9 +975,7 @@ impl<S: Storage> Connection<S> {
                 create_temp = true;
             } else if temp_kw {
                 if q == Some(false) {
-                    return Err(Error::Schema {
-                        kind: SchemaKind::UnknownDatabase,
-                    });
+                    return Err(unqualified(arena));
                 }
                 create_temp = true;
             } else if is_index {
@@ -954,7 +985,11 @@ impl<S: Storage> Connection<S> {
                 // later), but not `temp.` ones ("view v cannot
                 // reference objects in database temp").
                 if cuts.iter().any(|_| true) {
-                    return Err(Error::Unsupported);
+                    let n = handle_bytes(arena, h);
+                    let _ = n;
+                    return Err(
+                        says!(@key Unsupported, Error::Unsupported; arena, "view {} cannot reference objects in database temp", crate::error::Nm(n)),
+                    );
                 }
                 return Ok(Route::Main);
             }

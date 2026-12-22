@@ -1,0 +1,744 @@
+# Statements SQLite 3.54.1 refuses, and its messages: `statements<TAB>offset<TAB>message`.
+# Statements are separated by ` ;; `; the last one fails. The offset is
+# sqlite3_error_offset(), `-` for none. Read by tests/error_text_v17.rs, which
+# checks hipp and (where it is available) the pin against each line.
+CREATE TABLE t(a,b) ;; INSERT INTO t VALUES(1)	-	table t has 2 columns but 1 values were supplied
+CREATE TABLE t(a,b) ;; INSERT INTO t VALUES(1,2,3)	-	table t has 2 columns but 3 values were supplied
+CREATE TABLE t(a,b) ;; INSERT INTO t(a) VALUES(1,2)	-	2 values for 1 columns
+CREATE TABLE t(a,b) ;; INSERT INTO t(a,b) VALUES(1)	-	1 values for 2 columns
+CREATE TABLE t(a,b) ;; INSERT INTO t SELECT 1	-	table t has 2 columns but 1 values were supplied
+CREATE TABLE t(a,b) ;; INSERT INTO t(a) SELECT 1,2	-	2 values for 1 columns
+CREATE TABLE t(a,b) ;; INSERT INTO main.t VALUES(1)	-	table main.t has 2 columns but 1 values were supplied
+CREATE TABLE t(a,b) ;; INSERT INTO t VALUES(1,2),(3)	-	all VALUES must have the same number of terms
+CREATE TABLE t(a,b) ;; SELECT 1 UNION SELECT 1,2	-	SELECTs to the left and right of UNION do not have the same number of result columns
+CREATE TABLE t(a,b) ;; SELECT 1 UNION ALL SELECT 1,2	-	SELECTs to the left and right of UNION ALL do not have the same number of result columns
+CREATE TABLE t(a,b) ;; SELECT 1 EXCEPT SELECT 1,2	-	SELECTs to the left and right of EXCEPT do not have the same number of result columns
+CREATE TABLE t(a,b) ;; SELECT 1 INTERSECT SELECT 1,2	-	SELECTs to the left and right of INTERSECT do not have the same number of result columns
+CREATE TABLE t(a,b) ;; VALUES(1),(1,2)	-	all VALUES must have the same number of terms
+CREATE TABLE t(a INT) STRICT ;; INSERT INTO t VALUES('x')	-	cannot store TEXT value in INT column t.a
+CREATE TABLE t(a INTEGER) STRICT ;; INSERT INTO t VALUES(1.5)	-	cannot store REAL value in INTEGER column t.a
+CREATE TABLE t(a REAL) STRICT ;; INSERT INTO t VALUES(x'00')	-	cannot store BLOB value in REAL column t.a
+CREATE TABLE t(a TEXT) STRICT ;; INSERT INTO t VALUES(x'00')	-	cannot store BLOB value in TEXT column t.a
+CREATE TABLE t(a BLOB) STRICT ;; INSERT INTO t VALUES(1)	-	cannot store INT value in BLOB column t.a
+CREATE TABLE t(k INTEGER PRIMARY KEY,a INT) STRICT ;; INSERT INTO t VALUES(1,1) ;; UPDATE t SET a='zz'	-	cannot store TEXT value in INT column t.a
+ ;; CREATE TABLE t(a) STRICT	-	missing datatype for t.a
+ ;; CREATE TABLE t(a VARCHAR) STRICT	-	unknown datatype for t.a: "VARCHAR"
+ ;; RELEASE q	-	no such savepoint: q
+ ;; ROLLBACK TO q	-	no such savepoint: q
+ ;; SAVEPOINT a ;; RELEASE q	-	no such savepoint: q
+ ;; DROP TABLE main.x	-	no such table: main.x
+ ;; SELECT * FROM temp.x	-	no such table: temp.x
+ ;; SELECT * FROM main.x	-	no such table: main.x
+ ;; INSERT INTO main.x VALUES(1)	-	no such table: main.x
+ ;; DELETE FROM main.x	-	no such table: main.x
+ ;; UPDATE main.x SET a=1	-	no such table: main.x
+ ;; DELETE FROM temp.x	-	no such table: temp.x
+ ;; SELECT * FROM nosuch.t	-	no such table: nosuch.t
+ ;; INSERT INTO nosuch.t VALUES(1)	-	no such table: nosuch.t
+ ;; DELETE FROM nosuch.t	-	no such table: nosuch.t
+ ;; DROP TABLE nosuch.t	-	no such table: nosuch.t
+ ;; CREATE TABLE nosuch.t(a)	13	unknown database nosuch
+ ;; CREATE VIEW nosuch.v AS SELECT 1	12	unknown database nosuch
+ ;; DROP INDEX main.x	-	no such index: main.x
+ ;; DROP INDEX nosuch.x	-	no such index: nosuch.x
+ ;; DROP VIEW main.x	-	no such view: main.x
+ ;; DROP TRIGGER main.x;	-	no such trigger: main.x
+ ;; DROP TRIGGER nosuch.x;	-	no such trigger: nosuch.x
+ ;; DROP VIEW nosuch.x	-	no such view: nosuch.x
+ ;; DROP TABLE temp.x	-	no such table: temp.x
+CREATE TABLE t(a) ;; SELECT main.t.b FROM t	7	no such column: main.t.b
+CREATE TABLE t(a) ;; SELECT main.x.b FROM t	7	no such column: main.x.b
+CREATE TABLE t(a) ;; SELECT * FROM t ORDER BY 2	-	1st ORDER BY term out of range - should be between 1 and 1
+CREATE TABLE t(a) ;; SELECT a FROM t GROUP BY 2	-	1st GROUP BY term out of range - should be between 1 and 1
+CREATE TABLE t(a) ;; SELECT a FROM t UNION SELECT a FROM t ORDER BY zz	-	1st ORDER BY term does not match any column in the result set
+CREATE TABLE t(a) ;; SELECT a,a FROM t ORDER BY 1,7	-	2nd ORDER BY term out of range - should be between 1 and 2
+CREATE TABLE t(a) ;; SELECT a FROM t GROUP BY a,9	-	2nd GROUP BY term out of range - should be between 1 and 1
+CREATE TABLE t(a) ;; SELECT a FROM t WHERE sum(a)>1	22	misuse of aggregate function sum()
+CREATE TABLE t(a) ;; SELECT count(*) FROM t WHERE count(*)>1	29	misuse of aggregate: count()
+CREATE TABLE t(a) ;; SELECT a FROM t GROUP BY sum(a)	-	aggregate functions are not allowed in the GROUP BY clause
+CREATE TABLE t(a) ;; SELECT sum(sum(a)) FROM t	11	misuse of aggregate function sum()
+CREATE TABLE t(a) ;; SELECT sum(a) s FROM t WHERE s>1	7	misuse of aggregate: sum()
+CREATE TABLE t(a) ;; SELECT sum(a) s FROM t GROUP BY s	-	aggregate functions are not allowed in the GROUP BY clause
+CREATE TABLE t(a) ;; SELECT sum(a) s FROM t GROUP BY 1	-	aggregate functions are not allowed in the GROUP BY clause
+CREATE TABLE t(a) ;; UPDATE t SET a=sum(a)	15	misuse of aggregate function sum()
+CREATE TABLE t(a) ;; DELETE FROM t WHERE max(a)=1	20	misuse of aggregate function max()
+CREATE TABLE t(a) ;; INSERT INTO t VALUES(sum(1))	21	misuse of aggregate function sum()
+CREATE TABLE t(a) ;; SELECT a FROM t LIMIT sum(1)	22	misuse of aggregate function sum()
+CREATE TABLE t(a) ;; SELECT a FROM t LIMIT a	22	no such column: a
+CREATE TABLE t(a) ;; SELECT a FROM t HAVING a>1	-	HAVING clause on a non-aggregate query
+CREATE TABLE t(a) ;; SELECT * FROM t t1 JOIN t t2 USING(zz)	-	cannot join using column zz - column not present in both tables
+CREATE TABLE t(a) ;; CREATE TABLE u(b) ;; SELECT * FROM t JOIN u USING(a)	-	cannot join using column a - column not present in both tables
+CREATE TABLE t(a) ;; SELECT * FROM t ORDER BY a COLLATE foo	-	no such collation sequence: foo
+CREATE TABLE t(a) ;; CREATE INDEX i ON t(a COLLATE foo)	-	no such collation sequence: foo
+ ;; CREATE TABLE t(a COLLATE foo)	-	no such collation sequence: foo
+ ;; CREATE TABLE sqlite_x(a)	-	object name reserved for internal use: sqlite_x
+CREATE TABLE t(a) ;; CREATE INDEX sqlite_x ON t(a)	-	object name reserved for internal use: sqlite_x
+ ;; CREATE VIEW sqlite_x AS SELECT 1	-	object name reserved for internal use: sqlite_x
+CREATE TABLE t(a) ;; CREATE TRIGGER sqlite_x AFTER INSERT ON t BEGIN SELECT 1; END;	-	object name reserved for internal use: sqlite_x
+CREATE TABLE t(a) ;; ALTER TABLE t RENAME TO sqlite_y	-	object name reserved for internal use: sqlite_y
+ ;; DROP TABLE sqlite_master	-	table sqlite_master may not be dropped
+ ;; INSERT INTO sqlite_master VALUES(1,2,3,4,5)	-	table sqlite_master may not be modified
+ ;; DELETE FROM sqlite_schema	-	table sqlite_master may not be modified
+ ;; UPDATE sqlite_master SET name=1	-	table sqlite_master may not be modified
+ ;; CREATE INDEX i ON sqlite_master(name)	-	table sqlite_master may not be indexed
+ ;; ALTER TABLE sqlite_master RENAME TO x	-	table sqlite_master may not be altered
+ ;; CREATE TRIGGER z AFTER INSERT ON sqlite_master BEGIN SELECT 1; END;	-	cannot create trigger on system table
+CREATE TABLE t(a INTEGER PRIMARY KEY AUTOINCREMENT) ;; DROP TABLE sqlite_sequence	-	table sqlite_sequence may not be dropped
+CREATE VIEW v AS SELECT 1 a ;; INSERT INTO v VALUES(1)	-	cannot modify v because it is a view
+CREATE VIEW v AS SELECT 1 a ;; DELETE FROM v	-	cannot modify v because it is a view
+CREATE VIEW v AS SELECT 1 a ;; UPDATE v SET a=1	-	cannot modify v because it is a view
+CREATE VIEW v AS SELECT 1 a ;; DROP TABLE v	-	use DROP VIEW to delete view v
+CREATE VIEW v AS SELECT 1 a ;; DROP TABLE IF EXISTS v	-	use DROP VIEW to delete view v
+CREATE TABLE t(a) ;; DROP VIEW t	-	use DROP TABLE to delete table t
+CREATE VIEW v AS SELECT 1 a ;; CREATE INDEX i ON v(a)	-	views may not be indexed
+CREATE VIEW v AS SELECT 1 a ;; ALTER TABLE v ADD COLUMN b	-	Cannot add a column to a view
+CREATE VIEW v AS SELECT 1 a ;; ALTER TABLE v RENAME TO w	-	view v may not be altered
+CREATE VIEW v AS SELECT 1 a ;; ALTER TABLE v RENAME COLUMN a TO b	-	cannot rename columns of view "v"
+CREATE VIEW v AS SELECT 1 a ;; ALTER TABLE v DROP COLUMN a	-	cannot drop column from view "v"
+CREATE TABLE t(a,b GENERATED ALWAYS AS (a)) ;; INSERT INTO t(b) VALUES(1)	-	cannot INSERT into generated column "b"
+CREATE TABLE t(a,b GENERATED ALWAYS AS (a)) ;; INSERT INTO t VALUES(1,2)	-	table t has 1 columns but 2 values were supplied
+CREATE TABLE t(a,b GENERATED ALWAYS AS (a)) ;; UPDATE t SET b=1	-	cannot UPDATE generated column "b"
+ ;; CREATE TABLE t(a AS (b),b AS (a))	-	must have at least one non-generated column
+ ;; CREATE TABLE t(a AS (1))	-	must have at least one non-generated column
+ ;; CREATE TABLE t(a, b DEFAULT 1 AS (a))	-	error in generated column "b"
+ ;; CREATE TABLE t(a, b PRIMARY KEY AS (a))	-	generated columns cannot be part of the PRIMARY KEY
+ ;; CREATE TABLE t(a, b AS (a) PRIMARY KEY)	-	generated columns cannot be part of the PRIMARY KEY
+ ;; CREATE TABLE t(a, b AS (t.a))	24	the "." operator prohibited in generated columns
+ ;; CREATE TABLE t(a, b AS (rowid))	24	no such column: rowid
+ ;; CREATE TABLE t(a, b AS ((SELECT 1)))	-	subqueries prohibited in generated columns
+ ;; CREATE TABLE t(a, b AS (random()))	24	non-deterministic functions prohibited in generated columns
+ ;; CREATE TABLE t(a, b AS (sum(a)))	24	misuse of aggregate function sum()
+ ;; CREATE TABLE t(a, b AS (zz))	24	no such column: zz
+ ;; CREATE TABLE t(a CHECK((SELECT 1)))	-	subqueries prohibited in CHECK constraints
+ ;; CREATE TABLE t(a CHECK(zz>1))	23	no such column: zz
+ ;; CREATE TABLE t(a CHECK(sum(a)>1))	23	misuse of aggregate function sum()
+ ;; CREATE TABLE t(a CHECK(a>?1))	25	parameters prohibited in CHECK constraints
+ ;; CREATE TABLE t(a, b AS (?1))	24	parameters prohibited in generated columns
+ ;; CREATE TABLE t(a DEFAULT (b))	-	default value of column [a] is not constant
+ ;; CREATE TABLE t(a DEFAULT (?1))	-	default value of column [a] is not constant
+ ;; CREATE TABLE t(a DEFAULT ((SELECT 1)))	-	default value of column [a] is not constant
+ ;; CREATE VIEW v AS SELECT ?1	-	parameters are not allowed in views
+CREATE TABLE t(a) ;; CREATE INDEX i ON t(a+?1)	22	parameters prohibited in index expressions
+CREATE TABLE t(a) ;; CREATE INDEX i ON t(a) WHERE a>?1	31	parameters prohibited in partial index WHERE clauses
+CREATE TABLE t(a) ;; CREATE INDEX i ON t((SELECT 1))	-	subqueries prohibited in index expressions
+CREATE TABLE t(a) ;; CREATE INDEX i ON t(a) WHERE (SELECT 1)	-	subqueries prohibited in partial index WHERE clauses
+CREATE TABLE t(a) ;; CREATE INDEX i ON t(t.a+1)	20	the "." operator prohibited in index expressions
+CREATE TABLE t(a) ;; CREATE INDEX i ON t(random())	20	non-deterministic functions prohibited in index expressions
+CREATE TABLE t(a) ;; CREATE INDEX i ON t(a) WHERE random()	29	non-deterministic functions prohibited in partial index WHERE clauses
+CREATE TABLE t(a) ;; CREATE INDEX i ON t(sum(a))	20	misuse of aggregate function sum()
+CREATE TABLE t(a) ;; CREATE INDEX i ON t(zz)	20	no such column: zz
+CREATE TABLE t(a) ;; CREATE INDEX i ON t(a) WHERE zz>1	29	no such column: zz
+CREATE TABLE t(a CHECK(date('now')>1)) ;; INSERT INTO t VALUES(1)	-	non-deterministic use of date() in a CHECK constraint
+ ;; CREATE TABLE t(a PRIMARY KEY, b PRIMARY KEY)	-	table "t" has more than one primary key
+ ;; CREATE TABLE t(a INTEGER PRIMARY KEY, PRIMARY KEY(a))	-	table "t" has more than one primary key
+ ;; CREATE TABLE t(a TEXT PRIMARY KEY AUTOINCREMENT)	-	AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY
+ ;; CREATE TABLE t(a INTEGER PRIMARY KEY AUTOINCREMENT) WITHOUT ROWID	-	AUTOINCREMENT not allowed on WITHOUT ROWID tables
+ ;; CREATE TABLE t(a) WITHOUT ROWID	-	PRIMARY KEY missing on table t
+ ;; CREATE TABLE t(a) FOO	-	unknown table option: FOO
+ ;; CREATE TABLE t(a) WITHOUT FOO	-	unknown table option: FOO
+ ;; CREATE TABLE t(a, PRIMARY KEY(z))	30	no such column: z
+ ;; CREATE TABLE t(a, UNIQUE(z))	25	no such column: z
+ ;; CREATE TABLE t(a, UNIQUE(a+1))	-	expressions prohibited in PRIMARY KEY and UNIQUE constraints
+ ;; CREATE TABLE t(a, FOREIGN KEY(z) REFERENCES u(b))	-	unknown column "z" in foreign key definition
+ ;; CREATE TABLE t(a REFERENCES u(b,c))	28	foreign key on a should reference only one column of table u
+ ;; CREATE TABLE t(a, b, FOREIGN KEY(a,b) REFERENCES u(b))	-	number of columns in foreign key does not match the number of columns in the referenced table
+PRAGMA foreign_keys=1 ;; CREATE TABLE p(x) ;; CREATE TABLE c(y REFERENCES p(x)) ;; INSERT INTO c VALUES(1)	-	foreign key mismatch - "c" referencing "p"
+PRAGMA foreign_keys=1 ;; CREATE TABLE p(x PRIMARY KEY) ;; CREATE TABLE c(y REFERENCES p(x)) ;; INSERT INTO c VALUES(1)	-	FOREIGN KEY constraint failed
+PRAGMA foreign_keys=1 ;; CREATE TABLE c(y REFERENCES p(x)) ;; INSERT INTO c VALUES(1)	-	no such table: main.p
+CREATE TABLE t(a) ;; INSERT INTO t VALUES(1) ;; ALTER TABLE t ADD COLUMN b PRIMARY KEY	-	Cannot add a PRIMARY KEY column
+CREATE TABLE t(a) ;; INSERT INTO t VALUES(1) ;; ALTER TABLE t ADD COLUMN b UNIQUE	-	Cannot add a UNIQUE column
+CREATE TABLE t(a) ;; INSERT INTO t VALUES(1) ;; ALTER TABLE t ADD COLUMN b NOT NULL	-	Cannot add a NOT NULL column with default value NULL
+CREATE TABLE t(a) ;; INSERT INTO t VALUES(1) ;; ALTER TABLE t ADD COLUMN b DEFAULT (random())	-	Cannot add a column with non-constant default
+CREATE TABLE t(a) ;; INSERT INTO t VALUES(1) ;; ALTER TABLE t ADD COLUMN b DEFAULT CURRENT_TIME	-	Cannot add a column with non-constant default
+CREATE TABLE t(a) ;; INSERT INTO t VALUES(1) ;; ALTER TABLE t ADD COLUMN b AS (a) STORED	-	cannot add a STORED column
+CREATE TABLE t(a) ;; INSERT INTO t VALUES(1) ;; ALTER TABLE t ADD COLUMN a	-	duplicate column name: a
+CREATE TABLE t(a) ;; INSERT INTO t VALUES(1) ;; ALTER TABLE t ADD COLUMN b CHECK(a>5)	-	CHECK constraint failed
+CREATE TABLE t(a) ;; ALTER TABLE t DROP COLUMN a	-	cannot drop column "a": no other columns exist
+CREATE TABLE t(a) ;; ALTER TABLE t DROP COLUMN z	26	no such column: "z"
+CREATE TABLE t(a PRIMARY KEY,b) ;; ALTER TABLE t DROP COLUMN a	-	cannot drop PRIMARY KEY column: "a"
+CREATE TABLE t(a UNIQUE,b) ;; ALTER TABLE t DROP COLUMN a	-	cannot drop UNIQUE column: "a"
+CREATE TABLE t(a,b) ;; CREATE INDEX i ON t(a) ;; ALTER TABLE t DROP COLUMN a	-	error in index i after drop column: no such column: a
+CREATE TABLE t(a,b CHECK(a>1)) ;; ALTER TABLE t DROP COLUMN a	-	error in table t after drop column: no such column: a
+CREATE TABLE t(a,b) ;; ALTER TABLE t RENAME COLUMN a TO b	-	error in table t after rename: duplicate column name: b
+CREATE TABLE t(a,b) ;; CREATE VIEW v AS SELECT a FROM t ;; ALTER TABLE t DROP COLUMN a	-	error in view v after drop column: no such column: a
+CREATE TABLE t(a,b) ;; CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT new.a; END; ;; ALTER TABLE t DROP COLUMN a	-	error in trigger tr after drop column: no such column: new.a
+CREATE TABLE t(a) ;; CREATE TABLE u(b) ;; ALTER TABLE t RENAME TO u	-	there is already another table or index with this name: u
+CREATE TABLE t(a) ;; CREATE INDEX i ON t(a) ;; ALTER TABLE t RENAME TO i	-	there is already another table or index with this name: i
+CREATE TABLE t(a UNIQUE) ;; DROP INDEX sqlite_autoindex_t_1	-	index associated with UNIQUE or PRIMARY KEY constraint cannot be dropped
+CREATE TABLE t(a UNIQUE) ;; INSERT INTO t VALUES(1) ;; INSERT INTO t VALUES(1) ON CONFLICT(z) DO NOTHING	36	no such column: z
+CREATE TABLE t(a) ;; INSERT INTO t VALUES(1) ON CONFLICT(a) DO NOTHING	-	ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint
+CREATE TABLE t(a UNIQUE, b UNIQUE) ;; INSERT INTO t VALUES(1,1),(2,2) ;; INSERT INTO t VALUES(1,3) ON CONFLICT(a) DO UPDATE SET b=2	-	UNIQUE constraint failed: t.b
+CREATE TABLE t(a UNIQUE, b UNIQUE) ;; INSERT INTO t VALUES(1,1),(2,2) ;; INSERT INTO t VALUES(3,1) ON CONFLICT(a) DO NOTHING	-	UNIQUE constraint failed: t.b
+CREATE TABLE t(a UNIQUE, b NOT NULL) ;; INSERT INTO t VALUES(1,1),(2,2) ;; INSERT INTO t VALUES(1,1) ON CONFLICT(a) DO UPDATE SET b=NULL	-	NOT NULL constraint failed: t.b
+CREATE TABLE t(a UNIQUE, b CHECK(b<5)) ;; INSERT INTO t VALUES(1,1),(2,2) ;; INSERT INTO t VALUES(1,1) ON CONFLICT(a) DO UPDATE SET b=9	-	CHECK constraint failed: b<5
+CREATE TABLE t(a UNIQUE, b NOT NULL) ;; REPLACE INTO t VALUES(1,NULL)	-	NOT NULL constraint failed: t.b
+CREATE TABLE t(a UNIQUE, b CHECK(b<5)) ;; REPLACE INTO t VALUES(1,7)	-	CHECK constraint failed: b<5
+CREATE TABLE t(a UNIQUE, b UNIQUE ON CONFLICT REPLACE) ;; INSERT INTO t VALUES(1,1) ;; INSERT INTO t VALUES(1,1)	-	UNIQUE constraint failed: t.a
+CREATE TABLE t(k INTEGER PRIMARY KEY, b UNIQUE) ;; INSERT INTO t VALUES(1,1),(2,2) ;; INSERT INTO t VALUES(3,1) ON CONFLICT(b) DO UPDATE SET k=2	-	UNIQUE constraint failed: t.k
+CREATE TABLE t(a PRIMARY KEY,b UNIQUE) WITHOUT ROWID ;; INSERT INTO t VALUES(1,1),(2,2) ;; INSERT INTO t VALUES(1,5)	-	UNIQUE constraint failed: t.a
+CREATE TABLE t(a PRIMARY KEY,b UNIQUE) WITHOUT ROWID ;; INSERT INTO t VALUES(1,1),(2,2) ;; INSERT INTO t VALUES(5,1)	-	UNIQUE constraint failed: t.b
+CREATE TABLE t(a PRIMARY KEY,b UNIQUE) WITHOUT ROWID ;; INSERT INTO t VALUES(1,1),(2,2) ;; UPDATE t SET a=1 WHERE a=2	-	UNIQUE constraint failed: t.a
+CREATE TABLE t(a PRIMARY KEY,b UNIQUE) WITHOUT ROWID ;; INSERT INTO t VALUES(1,1),(2,2) ;; UPDATE t SET b=1 WHERE a=2	-	UNIQUE constraint failed: t.b
+CREATE TABLE t(a PRIMARY KEY,b UNIQUE) WITHOUT ROWID ;; INSERT INTO t VALUES(1,1),(2,2) ;; INSERT INTO t VALUES(NULL,3)	-	NOT NULL constraint failed: t.a
+CREATE TABLE t(a,b,PRIMARY KEY(b,a)) WITHOUT ROWID ;; INSERT INTO t VALUES(1,1),(2,2) ;; INSERT INTO t VALUES(1,1)	-	UNIQUE constraint failed: t.b, t.a
+CREATE TABLE t(a,b CHECK(b>0),PRIMARY KEY(b,a)) WITHOUT ROWID ;; INSERT INTO t VALUES(1,0)	-	CHECK constraint failed: b>0
+CREATE TABLE t(k INTEGER PRIMARY KEY) ;; INSERT INTO t VALUES('x')	-	datatype mismatch
+CREATE TABLE t(a) ;; SELECT (1,2)	-	row value misused
+CREATE TABLE t(a) ;; SELECT (1,2)=1	-	row value misused
+CREATE TABLE t(a) ;; SELECT (1,2)=(1,2,3)	-	row value misused
+CREATE TABLE t(a) ;; SELECT 1 IN (SELECT 1,2)	-	sub-select returns 2 columns - expected 1
+CREATE TABLE t(a) ;; SELECT (1,2) IN (SELECT 1)	-	sub-select returns 1 columns - expected 2
+CREATE TABLE t(a) ;; SELECT (1,2) IN (1,2)	-	IN(...) element has 1 term - expected 2
+CREATE TABLE t(a) ;; SELECT (1,2) IN ((1,2,3))	-	IN(...) element has 3 terms - expected 2
+CREATE TABLE t(a) ;; SELECT (SELECT 1,2)	-	sub-select returns 2 columns - expected 1
+CREATE TABLE t(a) ;; SELECT (SELECT 1,2)+1	-	sub-select returns 2 columns - expected 1
+CREATE TABLE t(a) ;; SELECT 1 IN t, 2 IN (SELECT a,a FROM t)	-	sub-select returns 2 columns - expected 1
+CREATE TABLE t(a,b) ;; SELECT 1 IN t	-	sub-select returns 2 columns - expected 1
+CREATE TABLE t(a,b) ;; UPDATE t SET (a,b)=(1,2,3)	-	2 columns assigned 3 values
+CREATE TABLE t(a,b) ;; UPDATE t SET (a,b)=1	-	2 columns assigned 1 values
+CREATE TABLE t(a,b) ;; UPDATE t SET (a,b)=(SELECT 1)	-	2 columns assigned 1 values
+CREATE TABLE t(a,b) ;; UPDATE t SET (a,b)=(SELECT 1,2,3)	-	2 columns assigned 3 values
+CREATE TABLE t(a,b) ;; UPDATE t SET z=1	-	no such column: z
+CREATE TABLE t(a,b) ;; UPDATE t SET (a,z)=(1,2)	-	no such column: z
+CREATE TABLE t(a,b) ;; UPDATE t SET a=1 FROM t	-	target object/alias may not appear in FROM clause: t
+CREATE TABLE t(a,b) ;; UPDATE t SET a=1 WHERE t.z	23	no such column: t.z
+CREATE TABLE t(a,b) ;; DELETE FROM t WHERE z	20	no such column: z
+CREATE TABLE t(a,b) ;; DELETE FROM t RETURNING z	24	no such column: z
+CREATE TABLE t(a,b) ;; DELETE FROM t RETURNING t.*	-	RETURNING may not use "TABLE.*" wildcards
+CREATE TABLE t(a,b) ;; DELETE FROM t RETURNING sum(a)	24	misuse of aggregate function sum()
+CREATE TABLE t(a,b) ;; INSERT INTO t VALUES(a,1)	21	no such column: a
+ ;; SELECT x.*	-	no such table: x
+ ;; SELECT *	-	no tables specified
+CREATE TABLE t(a,b) ;; SELECT x.* FROM t	-	no such table: x
+CREATE TABLE t(a,b) ;; SELECT * FROM t LEFT JOIN t u ON w.a=u.a LEFT JOIN t w ON 1	-	ON clause references tables to its right
+CREATE TABLE t(a,b) ;; SELECT * FROM t INDEXED BY z	-	no such index: z
+CREATE TABLE t(a,b) ;; DELETE FROM t INDEXED BY z	-	no such index: z
+CREATE TABLE t(a,b) ;; CREATE INDEX i ON t(a) WHERE b ;; SELECT * FROM t INDEXED BY i	-	no query solution
+CREATE TABLE t(a,b) ;; CREATE TABLE u(c) ;; CREATE INDEX i ON u(c) ;; SELECT * FROM t INDEXED BY i	-	no such index: i
+CREATE TABLE t(a,b) ;; SELECT a FROM t, t u	7	ambiguous column name: a
+CREATE TABLE t(a,b) ;; SELECT t.a FROM t, t	7	ambiguous column name: t.a
+ ;; SELECT foo(1)	7	no such function: foo
+ ;; SELECT abs()	7	wrong number of arguments to function abs()
+ ;; SELECT abs(1,2)	7	wrong number of arguments to function abs()
+ ;; SELECT foo(1) OVER ()	7	no such function: foo
+ ;; SELECT abs(1) OVER ()	7	abs() may not be used as a window function
+ ;; SELECT row_number()	7	misuse of window function row_number()
+ ;; SELECT count(DISTINCT 1) OVER ()	-	DISTINCT is not supported for window functions
+ ;; SELECT row_number() FILTER (WHERE 1) OVER ()	-	FILTER clause may only be used with aggregate window functions
+ ;; SELECT abs(1) FILTER (WHERE 1)	7	FILTER may not be used with non-aggregate abs()
+ ;; SELECT abs(1 ORDER BY 1)	7	ORDER BY may not be used with non-aggregate abs()
+ ;; SELECT group_concat(DISTINCT 1,2)	-	DISTINCT aggregates must have exactly one argument
+ ;; SELECT count(*) OVER w	-	no such window: w
+ ;; SELECT count(*) OVER (w)	-	no such window: w
+ ;; SELECT count(*) OVER (w PARTITION BY 1) WINDOW w AS (PARTITION BY 2)	-	cannot override PARTITION clause of window: w
+ ;; SELECT count(*) OVER (w ORDER BY 1) WINDOW w AS (ORDER BY 2)	-	cannot override ORDER BY clause of window: w
+ ;; SELECT count(*) OVER (w ORDER BY 1) WINDOW w AS (ROWS 1 PRECEDING)	-	cannot override frame specification of window: w
+ ;; SELECT sum(1) OVER (RANGE 1 PRECEDING)	-	RANGE with offset PRECEDING/FOLLOWING requires one ORDER BY expression
+ ;; SELECT sum(1) OVER (ROWS -1 PRECEDING)	-	frame starting offset must be a non-negative integer
+ ;; SELECT sum(1) OVER (ORDER BY 1 RANGE -1 PRECEDING)	-	frame starting offset must be a non-negative number
+ ;; SELECT sum(1) OVER (ORDER BY 1 RANGE BETWEEN 1 PRECEDING AND -1 FOLLOWING)	-	frame ending offset must be a non-negative number
+ ;; SELECT sum(1) OVER (ROWS BETWEEN 1 PRECEDING AND 'x' FOLLOWING)	-	frame ending offset must be a non-negative integer
+ ;; SELECT nth_value(1,0) OVER ()	-	second argument to nth_value must be a positive integer
+ ;; SELECT ntile(0) OVER ()	-	argument of ntile must be a positive integer
+ ;; SELECT 1 WHERE row_number() OVER ()	15	misuse of window function row_number()
+CREATE TABLE t(a) ;; SELECT row_number() OVER () r FROM t WHERE r=1	-	misuse of aliased window function r
+CREATE TABLE t(a) ;; SELECT sum(row_number() OVER ()) FROM t	11	misuse of window function row_number()
+CREATE TABLE t(a) ;; SELECT rank() OVER (ORDER BY rank() OVER ()) FROM t	29	misuse of window function rank()
+CREATE TABLE t(a) ;; SELECT a FROM t GROUP BY row_number() OVER ()	25	misuse of window function row_number()
+ ;; SELECT median('x')	-	input to median() is not numeric
+ ;; SELECT percentile(1,200)	-	the fraction argument to percentile() is not between 0.0 and 100.0
+ ;; SELECT percentile_cont(1,2)	-	the fraction argument to percentile_cont() is not between 0.0 and 1.0
+ ;; SELECT percentile_disc(1,'x')	-	the fraction argument to percentile_disc() is not between 0.0 and 1.0
+ ;; SELECT median(9e999)	-	Inf input to median()
+ ;; SELECT percentile(x,x) FROM (SELECT 1 x UNION ALL SELECT 2)	-	the fraction argument to percentile() is not the same for all input rows
+ ;; SELECT json('{')	-	malformed JSON
+ ;; SELECT json_extract('{}','x')	-	bad JSON path: 'x'
+ ;; SELECT json_set('{}','x',1)	-	bad JSON path: 'x'
+ ;; SELECT json_set('{}','$.a')	-	json_set() needs an odd number of arguments
+ ;; SELECT json_insert('{}','$.a')	-	json_insert() needs an odd number of arguments
+ ;; SELECT json_replace('{}','$.a')	-	json_replace() needs an odd number of arguments
+ ;; SELECT json_array_insert('[]','$[0]')	-	json_array_insert() needs an odd number of arguments
+ ;; SELECT jsonb_set('{}','$.a')	-	json_set() needs an odd number of arguments
+ ;; SELECT json_remove('{}','x')	-	bad JSON path: 'x'
+ ;; SELECT json_type('{}','x')	-	bad JSON path: 'x'
+ ;; SELECT json_array_length('{}','x')	-	bad JSON path: 'x'
+ ;; SELECT * FROM json_each('{}','x')	-	bad JSON path: 'x'
+ ;; SELECT * FROM json_each('{')	-	malformed JSON
+ ;; SELECT json_object('a')	-	json_object() requires an even number of arguments
+ ;; SELECT json_object(1,2)	-	json_object() labels must be TEXT
+ ;; SELECT json_valid(1,99)	-	FLAGS parameter to json_valid() must be between 1 and 15
+ ;; SELECT json_patch('{','{}')	-	malformed JSON
+ ;; SELECT likelihood(1,2)	7	second argument to likelihood() must be a constant between 0.0 and 1.0
+ ;; SELECT likely()	7	wrong number of arguments to function likely()
+ ;; SELECT 1 LIKE 2 ESCAPE 'xx'	-	ESCAPE expression must be a single character
+ ;; SELECT zeroblob(9999999999)	-	string or blob too big
+ ;; SELECT abs(-9223372036854775808)	-	integer overflow
+ ;; SELECT sum(x) FROM (SELECT 9223372036854775807 x UNION ALL SELECT 1)	-	integer overflow
+ ;; SELECT unistr('\zz')	-	invalid Unicode escape
+ ;; WITH a AS (SELECT 1), a AS (SELECT 2) SELECT * FROM a	-	duplicate WITH table name: a
+ ;; WITH a AS (SELECT * FROM a) SELECT * FROM a	-	circular reference: a
+ ;; WITH a AS (SELECT * FROM b), b AS (SELECT * FROM a) SELECT * FROM a	-	circular reference: a
+ ;; WITH a(x,y) AS (SELECT 1) SELECT * FROM a	-	table a has 1 values for 2 columns
+ ;; WITH RECURSIVE a(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM a,a) SELECT * FROM a	-	multiple references to recursive table: a
+ ;; WITH RECURSIVE a(x) AS (SELECT 1 UNION ALL SELECT (SELECT x FROM a)) SELECT * FROM a	-	circular reference: a
+ ;; WITH RECURSIVE a(x) AS (SELECT 1 UNION ALL SELECT sum(x) FROM a) SELECT * FROM a	-	recursive aggregate queries not supported
+ ;; WITH RECURSIVE a(x) AS (SELECT 1 UNION ALL SELECT row_number() OVER () FROM a) SELECT * FROM a	-	cannot use window functions in recursive queries
+CREATE VIEW v AS SELECT * FROM v ;; SELECT * FROM v	-	view v is circularly defined
+CREATE VIEW v AS SELECT * FROM w ;; CREATE VIEW w AS SELECT * FROM v ;; SELECT * FROM v	-	view v is circularly defined
+CREATE VIEW v(a,b) AS SELECT 1 ;; SELECT * FROM v	-	expected 2 columns for 'v' but got 1
+CREATE VIEW v AS SELECT * FROM zz ;; SELECT * FROM v	-	no such table: main.zz
+CREATE TABLE t(a) ;; CREATE VIEW v AS SELECT zz FROM t ;; SELECT * FROM v	-	no such column: zz
+CREATE TABLE t(a) ;; CREATE VIEW v AS SELECT foo(a) FROM t ;; SELECT * FROM v	-	no such function: foo
+ ;; BEGIN ;; BEGIN	-	cannot start a transaction within a transaction
+ ;; COMMIT	-	cannot commit - no transaction is active
+ ;; ROLLBACK	-	cannot rollback - no transaction is active
+ ;; BEGIN ;; VACUUM	-	cannot VACUUM from within a transaction
+ ;; VACUUM nosuch	7	unknown database nosuch
+ ;; VACUUM INTO 1	-	non-text filename
+ ;; REINDEX zz	-	unable to identify the object to be reindexed
+ ;; ANALYZE zz	-	no such table: zz
+ ;; ANALYZE nosuch.zz	8	unknown database nosuch
+ ;; ANALYZE main.zz	-	no such table: main.zz
+ ;; REINDEX nosuch.zz	8	unknown database nosuch
+ ;; REINDEX main.zz	-	unable to identify the object to be reindexed
+ ;; PRAGMA nosuch.table_info(t)	7	unknown database nosuch
+ ;; PRAGMA encoding='x'	-	unsupported encoding: x
+ ;; BEGIN ;; PRAGMA synchronous=1	-	Safety level may not be changed inside a transaction
+ ;; DETACH main	-	cannot detach database main
+ ;; DETACH temp	-	no such database: temp
+ ;; DETACH zz	-	no such database: zz
+ ;; ATTACH ':memory:' AS main	-	database main is already in use
+ ;; ATTACH ':memory:' AS temp	-	database temp is already in use
+ATTACH ':memory:' AS x ;; ATTACH ':memory:' AS x	-	database x is already in use
+ATTACH ':memory:' AS x ;; SELECT * FROM x.t	-	no such table: x.t
+ATTACH ':memory:' AS x ;; DROP TABLE x.t	-	no such table: x.t
+ATTACH ':memory:' AS x ;; INSERT INTO x.t VALUES(1)	-	no such table: x.t
+ATTACH ':memory:' AS x ;; CREATE TABLE x.t(a UNIQUE) ;; INSERT INTO x.t VALUES(1) ;; INSERT INTO x.t VALUES(1)	-	UNIQUE constraint failed: t.a
+ATTACH ':memory:' AS x ;; CREATE TABLE x.t(a UNIQUE) ;; INSERT INTO x.t VALUES(1,2)	-	table x.t has 1 columns but 2 values were supplied
+ATTACH ':memory:' AS x ;; CREATE TABLE x.t(a UNIQUE) ;; CREATE VIEW v AS SELECT * FROM x.t	12	view v cannot reference objects in database x
+ATTACH ':memory:' AS x ;; CREATE TABLE x.t(a UNIQUE) ;; CREATE TRIGGER tr AFTER INSERT ON x.t BEGIN SELECT 1; END;	15	trigger tr cannot reference objects in database x
+CREATE TABLE t(a) ;; CREATE TABLE T(b)	13	table T already exists
+CREATE TABLE t(a) ;; CREATE VIEW t AS SELECT 1	12	table t already exists
+CREATE TABLE t(a) ;; CREATE INDEX t ON t(a)	-	there is already a table named t
+CREATE TABLE t(a) ;; CREATE INDEX i ON t(a) ;; CREATE TABLE i(a)	-	there is already an index named i
+CREATE TABLE t(a) ;; CREATE INDEX i ON t(a) ;; CREATE INDEX i ON t(a)	-	index i already exists
+CREATE VIEW v AS SELECT 1 a ;; CREATE TRIGGER tr BEFORE INSERT ON v BEGIN SELECT 1; END;	-	cannot create BEFORE trigger on view: v
+CREATE VIEW v AS SELECT 1 a ;; CREATE TRIGGER tr AFTER INSERT ON v BEGIN SELECT 1; END;	-	cannot create AFTER trigger on view: v
+CREATE TABLE t(a) ;; CREATE TRIGGER tr INSTEAD OF INSERT ON t BEGIN SELECT 1; END;	-	cannot create INSTEAD OF trigger on table: t
+CREATE TABLE t(a) ;; CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO main.t VALUES(1); END;	-	qualified table names are not allowed on INSERT, UPDATE, and DELETE statements within triggers
+CREATE TABLE t(a) ;; CREATE TRIGGER tr AFTER INSERT ON t BEGIN DELETE FROM t INDEXED BY i; END;	-	the INDEXED BY clause is not allowed on UPDATE or DELETE statements within triggers
+CREATE TABLE t(a) ;; CREATE TRIGGER tr AFTER INSERT ON t BEGIN DELETE FROM t NOT INDEXED; END;	-	the NOT INDEXED clause is not allowed on UPDATE or DELETE statements within triggers
+CREATE TABLE t(a) ;; CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT ?1; END;	-	trigger cannot use variables
+CREATE TABLE t(a) ;; CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT old.a; END; ;; INSERT INTO t VALUES(1)	-	no such column: old.a
+CREATE TABLE t(a) ;; CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT new.z; END; ;; INSERT INTO t VALUES(1)	-	no such column: new.z
+CREATE TABLE t(a) ;; CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO zz VALUES(1); END; ;; INSERT INTO t VALUES(1)	-	no such table: main.zz
+CREATE TABLE t(a) ;; CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT RAISE(ABORT,'boo'); END; ;; INSERT INTO t VALUES(1)	-	boo
+CREATE TABLE t(a) ;; SELECT RAISE(ABORT,'x')	-	RAISE() may only be used within a trigger-program
+CREATE VIEW v AS SELECT 1 a ;; CREATE TRIGGER tr INSTEAD OF INSERT ON v BEGIN SELECT 1; END; ;; INSERT INTO v VALUES(1) ON CONFLICT DO NOTHING	-	cannot UPSERT a view
+ ;; CREATE VIRTUAL TABLE t USING zz(a)	-	no such module: zz
+CREATE VIRTUAL TABLE t USING fts5(a) ;; INSERT INTO t(z) VALUES(1)	-	table t has no column named z
+CREATE VIRTUAL TABLE t USING fts5(a) ;; INSERT INTO t VALUES(1,2)	-	table t has 1 columns but 2 values were supplied
+CREATE VIRTUAL TABLE t USING fts5(a) ;; SELECT * FROM t('"')	-	unterminated string
+CREATE VIRTUAL TABLE t USING fts5(a) ;; SELECT * FROM t('a b c :')	-	no such column: c
+CREATE VIRTUAL TABLE t USING fts5(a) ;; SELECT * FROM t('z:x')	-	no such column: z
+CREATE VIRTUAL TABLE t USING fts5(a) ;; SELECT * FROM t('AND')	-	fts5: syntax error near "AND"
+CREATE VIRTUAL TABLE t USING fts5(a) ;; INSERT INTO t(t) VALUES('zz')	-	SQL logic error
+CREATE VIRTUAL TABLE t USING fts5(a) ;; CREATE INDEX i ON t(a)	-	virtual tables may not be indexed
+CREATE VIRTUAL TABLE t USING fts5(a) ;; ALTER TABLE t ADD COLUMN b	-	virtual tables may not be altered
+CREATE VIRTUAL TABLE t USING fts5(a) ;; DROP TABLE t_data	-	table t_data may not be dropped
+CREATE VIRTUAL TABLE t USING fts5(a) ;; DELETE FROM t_data	-	table t_data may not be modified
+CREATE VIRTUAL TABLE t USING fts5(a) ;; CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT 1; END;	-	cannot create triggers on virtual tables
+CREATE VIRTUAL TABLE t USING fts5(a,content='') ;; INSERT INTO t(rowid,a) VALUES(1,'x') ;; DELETE FROM t	-	cannot DELETE from contentless fts5 table: t
+CREATE VIRTUAL TABLE t USING fts5(a,content='') ;; INSERT INTO t(rowid,a) VALUES(1,'x') ;; UPDATE t SET a=1	-	cannot UPDATE contentless fts5 table: t
+ ;; CREATE VIRTUAL TABLE t USING fts5(a,tokenize='zz')	-	no such tokenizer: zz
+ ;; CREATE VIRTUAL TABLE t USING fts5(a,zz='1')	-	unrecognized option: "zz"
+ ;; CREATE VIRTUAL TABLE t USING fts5(a,a)	-	vtable constructor failed: t
+ ;; CREATE VIRTUAL TABLE t USING fts5(rowid)	-	reserved fts5 column name: rowid
+ ;; CREATE VIRTUAL TABLE t USING fts5(rank)	-	reserved fts5 column name: rank
+ ;; CREATE VIRTUAL TABLE t USING fts5(a,prefix='x')	-	malformed prefix=... directive
+ ;; CREATE VIRTUAL TABLE t USING fts5(a,detail='x')	-	malformed detail=... directive
+ ;; CREATE VIRTUAL TABLE t USING fts5(a,columnsize=9)	-	malformed columnsize=... directive
+ ;; CREATE VIRTUAL TABLE t USING rtree(a)	-	Too few columns for an rtree table
+ ;; CREATE VIRTUAL TABLE t USING rtree(a,b,c,d)	-	Wrong number of columns for an rtree table
+ ;; CREATE VIRTUAL TABLE t USING rtree(a,+b,c,d)	-	Auxiliary rtree columns must be last
+CREATE VIRTUAL TABLE t USING rtree(k,a,b) ;; INSERT INTO t VALUES(1,5,2)	-	rtree constraint failed: t.(a<=b)
+CREATE VIRTUAL TABLE t USING rtree(k,a,b) ;; INSERT INTO t VALUES(1,1,2) ;; INSERT INTO t VALUES(1,1,2)	-	UNIQUE constraint failed: t.k
+CREATE VIRTUAL TABLE t USING rtree(k,a,b) ;; INSERT INTO t VALUES(1,5)	-	table t has 3 columns but 2 values were supplied
+CREATE TABLE t(a) ;; SELECT * FROM t(1)	-	't' is not a function
+ ;; SELECT * FROM json_each(1,2,3)	-	too many arguments on json_each() - max 2
+ ;; SELECT * FROM zz(1)	-	no such table: zz
+CREATE VIEW v AS SELECT 1 ;; SELECT * FROM v(1)	-	'v' is not a function
+ ;; SELECT 1 ORDER BY sum(1),2	-	2nd ORDER BY term out of range - should be between 1 and 1
+ ;; SELECT 'abc	7	unrecognized token: "'abc"
+ ;; SELECT 1 +	-	incomplete input
+ ;; SELECT 1 FROM	-	incomplete input
+ ;; SELECT 0x11111111111111111	7	hex literal too big: 0x11111111111111111
+ ;; SELECT 1 a, FROM	12	near "FROM": syntax error
+ ;; SELECT 1 NATURAL	9	near "NATURAL": syntax error
+CREATE TABLE t(a) ;; SELECT * FROM t NATURAL JOIN t u ON 1	-	a NATURAL join may not have an ON or USING clause
+CREATE TABLE t(a) ;; SELECT * FROM t LEFT INNER JOIN t u	16	unknown join type: LEFT INNER
+CREATE TABLE t(a) ;; SELECT * FROM t OUTER JOIN t u	16	unknown join type: OUTER
+CREATE TABLE t(a) ;; SELECT * FROM t FOO JOIN BAR t u	31	near "u": syntax error
+CREATE TABLE t(a) ;; SELECT * FROM t JOIN t u ON 1 USING(a)	30	near "USING": syntax error
+ ;; SELECT 1 ORDER BY 1 UNION SELECT 1	-	ORDER BY clause should come after UNION not before
+ ;; SELECT 1 LIMIT 1 UNION SELECT 1	-	LIMIT clause should come after UNION not before
+ ;; SELECT CASE END	-	incomplete input
+ ;; SELECT 1 LIMIT 'x'	-	datatype mismatch
+ ;; SELECT 1 LIMIT 1.5	-	datatype mismatch
+CREATE TABLE t(a) ;; DELETE FROM t LIMIT 1	14	near "LIMIT": syntax error
+CREATE TABLE t(a) ;; DELETE FROM t ORDER BY a	14	near "ORDER": syntax error
+ ;; CREATE TABLE t(a ON CONFLICT)	17	near "ON": syntax error
+ ;; CREATE TABLE t(a, a)	-	duplicate column name: a
+ ;; CREATE TABLE t(a UNIQUE ON CONFLICT ABORT, UNIQUE(a) ON CONFLICT FAIL)	-	conflicting ON CONFLICT clauses specified
+ ;; CREATE TABLE t AS SELECT * FROM zz	-	no such table: zz
+CREATE TEMP TABLE t(a UNIQUE) ;; INSERT INTO t VALUES(1) ;; INSERT INTO t VALUES(1)	-	UNIQUE constraint failed: t.a
+CREATE TEMP TABLE t(a UNIQUE) ;; INSERT INTO t VALUES(1,2)	-	table t has 1 columns but 2 values were supplied
+CREATE TABLE t(a UNIQUE) ;; CREATE TEMP TRIGGER main.tr AFTER INSERT ON t BEGIN SELECT 1; END;	-	temporary trigger may not have qualified name
+CREATE TABLE t(a UNIQUE) ;; CREATE TEMP TABLE main.tr(a)	-	temporary table name must be unqualified
+CREATE TABLE t(a UNIQUE) ;; CREATE TEMP VIEW main.tr AS SELECT 1	-	temporary table name must be unqualified
+CREATE TABLE t(a) ;; SELECT t."zz" FROM t	7	no such column: t.zz
+CREATE TABLE t(a) ;; SELECT [zz] FROM t	7	no such column: zz
+CREATE TABLE t(a) ;; SELECT a FROM t WHERE rowid.a	22	no such column: rowid.a
+CREATE TABLE t(a PRIMARY KEY) WITHOUT ROWID ;; SELECT rowid FROM t	7	no such column: rowid
+CREATE TABLE t(a) ;; INSERT INTO t(a) VALUES(1) RETURNING t.z	37	no such column: t.z
+CREATE TABLE t(a) ;; PRAGMA table_info(zz,1)	20	near ",": syntax error
+CREATE TABLE t(a) ;; ALTER TABLE t ADD COLUMN b DEFAULT (?1)	-	default value of column [b] is not constant
+CREATE TABLE t(a) ;; ALTER TABLE t ADD COLUMN b CHECK(zz>1)	-	error in table t after add column: no such column: zz
+CREATE TABLE t(a) ;; ALTER TABLE t ADD COLUMN b CHECK((SELECT 1))	-	error in table t after add column: subqueries prohibited in CHECK constraints
+CREATE TABLE t(a) ;; ALTER TABLE t ADD COLUMN b AS (random())	-	error in table t after add column: non-deterministic functions prohibited in generated columns
+CREATE TABLE t(a) ;; ALTER TABLE t ADD COLUMN a	-	duplicate column name: a
+CREATE TABLE t(a INT) STRICT ;; ALTER TABLE t ADD COLUMN b	-	error in table t after add column: missing datatype for t.b
+CREATE TABLE t(a INT) STRICT ;; ALTER TABLE t ADD COLUMN b FOO	-	error in table t after add column: unknown datatype for t.b: "FOO"
+ ;; CREATE TABLE t(a) FOO BAR	22	near "BAR": syntax error
+ ;; CREATE TABLE t(a) FOO, BAR	-	unknown table option: FOO
+ ;; CREATE TABLE t(a) STRICT FOO	25	near "FOO": syntax error
+ ;; CREATE TABLE t(a) "FOO"	-	unknown table option: "FOO"
+ ;; CREATE TABLE t(a) 5	18	near "5": syntax error
+ ;; CREATE TABLE t(a) WITHOUT 5	26	near "5": syntax error
+CREATE TABLE t(a) ;; SELECT * FROM t LEFT foo JOIN t u	16	unknown join type: LEFT foo
+CREATE TABLE t(a) ;; SELECT * FROM t LEFT foo bar JOIN t u	16	unknown join type: LEFT foo bar
+CREATE TABLE t(a) ;; SELECT * FROM t LEFT foo bar baz JOIN t u	29	near "baz": syntax error
+CREATE TABLE t(a) ;; SELECT * FROM t LEFT	-	incomplete input
+CREATE TABLE t(a) ;; SELECT * FROM t LEFT t	-	incomplete input
+CREATE TABLE t(a) ;; SELECT * FROM t LEFT NATURAL INNER JOIN t u	16	unknown join type: LEFT NATURAL INNER
+CREATE TABLE t(a) ;; SELECT * FROM t LEFT NATURAL INNER CROSS JOIN t u	35	near "CROSS": syntax error
+ ;; CREATE TABLE t(a, UNIQUE(1))	-	expressions prohibited in PRIMARY KEY and UNIQUE constraints
+ ;; CREATE TABLE t(a, PRIMARY KEY(abs(a)))	-	expressions prohibited in PRIMARY KEY and UNIQUE constraints
+ ;; CREATE TABLE t(a, FOREIGN KEY(a+1) REFERENCES u(b))	31	near "+": syntax error
+ ;; CREATE TABLE t(a, FOREIGN KEY(a) REFERENCES u(b,c))	-	number of columns in foreign key does not match the number of columns in the referenced table
+ ;; CREATE TABLE t(a, FOREIGN KEY(a,a) REFERENCES u(b))	-	number of columns in foreign key does not match the number of columns in the referenced table
+ ;; CREATE TABLE "t t"("a a" REFERENCES "u u"(b,c))	36	foreign key on a a should reference only one column of table "u u"
+ ;; SELECT (SELECT 1 LIMIT 1 UNION SELECT 1)	-	LIMIT clause should come after UNION not before
+ ;; SELECT 1 ORDER BY 1 UNION ALL SELECT 1	-	ORDER BY clause should come after UNION ALL not before
+ ;; SELECT 1 LIMIT 1 EXCEPT SELECT 1	-	LIMIT clause should come after EXCEPT not before
+ ;; VALUES(1) UNION SELECT 1 ORDER BY 1 INTERSECT SELECT 1	-	ORDER BY clause should come after INTERSECT not before
+ ;; CREATE TABLE t(a, b AS (b))	-	generated column loop on "b"
+ ;; CREATE TABLE t(a, b AS (c), c AS (b))	-	generated column loop on "c"
+ ;; CREATE TABLE t(a, b AS (1) DEFAULT 2)	-	cannot use DEFAULT on a generated column
+ ;; CREATE TABLE t(a, b AS (a), PRIMARY KEY(b))	-	generated columns cannot be part of the PRIMARY KEY
+ ;; CREATE TABLE t(a, "B b" DEFAULT (a))	-	default value of column [B b] is not constant
+ ;; CREATE TABLE t(a CHECK(rowid AND x.a))	33	no such column: x.a
+ ;; CREATE TABLE t(a CHECK(count(*) OVER ()))	23	misuse of window function count()
+ ;; CREATE TABLE t(a, b AS (a IN (SELECT 1)))	24	subqueries prohibited in generated columns
+ ;; CREATE TABLE t(a, b AS (current_date))	24	non-deterministic functions prohibited in generated columns
+ ;; CREATE TABLE t(a, b AS (date('now'))) ;; INSERT INTO t VALUES(1)	-	non-deterministic use of date() in a generated column
+CREATE TABLE t(a) ;; INSERT INTO t VALUES('now') ;; CREATE INDEX i ON t(date(a))	-	non-deterministic use of date() in an index
+CREATE TABLE t(a) ;; CREATE INDEX i ON t(date(a)) ;; INSERT INTO t VALUES('now')	-	non-deterministic use of date() in an index
+CREATE TABLE t(a) ;; CREATE INDEX i ON t(a) WHERE date(a)>1 ;; INSERT INTO t VALUES('now')	-	non-deterministic use of date() in an index
+CREATE TABLE t(a) ;; CREATE INDEX i ON t(zz+1)	20	no such column: zz
+CREATE TABLE t(a) ;; CREATE INDEX i ON t(a) WHERE count(*) OVER ()	29	misuse of window function count()
+CREATE TABLE t(a) ;; CREATE INDEX i ON t(row_number() OVER ())	20	misuse of window function row_number()
+CREATE TABLE t(a) ;; CREATE INDEX i ON t(foo(a))	20	no such function: foo
+CREATE TABLE t(a) ;; CREATE INDEX i ON t(abs(a,1))	20	wrong number of arguments to function abs()
+ ;; CREATE TABLE t(a COLLATE foo UNIQUE)	-	no such collation sequence: foo
+ ;; CREATE TABLE t(a, UNIQUE(a COLLATE foo))	-	no such collation sequence: foo
+ ;; CREATE TABLE t(a CHECK(a COLLATE foo > 1)) ;; INSERT INTO t VALUES(1)	-	no such collation sequence: foo
+CREATE TABLE t(a) ;; SELECT max(a COLLATE foo) FROM t	-	no such collation sequence: foo
+CREATE TABLE t(a) ;; SELECT a COLLATE "Foo" = 1 FROM t	-	no such collation sequence: Foo
+CREATE TABLE t(a) ;; SELECT a FROM t GROUP BY a COLLATE foo	-	no such collation sequence: foo
+CREATE TABLE t(a) ;; SELECT DISTINCT a COLLATE foo FROM t	-	no such collation sequence: foo
+CREATE TABLE t(a) ;; SELECT a COLLATE foo FROM t UNION SELECT 1	-	no such collation sequence: foo
+CREATE TABLE t(a) ;; CREATE TRIGGER tr AFTER INSERT ON t BEGIN UPDATE main.t SET a=1; END;	-	qualified table names are not allowed on INSERT, UPDATE, and DELETE statements within triggers
+CREATE TABLE t(a) ;; CREATE TRIGGER tr AFTER INSERT ON t BEGIN UPDATE t INDEXED BY i SET a=1; END;	-	the INDEXED BY clause is not allowed on UPDATE or DELETE statements within triggers
+CREATE TABLE t(a PRIMARY KEY) ;; ALTER TABLE t DROP COLUMN a	-	cannot drop PRIMARY KEY column: "a"
+CREATE TABLE t(a INTEGER PRIMARY KEY,b) ;; ALTER TABLE t DROP COLUMN a	-	cannot drop PRIMARY KEY column: "a"
+CREATE TABLE t(a,b,PRIMARY KEY(a,b)) ;; ALTER TABLE t DROP COLUMN a	-	cannot drop PRIMARY KEY column: "a"
+CREATE TABLE t(a,b,UNIQUE(a,b)) ;; ALTER TABLE t DROP COLUMN a	-	error in table t after drop column: no such column: a
+CREATE TABLE t(a,b,UNIQUE(a)) ;; ALTER TABLE t DROP COLUMN a	-	error in table t after drop column: no such column: a
+CREATE TABLE t(a,b,c AS (a)) ;; ALTER TABLE t DROP COLUMN a	-	error in table t after drop column: no such column: a
+CREATE TABLE t(a,b,CHECK(t.a>1)) ;; ALTER TABLE t DROP COLUMN a	-	error in table t after drop column: no such column: t.a
+CREATE TABLE t(a,b,FOREIGN KEY(a) REFERENCES u(x)) ;; ALTER TABLE t DROP COLUMN a	-	error in table t after drop column: unknown column "a" in foreign key definition
+CREATE TABLE t(a,b) ;; CREATE INDEX i ON t(b) WHERE a>1 ;; ALTER TABLE t DROP COLUMN a	-	error in index i after drop column: no such column: a
+CREATE TABLE t(a,b) ;; CREATE INDEX i ON t(b+a) ;; ALTER TABLE t DROP COLUMN a	-	error in index i after drop column: no such column: a
+CREATE TABLE t(a,b) ;; CREATE INDEX i ON t(b) ;; CREATE VIEW v AS SELECT b, t.a FROM t ;; ALTER TABLE t DROP COLUMN a	-	error in view v after drop column: no such column: t.a
+CREATE TABLE t(a,b) ;; CREATE TRIGGER tr AFTER INSERT ON t WHEN new.a BEGIN SELECT 1; END; ;; ALTER TABLE t DROP COLUMN a	-	error in trigger tr after drop column: no such column: new.a
+CREATE TABLE t(a,b) ;; CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT a FROM t; END; ;; ALTER TABLE t DROP COLUMN a	-	error in trigger tr after drop column: no such column: a
+CREATE TABLE t(a,b) ;; CREATE VIEW v AS SELECT zz FROM t ;; ALTER TABLE t DROP COLUMN a	-	error in view v: no such column: zz
+CREATE TABLE t(a,b) ;; CREATE VIEW v AS SELECT * FROM nope ;; ALTER TABLE t DROP COLUMN a	-	error in view v: no such table: main.nope
+CREATE TABLE t(a,b) ;; CREATE VIEW v AS SELECT * FROM nope ;; ALTER TABLE t RENAME TO u	-	error in view v: no such table: main.nope
+CREATE TABLE t(a,b) ;; CREATE VIEW v AS SELECT * FROM nope ;; ALTER TABLE t RENAME COLUMN a TO c	-	error in view v: no such table: main.nope
+CREATE TABLE t(a,b) ;; CREATE VIEW v AS SELECT zz FROM t ;; ALTER TABLE t RENAME COLUMN a TO c	-	error in view v: no such column: zz
+CREATE TABLE t(a,b) ;; CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT * FROM nope; END; ;; ALTER TABLE t RENAME COLUMN a TO c	-	error in trigger tr: no such table: main.nope
+CREATE TABLE t(a,b) ;; CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT * FROM nope; END; ;; ALTER TABLE t RENAME TO u	-	error in trigger tr: no such table: main.nope
+CREATE TABLE t(a,b) ;; CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT * FROM nope; END; ;; ALTER TABLE t DROP COLUMN a	-	error in trigger tr: no such table: main.nope
+CREATE TABLE t(a,b) ;; CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT new.zz; END; ;; ALTER TABLE t RENAME TO u	-	error in trigger tr: no such column: new.zz
+CREATE TABLE t(a,b) ;; CREATE TABLE u(a) ;; CREATE VIEW v AS SELECT b FROM t,u ;; ALTER TABLE u RENAME COLUMN a TO b	-	error in view v after rename: ambiguous column name: b
+CREATE TABLE t(a,b) ;; ALTER TABLE t RENAME COLUMN z TO y	28	no such column: "z"
+CREATE TABLE t(a,b) ;; ALTER TABLE t RENAME COLUMN a TO rowid	-	cannot rename to rowid alias: rowid
+CREATE TABLE t(a,b) ;; ALTER TABLE t RENAME COLUMN "Z z" TO y	28	no such column: ""Z z""
+CREATE TABLE t(a,b) ;; ALTER TABLE t DROP COLUMN "Z z"	26	no such column: ""Z z""
+CREATE TABLE t(a,b) ;; ALTER TABLE main.t DROP COLUMN z	31	no such column: "z"
+ ;; ALTER TABLE sqlite_master DROP COLUMN a	-	table sqlite_master may not be altered
+ ;; ALTER TABLE sqlite_master RENAME COLUMN a TO b	-	table sqlite_master may not be altered
+ ;; ALTER TABLE sqlite_master ADD COLUMN a	-	table sqlite_master may not be altered
+ ;; ALTER TABLE nope RENAME TO b	-	no such table: nope
+ ;; ALTER TABLE main.nope RENAME TO b	-	no such table: main.nope
+ ;; ALTER TABLE main.nope RENAME COLUMN a TO b	-	no such table: main.nope
+ ;; ALTER TABLE main.nope DROP COLUMN a	-	no such table: main.nope
+ ;; ALTER TABLE main.nope ADD COLUMN a	-	no such table: main.nope
+CREATE TABLE t(a INTEGER PRIMARY KEY AUTOINCREMENT) ;; ALTER TABLE sqlite_sequence RENAME TO b	-	table sqlite_sequence may not be altered
+CREATE TABLE t(a INTEGER PRIMARY KEY AUTOINCREMENT) ;; ALTER TABLE sqlite_sequence DROP COLUMN seq	-	table sqlite_sequence may not be altered
+CREATE TABLE t(a) ;; ALTER TABLE t RENAME TO sqlite_x	-	object name reserved for internal use: sqlite_x
+CREATE VIEW v AS SELECT 1 a ;; ALTER TABLE main.v RENAME TO b	-	view v may not be altered
+CREATE VIEW "V v" AS SELECT 1 a ;; ALTER TABLE "v V" RENAME TO b	-	view V v may not be altered
+CREATE TABLE t(a,b) ;; INSERT INTO t VALUES(1,2) ;; ALTER TABLE t ADD COLUMN c NOT NULL	-	Cannot add a NOT NULL column with default value NULL
+CREATE TABLE t(a,b) ;; INSERT INTO t VALUES(1,2) ;; ALTER TABLE t ADD COLUMN c CHECK(c>1) DEFAULT 1	-	CHECK constraint failed
+CREATE TABLE t(a,b) ;; INSERT INTO t VALUES(1,2) ;; ALTER TABLE t ADD COLUMN c AS (a) STORED	-	cannot add a STORED column
+CREATE TABLE t(a,b) ;; ALTER TABLE t ADD COLUMN c CHECK(sum(c))	-	error in table t after add column: misuse of aggregate function sum()
+CREATE TABLE t(a,b) ;; ALTER TABLE t ADD COLUMN c AS (t.a)	-	error in table t after add column: the "." operator prohibited in generated columns
+CREATE TABLE t(a,b) ;; ALTER TABLE t ADD COLUMN c AS (a) DEFAULT 1	-	cannot use DEFAULT on a generated column
+CREATE TABLE t(a,b) ;; ALTER TABLE t ADD COLUMN c COLLATE foo	-	no such collation sequence: foo
+CREATE TABLE t(a) ;; SELECT a FROM t ORDER BY sum(a)	25	misuse of aggregate: sum()
+CREATE TABLE t(a) ;; SELECT a FROM t ORDER BY SUM(max(a))	29	misuse of aggregate function max()
+CREATE TABLE t(a) ;; SELECT sum(a) FROM t ORDER BY SUM(max(a))	34	misuse of aggregate function max()
+CREATE TABLE t(a) ;; SELECT SUM(MAX(a)) FROM t	11	misuse of aggregate function MAX()
+CREATE TABLE t(a) ;; SELECT (SELECT sum(b+max(t.a)) FROM (SELECT 1 b)) FROM t	21	misuse of aggregate function max()
+CREATE TABLE t(a) ;; SELECT SUM(a) s FROM t WHERE s	7	misuse of aggregate: SUM()
+CREATE TABLE t(a) ;; SELECT count(*) FROM t HAVING max(max(a))	34	misuse of aggregate function max()
+CREATE TABLE t(a) ;; SELECT a FROM t GROUP BY a HAVING max(max(a))	38	misuse of aggregate function max()
+CREATE TABLE t(a) ;; SELECT a FROM t WHERE (SELECT sum(t.a))	30	misuse of aggregate: sum()
+CREATE TABLE t(a) ;; SELECT sum(a) x FROM t GROUP BY a HAVING sum(x)	-	misuse of aliased aggregate x
+CREATE TABLE t(a) ;; SELECT sum(a) x, sum(x) FROM t	21	no such column: x
+CREATE TABLE t(a) ;; SELECT sum(a) x FROM t ORDER BY sum(x)	-	misuse of aliased aggregate x
+CREATE TABLE t(a) ;; SELECT sum(a) x FROM t WHERE (SELECT x)	7	misuse of aggregate: sum()
+CREATE TABLE t(a) ;; INSERT INTO t VALUES(1),(sum(1))	25	misuse of aggregate: sum()
+CREATE TABLE t(a) ;; INSERT INTO t SELECT 1 ORDER BY 3	-	1st ORDER BY term out of range - should be between 1 and 1
+CREATE TABLE t(a) ;; SELECT * FROM t ORDER BY 1,3 COLLATE nocase	-	2nd ORDER BY term out of range - should be between 1 and 1
+CREATE VIEW "V" AS SELECT 1 ;; DELETE FROM v	-	cannot modify V because it is a view
+CREATE TABLE "Tt"(a) ;; CREATE TABLE tt AS SELECT 1	13	table tt already exists
+CREATE TABLE "Tt"(a) ;; CREATE TABLE "tt" AS SELECT 1	13	table "tt" already exists
+CREATE TABLE t(a) ;; CREATE TABLE t2 AS SELECT * FROM t t1 JOIN t USING(b)	-	cannot join using column b - column not present in both tables
+CREATE TABLE t(a) ;; UPDATE t SET a=1 WHERE a IN (SELECT 1,2)	-	sub-select returns 2 columns - expected 1
+CREATE TABLE t(a) ;; INSERT INTO MAIN.t VALUES(1,2)	-	table MAIN.t has 1 columns but 2 values were supplied
+CREATE TABLE t(a) ;; INSERT INTO "main"."t" VALUES(1,2)	-	table main.t has 1 columns but 2 values were supplied
+CREATE TABLE t(a) ;; INSERT INTO main . nope VALUES(1,2)	-	no such table: main.nope
+CREATE TABLE t(a) ;; SELECT 1 UNION VALUES(1,2)	-	all VALUES must have the same number of terms
+CREATE TABLE t(a) ;; VALUES(1,2) UNION SELECT 1	-	SELECTs to the left and right of UNION do not have the same number of result columns
+CREATE TABLE t(a) ;; SELECT max(a,sum(1)) FROM t WHERE max(sum(a),2)	38	misuse of aggregate: sum()
+CREATE TABLE t(a) ;; SELECT a FROM t WHERE max(sum(a),2)	26	misuse of aggregate function sum()
+CREATE TABLE t(a) ;; SELECT a FROM t WHERE sum(a) OVER ()	22	misuse of window function sum()
+ ;; WITH RECURSIVE a(x,y) AS (SELECT 1 UNION ALL SELECT x+1 FROM a) SELECT * FROM a	-	table a has 1 values for 2 columns
+ ;; WITH RECURSIVE a(x) AS (SELECT 1 UNION ALL SELECT x+1,2 FROM a) SELECT * FROM a	-	SELECTs to the left and right of UNION ALL do not have the same number of result columns
+ ;; WITH RECURSIVE a(x) AS (SELECT 1 UNION ALL SELECT count(*) FROM a) SELECT * FROM a	-	recursive aggregate queries not supported
+ ;; WITH RECURSIVE a(x) AS (SELECT 1 UNION ALL SELECT row_number() over () FROM a) SELECT * FROM a	-	cannot use window functions in recursive queries
+ ;; WITH RECURSIVE a AS (SELECT 1 UNION ALL SELECT 2,3 UNION ALL SELECT * FROM a) SELECT * FROM a	-	SELECTs to the left and right of UNION ALL do not have the same number of result columns
+ ;; WITH RECURSIVE a AS (SELECT * FROM a UNION SELECT 1) SELECT * FROM a	-	circular reference: a
+ ;; WITH RECURSIVE "a b" AS (SELECT 1 UNION SELECT * FROM "a b" JOIN "a b") SELECT * FROM "a b"	-	multiple references to recursive table: a b
+CREATE VIEW "V x" AS SELECT 1 a ;; INSERT INTO "v X" VALUES(1)	-	cannot modify V x because it is a view
+CREATE VIEW "V x" AS SELECT 1 a ;; DELETE FROM "v X"	-	cannot modify V x because it is a view
+CREATE VIEW v(a,b) AS SELECT 1,2,3 ;; SELECT * FROM v AS q	-	expected 2 columns for 'v' but got 3
+ ;; WITH a AS (SELECT 1) INSERT INTO a VALUES(1)	-	no such table: a
+CREATE TABLE t(a) ;; INSERT INTO t WITH a(x,y) AS (SELECT 1) SELECT * FROM a	-	table a has 1 values for 2 columns
+CREATE VIEW v AS SELECT 1 a ;; CREATE TRIGGER tr INSTEAD OF INSERT ON v BEGIN SELECT 1; END; ;; INSERT INTO v VALUES(1,2)	-	table v has 1 columns but 2 values were supplied
+CREATE VIEW v AS SELECT 1 a ;; CREATE TRIGGER tr INSTEAD OF INSERT ON v BEGIN SELECT 1; END; ;; INSERT INTO v(z) VALUES(1)	-	table v has no column named z
+CREATE VIEW v AS SELECT 1 a ;; CREATE TRIGGER tr INSTEAD OF INSERT ON v BEGIN SELECT 1; END; ;; INSERT INTO v(a) VALUES(1,2)	-	2 values for 1 columns
+CREATE VIEW v AS SELECT 1 a ;; CREATE TRIGGER tr INSTEAD OF UPDATE ON v BEGIN SELECT 1; END; ;; UPDATE v SET z=1	-	no such column: z
+CREATE VIEW v AS SELECT 1 a ;; CREATE TRIGGER tr INSTEAD OF UPDATE ON v BEGIN SELECT 1; END; ;; DELETE FROM v	-	cannot modify v because it is a view
+PRAGMA foreign_keys=1 ;; CREATE TABLE p(x,y) ;; CREATE TABLE c(a REFERENCES p(x)) ;; INSERT INTO p VALUES(1,2) ;; UPDATE p SET x=3	-	foreign key mismatch - "c" referencing "p"
+PRAGMA foreign_keys=1 ;; CREATE TABLE p(x,y) ;; CREATE TABLE c(a REFERENCES p) ;; PRAGMA foreign_key_check	-	foreign key mismatch - "c" referencing "p"
+PRAGMA foreign_keys=1 ;; CREATE VIEW p AS SELECT 1 x ;; CREATE TABLE c(a REFERENCES p(x)) ;; INSERT INTO c VALUES(1)	-	foreign key mismatch - "c" referencing "p"
+PRAGMA foreign_keys=1 ;; CREATE TABLE c(a REFERENCES p(x)) ;; DELETE FROM c	-	no such table: main.p
+PRAGMA foreign_keys=1 ;; CREATE TEMP TABLE c(a REFERENCES p(x)) ;; INSERT INTO c VALUES(1)	-	no such table: temp.p
+ ;; PRAGMA foreign_key_check(zz)	-	no such table: zz
+ ;; PRAGMA main.foreign_key_check(zz)	-	no such table: main.zz
+ ;; PRAGMA integrity_check(zz)	-	no such table: zz
+ ;; PRAGMA main.integrity_check(zz)	-	no such table: main.zz
+ ;; SELECT * FROM pragma_integrity_check('zz')	-	no such table: zz
+ ;; SELECT * FROM pragma_page_count('x')	-	unknown database 'x'
+ ;; SELECT * FROM pragma_page_count(1,2)	-	too many arguments on pragma_page_count() - max 1
+ ;; PRAGMA nosuch.page_count	7	unknown database nosuch
+ ;; VACUUM main INTO NULL	-	non-text filename
+ ;; VACUUM INTO zz	12	no such column: zz
+ ;; SAVEPOINT a ;; VACUUM INTO 'x'	-	cannot VACUUM from within a transaction
+ ;; REINDEX temp.zz	-	unable to identify the object to be reindexed
+ ;; ANALYZE temp.zz	-	no such table: temp.zz
+CREATE TABLE t(a) ;; CREATE TRIGGER nosuch.tr AFTER INSERT ON t BEGIN SELECT 1; END;	15	unknown database nosuch
+CREATE TABLE t(a) ;; CREATE TRIGGER tr AFTER INSERT ON nosuch.t BEGIN SELECT 1; END;	15	trigger tr cannot reference objects in database nosuch
+CREATE TABLE t(a) ;; CREATE TEMP TABLE u(a) ;; CREATE TRIGGER main.tr AFTER INSERT ON temp.u BEGIN SELECT 1; END;	20	trigger tr cannot reference objects in database temp
+CREATE TABLE t(a) ;; CREATE TRIGGER tr AFTER INSERT ON zz BEGIN SELECT 1; END;	-	no such table: main.zz
+CREATE TABLE t(a) ;; CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT 1; END; ;; CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT 1; END;	-	trigger tr already exists
+CREATE TABLE t(a) ;; CREATE TEMP TRIGGER tr AFTER INSERT ON zz BEGIN SELECT 1; END;	-	no such table: zz
+CREATE TABLE t(a) ;; CREATE TRIGGER tr AFTER INSERT ON t BEGIN UPDATE t SET zz=1; END; ;; INSERT INTO t VALUES(1)	-	no such column: zz
+CREATE TABLE t(a) ;; CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT new.zz; END; ;; INSERT INTO t VALUES(1)	-	no such column: new.zz
+CREATE TABLE t(a) ;; CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT * FROM q; END; ;; INSERT INTO t VALUES(1)	-	no such table: main.q
+CREATE TABLE t(a) ;; CREATE TRIGGER tr AFTER INSERT ON t BEGIN DELETE FROM q; END; ;; INSERT INTO t VALUES(1)	-	no such table: main.q
+CREATE TABLE t(a) ;; CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO t(q) VALUES(1); END; ;; INSERT INTO t VALUES(1)	-	table t has no column named q
+CREATE TABLE t(a) ;; CREATE INDEX nosuch.i ON t(a)	13	unknown database nosuch
+ ;; ALTER TABLE nosuch.t RENAME TO x	-	no such table: nosuch.t
+ ;; ALTER TABLE nosuch.t ADD COLUMN x	-	no such table: nosuch.t
+ ;; UPDATE nosuch.t SET a=1	-	no such table: nosuch.t
+ ;; DROP TABLE main.t	-	no such table: main.t
+ ;; DROP TABLE temp.t	-	no such table: temp.t
+ ;; DROP VIEW temp.t	-	no such view: temp.t
+ ;; DROP INDEX temp.t	-	no such index: temp.t
+ ;; DROP TRIGGER temp.t;	-	no such trigger: temp.t
+ ;; DROP VIEW main.t	-	no such view: main.t
+ ;; UPDATE main.t SET a=1	-	no such table: main.t
+ ;; DELETE FROM temp.t	-	no such table: temp.t
+ ;; SELECT * FROM main.sqlite_temp_master	-	no such table: main.sqlite_temp_master
+ATTACH ':memory:' AS x ;; SELECT * FROM x.sqlite_temp_master	-	no such table: x.sqlite_temp_master
+ATTACH ':memory:' AS x ;; DROP VIEW x.t	-	no such view: x.t
+ATTACH ':memory:' AS x ;; DROP INDEX x.t	-	no such index: x.t
+ATTACH ':memory:' AS x ;; DROP TRIGGER x.t;	-	no such trigger: x.t
+ATTACH ':memory:' AS x ;; ALTER TABLE x.t ADD COLUMN y	-	no such table: x.t
+ATTACH ':memory:' AS x ;; ANALYZE x.t	-	no such table: x.t
+ATTACH ':memory:' AS x ;; REINDEX x.t	-	unable to identify the object to be reindexed
+ATTACH ':memory:' AS x ;; CREATE TABLE x.t(a UNIQUE) ;; INSERT INTO t(q) VALUES(1)	-	table t has no column named q
+ATTACH ':memory:' AS x ;; CREATE TABLE x.t(a UNIQUE) ;; SELECT q FROM x.t	7	no such column: q
+ATTACH ':memory:' AS x ;; CREATE TABLE x.t(a UNIQUE) ;; SELECT x.t.q FROM x.t	7	no such column: x.t.q
+ATTACH ':memory:' AS x ;; CREATE TABLE x.t(a UNIQUE) ;; CREATE TEMP TABLE x.u(a)	-	temporary table name must be unqualified
+ATTACH ':memory:' AS x ;; CREATE TABLE x.t(a UNIQUE) ;; CREATE TEMP TRIGGER x.u AFTER INSERT ON t BEGIN SELECT 1; END;	-	temporary trigger may not have qualified name
+ATTACH ':memory:' AS x ;; CREATE TABLE x.t(a UNIQUE) ;; CREATE TABLE m(a) ;; CREATE TRIGGER x.u AFTER INSERT ON main.m BEGIN SELECT 1; END;	17	trigger u cannot reference objects in database main
+ATTACH ':memory:' AS x ;; CREATE TABLE x.t(a UNIQUE) ;; CREATE VIEW x.v AS SELECT * FROM main.m	14	view v cannot reference objects in database main
+ATTACH ':memory:' AS x ;; CREATE TABLE x.t(a UNIQUE) ;; CREATE TABLE x.t(a)	15	table t already exists
+ATTACH ':memory:' AS x ;; CREATE TABLE x.t(a UNIQUE) ;; CREATE INDEX x.i ON t(z)	22	no such column: z
+ATTACH ':memory:' AS x ;; CREATE TABLE x.t(a UNIQUE) ;; CREATE INDEX x.i ON zz(z)	-	no such table: x.zz
+CREATE TABLE t(a,b) ;; SELECT (a,b) IN (SELECT 1) FROM t	-	sub-select returns 1 columns - expected 2
+CREATE TABLE t(a,b) ;; SELECT a IN (SELECT 1,2) FROM t	-	sub-select returns 2 columns - expected 1
+CREATE TABLE t(a,b) ;; SELECT a IN ((1,2)) FROM t	-	row value misused
+CREATE TABLE t(a,b) ;; SELECT (a,b) IN ((1,2),3) FROM t	-	IN(...) element has 1 term - expected 2
+CREATE TABLE t(a,b,c) ;; SELECT (a,b) IN t FROM t	-	sub-select returns 3 columns - expected 2
+CREATE TABLE t(a,b) ;; SELECT (a,b)=(1,2,3) FROM t	-	row value misused
+CREATE TABLE t(a,b) ;; SELECT (a,b) FROM t	-	row value misused
+CREATE TABLE t(a,b) ;; SELECT (a,b)+1 FROM t	-	row value misused
+CREATE TABLE t(a,b) ;; SELECT 1 FROM t WHERE (a,b)	-	row value misused
+CREATE TABLE t(a,b) ;; SELECT CASE (a,b) WHEN 1 THEN 2 END FROM t	-	row value misused
+CREATE TABLE t(a UNIQUE,b) ;; INSERT INTO t VALUES(1,2) ON CONFLICT(b) DO UPDATE SET a=1	-	ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint
+CREATE TABLE t(a UNIQUE,b) ;; INSERT INTO t VALUES(1,2) ON CONFLICT(zz) DO UPDATE SET a=1	38	no such column: zz
+CREATE TABLE t(a UNIQUE,b) ;; INSERT INTO t VALUES(1,2) ON CONFLICT(a) DO UPDATE SET zz=1	-	no such column: zz
+CREATE TABLE t(a UNIQUE,b) ;; INSERT INTO t VALUES(1,2) ON CONFLICT(a) DO NOTHING ON CONFLICT(b) DO NOTHING	-	2nd ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint
+CREATE TABLE t(a UNIQUE,b) ;; INSERT INTO t VALUES(1,2) ON CONFLICT(b) DO NOTHING ON CONFLICT(a) DO NOTHING	-	1st ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint
+CREATE TABLE t(a UNIQUE,b) ;; INSERT INTO t VALUES(1,2) ON CONFLICT DO NOTHING ON CONFLICT(a) DO NOTHING	49	near "ON": syntax error
+CREATE TABLE t(a UNIQUE,b) ;; INSERT INTO t VALUES(1,2) ON CONFLICT(a,b) DO UPDATE SET (a,b)=(1,2,3)	-	2 columns assigned 3 values
+CREATE TABLE t(a UNIQUE,b CHECK(b>0)) ;; INSERT INTO t VALUES(1,2) ;; INSERT INTO t VALUES(1,2) ON CONFLICT(a) DO UPDATE SET b=-1	-	CHECK constraint failed: b>0
+CREATE TABLE t(a UNIQUE,b UNIQUE) ;; INSERT INTO t VALUES(1,2),(2,3) ;; INSERT INTO t VALUES(1,2) ON CONFLICT(a) DO UPDATE SET b=3	-	UNIQUE constraint failed: t.b
+CREATE TABLE t(a INT UNIQUE,b INT) STRICT ;; INSERT INTO t VALUES(1,2) ;; INSERT INTO t VALUES(1,2) ON CONFLICT(a) DO UPDATE SET b='x'	-	cannot store TEXT value in INT column t.b
+CREATE TABLE t(a INTEGER PRIMARY KEY,b) ;; INSERT INTO t VALUES(1,2),(2,2) ;; INSERT INTO t VALUES(1,2) ON CONFLICT(a) DO UPDATE SET a=2	-	UNIQUE constraint failed: t.a
+CREATE TABLE t(a PRIMARY KEY NOT NULL,b NOT NULL) WITHOUT ROWID ;; INSERT INTO t VALUES(1,2),(2,2) ;; INSERT INTO t VALUES(1,2) ON CONFLICT(a) DO UPDATE SET b=NULL	-	NOT NULL constraint failed: t.b
+CREATE TABLE t(a PRIMARY KEY,b) WITHOUT ROWID ;; INSERT INTO t VALUES(1,2),(2,2) ;; INSERT INTO t VALUES(1,2) ON CONFLICT(a) DO UPDATE SET a=2	-	UNIQUE constraint failed: t.a
+ ;; SELECT json_set('{}','$.a',1,'it''s',2)	-	bad JSON path: 'it''s'
+ ;; SELECT json_extract('{"a":1}','$.a','$b')	-	bad JSON path: '$b'
+ ;; SELECT json_array_insert('{"a":1}','$.a',1)	-	not an array element: '$.a'
+ ;; SELECT jsonb_insert('{}','$.a')	-	json_insert() needs an odd number of arguments
+ ;; SELECT json_set('{')	-	malformed JSON
+ ;; SELECT json('x')	-	malformed JSON
+ ;; SELECT json_pretty('{',2)	-	malformed JSON
+ ;; SELECT * FROM json_tree('{','$')	-	malformed JSON
+ ;; SELECT 1 WHERE 1 LIKE 2 ESCAPE 'xx'	-	ESCAPE expression must be a single character
+ ;; SELECT [a]	7	no such column: a
+ ;; SELECT `a`	7	no such column: a
+CREATE TABLE t(a) ;; UPDATE t SET "zz"=1	-	no such column: zz
+CREATE TABLE t(a) ;; INSERT INTO t("zz") VALUES(1)	-	table t has no column named zz
+CREATE TABLE t(a) ;; CREATE INDEX i ON t(a) ;; CREATE VIEW i AS SELECT 1	-	there is already an index named i
+CREATE TABLE t(a) ;; CREATE INDEX i ON t(a) ;; CREATE TABLE IF NOT EXISTS i(a)	-	there is already an index named i
+CREATE TABLE t(a) ;; CREATE INDEX i ON t(a) ;; CREATE INDEX t ON t(a)	-	there is already a table named t
+CREATE TABLE t(a) ;; CREATE INDEX i ON t(a) ;; CREATE INDEX IF NOT EXISTS t ON t(a)	-	there is already a table named t
+CREATE TABLE t(a) ;; CREATE INDEX i ON t(a) ;; CREATE INDEX IF NOT EXISTS i ON zz(a)	-	no such table: main.zz
+CREATE TABLE t(a) ;; CREATE INDEX i ON t(a) ;; CREATE INDEX i ON zz(a)	-	no such table: main.zz
+CREATE TABLE t(a) ;; CREATE INDEX i ON t(a) ;; CREATE INDEX i ON t(zz)	-	index i already exists
+CREATE TABLE t(a) ;; CREATE VIEW v AS SELECT 1 ;; CREATE VIEW "V" AS SELECT 1	12	view "V" already exists
+CREATE TABLE t(a) ;; CREATE VIEW v AS SELECT 1 ;; CREATE TABLE v AS SELECT 1	13	view v already exists
+CREATE TABLE t(a) ;; CREATE TABLE t(a) STRICT	13	table t already exists
+CREATE TABLE t(a) ;; CREATE TABLE t AS SELECT * FROM zz	13	table t already exists
+CREATE VIRTUAL TABLE t USING fts5(a) ;; SELECT * FROM t('a AND')	-	fts5: syntax error near ""
+CREATE VIRTUAL TABLE t USING fts5(a) ;; SELECT * FROM t('a b )')	-	fts5: syntax error near ")"
+CREATE VIRTUAL TABLE t USING fts5(a) ;; SELECT * FROM t('(a b')	-	fts5: syntax error near ""
+CREATE VIRTUAL TABLE t USING fts5(a) ;; SELECT * FROM t('a . b')	-	fts5: syntax error near "."
+CREATE VIRTUAL TABLE t USING fts5(a) ;; SELECT * FROM t('NEAR(a b, x)')	-	expected integer, got "x"
+CREATE VIRTUAL TABLE t USING fts5(a) ;; SELECT * FROM t('NEAR(a b, "3")')	-	expected integer, got ""3""
+CREATE VIRTUAL TABLE t USING fts5(a) ;; SELECT * FROM t('a "b')	-	unterminated string
+CREATE VIRTUAL TABLE t USING fts5(a) ;; SELECT * FROM t('{a z}:x')	-	no such column: z
+CREATE VIRTUAL TABLE t USING fts5(a) ;; SELECT * FROM t('{"z z"} : x')	-	no such column: z z
+CREATE VIRTUAL TABLE t USING fts5(a) ;; SELECT * FROM t('a:')	-	fts5: syntax error near ""
+CREATE VIRTUAL TABLE t USING fts5(a) ;; SELECT * FROM t('a + ')	-	fts5: syntax error near ""
+CREATE VIRTUAL TABLE t USING fts5(a) ;; SELECT * FROM t('a NOT')	-	fts5: syntax error near ""
+CREATE VIRTUAL TABLE t USING fts5(a) ;; SELECT * FROM t('NOT a')	-	fts5: syntax error near "NOT"
+CREATE VIRTUAL TABLE t USING fts5(a) ;; SELECT * FROM t('*')	-	unknown special query: 
+CREATE VIRTUAL TABLE t USING fts5(a) ;; SELECT * FROM t('a**')	-	fts5: syntax error near "*"
+CREATE VIRTUAL TABLE t USING fts5(a) ;; SELECT * FROM t('a ^')	-	fts5: syntax error near ""
+CREATE VIRTUAL TABLE t USING fts5(a) ;; SELECT * FROM t(',')	-	fts5: syntax error near ","
+CREATE VIRTUAL TABLE t USING fts5(a) ;; SELECT * FROM t('a=b')	-	fts5: syntax error near "="
+CREATE VIRTUAL TABLE t USING fts5(a) ;; SELECT * FROM t WHERE t MATCH 'a -b'	-	no such column: b
+CREATE VIRTUAL TABLE t USING fts5(a,detail=none) ;; SELECT * FROM t('"a b"')	-	fts5: phrase queries are not supported (detail!=full)
+CREATE VIRTUAL TABLE t USING fts5(a,detail=none) ;; SELECT * FROM t('a:b')	-	fts5: column queries are not supported (detail=none)
+CREATE VIRTUAL TABLE t USING fts5(a,detail=column) ;; SELECT * FROM t('NEAR(a b)')	-	fts5: NEAR queries are not supported (detail!=full)
+CREATE VIRTUAL TABLE t USING fts5(a,detail=column) ;; SELECT * FROM t('a+b')	-	fts5: phrase queries are not supported (detail!=full)
+ ;; CREATE VIRTUAL TABLE t USING fts5()	-	vtable constructor failed: t
+ ;; CREATE VIRTUAL TABLE t USING fts5(t)	-	vtable constructor failed: t
+ ;; CREATE VIRTUAL TABLE rank USING fts5(a)	-	reserved fts5 table name: rank
+ ;; CREATE VIRTUAL TABLE t USING fts5(a foo)	-	unrecognized column option: foo
+ ;; CREATE VIRTUAL TABLE t USING fts5(a b c)	-	parse error in "a b c"
+ ;; CREATE VIRTUAL TABLE t USING fts5('a'=b)	-	parse error in "'a'=b"
+ ;; CREATE VIRTUAL TABLE t USING fts5(a,prefix=0)	-	prefix length out of range (max 999)
+ ;; CREATE VIRTUAL TABLE t USING fts5(a,prefix=1000)	-	prefix length out of range (max 999)
+ ;; CREATE VIRTUAL TABLE t USING fts5(a,tokenize='ascii',tokenize='ascii')	-	multiple tokenize=... directives
+ ;; CREATE VIRTUAL TABLE t USING fts5(a,tokenize='ascii ''x')	-	parse error in tokenize directive
+ ;; CREATE VIRTUAL TABLE t USING fts5(a,tokenize='ascii zz')	-	error in tokenizer constructor
+ ;; CREATE VIRTUAL TABLE t USING fts5(a,tokenize="unicode61 zz 1")	-	error in tokenizer constructor
+ ;; CREATE VIRTUAL TABLE t USING fts5(a,content='x',content='y')	-	multiple content=... directives
+ ;; CREATE VIRTUAL TABLE t USING fts5(a,content_rowid='x',content_rowid='y')	-	multiple content_rowid=... directives
+ ;; CREATE VIRTUAL TABLE t USING fts5(a,contentless_delete=1)	-	contentless_delete=1 requires a contentless table
+ ;; CREATE VIRTUAL TABLE t USING fts5(a,content='',contentless_delete=1,columnsize=0)	-	contentless_delete=1 is incompatible with columnsize=0
+ ;; CREATE VIRTUAL TABLE t USING fts5(a,contentless_delete=3)	-	malformed contentless_delete=... directive
+ ;; CREATE VIRTUAL TABLE t USING fts5(a,contentless_unindexed=3)	-	malformed contentless_delete=... directive
+ ;; CREATE VIRTUAL TABLE t USING fts5(a,locale=2)	-	malformed locale=... directive
+ ;; CREATE VIRTUAL TABLE t USING fts5(a,tokendata=2)	-	malformed tokendata=... directive
+ ;; CREATE VIRTUAL TABLE t USING fts5(a,detail=none2)	-	malformed detail=... directive
+ ;; CREATE VIRTUAL TABLE t USING rtree(a,b)	-	Too few columns for an rtree table
+ ;; CREATE VIRTUAL TABLE t USING rtree(a,b,c,d,e,f,g,h,i,j,k,l)	-	Too many columns for an rtree table
+ ;; CREATE VIRTUAL TABLE t USING rtree(a,b,b)	-	duplicate column name: b
+ ;; CREATE VIRTUAL TABLE t USING fts5vocab(a)	-	wrong number of vtable arguments
+ ;; CREATE VIRTUAL TABLE t USING fts5vocab(a,b)	-	fts5vocab: unknown table type: 'b'
+ ;; CREATE VIRTUAL TABLE t USING fts5vocab(a,row) ;; SELECT * FROM t	-	no such fts5 table: main.a
+CREATE VIRTUAL TABLE t USING rtree(k,a,b) ;; INSERT INTO t(k,z) VALUES(1,5)	-	table t has no column named z
+CREATE VIRTUAL TABLE t USING rtree(k,a,b) ;; INSERT INTO t(k,a) VALUES(1,5,6)	-	3 values for 2 columns
+CREATE VIRTUAL TABLE t USING rtree(k,a,b) ;; INSERT INTO t SELECT 1,2	-	table t has 3 columns but 2 values were supplied
+CREATE VIRTUAL TABLE t USING rtree(k,a,b) ;; INSERT INTO t VALUES(1,sum(5),6)	23	misuse of aggregate function sum()
+CREATE VIRTUAL TABLE t USING rtree(k,a,b) ;; UPDATE t SET z=1	-	no such column: z
+CREATE VIRTUAL TABLE t USING rtree(k,a,b) ;; DROP TABLE t_node	-	table t_node may not be dropped
+CREATE VIRTUAL TABLE t USING rtree(k,a,b) ;; CREATE INDEX i ON t(a)	-	virtual tables may not be indexed
+CREATE VIRTUAL TABLE t USING rtree(k,a,b) ;; ALTER TABLE t ADD COLUMN x	-	virtual tables may not be altered
+CREATE VIRTUAL TABLE t USING rtree(k,a,b) ;; ALTER TABLE t DROP COLUMN a	-	cannot drop column from virtual table "t"
+CREATE VIRTUAL TABLE t USING rtree(k,a,b) ;; ALTER TABLE t RENAME COLUMN a TO z	-	cannot rename columns of virtual table "t"
+CREATE VIRTUAL TABLE t USING rtree(k,a,b) ;; CREATE TABLE t(a)	13	table t already exists
+CREATE VIRTUAL TABLE t USING rtree(k,a,b) ;; CREATE VIRTUAL TABLE t USING rtree(k,a,b)	21	table t already exists
+CREATE TABLE t(a) ;; CREATE INDEX i ON t(a) ;; CREATE VIRTUAL TABLE i USING rtree(k,a,b)	-	there is already an index named i
+CREATE TABLE t_node(a) ;; CREATE VIRTUAL TABLE t USING rtree(k,a,b)	-	table "t_node" already exists
+CREATE VIRTUAL TABLE t USING rtree(k,a,b) ;; INSERT INTO t VALUES(1,1,2) ;; UPDATE t SET a=9	-	rtree constraint failed: t.(a<=b)
+CREATE VIRTUAL TABLE t USING rtree(k,a,b,c,d) ;; INSERT INTO t VALUES(1,1,2,4,3)	-	rtree constraint failed: t.(c<=d)
+CREATE VIRTUAL TABLE t USING fts5(a) ;; INSERT INTO t(rowid,a) VALUES(1,'x') ;; INSERT INTO t(rowid,a) VALUES(1,'y')	-	constraint failed
+CREATE VIRTUAL TABLE t USING fts5(a) ;; INSERT INTO t(rowid,a) VALUES(1,'x') ;; INSERT INTO t(rowid,a) VALUES('z','y')	-	datatype mismatch
+CREATE VIRTUAL TABLE t USING fts5(a) ;; INSERT INTO t(t) VALUES('delete')	-	SQL logic error
+CREATE VIRTUAL TABLE t USING fts5(a) ;; INSERT INTO t(t,rank) VALUES('zz',1)	-	SQL logic error
+CREATE VIRTUAL TABLE t USING fts5(a) ;; INSERT INTO t(a) SELECT 1,2	-	2 values for 1 columns
+CREATE VIRTUAL TABLE t USING fts5(a) ;; UPDATE t SET z=1	-	no such column: z
+CREATE VIRTUAL TABLE t USING fts5(a) ;; SELECT * FROM t(1,2,3)	-	too many arguments on t() - max 2
+CREATE VIRTUAL TABLE t USING fts5(a) ;; SELECT * FROM t INDEXED BY i	-	no such index: i
+CREATE VIRTUAL TABLE t USING fts5(a) ;; INSERT INTO t VALUES('x') ;; SELECT * FROM t WHERE t MATCH 'x' AND rank MATCH 'zz()' ORDER BY rank	-	no such function: zz
+ ;; SELECT * FROM dbstat(1,2,3,4)	-	too many arguments on dbstat() - max 2
+ ;; SELECT * FROM pragma_table_info(1,2,3)	-	too many arguments on pragma_table_info() - max 2
+ ;; SELECT * FROM pragma_table_info('t','x')	-	unknown database 'x'
+ ;; CREATE VIRTUAL TABLE t USING generate_series(1)	-	no such module: generate_series
+ ;; CREATE VIRTUAL TABLE t USING dbstat(zz)	-	no such database: zz
+ ;; CREATE VIRTUAL TABLE sqlite_t USING rtree(k,a,b)	-	object name reserved for internal use: sqlite_t
+CREATE TABLE t(a) ;; CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT RAISE(FAIL, NEW.a || ' bad'); END ;; INSERT INTO t VALUES(7)	-	7 bad

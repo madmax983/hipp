@@ -33,7 +33,7 @@ default = ["std", "xl"]
 # `max`'s 1 MiB budget (ADR 0003 closed it to leaves that do not
 # fit). Std builds (the CLI, the differential tests) use it; CI
 # ratchets its size separately (budget 1.25 MiB).
-xl = ["max", "fts5_delete", "planner", "temp_triggers"]
+xl = ["max", "fts5_delete", "planner", "temp_triggers", "error_text"]
 # Everything (ADR 0002): `full` plus the heavyweight leaves (window
 # functions, triggers, foreign keys, JSON, ...) that do not fit
 # `full`'s 512 KiB embedded budget. Std builds (the CLI, the
@@ -372,6 +372,15 @@ fts5_delete = ["fts5"]
 # CREATE TEMP TRIGGER is refused (`Unsupported`). Implies `triggers`
 # and `attach`.
 temp_triggers = ["triggers", "attach"]
+# The rest of the pin's error messages (issue #54, ADR 0008; past
+# `max`'s budget, in `xl`): `Connection::error_message` /
+# `error_offset` name the object, count or clause everywhere the pin's
+# do (`table t has 2 columns but 1 values were supplied`, `cannot
+# store TEXT value in INT column t.a`, `no such table: main.x`,
+# `1st ORDER BY term out of range - should be between 1 and 2`).
+# Without it those errors have the same kind and result code and read
+# as `Error::message`'s text, which names no object. Implies `sql`.
+error_text = ["sql"]
 
 # The pin's query planner past the single-table access paths (ADR
 # 0004 / 0006: past `max`'s budget, in `xl`):

@@ -12,6 +12,7 @@
 //!   (tombstones) and `secure-delete`.
 //! - `temp_triggers`: TEMP triggers on main tables, whose bodies may
 //!   write main, TEMP and attached tables, undone together.
+//! - `error_text`: SQLite's full message for every error.
 //!
 //! The planner changes how fast a query runs, never what it returns:
 //! a `max` build answers every query here identically, in FROM order.
@@ -25,7 +26,7 @@
 
 mod common;
 
-use common::{check, exec, exec_all, fails, plan, section};
+use common::{check, exec, exec_all, fails, fails_as, plan, section};
 use hipp::storage::{AttachTarget, block_on};
 use hipp::{Config, Connection, MemStorage};
 use std::cell::RefCell;
@@ -51,6 +52,7 @@ fn main() {
         compound_merge(&mut db).await;
         fts5_delete(&mut db).await;
         temp_triggers(&mut db).await;
+        error_text(&mut db).await;
     });
     println!("\nxl: ok");
 }
@@ -497,4 +499,50 @@ async fn temp_triggers(db: &mut Db) {
         .await
         .expect("open archive");
     check(&mut other, "SELECT item FROM gone", &["pen", "ink"]).await;
+}
+
+async fn error_text(db: &mut Db) {
+    section("SQLite's error messages (feature `error_text`)");
+    exec_all(
+        db,
+        &[
+            "CREATE TABLE pair (a INT, b INT) STRICT",
+            "CREATE VIEW pairs AS SELECT a FROM pair",
+        ],
+    )
+    .await;
+    for (sql, code, message) in [
+        (
+            "INSERT INTO pair VALUES (1)",
+            1,
+            "table pair has 2 columns but 1 values were supplied",
+        ),
+        (
+            "INSERT INTO pair VALUES ('x', 2)",
+            3091,
+            "cannot store TEXT value in INT column pair.a",
+        ),
+        (
+            "SELECT * FROM main.missing",
+            1,
+            "no such table: main.missing",
+        ),
+        (
+            "SELECT a, b FROM pair ORDER BY 3",
+            1,
+            "1st ORDER BY term out of range - should be between 1 and 2",
+        ),
+        (
+            "SELECT sum(count(*)) FROM pair",
+            1,
+            "misuse of aggregate function count()",
+        ),
+        (
+            "ALTER TABLE pair DROP COLUMN a",
+            1,
+            "error in view pairs after drop column: no such column: a",
+        ),
+    ] {
+        fails_as(db, sql, code, message).await;
+    }
 }

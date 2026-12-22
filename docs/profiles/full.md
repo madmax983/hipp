@@ -4,7 +4,7 @@
 hipp = { git = "https://github.com/madmax983/hipp", default-features = false, features = ["full"] }
 ```
 
-**Budget:** 512 KiB of code on thumbv7em (ratchet 522,356 B). `no_std`.
+**Budget:** 512 KiB of code on thumbv7em (ratchet 522,292 B). `no_std`.
 **Example:** [`examples/full.rs`](../../examples/full.rs).
 
 ```bash
@@ -66,6 +66,9 @@ profile), and the connection keeps the last error's full message, object
 names included, as SQLite's `sqlite3_errmsg()` does
 (`Connection::error_message`; `full` and up). Without `full` the error's
 own message (`Error::message_in`) stops before the name (`no such table`).
+The names are those of missing and duplicate objects and of failed UNIQUE,
+NOT NULL and CHECK constraints; the [xl](xl.md) leaf `error_text` gives
+SQLite's text for the other errors too.
 
 ```text
 sqlite> INSERT INTO emp (name, salary) VALUES ('neg', -1)

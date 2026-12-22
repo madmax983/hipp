@@ -2407,6 +2407,10 @@ fn resolve_col_ref<E>(
             b"ambiguous column name: "
         };
         let col = handle_bytes(arena, name);
+        #[cfg(feature = "error_text")]
+        if let Some(e) = note_col_ref(k, table, name, arena) {
+            return Err(e);
+        }
         return Err(match table {
             // (Placed at the reference's first part, as the pin's
             // `sqlite3RecordErrorOffsetOfExpr` walks a TK_DOT left.)
@@ -2417,6 +2421,18 @@ fn resolve_col_ref<E>(
             None => crate::error::named_at(arena, k, &[what, col], col),
         });
     }
+    #[cfg(all(feature = "error_text", feature = "window"))]
+    if let Err(Error::Schema {
+        kind: SchemaKind::MisusedWindow,
+    }) = r
+    {
+        return Err(crate::error::says!(
+            arena,
+            MisusedWindow,
+            "misuse of aliased window function {}",
+            crate::error::Nm(handle_bytes(arena, name))
+        ));
+    }
     let r = r?;
     #[cfg(feature = "sql")]
     if core::iter::once(cur)
@@ -2426,6 +2442,49 @@ fn resolve_col_ref<E>(
         trace_column(cur, enclosing, table, name, arena);
     }
     Ok(r)
+}
+
+/// The messages for an unresolved column that name more than the column
+/// (`error_text`): its database (`main.t.x`), or that a double-quoted
+/// name was perhaps meant as a string.
+#[cfg(feature = "error_text")]
+fn note_col_ref<E>(
+    k: SchemaKind,
+    table: Option<crate::arena::ABytes>,
+    name: crate::arena::ABytes,
+    arena: &Arena,
+) -> Option<Error<E>> {
+    use crate::error::{Key, Nm, says};
+    let col = handle_bytes(arena, name);
+    let what = if k == SchemaKind::UnknownColumn {
+        "no such column"
+    } else {
+        "ambiguous column name"
+    };
+    let e = Error::Schema { kind: k };
+    if let Some(t) = table {
+        let db = arena.qualifier(t)?;
+        arena.say(
+            Key::Schema(k),
+            Some(db),
+            format_args!(
+                "{what}: {}.{}.{}",
+                Nm(db),
+                Nm(handle_bytes(arena, t)),
+                Nm(col)
+            ),
+        );
+        return Some(e);
+    }
+    (k == SchemaKind::UnknownColumn && arena.quoted(name)).then(|| {
+        says!(
+            @at col;
+            arena,
+            UnknownColumn,
+            "no such column: \"{}\" - should this be a string literal in single-quotes?",
+            Nm(col)
+        )
+    })
 }
 
 /// The nodes `resolve_scoped` leaves out of its own frame.
@@ -2531,6 +2590,7 @@ fn res_in_sub_row<E>(
             let xp = resolve_row::<E>(x, arena, cur, enclosing, &mut *planner)?;
             let plan = planner(stmt, cur, enclosing)?;
             if plan.width() != xp.len() {
+                sub_width::<E>(arena, plan.width(), xp.len());
                 return late::<E>(SchemaKind::ColumnCountMismatch, cur, enclosing);
             }
             RExpr::InSub(
@@ -2559,6 +2619,7 @@ fn res_in_sub<E>(
             let xr = resolve_node::<E>(x, arena, cur, enclosing, &mut *planner)?;
             let plan = planner(stmt, cur, enclosing)?;
             if plan.width() != 1 {
+                sub_width::<E>(arena, plan.width(), 1);
                 return late::<E>(SchemaKind::ColumnCountMismatch, cur, enclosing);
             }
             RExpr::InSub(Box::new(xr), Box::new(plan), *neg)
@@ -2572,7 +2633,7 @@ fn res_in_sub<E>(
 #[inline(never)]
 fn res_scalar_sub<E>(
     expr: &Expr,
-    _arena: &Arena,
+    #[cfg_attr(not(feature = "error_text"), allow(unused_variables))] arena: &Arena,
     cur: &ScopeGroup,
     enclosing: &[ScopeGroup],
     planner: SubPlanner<'_, E>,
@@ -2582,6 +2643,7 @@ fn res_scalar_sub<E>(
         Expr::ScalarSubquery(stmt) => {
             let plan = planner(stmt, cur, enclosing)?;
             if plan.width() != 1 {
+                sub_width::<E>(arena, plan.width(), 1);
                 return late::<E>(SchemaKind::ColumnCountMismatch, cur, enclosing);
             }
             RExpr::SubScalar(Box::new(first_row_limit(plan)))
@@ -2628,8 +2690,20 @@ fn res_row_item<E>(
         Expr::RowItem(e, i, n) => {
             let parts = resolve_row::<E>(e, arena, cur, enclosing, &mut *planner)?;
             if parts.len() != usize::from(*n) {
-                return Err(Error::Schema {
-                    kind: SchemaKind::ColumnCountMismatch,
+                return Err(match **e {
+                    // (`SET a = (SELECT 1, 2)` is a scalar subquery.)
+                    Expr::ScalarSubquery(_) if *n == 1 => crate::error::says!(
+                        arena,
+                        ColumnCountMismatch,
+                        "sub-select returns {} columns - expected 1",
+                        parts.len()
+                    ),
+                    _ => crate::error::says!(
+                        arena,
+                        ColumnCountMismatch,
+                        "{n} columns assigned {} values",
+                        parts.len()
+                    ),
                 });
             }
             parts
@@ -2714,12 +2788,19 @@ fn res_row_in_list<E>(
                 // Each item must itself be a row value of the
                 // same size (the pin's VALUES rewrite: "IN(...)
                 // element has N terms - expected M").
+                let width = |got: usize| {
+                    crate::error::says!(@key Schema(SchemaKind::RowValueMisused), row_misused();
+                        arena,
+                        "IN(...) element has {got} term{} - expected {}",
+                        if got > 1 { "s" } else { "" },
+                        xp.len())
+                };
                 let Expr::Vector(_) = e else {
-                    return Err(row_misused());
+                    return Err(width(1));
                 };
                 let ip = resolve_row::<E>(e, arena, cur, enclosing, &mut *planner)?;
                 if ip.len() != xp.len() {
-                    return Err(row_misused());
+                    return Err(width(ip.len()));
                 }
                 items.push(RExpr::Scalar(ScalarFn::Vector, ip));
             }
@@ -2999,6 +3080,18 @@ pub(crate) fn key_coll<E>(c: Coll, enclosing: &[ScopeGroup]) -> Result<(), E> {
 #[cfg(not(feature = "sql"))]
 fn late<E>(kind: SchemaKind, _: &ScopeGroup, _: &[ScopeGroup]) -> Result<RExpr, E> {
     Err(Error::Schema { kind })
+}
+
+/// Note the message of a subquery of `n` columns where `want` belong.
+#[inline(always)]
+#[cfg_attr(not(feature = "error_text"), allow(unused_variables))]
+fn sub_width<E>(arena: &Arena, n: usize, want: usize) {
+    #[cfg(feature = "error_text")]
+    let _: Error<E> = crate::error::says!(
+        arena,
+        ColumnCountMismatch,
+        "sub-select returns {n} columns - expected {want}"
+    );
 }
 
 /// The pin's "row value misused" (v0.16).
@@ -3347,9 +3440,13 @@ fn resolve_func<E>(
             );
         }
         if crate::window::WinFn::builtin(name).is_some() {
-            return Err(Error::Schema {
-                kind: SchemaKind::MisusedWindow,
-            });
+            return Err(crate::error::says!(
+                @at name;
+                arena,
+                MisusedWindow,
+                "misuse of window function {}()",
+                crate::error::Nm(name)
+            ));
         }
         let aggregate = agg_kind(name)
             .is_some_and(|k| !(matches!(k, AggKind::Min | AggKind::Max) && args.len() > 1));
@@ -3365,6 +3462,287 @@ fn resolve_func<E>(
     resolve_call_body::<E>(
         name, distinct, star, args, clause, arena, cur, enclosing, planner,
     )
+}
+
+/// What `e` misuses: an aggregate or an alias of one inside an
+/// aggregate's arguments, else (`outer`) the first aggregate, or alias
+/// of one, that belongs to no aggregate. Each is a name of the
+/// statement text.
+#[cfg(feature = "error_text")]
+enum Misuse {
+    Nested(crate::arena::ABytes),
+    Aliased(crate::arena::ABytes),
+    Outer(crate::arena::ABytes),
+}
+
+/// The name of the aggregate `e` itself calls (not a window call, nor
+/// the scalar `min` / `max` of several arguments).
+#[cfg(feature = "error_text")]
+fn agg_call(e: &Expr, arena: &Arena) -> Option<crate::arena::ABytes> {
+    let Expr::Func {
+        name, args, clause, ..
+    } = e
+    else {
+        return None;
+    };
+    #[cfg(feature = "window")]
+    if clause.as_ref().is_some_and(|c| c.over.is_some()) {
+        return None;
+    }
+    #[cfg(not(feature = "window"))]
+    let _ = clause;
+    let k = agg_kind(handle_bytes(arena, *name))?;
+    let scalar = matches!(k, AggKind::Min | AggKind::Max) && args.len() > 1;
+    (!scalar).then_some(*name)
+}
+
+/// The aggregate `e` calls, or that the item of `items` it is an alias
+/// of does; the alias comes with it.
+#[cfg(feature = "error_text")]
+fn agg_named(
+    e: &Expr,
+    items: &[crate::sql::SelectItem],
+    arena: &Arena,
+) -> Option<(crate::arena::ABytes, Option<crate::arena::ABytes>)> {
+    if let Some(n) = agg_call(e, arena) {
+        return Some((n, None));
+    }
+    let Expr::Column {
+        table: None, name, ..
+    } = e
+    else {
+        return None;
+    };
+    let n = handle_bytes(arena, *name);
+    items.iter().find_map(|i| {
+        let crate::sql::SelectItem::Expr(x, Some(a), _) = i else {
+            return None;
+        };
+        if !eq_ci(handle_bytes(arena, *a), n) {
+            return None;
+        }
+        let mut agg = None;
+        crate::rules::expr_any(x, &mut |y| {
+            agg = agg_call(y, arena);
+            agg.is_some()
+        });
+        agg.map(|g| (g, Some(*name)))
+    })
+}
+
+#[cfg(feature = "error_text")]
+fn find_misuse(
+    e: &Expr,
+    items: &[crate::sql::SelectItem],
+    arena: &Arena,
+    outer: bool,
+) -> Option<Misuse> {
+    let mut out = None;
+    let mut first = None;
+    crate::rules::expr_any(e, &mut |x| {
+        let Some((agg, alias)) = agg_named(x, items, arena) else {
+            return false;
+        };
+        if first.is_none() {
+            first = Some(agg);
+        }
+        if alias.is_some() {
+            return false;
+        }
+        crate::rules::expr_any(x, &mut |y| {
+            if core::ptr::eq(x, y) {
+                return false;
+            }
+            out = agg_named(y, items, arena).map(|(n, a)| match a {
+                Some(a) => Misuse::Aliased(a),
+                None => Misuse::Nested(n),
+            });
+            out.is_some()
+        })
+    });
+    out.or(first.filter(|_| outer).map(Misuse::Outer))
+}
+
+/// `find_misuse` in the subqueries of `e`.
+#[cfg(feature = "error_text")]
+fn sub_misuse(
+    e: &Expr,
+    items: &[crate::sql::SelectItem],
+    arena: &Arena,
+    outer: bool,
+) -> Option<Misuse> {
+    let mut out = None;
+    crate::rules::expr_any(e, &mut |x| {
+        let (Expr::InSubquery(_, s, _) | Expr::ScalarSubquery(s) | Expr::ExistsSubquery(s)) = x
+        else {
+            return false;
+        };
+        for core in core::iter::once(&**s).chain(s.compound.iter().map(|(_, c)| c)) {
+            let own = core.items.iter().filter_map(|i| match i {
+                crate::sql::SelectItem::Expr(x, ..) => Some(x),
+                _ => None,
+            });
+            let parts = own
+                .chain(core.filter.iter())
+                .chain(core.group_by.iter())
+                .chain(core.having.iter())
+                .chain(core.order_by.iter().map(|(x, _)| x));
+            for p in parts {
+                out = find_misuse(p, items, arena, outer)
+                    .or_else(|| sub_misuse(p, items, arena, outer));
+                if out.is_some() {
+                    return true;
+                }
+            }
+        }
+        false
+    });
+    out
+}
+
+/// Note the pin's message for an aggregate that `e` may not hold (v0.17,
+/// #54, `error_text`): its resolver's `misuse of aggregate function f()`,
+/// or, for one it finds only as it generates code (`coded`: a query that
+/// aggregates elsewhere), `misuse of aggregate: f()`. `items` are the
+/// result columns whose aliases `e` may read.
+#[cfg(feature = "error_text")]
+pub(crate) fn note_misuse(
+    arena: &Arena,
+    key: crate::error::Key,
+    e: &Expr,
+    items: &[crate::sql::SelectItem],
+    coded: bool,
+) {
+    let (m, coded) = match find_misuse(e, items, arena, true) {
+        Some(m) => (Some(m), coded),
+        None => (sub_misuse(e, items, arena, true), true),
+    };
+    say_misuse(arena, key, m, coded);
+}
+
+#[cfg(feature = "error_text")]
+fn say_misuse(arena: &Arena, key: crate::error::Key, m: Option<Misuse>, coded: bool) {
+    use crate::error::Nm;
+    let name = |h| handle_bytes(arena, h);
+    match m {
+        Some(Misuse::Aliased(a)) => arena.say(
+            key,
+            None,
+            format_args!("misuse of aliased aggregate {}", Nm(name(a))),
+        ),
+        Some(Misuse::Outer(n)) if coded => arena.say(
+            key,
+            Some(name(n)),
+            format_args!("misuse of aggregate: {}()", Nm(name(n))),
+        ),
+        Some(Misuse::Outer(n) | Misuse::Nested(n)) => arena.say(
+            key,
+            Some(name(n)),
+            format_args!("misuse of aggregate function {}()", Nm(name(n))),
+        ),
+        None => {}
+    }
+}
+
+/// `note_misuse` for a SELECT refused as a whole: an aggregate inside
+/// another's arguments, else one in the ORDER BY of a query that does
+/// not aggregate.
+#[cfg(feature = "error_text")]
+pub(crate) fn note_stmt_misuse(arena: &Arena, stmt: &crate::sql::SelectStmt) {
+    let own = stmt.items.iter().filter_map(|i| match i {
+        crate::sql::SelectItem::Expr(x, ..) => Some(x),
+        _ => None,
+    });
+    let items = stmt.items.as_slice();
+    let order = || stmt.order_by.iter().map(|(x, _)| x);
+    let m = own
+        .chain(stmt.having.iter())
+        .chain(order())
+        .find_map(|e| {
+            find_misuse(e, items, arena, false).or_else(|| sub_misuse(e, items, arena, false))
+        })
+        .or_else(|| order().find_map(|e| find_misuse(e, items, arena, true)));
+    let key = crate::error::Key::Schema(SchemaKind::MisusedAggregate);
+    say_misuse(arena, key, m, true);
+}
+
+/// The name of the first call in `e` of a function that is not
+/// deterministic, or of a clock keyword.
+#[cfg(feature = "error_text")]
+pub(crate) fn nondet_name<'a>(e: &Expr, arena: &'a Arena) -> Option<&'a [u8]> {
+    let mut out = None;
+    crate::rules::expr_any(e, &mut |x| {
+        if let Expr::Func { name, .. } = x {
+            let n = handle_bytes(arena, *name);
+            if scalar_fn(n).is_some_and(ScalarFn::nondeterministic) {
+                out = Some(n);
+            }
+        }
+        out.is_some()
+    });
+    out
+}
+
+/// Note the aggregate, or alias of one, in another's arguments, ORDER
+/// BY or FILTER.
+#[cfg(feature = "error_text")]
+fn note_nested(
+    arena: &Arena,
+    args: &[Expr],
+    clause: Option<&crate::sql::ast::FuncClause>,
+    cur: &ScopeGroup,
+    enclosing: &[ScopeGroup],
+) {
+    let mut m = None;
+    let mut find = |x: &Expr| {
+        m = agg_call(x, arena).map(Misuse::Nested);
+        if m.is_none()
+            && let Expr::Column {
+                table: None, name, ..
+            } = x
+        {
+            let n = handle_bytes(arena, *name);
+            m = core::iter::once(cur)
+                .chain(enclosing.iter())
+                .flat_map(|g| g.aliases.iter())
+                .any(|(a, r)| eq_ci(a.as_slice(), n) && has_agg(r))
+                .then_some(Misuse::Aliased(*name));
+        }
+        m.is_some()
+    };
+    let _ = args
+        .iter()
+        .chain(
+            clause
+                .iter()
+                .flat_map(|c| c.order_by.iter().map(|(x, _)| x).chain(c.filter.iter())),
+        )
+        .any(|e| crate::rules::expr_any(e, &mut find));
+    let key = crate::error::Key::Schema(SchemaKind::MisusedAggregate);
+    say_misuse(arena, key, m, false);
+}
+
+/// The pin's "misuse of aggregate" for one that `e` may not hold
+/// (`note_misuse`).
+#[inline(always)]
+#[cfg_attr(not(feature = "error_text"), allow(unused_variables))]
+pub(crate) fn agg_misuse<E>(
+    arena: &Arena,
+    e: &Expr,
+    items: &[crate::sql::SelectItem],
+    coded: bool,
+) -> Error<E> {
+    #[cfg(feature = "error_text")]
+    note_misuse(
+        arena,
+        crate::error::Key::Schema(SchemaKind::MisusedAggregate),
+        e,
+        items,
+        coded,
+    );
+    Error::Schema {
+        kind: SchemaKind::MisusedAggregate,
+    }
 }
 
 /// The aggregate a function name calls, if any.
@@ -3508,9 +3886,13 @@ fn resolve_call_body<E>(
             })
         };
         if !matches!(r.as_slice().first(), Some(RExpr::Column(slot, ..)) if hidden(*slot)) {
-            return Err(Error::Schema {
-                kind: SchemaKind::Fts5Context,
-            });
+            return Err(crate::error::says!(
+                @at name;
+                arena,
+                Fts5Context,
+                "unable to use function {} in the requested context",
+                crate::error::Nm(name)
+            ));
         }
         return Ok(RExpr::Scalar(ScalarFn::Fts5(a), r));
     }
@@ -3522,12 +3904,22 @@ fn resolve_call_body<E>(
     if let Some(c) = clause
         && (agg.is_none() || (matches!(agg, Some(AggKind::Min | AggKind::Max)) && args.len() > 1))
     {
-        return Err(Error::Schema {
-            kind: if c.order_by.is_empty() {
-                SchemaKind::FilterNonAggregate
-            } else {
-                SchemaKind::OrderByNonAggregate
-            },
+        return Err(if c.order_by.is_empty() {
+            crate::error::says!(
+                @at name;
+                arena,
+                FilterNonAggregate,
+                "FILTER may not be used with non-aggregate {}()",
+                crate::error::Nm(name)
+            )
+        } else {
+            crate::error::says!(
+                @at name;
+                arena,
+                OrderByNonAggregate,
+                "ORDER BY may not be used with non-aggregate {}()",
+                crate::error::Nm(name)
+            )
         });
     }
     if let Some(kind) = agg {
@@ -3652,6 +4044,8 @@ fn resolve_call_body<E>(
         #[cfg(not(feature = "sql"))]
         let ignored: &[RExpr] = &[];
         if all.iter().chain(ignored.iter()).any(has_direct_agg) {
+            #[cfg(feature = "error_text")]
+            note_nested(arena, args, clause, cur, enclosing);
             return Err(Error::Schema {
                 kind: SchemaKind::MisusedAggregate,
             });
@@ -3734,9 +4128,12 @@ fn resolve_call_body<E>(
         && !matches!(args.get(1), Some(Expr::Literal(Literal::Real(r)))
             if (0.0..=1.0).contains(r) && !r.is_sign_negative())
     {
-        return Err(Error::Schema {
-            kind: SchemaKind::LikelihoodNotConstant,
-        });
+        return Err(crate::error::says!(
+            @at name;
+            arena,
+            LikelihoodNotConstant,
+            "second argument to likelihood() must be a constant between 0.0 and 1.0"
+        ));
     }
     #[allow(unused_mut)]
     let mut rargs = resolve_args::<E>(args, arena, cur, enclosing, &mut *planner)?;
@@ -7681,6 +8078,72 @@ fn scalar_values<E>(
     })
 }
 
+/// Note the message of JSON call `f(vs)`'s error `kind`: the path it
+/// could not read, or the function that takes pairs.
+#[cfg(all(feature = "json", feature = "error_text"))]
+#[inline(never)]
+fn note_json(
+    notes: &crate::error::Notes,
+    f: crate::json::JsonFn,
+    vs: &[(OwnedValue, bool)],
+    kind: SchemaKind,
+) {
+    use crate::json::Op;
+    let pairs = match f.op {
+        Op::Insert => "json_insert",
+        Op::Replace => "json_replace",
+        Op::ArrayInsert => "json_array_insert",
+        Op::Set => "json_set",
+        _ => "",
+    };
+    if kind == SchemaKind::JsonOddArgs {
+        notes.say(
+            kind.into(),
+            None,
+            format_args!("{pairs}() needs an odd number of arguments"),
+        );
+        return;
+    }
+    let (Some(doc), step) = (vs.first(), if pairs.is_empty() { 1 } else { 2 }) else {
+        return;
+    };
+    let mut calls = vs.get(1..).unwrap_or_default().chunks(step);
+    // The first path that fails alone; the only one is not tried.
+    let one = calls.len() == 1;
+    let bad = calls.find(|c| {
+        let mut call = AVec::new();
+        call.push(doc.clone());
+        for v in c.iter() {
+            call.push(v.clone());
+        }
+        one || matches!(crate::json::eval(f, call.as_slice()), Err(k) if k == kind)
+    });
+    if let Some((p, _)) = bad.and_then(|c| c.first()) {
+        note_json_path(notes, p, kind);
+    }
+}
+
+/// Note the message of a JSON path's error `kind`.
+#[cfg(all(feature = "json", feature = "error_text"))]
+pub(crate) fn note_json_path(notes: &crate::error::Notes, path: &OwnedValue, kind: SchemaKind) {
+    let what = match kind {
+        SchemaKind::JsonBadPath => "bad JSON path",
+        SchemaKind::JsonNotArrayElement => "not an array element",
+        _ => return,
+    };
+    let t = to_text(path).unwrap_or_default();
+    // (The pin's `%Q`: each quote doubled.)
+    let mut q = AVec::new();
+    for b in t.iter().take_while(|b| **b != 0) {
+        q.push(*b);
+        if *b == b'\'' {
+            q.push(*b);
+        }
+    }
+    let q = crate::error::Nm(q.as_slice());
+    notes.say(kind.into(), None, format_args!("{what}: '{q}'"));
+}
+
 /// A JSON function's call (v0.16, `json`): its arguments with
 /// their JSON subtype (`eval_json_arg`), then `json::eval`.
 #[cfg(feature = "json")]
@@ -7705,7 +8168,13 @@ fn eval_json_call<E>(
         return crate::json::each_column(f, vs.as_slice(), ctx.env.map(|e| &e.json_docs))
             .map_err(|kind| Error::Schema { kind });
     }
-    let r = crate::json::eval(f, vs.as_slice()).map_err(|kind| Error::Schema { kind })?;
+    let r = crate::json::eval(f, vs.as_slice()).map_err(|kind| {
+        #[cfg(feature = "error_text")]
+        if let Some(env) = ctx.env {
+            note_json(&env.notes, f, vs.as_slice(), kind);
+        }
+        Error::Schema { kind }
+    })?;
     // A text result goes through the pin's UTF-8 → UTF-16 conversion
     // (v0.16, `utf16`: a lone surrogate becomes U+FFFD).
     #[cfg(feature = "utf16")]
@@ -7922,7 +8391,62 @@ fn eval_agg<E>(e: &RExpr, rows: &[RowData], ctx: &Ctx<'_>) -> Result<OwnedValue,
             arg_rows.push(vs);
         }
     }
+    #[cfg(feature = "error_text")]
+    if let Some(env) = ctx.env {
+        return fold_named(&p, arg_rows, ctx.enc(), env);
+    }
     crate::agg::fold::<E>(&p, arg_rows, ctx.enc())
+}
+
+/// `agg::fold`, whose error names the aggregate (`note_fold`).
+#[cfg(feature = "sql")]
+#[inline(always)]
+#[cfg_attr(not(feature = "error_text"), allow(unused_variables))]
+pub(crate) fn fold_named<E>(
+    p: &AggParts<'_>,
+    rows: AVec<AVec<OwnedValue>>,
+    enc: crate::record::TextEnc,
+    env: &Env,
+) -> Result<OwnedValue, E> {
+    let r = crate::agg::fold::<E>(p, rows, enc);
+    #[cfg(feature = "error_text")]
+    if let Err(Error::Schema { kind }) = r {
+        note_fold(&env.notes, p.kind, kind);
+    }
+    r
+}
+
+/// Note the pin's message for `kind`, which folding aggregate `agg`
+/// raised: the percentile functions name themselves.
+#[cfg(feature = "error_text")]
+pub(crate) fn note_fold(notes: &crate::error::Notes, agg: AggKind, kind: SchemaKind) {
+    let (f, top) = match agg {
+        AggKind::Median => ("median", "1.0"),
+        AggKind::Percentile => ("percentile", "100.0"),
+        AggKind::PercentileCont => ("percentile_cont", "1.0"),
+        AggKind::PercentileDisc => ("percentile_disc", "1.0"),
+        _ => return,
+    };
+    let key = crate::error::Key::Schema(kind);
+    match kind {
+        SchemaKind::PercentileFraction => notes.say(
+            key,
+            None,
+            format_args!("the fraction argument to {f}() is not between 0.0 and {top}"),
+        ),
+        SchemaKind::PercentileFractionVaries => notes.say(
+            key,
+            None,
+            format_args!("the fraction argument to {f}() is not the same for all input rows"),
+        ),
+        SchemaKind::PercentileNotNumeric => {
+            notes.say(key, None, format_args!("input to {f}() is not numeric"));
+        }
+        SchemaKind::PercentileInfinite => {
+            notes.say(key, None, format_args!("Inf input to {f}()"));
+        }
+        _ => {}
+    }
 }
 
 /// Evaluate a resolved expression.
@@ -8038,17 +8562,22 @@ fn eval_raise<E>(
             }
         }
     }
+    let kind = match k {
+        RaiseKind::Ignore => SchemaKind::RaiseIgnore,
+        RaiseKind::Rollback => SchemaKind::RaiseRollback,
+        RaiseKind::Abort => SchemaKind::RaiseAbort,
+        RaiseKind::Fail => SchemaKind::RaiseFail,
+    };
     if let Some(env) = ctx.env {
+        #[cfg(feature = "error_text")]
+        env.notes.say(
+            kind.into(),
+            None,
+            format_args!("{}", crate::error::Nm(msg.as_slice())),
+        );
         *env.raise_msg.borrow_mut() = msg;
     }
-    Err(Error::Schema {
-        kind: match k {
-            RaiseKind::Ignore => SchemaKind::RaiseIgnore,
-            RaiseKind::Rollback => SchemaKind::RaiseRollback,
-            RaiseKind::Abort => SchemaKind::RaiseAbort,
-            RaiseKind::Fail => SchemaKind::RaiseFail,
-        },
-    })
+    Err(Error::Schema { kind })
 }
 
 /// Evaluate `e` against `ctx` for a caller of any storage type.

@@ -328,6 +328,46 @@ pub trait VtCursor {
     fn rowid(&self) -> i64;
 }
 
+/// Note the pin's message for `m`'s refusal `k` of table `name`'s
+/// module arguments (`Module::connect`).
+#[cfg(feature = "error_text")]
+pub(crate) fn note_connect(
+    arena: &crate::arena::Arena,
+    m: Module,
+    name: &[u8],
+    args: &[&[u8]],
+    k: SchemaKind,
+) {
+    use crate::error::Nm;
+    let say = |text: core::fmt::Arguments<'_>| arena.say(k.into(), None, text);
+    match (m, k) {
+        #[cfg(feature = "fts5")]
+        (Module::Fts5, _) => crate::fts5::config::fault(name, args, &say),
+        #[cfg(feature = "fts5")]
+        (Module::Fts5Vocab, _) => match args {
+            [_, ty] => {
+                let (ty, _) = crate::record::dequote_q(ty.trim_ascii());
+                say(format_args!("fts5vocab: unknown table type: '{}'", Nm(ty)));
+            }
+            _ => say(format_args!("wrong number of vtable arguments")),
+        },
+        #[cfg(feature = "rtree")]
+        (Module::Rtree { .. }, SchemaKind::DuplicateColumn) => {
+            let twice = args.iter().enumerate().find(|(i, a)| {
+                args.iter()
+                    .take(*i)
+                    .any(|b| b.trim_ascii().eq_ignore_ascii_case(a.trim_ascii()))
+            });
+            if let Some((_, a)) = twice {
+                let (a, _) = crate::record::dequote_q(a.trim_ascii());
+                say(format_args!("duplicate column name: {}", Nm(a)));
+            }
+        }
+        _ => {}
+    }
+    let _ = name;
+}
+
 impl Module {
     /// The module a `USING` name or a FROM name calls (any case).
     pub fn lookup(name: &[u8]) -> Option<Module> {

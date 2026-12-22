@@ -705,6 +705,32 @@ pub fn fill(e: &mut RExpr, vals: &[OwnedValue]) {
     each_child_mut(e, &mut |x| fill(x, vals));
 }
 
+/// Note the pin's message for `kind`, which computing `calls` raised: a
+/// RANGE frame's offset is a `number`, and the percentile functions
+/// name themselves.
+#[cfg(feature = "error_text")]
+pub(crate) fn note_fault(notes: &crate::error::Notes, calls: &[&RExpr], kind: SchemaKind) {
+    let side = match kind {
+        SchemaKind::FrameStartOffset => Some("starting"),
+        SchemaKind::FrameEndOffset => Some("ending"),
+        _ => None,
+    };
+    for c in calls {
+        let RExpr::Win(c, _) = c else { continue };
+        match (side, c.func) {
+            (Some(s), _) if c.frame.unit == FrameUnit::Range => {
+                return notes.say(
+                    crate::error::Key::Schema(kind),
+                    None,
+                    format_args!("frame {s} offset must be a non-negative number"),
+                );
+            }
+            (None, WinFn::Agg(k)) => crate::query::note_fold(notes, k, kind),
+            _ => {}
+        }
+    }
+}
+
 /// The children of a window call node (empty for any other node).
 pub fn children(e: &RExpr) -> &[RExpr] {
     match e {
@@ -2038,7 +2064,7 @@ pub fn resolve_call<E>(
     enclosing: &[crate::query::ScopeGroup],
     planner: crate::query::SubPlanner<'_, E>,
 ) -> crate::error::Result<RExpr, E> {
-    use crate::error::Error;
+    use crate::error::{Error, Nm, says};
     use crate::sql::ast::{FrameBound, Over};
     let err = |kind| Err(Error::Schema { kind });
     // Parse-time refusals on the pin.
@@ -2054,7 +2080,8 @@ pub fn resolve_call<E>(
         Some(b) => b,
         None => match crate::query::agg_kind(name) {
             Some(AggKind::Min | AggKind::Max) if n > 1 => {
-                return err(SchemaKind::NotWindowFunction);
+                return Err(says!(@at name; arena, NotWindowFunction,
+                    "{}() may not be used as a window function", Nm(name)));
             }
             Some(k) => {
                 let (lo, hi) = match k {
@@ -2071,23 +2098,26 @@ pub fn resolve_call<E>(
                 (WinFn::Agg(k), lo, hi)
             }
             None => {
-                return err(if crate::query::is_scalar_name(name) {
-                    SchemaKind::NotWindowFunction
+                return Err(if crate::query::is_scalar_name(name) {
+                    says!(@at name; arena, NotWindowFunction,
+                        "{}() may not be used as a window function", Nm(name))
                 } else {
-                    SchemaKind::UnknownFunction
+                    says!(@at name; arena, UnknownFunction, "no such function: {}", Nm(name))
                 });
             }
         },
     };
     if !cur.win.ok.get() {
-        return err(SchemaKind::MisusedWindow);
+        return Err(says!(@at name; arena, MisusedWindow,
+            "misuse of window function {}()", Nm(name)));
     }
     // `f(*)` is `f()` on the pin (its parser drops the star), so
     // the zero-argument built-ins and count accept it and every
     // other function has the wrong argument count.
     let n = if star { 0 } else { n };
     if n < lo || n > hi {
-        return err(SchemaKind::WrongArgumentCount);
+        return Err(says!(@at name; arena, WrongArgumentCount,
+            "wrong number of arguments to function {}()", Nm(name)));
     }
     if clause.filter.is_some() && !matches!(func, WinFn::Agg(_)) {
         return err(SchemaKind::WindowClauseMisused);
@@ -2104,7 +2134,7 @@ pub fn resolve_call<E>(
                 .find(|(d, _)| crate::sql::eq_ci(crate::sql::handle_bytes(arena, *d), wn))
             {
                 Some((_, d)) => d.clone(),
-                None => return err(SchemaKind::NoSuchWindow),
+                None => return Err(says!(arena, NoSuchWindow, "no such window: {}", Nm(wn))),
             }
         }
         Over::Spec(w) => {

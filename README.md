@@ -98,10 +98,10 @@ grows a profile past its ratchet (`ci/size-ratchet.toml`; ADR 0003 / 0004).
 
 | profile | cargo flags | code size (ratchet) | budget | what you get |
 |---|---|---|---|---|
-| [`tiny`](docs/profiles/tiny.md) | `default-features = false` | ≤ 77,508 B | 128 KiB | rowid tables, INSERT, full scans and rowid lookups, transactions, rollback journal and crash recovery |
-| [`full`](docs/profiles/full.md) | `features = ["full"]` | ≤ 498,188 B | 512 KiB | + the core SQL dialect: indexes, expressions, joins, aggregates, UPDATE / DELETE, subqueries, upsert, views, CTEs, PRAGMA, savepoints, bound parameters, math functions |
-| [`max`](docs/profiles/max.md) | `features = ["max"]` | ≤ 1,002,324 B | 1 MiB | + window functions, triggers, foreign keys, JSON / JSONB, expression and partial indexes, WITHOUT ROWID, UTF-16, WAL, date / time, ATTACH, auto-vacuum, virtual tables, R*Tree, FTS5, EXPLAIN QUERY PLAN |
-| [`xl`](docs/profiles/xl.md) | `features = ["xl"]` (the default, with `std`) | ≤ 1,106,664 B | 1.25 MiB | + SQLite's cost-based join planner, automatic indexes, Bloom filters, MULTI-INDEX OR, skip-scans, the subquery flattener; FTS5 tombstones and secure-delete |
+| [`tiny`](docs/profiles/tiny.md) | `default-features = false` | ≤ 77,464 B | 128 KiB | rowid tables, INSERT, full scans and rowid lookups, transactions, rollback journal and crash recovery |
+| [`full`](docs/profiles/full.md) | `features = ["full"]` | ≤ 522,292 B | 512 KiB | + the core SQL dialect: indexes, expressions, joins, aggregates, UPDATE / DELETE, subqueries, upsert, views, CTEs, PRAGMA, savepoints, bound parameters, math functions |
+| [`max`](docs/profiles/max.md) | `features = ["max"]` | ≤ 1,042,924 B | 1 MiB | + window functions, triggers, foreign keys, JSON / JSONB, expression and partial indexes, WITHOUT ROWID, UTF-16, WAL, date / time, ATTACH, auto-vacuum, virtual tables, R*Tree, FTS5, EXPLAIN QUERY PLAN |
+| [`xl`](docs/profiles/xl.md) | `features = ["xl"]` (the default, with `std`) | ≤ 1,213,236 B | 1.25 MiB | + SQLite's cost-based join planner, automatic indexes, Bloom filters, MULTI-INDEX OR, skip-scans, the subquery flattener; FTS5 tombstones and secure-delete; TEMP triggers on main tables; SQLite's full error messages |
 
 Every profile is `no_std`. Add `std` to any of them for `FileStorage`, the
 system clock and time zone, and `VACUUM INTO` a file. Engine statics

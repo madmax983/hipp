@@ -629,11 +629,238 @@ pub fn parse_params_lexed<E>(
         _ => false,
     };
     if stored && params.count > 0 {
+        #[cfg(feature = "error_text")]
+        p.note_param::<E>(&ast);
         return Err(Error::Schema {
             kind: crate::error::SchemaKind::ParameterNotAllowed,
         });
     }
     Ok((ast, params))
+}
+
+#[cfg(feature = "error_text")]
+impl Parser<'_> {
+    /// Note the pin's message for the first parameter of `ast`, a
+    /// statement whose text is stored.
+    #[cfg(feature = "params")]
+    fn note_param<E>(&self, ast: &Ast) {
+        use crate::error::{Key, Nm};
+        let toks = self.toks.as_slice();
+        let Some(at) = toks.iter().position(|t| matches!(t.tok, Tok::Param(..))) else {
+            return;
+        };
+        let key = Key::Schema(crate::error::SchemaKind::ParameterNotAllowed);
+        let place = Some(self.written(at));
+        let what = match ast {
+            #[cfg(feature = "triggers")]
+            Ast::CreateTrigger(_) => {
+                self.arena
+                    .say(key, None, format_args!("trigger cannot use variables"));
+                return;
+            }
+            #[cfg(feature = "expr_index")]
+            Ast::CreateIndex { filter, .. } => {
+                let open = toks.iter().position(|t| matches!(t.tok, Tok::LParen));
+                let close = open.and_then(|o| self.close_paren::<E>(o, toks.len()).ok());
+                if filter.is_some() && close.is_some_and(|c| c < at) {
+                    "partial index WHERE clauses"
+                } else {
+                    "index expressions"
+                }
+            }
+            Ast::CreateTable { .. } | Ast::AlterAddColumn { .. } => {
+                // The clause: the keyword before the parentheses at
+                // the definitions' level around the parameter.
+                let create = matches!(ast, Ast::CreateTable { .. });
+                let first = match create {
+                    true => toks.iter().position(|t| matches!(t.tok, Tok::LParen)),
+                    false => (0..at).rev().find(|i| self.is_kw(*i, b"ADD")),
+                };
+                let from = first.map_or(0, |i| i + 1);
+                let (mut depth, mut item, mut open) = (0usize, from, from);
+                for i in from..at {
+                    match toks.get(i).map(|t| t.tok) {
+                        Some(Tok::LParen) => {
+                            if depth == 0 {
+                                open = i;
+                            }
+                            depth += 1;
+                        }
+                        Some(Tok::RParen) => depth = depth.saturating_sub(1),
+                        Some(Tok::Comma) if depth == 0 => item = i + 1,
+                        _ => {}
+                    }
+                }
+                let kw = open.saturating_sub(1);
+                if self.is_kw(kw, b"CHECK") {
+                    "CHECK constraints"
+                } else if self.is_kw(kw, b"AS") {
+                    "generated columns"
+                } else {
+                    let col = if !create && self.is_kw(item, b"COLUMN") {
+                        item + 1
+                    } else {
+                        item
+                    };
+                    if let Some((h, ..)) = self.ident_at(col) {
+                        let n = Nm(handle_bytes(self.arena, h));
+                        self.arena.say(
+                            key,
+                            None,
+                            format_args!("default value of column [{n}] is not constant"),
+                        );
+                    }
+                    return;
+                }
+            }
+            _ => return,
+        };
+        self.arena
+            .say(key, place, format_args!("parameters prohibited in {what}"));
+    }
+
+    /// Note the pin's message for a name that is no table option, at the
+    /// current token.
+    fn note_option(&self, kind: ParseKind) {
+        use crate::error::Nm;
+        let i = self.pos;
+        let next = |k: usize| self.toks.as_slice().get(k).map(|t| t.tok);
+        let t = Nm(self.written(i));
+        if !matches!(next(i), Some(Tok::Ident(..))) || self.is_kw(i, b"STRICT") {
+            if kind != ParseKind::UnexpectedToken {
+                self.note(kind, Some(i), format_args!("near \"{t}\": syntax error"));
+            }
+            return;
+        }
+        match next(i + 1) {
+            None | Some(Tok::Eof | Tok::Semi | Tok::Comma) => {
+                self.note(kind, None, format_args!("unknown table option: {t}"));
+            }
+            _ => {
+                let t = Nm(self.written(i + 1));
+                self.note(
+                    kind,
+                    Some(i + 1),
+                    format_args!("near \"{t}\": syntax error"),
+                );
+            }
+        }
+    }
+
+    /// Note the column of a FOREIGN KEY's `cols` that `columns` lacks.
+    fn note_unknown_child(&self, columns: &[ColumnDef], cols: &[IndexColumnDef]) {
+        let name = |h| handle_bytes(self.arena, h);
+        let known = |n: &[u8]| columns.iter().any(|d| eq_ci(name(d.name), n));
+        if let Some(n) = cols.iter().map(|c| name(c.name)).find(|n| !known(n)) {
+            let _: Error<()> = crate::error::says!(
+                self.arena,
+                UnknownColumn,
+                "unknown column \"{}\" in foreign key definition",
+                crate::error::Nm(n)
+            );
+        }
+    }
+
+    /// Note a second PRIMARY KEY of the table being created.
+    fn note_two_keys(&self) {
+        let open = self
+            .toks
+            .as_slice()
+            .iter()
+            .position(|t| matches!(t.tok, Tok::LParen));
+        if let Some((h, ..)) = open.and_then(|i| self.ident_at(i.checked_sub(1)?)) {
+            let n = crate::error::Nm(handle_bytes(self.arena, h));
+            self.note(
+                ParseKind::UnsupportedClause,
+                None,
+                format_args!("table \"{n}\" has more than one primary key"),
+            );
+        }
+    }
+
+    /// Note the pin's message for the join operator that starts at
+    /// token `from` and is not one, refused at the current token: the
+    /// parser takes one to three names before JOIN.
+    fn note_join(&self, from: usize) {
+        use crate::error::Nm;
+        let toks = self.toks.as_slice();
+        let kind = ParseKind::UnknownJoinType;
+        let mut n = 0;
+        while !self.is_kw(from + n, b"JOIN") {
+            let i = from + n;
+            if matches!(toks.get(i).map(|t| t.tok), None | Some(Tok::Eof)) {
+                return self.note(kind, None, format_args!("incomplete input"));
+            }
+            if n == 3 || !matches!(toks.get(i).map(|t| t.tok), Some(Tok::Ident(..))) {
+                let t = Nm(self.written(i));
+                return self.note(kind, Some(i), format_args!("near \"{t}\": syntax error"));
+            }
+            n += 1;
+        }
+        let w = |k: usize| Nm(if k < n { self.written(from + k) } else { &[] });
+        let sp = |k: usize| if k < n { " " } else { "" };
+        self.note(
+            kind,
+            Some(from),
+            format_args!(
+                "unknown join type: {}{}{}{}{}",
+                w(0),
+                sp(1),
+                w(1),
+                sp(2),
+                w(2)
+            ),
+        );
+    }
+
+    /// Note that the ORDER BY (`order`) or LIMIT just parsed stands
+    /// before a compound operator, when one follows.
+    fn note_before_compound(&self, order: bool) {
+        let op = if self.cur_is_kw(b"UNION") {
+            if self.is_kw(self.pos + 1, b"ALL") {
+                "UNION ALL"
+            } else {
+                "UNION"
+            }
+        } else if self.cur_is_kw(b"EXCEPT") {
+            "EXCEPT"
+        } else if self.cur_is_kw(b"INTERSECT") {
+            "INTERSECT"
+        } else {
+            return;
+        };
+        let what = if order { "ORDER BY" } else { "LIMIT" };
+        self.note(
+            ParseKind::UnexpectedToken,
+            None,
+            format_args!("{what} clause should come after {op} not before"),
+        );
+    }
+
+    /// Note that the PRIMARY KEY or UNIQUE item at token `i` is an
+    /// expression, when it is one.
+    fn note_key_expr<E>(&self, i: usize, to: usize) {
+        let toks = self.toks.as_slice();
+        let (mut depth, mut end) = (0usize, i);
+        while end < to {
+            match toks.get(end).map(|t| t.tok) {
+                Some(Tok::LParen) => depth += 1,
+                Some(Tok::RParen) if depth == 0 => break,
+                Some(Tok::RParen) => depth -= 1,
+                Some(Tok::Comma) if depth == 0 => break,
+                _ => {}
+            }
+            end += 1;
+        }
+        let at = |k: usize| toks.get(k).map_or(0, |t| t.offset);
+        if parse_expr_text::<E>(self.span(at(i), at(end)), self.arena, self.lim).is_ok() {
+            self.note(
+                ParseKind::UnexpectedToken,
+                None,
+                format_args!("expressions prohibited in PRIMARY KEY and UNIQUE constraints"),
+            );
+        }
+    }
 }
 
 /// `parse`, also returning the statement's tokens (v0.16, `sql`):
@@ -945,6 +1172,36 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// A CHECK, DEFAULT or generated expression's text, kept to parse
+    /// again: a copy, or (`error_text`) its place in the statement, so
+    /// that a name in it has an offset (`error::Notes`).
+    #[cfg_attr(feature = "error_text", inline)]
+    #[cfg_attr(not(feature = "error_text"), inline(always))]
+    #[cfg(feature = "query")]
+    fn rule_text(&self, text: &[u8]) -> core::result::Result<ABytes, crate::error::ArenaError> {
+        #[cfg(feature = "error_text")]
+        return self.arena.handle_or_copy(text);
+        #[cfg(not(feature = "error_text"))]
+        self.arena.alloc_copy_handle(text)
+    }
+
+    /// The text of token `i`, as written.
+    #[cfg(feature = "error_text")]
+    fn written(&self, i: usize) -> &'a [u8] {
+        let Some(t) = self.toks.as_slice().get(i) else {
+            return &[];
+        };
+        self.span(t.offset, token_end(self.sql, t.offset))
+    }
+
+    /// Note the message of a parse error of `kind` (`error::Notes`),
+    /// placed at token `at`.
+    #[cfg(feature = "error_text")]
+    fn note(&self, kind: ParseKind, at: Option<usize>, text: core::fmt::Arguments<'_>) {
+        let at = at.map(|i| self.written(i));
+        self.arena.say(crate::error::Key::parse(kind), at, text);
+    }
+
     /// `sql[a..b]`, or nothing when the range is not inside it.
     fn span(&self, a: usize, b: usize) -> &'a [u8] {
         self.sql.get(a..b.min(self.sql.len())).unwrap_or(&[])
@@ -1050,10 +1307,19 @@ impl<'a> Parser<'a> {
             .get(i.min(self.limit - 1))
             .map(|t| t.tok);
         match t {
-            Some(Tok::Ident(h, _)) | Some(Tok::Text(h)) => Coll::named(handle_bytes(self.arena, h))
-                .ok_or(Error::Schema {
-                    kind: crate::error::SchemaKind::UnknownCollation,
-                }),
+            Some(Tok::Ident(h, _)) | Some(Tok::Text(h)) => {
+                let n = handle_bytes(self.arena, h);
+                // (An expression's keeps this note for where its unknown
+                // collation is looked up: `Coll::Unknown`.)
+                Coll::named(n).ok_or_else(|| {
+                    crate::error::says!(
+                        self.arena,
+                        UnknownCollation,
+                        "no such collation sequence: {}",
+                        crate::error::Nm(n)
+                    )
+                })
+            }
             _ => Err(perr(self.cur().offset, ParseKind::UnexpectedToken)),
         }
     }
@@ -1790,7 +2056,7 @@ impl<'a> Parser<'a> {
             };
             let expr = match col {
                 Some(_) => None,
-                None => Some(self.arena.alloc_copy_handle(trim(self.span(at, end)))?),
+                None => Some(self.rule_text(trim(self.span(at, end)))?),
             };
             let desc = if self.eat_kw(b"DESC") {
                 true
@@ -1856,7 +2122,7 @@ impl<'a> Parser<'a> {
             let at = self.cur().offset;
             self.item::<E>(IDX_HELD + 2)?;
             let end = self.cur().offset;
-            Some(self.arena.alloc_copy_handle(trim(self.span(at, end)))?)
+            Some(self.rule_text(trim(self.span(at, end)))?)
         } else {
             None
         };
@@ -2087,6 +2353,8 @@ impl<'a> Parser<'a> {
         }
         if pk_sets > 1 {
             // SQLite: "table has more than one primary key".
+            #[cfg(feature = "error_text")]
+            self.note_two_keys();
             return Err(perr(self.cur().offset, ParseKind::UnsupportedClause));
         }
         // Table options (v0.16, `sql`): a comma-separated list of
@@ -2108,6 +2376,8 @@ impl<'a> Parser<'a> {
                     {
                         self.pos += 1;
                         if !self.cur_is_kw(b"ROWID") {
+                            #[cfg(feature = "error_text")]
+                            self.note_option(ParseKind::UnknownTableOption);
                             return Err(perr(self.cur().offset, ParseKind::UnknownTableOption));
                         }
                         self.pos += 1;
@@ -2116,6 +2386,8 @@ impl<'a> Parser<'a> {
                     #[cfg(not(feature = "without_rowid"))]
                     return Err(perr(self.cur().offset, ParseKind::UnsupportedClause));
                 } else {
+                    #[cfg(feature = "error_text")]
+                    self.note_option(ParseKind::UnexpectedToken);
                     self.expect_kw::<E>(b"STRICT")?;
                     strict = true;
                 }
@@ -2124,14 +2396,27 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+        #[cfg(not(feature = "without_rowid"))]
+        let without_rowid = false;
+        #[cfg(feature = "error_text")]
+        if !strict && !without_rowid {
+            self.note_option(ParseKind::UnexpectedToken);
+        }
         // A WITHOUT ROWID table needs a PRIMARY KEY (the pin's
         // "PRIMARY KEY missing on table t").
         #[cfg(feature = "without_rowid")]
         if without_rowid && pk_sets == 0 {
+            #[cfg(feature = "error_text")]
+            self.note(
+                ParseKind::PrimaryKeyMissing,
+                None,
+                format_args!(
+                    "PRIMARY KEY missing on table {}",
+                    crate::error::Nm(handle_bytes(self.arena, name))
+                ),
+            );
             return Err(perr(self.cur().offset, ParseKind::PrimaryKeyMissing));
         }
-        #[cfg(not(feature = "without_rowid"))]
-        let without_rowid = false;
         #[cfg(feature = "indexes")]
         let sets = self.dedupe_sets::<E>(sets, &columns, &pk_columns, without_rowid)?;
         #[cfg(not(feature = "indexes"))]
@@ -2253,7 +2538,7 @@ impl<'a> Parser<'a> {
         let start = self.toks.as_slice()[k + 1].offset;
         let end = self.toks.as_slice()[close].offset;
         let text = trim(self.span(start.min(end), end));
-        Ok((close, self.arena.alloc_copy_handle(text)?))
+        Ok((close, self.rule_text(text)?))
     }
 
     /// Consume tokens up to the matching `)` of an already-eaten
@@ -4873,6 +5158,10 @@ impl<'a> Parser<'a> {
             head.compound = compound;
         }
         self.select_tail::<E>(&mut head, last)?;
+        #[cfg(feature = "error_text")]
+        if !head.order_by.is_empty() || head.limit.is_some() {
+            self.note_before_compound(!head.order_by.is_empty());
+        }
         // The last core is complete with the ORDER BY / LIMIT, which
         // the pin's grammar gives it (v0.16, `explain`).
         #[cfg(feature = "explain")]
@@ -5557,9 +5846,13 @@ impl<'a> Parser<'a> {
                 if n == 0 {
                     return Ok(None);
                 }
+                #[cfg(feature = "error_text")]
+                self.note_join(self.pos - n);
                 return Err(perr(self.cur().offset, ParseKind::UnknownJoinType));
             };
             if n == 3 {
+                #[cfg(feature = "error_text")]
+                self.note_join(self.pos - n);
                 return Err(perr(self.cur().offset, ParseKind::UnknownJoinType));
             }
             flags |= code;
@@ -5569,6 +5862,8 @@ impl<'a> Parser<'a> {
         let at = self.cur().offset;
         self.pos += 1;
         if flags & (INNER | OUTER) == INNER | OUTER || flags & (OUTER | LEFT | RIGHT) == OUTER {
+            #[cfg(feature = "error_text")]
+            self.note_join(self.pos - 1 - n);
             return Err(perr(at, ParseKind::UnknownJoinType));
         }
         let kind = if flags & (LEFT | RIGHT) == LEFT | RIGHT {
@@ -6279,9 +6574,13 @@ UPDATE USING VALUES WHEN WHERE",
                 .iter()
                 .any(|d| eq_ci(handle_bytes(self.arena, d.name), n))
             {
-                return Err(Error::Schema {
-                    kind: crate::error::SchemaKind::UnknownColumn,
-                });
+                return Err(crate::error::says!(
+                    @at n;
+                    self.arena,
+                    UnknownColumn,
+                    "no such column: {}",
+                    crate::error::Nm(n)
+                ));
             }
         }
         Ok(())
@@ -6325,6 +6624,57 @@ UPDATE USING VALUES WHEN WHERE",
     /// else — an expression, a missing `)` — is a syntax error
     /// (v0.16: the list used to stop silently at the first
     /// unexpected token and keep the columns before it).
+    #[cfg(feature = "error_text")]
+    fn key_columns<E>(
+        &self,
+        i: usize,
+        to: usize,
+        autoinc: bool,
+    ) -> Result<(AVec<IndexColumnDef>, usize), E> {
+        let r = self.constraint_columns::<E>(i, to, autoinc);
+        if let Err(Error::Parse {
+            kind: ParseKind::UnexpectedToken,
+            ..
+        }) = r
+        {
+            // The item it stopped in: the last to start before a token
+            // no name is followed by.
+            let toks = self.toks.as_slice();
+            let mut k = i + 1;
+            loop {
+                let mut end = k;
+                let mut depth = 0usize;
+                while end < to {
+                    match toks.get(end).map(|t| t.tok) {
+                        Some(Tok::LParen) => depth += 1,
+                        Some(Tok::RParen) if depth == 0 => break,
+                        Some(Tok::RParen) => depth -= 1,
+                        Some(Tok::Comma) if depth == 0 => break,
+                        _ => {}
+                    }
+                    end += 1;
+                }
+                self.note_key_expr::<E>(k, end);
+                if !matches!(toks.get(end).map(|t| t.tok), Some(Tok::Comma)) || end >= to {
+                    break;
+                }
+                k = end + 1;
+            }
+        }
+        r
+    }
+
+    #[cfg(not(feature = "error_text"))]
+    #[inline(always)]
+    fn key_columns<E>(
+        &self,
+        i: usize,
+        to: usize,
+        autoinc: bool,
+    ) -> Result<(AVec<IndexColumnDef>, usize), E> {
+        self.constraint_columns::<E>(i, to, autoinc)
+    }
+
     fn constraint_columns<E>(
         &self,
         mut i: usize,
@@ -6451,7 +6801,7 @@ UPDATE USING VALUES WHEN WHERE",
                         }
                         i += 1;
                     }
-                    let (cols, next) = self.constraint_columns::<E>(i + 1, to, pk)?;
+                    let (cols, next) = self.key_columns::<E>(i + 1, to, pk)?;
                     if pk {
                         // A table-level key's DESC does not stop the
                         // rowid alias (the pin passes no sort order
@@ -6497,7 +6847,12 @@ UPDATE USING VALUES WHEN WHERE",
                     // Each child column must be one of the table's
                     // (v0.16 fix; all columns precede the table
                     // constraints).
-                    self.known_columns::<E>(columns.as_slice(), cols.as_slice())?;
+                    let known = self.known_columns::<E>(columns.as_slice(), cols.as_slice());
+                    #[cfg(feature = "error_text")]
+                    if known.is_err() {
+                        self.note_unknown_child(columns.as_slice(), cols.as_slice());
+                    }
+                    known?;
                     #[cfg(feature = "sql")]
                     {
                         let mut from = AVec::new();
@@ -6641,6 +6996,14 @@ UPDATE USING VALUES WHEN WHERE",
                     let text = trim(self.sql.get(start..end).unwrap_or_default());
                     dflt_text = Some(self.arena.alloc_copy_handle(text)?);
                 }
+                #[cfg(feature = "error_text")]
+                if generated {
+                    let _: Error<E> = crate::error::says!(
+                        self.arena,
+                        InvalidGeneratedColumn,
+                        "cannot use DEFAULT on a generated column"
+                    );
+                }
                 match d {
                     Ok(lit) => {
                         default = Some(lit);
@@ -6660,7 +7023,7 @@ UPDATE USING VALUES WHEN WHERE",
                         default = None;
                         default_nonconst = true;
                         let text = trim(self.span(start.min(end), end));
-                        default_expr = Some(self.arena.alloc_copy_handle(text)?);
+                        default_expr = Some(self.rule_text(text)?);
                     }
                     #[cfg(not(feature = "query"))]
                     Err(_) => {
@@ -6753,7 +7116,23 @@ UPDATE USING VALUES WHEN WHERE",
                     from.push(col_name);
                     fkeys.push(self.fk_clause::<E>(from, i, to)?);
                 }
-                i = self.references::<E>(i, to, 1)?;
+                let next = self.references::<E>(i, to, 1);
+                #[cfg(feature = "error_text")]
+                if let Err(Error::Schema {
+                    kind: crate::error::SchemaKind::ForeignKeyColumns,
+                }) = next
+                {
+                    let u = self.written(i + 1);
+                    let _: Error<E> = crate::error::says!(
+                        @at u;
+                        self.arena,
+                        ForeignKeyColumns,
+                        "foreign key on {} should reference only one column of table {}",
+                        crate::error::Nm(handle_bytes(self.arena, col_name)),
+                        crate::error::Nm(u)
+                    );
+                }
+                i = next?;
             } else if self.is_kw(i, b"COLLATE") {
                 // v0.16: the column's collating sequence (it used
                 // to be parsed and ignored — comparisons and
@@ -6793,6 +7172,15 @@ UPDATE USING VALUES WHEN WHERE",
                         return bad(i);
                     }
                     generated = true;
+                    #[cfg(feature = "error_text")]
+                    if default.is_some() || default_expr.is_some() {
+                        let _: Error<E> = crate::error::says!(
+                            self.arena,
+                            InvalidGeneratedColumn,
+                            "error in generated column \"{}\"",
+                            crate::error::Nm(handle_bytes(self.arena, col_name))
+                        );
+                    }
                     let (close, text) = self.paren_text::<E>(at + 1, to)?;
                     gen_expr = Some(text);
                     stored = self.is_kw(close + 1, b"STORED");
@@ -6804,6 +7192,8 @@ UPDATE USING VALUES WHEN WHERE",
         }
         if pk_count > 1 {
             // SQLite: "table has more than one primary key".
+            #[cfg(feature = "error_text")]
+            self.note_two_keys();
             return Err(perr(self.cur().offset, ParseKind::UnsupportedClause));
         }
         let pk = pk_count == 1;
@@ -6976,9 +7366,13 @@ impl<'a> Parser<'a> {
                 match e {
                     Expr::Vector(items) => {
                         if items.len() != cols.len() {
-                            return Err(Error::Schema {
-                                kind: crate::error::SchemaKind::ColumnCountMismatch,
-                            });
+                            return Err(crate::error::says!(
+                                self.arena,
+                                ColumnCountMismatch,
+                                "{} columns assigned {} values",
+                                cols.len(),
+                                items.len()
+                            ));
                         }
                         for (c, x) in cols.iter().zip(items.iter()) {
                             assignments.push((*c, x.clone()));
@@ -7462,17 +7856,39 @@ impl<'a> Parser<'a> {
         // the clause was stored and the pin then found the schema
         // malformed).
         if let Ast::Update {
-            indexed: Some(_), ..
+            indexed: Some(_hint),
+            ..
         }
         | Ast::Delete {
-            indexed: Some(_), ..
+            indexed: Some(_hint),
+            ..
         } = &ast
         {
+            #[cfg(feature = "error_text")]
+            if matches!(_hint, crate::sql::ast::IndexHint::Not) {
+                let _: Error<E> = crate::error::says!(
+                    self.arena,
+                    TriggerIndexedTarget,
+                    "the NOT INDEXED clause is not allowed on UPDATE or DELETE \
+                     statements within triggers"
+                );
+            }
             return Err(Error::Schema {
                 kind: crate::error::SchemaKind::TriggerIndexedTarget,
             });
         }
         if returning {
+            #[cfg(feature = "error_text")]
+            if let Some(i) = (0..self.pos).rev().find(|i| self.is_kw(*i, b"RETURNING")) {
+                let t = self.written(i);
+                let _: Error<E> = crate::error::says!(
+                    @at t;
+                    self.arena,
+                    TriggerReturning,
+                    "near \"{}\": syntax error",
+                    crate::error::Nm(t)
+                );
+            }
             return Err(Error::Schema {
                 kind: crate::error::SchemaKind::TriggerReturning,
             });
@@ -7528,7 +7944,7 @@ impl<'a> Parser<'a> {
 /// One past the last byte of the token starting at `off` of `sql`
 /// (v0.16, `triggers`): an identifier / number / keyword run, a
 /// quoted string or name, or a one- / two-byte operator.
-#[cfg(any(feature = "triggers", feature = "vtab"))]
+#[cfg(any(feature = "triggers", feature = "vtab", feature = "error_text"))]
 pub fn token_end(sql: &[u8], off: usize) -> usize {
     let n = sql.len();
     let Some(&c) = sql.get(off) else {

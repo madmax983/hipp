@@ -38,9 +38,12 @@ impl<S: Storage> Connection<S> {
         };
         // The pin's "too many arguments on json_each() - max 2".
         if args.len() > 2 {
-            return Err(Error::Schema {
-                kind: SchemaKind::WrongArgumentCount,
-            });
+            return Err(crate::error::says!(
+                arena,
+                WrongArgumentCount,
+                "too many arguments on {}() - max 2",
+                crate::error::Nm(handle_bytes(arena, s.table))
+            ));
         }
         let mut cols = AVec::new();
         let mut names = AVec::new();
@@ -469,6 +472,12 @@ impl<S: Storage> Statement<'_, S> {
             need,
             &self.conn.env.json_docs,
         )
-        .map_err(|kind| Error::Schema { kind })
+        .map_err(|kind| {
+            #[cfg(feature = "error_text")]
+            if let Some(p) = args.as_slice().get(1) {
+                crate::query::note_json_path(&self.conn.env.notes, p, kind);
+            }
+            Error::Schema { kind }
+        })
     }
 }
