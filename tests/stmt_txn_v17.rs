@@ -520,21 +520,21 @@ fn views_in_cross_database_writes() {
     same("views", &s);
 }
 
-/// Refused (an honest gap): a statement whose own CTE takes the name
-/// of another database's view it reads (the view would be written in
-/// under that name), which the pin answers.
+/// A statement whose own CTE takes the name of another database's view
+/// that it reads: each name reads its own (refused until v0.17's CTE
+/// scopes).
 #[test]
-fn view_name_clash_refused() {
+fn view_name_clash() {
     let mut s = lines(VIEW_SETUP);
-    s.push("WITH mv AS (SELECT 1 AS x) UPDATE aux.t SET c = (SELECT count(*) FROM main.mv)".into());
-    let (h, o) = answers("clash", &s);
-    let n = s.len() - 1;
-    assert!(
-        h[..n].iter().all(|b| b.last().is_none_or(|l| l != "!")),
-        "{h:?}"
-    );
-    assert_eq!(h[n], vec!["!".to_string()]);
-    assert!(o[n].is_empty(), "{:?}", o[n]);
+    s.extend(lines(
+        "WITH mv AS (SELECT 1 AS x) UPDATE aux.t SET c = (SELECT count(*) FROM main.mv);
+         SELECT * FROM aux.t;
+         WITH mv AS (SELECT 1 AS x) UPDATE aux.t SET c = (SELECT count(*) FROM mv);
+         SELECT * FROM aux.t;
+         WITH mv AS (SELECT 5 AS x) INSERT INTO aux.t(c) SELECT mv.x + v.y2 FROM mv, main.mv AS v;
+         SELECT * FROM aux.t",
+    ));
+    same("clash", &s);
 }
 
 /// One random script of views in main, TEMP and an attached database

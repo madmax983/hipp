@@ -5,6 +5,22 @@ All notable changes to hipp. Versions follow the milestones in
 
 ## Unreleased (0.17)
 
+### Views and CTEs across databases
+
+- `CREATE TABLE aux.c AS SELECT ...` reads views of main and of other
+  attached databases (it was refused).
+- A CTE may have the name of a view or table of another database that the
+  statement reads (it was refused for a view).
+- **Fixed wrong answers:** beside a CTE of the same name, `aux.t` and
+  `temp.t` read the CTE instead of the table, and an unqualified write
+  target (`WITH t AS (...) DELETE FROM t`) skipped the TEMP table of that
+  name for main's.
+- A TEMP view is read by statements that also read attached tables, or
+  that write a main or attached table.
+- `SELECT x.*` tells a subquery or CTE from a table of the same name.
+- `VACUUM temp` and `VACUUM temp INTO 'file'` do nothing, as in SQLite
+  (the second was refused).
+
 ### Writes to attached and TEMP tables use main's indexes (issue #99)
 
 - New leaf feature `attach_index` (in `xl`, the default profile): a write

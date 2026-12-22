@@ -1254,7 +1254,10 @@ impl<'a> Parser<'a> {
             self.toks.as_slice().get(self.pos + 1).map(|t| t.tok),
             Some(Tok::Dot)
         );
-        let temp = qualified && self.cur_is_kw(b"temp");
+        // (`"temp".t` too: v0.17 fix.)
+        let temp = qualified
+            && matches!(self.cur().tok, Tok::Ident(h, _)
+                if eq_ci(handle_bytes(self.arena, h), b"temp"));
         Ok((self.name::<E>()?, qualified, temp))
     }
 
@@ -7616,6 +7619,22 @@ pub fn parse_trigger_step_tokens<E>(
     let ast = p.statement::<E>()?;
     p.expect_end::<E>()?;
     Ok((ast, p.toks))
+}
+
+/// Whether an alias starts at token `i` of `t` (v0.17, `attach`).
+#[cfg(feature = "attach")]
+pub fn alias_at(t: &[Token], i: usize, arena: &Arena) -> bool {
+    let mut toks = AVec::new();
+    for x in t.iter().skip(i).take(2) {
+        toks.push(*x);
+    }
+    toks.push(Token {
+        tok: Tok::Eof,
+        offset: 0,
+    });
+    Parser::new(toks, arena, &[], Limits::PIN)
+        .opt_alias()
+        .is_some()
 }
 
 /// `SELECT *[, extra ...] FROM table [AS alias] [WHERE filter]` as an

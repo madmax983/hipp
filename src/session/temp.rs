@@ -124,15 +124,67 @@ pub(super) enum Kind {
     Func,
 }
 
+/// A CTE of a statement: its name, and the names of `ast_names`'
+/// list that are in its scope (from the one, up to the other). Only
+/// there is an unqualified name the CTE.
+pub(super) struct Cte {
+    pub(super) name: ABytes,
+    from: usize,
+    to: usize,
+}
+
+/// Whether name `n`, unqualified, the `k`-th of `ast_names`' list, is
+/// one of `ctes`.
+pub(super) fn is_cte(ctes: &[Cte], k: usize, n: &[u8], arena: &Arena) -> bool {
+    ctes.iter()
+        .any(|c| c.from <= k && k < c.to && eq_ci(handle_bytes(arena, c.name), n))
+}
+
+/// Whether one of `ctes` is named `n`.
+pub(super) fn names_cte(ctes: &[Cte], n: &[u8], arena: &Arena) -> bool {
+    ctes.iter().any(|c| eq_ci(handle_bytes(arena, c.name), n))
+}
+
+/// The table a write or a CREATE TABLE names.
+fn target_of(ast: &Ast) -> Option<ABytes> {
+    match ast {
+        Ast::Insert { table, .. }
+        | Ast::Update { table, .. }
+        | Ast::Delete { table, .. }
+        | Ast::CreateTable { name: table, .. } => Some(*table),
+        Ast::With { body, .. } => target_of(body),
+        _ => None,
+    }
+}
+
+/// Enter `w`'s scope: its CTEs' names and those they read. Returns
+/// what `leave` ends it with.
+fn enter(w: &crate::sql::With, out: &mut AVec<(ABytes, Kind)>, ctes: &mut AVec<Cte>) -> usize {
+    let (first, from) = (ctes.len(), out.len());
+    for c in w.ctes.iter() {
+        ctes.push(Cte {
+            name: c.name,
+            from,
+            to: usize::MAX,
+        });
+    }
+    for c in w.ctes.iter() {
+        select_names(&c.select, out, ctes);
+    }
+    first
+}
+
+/// End the scope of the `n` CTEs from `first` on at name `to`.
+fn leave(ctes: &mut AVec<Cte>, first: usize, n: usize, to: usize) {
+    for c in ctes.as_mut_slice().iter_mut().skip(first).take(n) {
+        c.to = to;
+    }
+}
+
 /// Every table / view name a SELECT reads (handles), and its CTE
 /// names (never routed).
-fn select_names(s: &SelectStmt, out: &mut AVec<(ABytes, Kind)>, ctes: &mut AVec<ABytes>) {
-    if let Some(w) = &s.with {
-        for c in w.ctes.iter() {
-            ctes.push(c.name);
-            select_names(&c.select, out, ctes);
-        }
-    }
+fn select_names(s: &SelectStmt, out: &mut AVec<(ABytes, Kind)>, ctes: &mut AVec<Cte>) {
+    let first = s.with.as_deref().map(|w| enter(w, out, ctes));
     core_names(s, out, ctes);
     for (_, c) in s.compound.iter() {
         core_names(c, out, ctes);
@@ -146,9 +198,12 @@ fn select_names(s: &SelectStmt, out: &mut AVec<(ABytes, Kind)>, ctes: &mut AVec<
     if let Some(e) = &s.offset {
         expr_names(e, out, ctes);
     }
+    if let (Some(first), Some(w)) = (first, &s.with) {
+        leave(ctes, first, w.ctes.len(), out.len());
+    }
 }
 
-fn core_names(s: &SelectStmt, out: &mut AVec<(ABytes, Kind)>, ctes: &mut AVec<ABytes>) {
+fn core_names(s: &SelectStmt, out: &mut AVec<(ABytes, Kind)>, ctes: &mut AVec<Cte>) {
     from_names(s.from.as_slice(), out, ctes);
     for it in s.items.iter() {
         match it {
@@ -179,7 +234,7 @@ fn core_names(s: &SelectStmt, out: &mut AVec<(ABytes, Kind)>, ctes: &mut AVec<AB
 fn from_names(
     from: &[crate::sql::FromSource],
     out: &mut AVec<(ABytes, Kind)>,
-    ctes: &mut AVec<ABytes>,
+    ctes: &mut AVec<Cte>,
 ) {
     for f in from {
         match &f.derived {
@@ -198,7 +253,7 @@ fn from_names(
     }
 }
 
-fn expr_names(e: &Expr, out: &mut AVec<(ABytes, Kind)>, ctes: &mut AVec<ABytes>) {
+fn expr_names(e: &Expr, out: &mut AVec<(ABytes, Kind)>, ctes: &mut AVec<Cte>) {
     use crate::sql::Expr as X;
     match e {
         X::Column { table: Some(h), .. } => out.push((*h, Kind::Qual)),
@@ -268,7 +323,7 @@ fn expr_names(e: &Expr, out: &mut AVec<(ABytes, Kind)>, ctes: &mut AVec<ABytes>)
     }
 }
 
-fn returning_names(items: &[SelectItem], out: &mut AVec<(ABytes, Kind)>, ctes: &mut AVec<ABytes>) {
+fn returning_names(items: &[SelectItem], out: &mut AVec<(ABytes, Kind)>, ctes: &mut AVec<Cte>) {
     for it in items {
         match it {
             SelectItem::Expr(e, _, _) => expr_names(e, out, ctes),
@@ -283,15 +338,12 @@ fn returning_names(items: &[SelectItem], out: &mut AVec<(ABytes, Kind)>, ctes: &
 pub(super) fn ast_names(
     ast: &Ast,
     out: &mut AVec<(ABytes, Kind)>,
-    ctes: &mut AVec<ABytes>,
+    ctes: &mut AVec<Cte>,
 ) -> Option<(ABytes, bool)> {
     match ast {
         Ast::Select(s) => select_names(s, out, ctes),
         Ast::With { with, body } => {
-            for c in with.ctes.iter() {
-                ctes.push(c.name);
-                select_names(&c.select, out, ctes);
-            }
+            enter(with, out, ctes);
             return ast_names(body, out, ctes);
         }
         Ast::Insert {
@@ -443,7 +495,7 @@ pub(super) fn apply_cuts(src: &[u8], cuts: &mut AVec<(usize, usize)>) -> AVec<u8
 /// The end of the name token starting at byte `a` of `src`: a
 /// quoted name (`"x"`, `` `x` ``, `[x]`, `'x'`) through its closing
 /// quote, a bare one through its last name byte.
-fn token_end(src: &[u8], a: usize) -> usize {
+pub(super) fn token_end(src: &[u8], a: usize) -> usize {
     let close = match src.get(a) {
         Some(b'"') => b'"',
         Some(b'`') => b'`',
@@ -851,6 +903,7 @@ impl<S: Storage> Connection<S> {
         let mut names = AVec::new();
         let mut ctes = AVec::new();
         let created = ast_names(&ast, &mut names, &mut ctes);
+        let target = target_of(&ast).and_then(|h| tok_index(t, h));
         let mut temp = 0usize;
         let mut main = 0usize;
         let mut cuts: AVec<(usize, usize)> = AVec::new();
@@ -862,7 +915,7 @@ impl<S: Storage> Connection<S> {
         let mut views: AVec<AVec<u8>> = AVec::new();
         // The `temp` tokens that qualify a column, not a name.
         let mut col_quals: AVec<usize> = AVec::new();
-        for (h, kind) in names.iter() {
+        for (at, (h, kind)) in names.iter().enumerate() {
             let n = handle_bytes(arena, *h);
             // A name the parser copied (`x IN [schema.]t`) is found
             // by its text among the qualified names not yet placed.
@@ -893,7 +946,8 @@ impl<S: Storage> Connection<S> {
                 continue;
             }
             let q = i.and_then(|i| qualifier(t, i, arena));
-            if q.is_none() && ctes.iter().any(|c| eq_ci(handle_bytes(arena, *c), n)) {
+            // (A CTE name never names the target.)
+            if q.is_none() && i != target && is_cte(ctes.as_slice(), at, n, arena) {
                 continue;
             }
             if let Some(i) = i {
@@ -913,7 +967,11 @@ impl<S: Storage> Connection<S> {
                 Some(false) => false,
                 None => is_temp_schema_name(n) || self.temp_has(n, *kind == Kind::Index),
             };
-            if let (Some(true), Some(c)) = (q, i.and_then(|i| qual_cut(t, i))) {
+            // (Kept where a CTE has the name, which the name alone
+            // would read: v0.17 fix.)
+            if let (Some(true), Some(c)) = (q, i.and_then(|i| qual_cut(t, i)))
+                && (i == target || !names_cte(ctes.as_slice(), n, arena))
+            {
                 cuts.push(c);
             }
             if in_temp && *kind == Kind::Object && self.temp_view(n).is_some() {
@@ -1197,7 +1255,7 @@ impl<S: Storage> Connection<S> {
         let mut ctes = AVec::new();
         select_names(&select, &mut names, &mut ctes);
         let (mut reads_temp, mut reads_main) = (false, false);
-        for (h, kind) in names.iter() {
+        for (at, (h, kind)) in names.iter().enumerate() {
             let n = handle_bytes(arena, *h);
             if *kind == Kind::Func || ic_fn(n) {
                 reads_main |= self.func_reads_main(t, tok_index(t, *h), n, arena);
@@ -1207,7 +1265,7 @@ impl<S: Storage> Connection<S> {
                 continue;
             }
             let q = tok_index(t, *h).and_then(|i| qualifier(t, i, arena));
-            if q.is_none() && ctes.iter().any(|c| eq_ci(handle_bytes(arena, *c), n)) {
+            if q.is_none() && is_cte(ctes.as_slice(), at, n, arena) {
                 continue;
             }
             refs.push(copy_vec(n));
@@ -1248,7 +1306,7 @@ impl<S: Storage> Connection<S> {
         text: &AVec<u8>,
         t: &[Token],
         views: &[AVec<u8>],
-        ctes: &[ABytes],
+        ctes: &[Cte],
         cuts: &[(usize, usize)],
         (temp, main): (bool, bool),
         start: usize,
@@ -1270,7 +1328,7 @@ impl<S: Storage> Connection<S> {
         // A CTE of the statement's own named like a view or a name
         // a view reads would take its place there.
         let clash = ctes.iter().any(|c| {
-            let c = handle_bytes(arena, *c);
+            let c = handle_bytes(arena, c.name);
             order.iter().any(|(n, _)| eq_ci(n.as_slice(), c))
                 || refs.iter().any(|r| eq_ci(r.as_slice(), c))
         });
@@ -1366,13 +1424,8 @@ impl<S: Storage> Connection<S> {
     /// the statement writes none (v0.16): `main.x`, or an unqualified
     /// name the temp database does not have.
     fn target_in_main(&self, ast: &Ast, t: &[Token], arena: &Arena) -> bool {
-        let target = match ast {
-            Ast::Insert { table, .. }
-            | Ast::Update { table, .. }
-            | Ast::Delete { table, .. }
-            | Ast::CreateTable { name: table, .. } => *table,
-            Ast::With { body, .. } => return self.target_in_main(body, t, arena),
-            _ => return true,
+        let Some(target) = target_of(ast) else {
+            return true;
         };
         match tok_index(t, target).and_then(|i| qualifier(t, i, arena)) {
             Some(q) => !q,

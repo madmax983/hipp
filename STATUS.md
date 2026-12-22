@@ -15,6 +15,35 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### Parity: views and CTEs across databases (2026-12-22)
+
+**Built** (`attach`; ungated where the answer was wrong).
+- `CREATE TABLE aux.c AS SELECT` writes other databases' views in as CTEs
+  (`Connection::expand_views`), as INSERT / UPDATE / DELETE do.
+- CTE scopes in the name walk (`temp::Cte`): each CTE is known from its
+  own WITH to the end of its statement, so only an unqualified reference
+  inside that range is the CTE. A write target and a qualified name never
+  are; the qualifier is kept in the routed text where a CTE has the name.
+  Before, `aux.t` beside a CTE `t` read the CTE and `WITH t ... DELETE
+  FROM t` chose main's table over TEMP's: silent wrong answers.
+- A view whose name a CTE of the statement also has is written in under a
+  name of its own (`"v#2"`), aliased back to `v` where it is read.
+- TEMP views are written in the same way when the statement also reads an
+  attached database, or writes a table of main or of an attached one.
+- `expand_star` tells a subquery or CTE from a table of its name;
+  `"temp".t` is recognised quoted; `VACUUM temp [INTO ...]` is a no-op.
+
+**Evidence.** `hipp-cli/tests/cli_v17_attach_names.rs`: 7 tests, each a
+script run by hipp and the live 3.54.1 pin with the output compared;
+`stmt_txn_v17::view_name_clash` (it asserted the refusal before).
+
+**Size.** tiny +0, full +464 B (`expand_star`, the quoted `"temp"`), max
++2,096 B, xl +2,160 B.
+
+**Honest gaps.**
+- A pragma function read by a write of an attached or TEMP table, and
+  attaching one file twice, are still refused.
+
 ### Parity: index access into main from attached / TEMP writes (2026-12-22, issue #99)
 
 **Built** (new `xl` leaf `attach_index` = `attach` + `expr_index`; ADR
@@ -1603,7 +1632,7 @@ page corrupted: rows then the error, LIMIT, count(*), ORDER BY, joins,
 `PRAGMA quick_check`), `views_in_cross_database_writes` (27 writes of
 attached / TEMP tables reading main, attached and TEMP views, with
 `changes()`, a rolled-back DETACH and a same-named table),
-`view_name_clash_refused` (the refusal above), `generated_views_in_writes`
+`view_name_clash_refused` (the refusal above; `view_name_clash` since), `generated_views_in_writes`
 (xorshift64: views over views, column lists, aggregates, ORDER BY ...
 LIMIT, mixed affinities and collations in all three databases, and
 10 random writes each; 24 scripts, `HIPP_STX_CORPUS=150` ran clean),
@@ -1655,11 +1684,11 @@ are pushed.
   database's) tables still reads them whole (unchanged from
   `attach_access`): the child connection has no route to the other
   pagers.
-- A statement whose own CTE takes the name of another database's view
-  it reads is refused (the pin answers).
-- `CREATE TABLE aux.x AS SELECT ... FROM <a main view>` and other
-  non-INSERT / UPDATE / DELETE writes reading another database's view
-  are refused as before.
+- (closed, 2026-12-22) A statement whose own CTE takes the name of
+  another database's view it reads is refused (the pin answers).
+- (closed, 2026-12-22) `CREATE TABLE aux.x AS SELECT ... FROM <a main
+  view>` and other non-INSERT / UPDATE / DELETE writes reading another
+  database's view are refused as before.
 - A pragma table read by a statement that runs on an attached or the
   TEMP database (an attached / TEMP write reading one) is refused
   (`Unsupported`): the check reads every database from main.

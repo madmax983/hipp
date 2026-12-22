@@ -156,9 +156,8 @@ impl<S: Storage> Connection<S> {
                     Some(h) => self.schema_is_temp(handle_bytes(arena, *h))?,
                 };
                 match (temp, into) {
-                    (true, None) => Maint::Nothing,
-                    // The temp schema's image: hipp has none.
-                    (true, Some(_)) => return Err(Error::Unsupported),
+                    // (The pin ignores an INTO too: no file is made.)
+                    (true, _) => Maint::Nothing,
                     (false, None) => Maint::Vacuum { into: None },
                     (false, Some(e)) => {
                         use crate::query::{ScopeGroup, has_agg, resolve_scoped};

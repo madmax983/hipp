@@ -2104,8 +2104,26 @@ pub fn expand_star<E>(
                     && !src.qualifier.is_empty()
                     && let Some(Err(e)) = {
                         let q = Some(src.qualifier.as_slice());
+                        // (A subquery or CTE is told apart from a table
+                        // or view of its name: v0.17 fix.)
                         #[cfg(feature = "sql")]
-                        let dup = group_column::<E>(cur, q, n, src.db);
+                        let one = src.db == 0
+                            && srcs
+                                .iter()
+                                .filter(|s| {
+                                    s.db == 0
+                                        && s.named(src.qualifier.as_slice())
+                                        && !s.uses(n)
+                                        && s.column_index(n).is_some()
+                                })
+                                .count()
+                                < 2;
+                        #[cfg(feature = "sql")]
+                        let dup = if one {
+                            None
+                        } else {
+                            group_column::<E>(cur, q, n, src.db)
+                        };
                         #[cfg(not(feature = "sql"))]
                         let dup = resolve_column_in_group::<E>(cur, q, n);
                         dup
