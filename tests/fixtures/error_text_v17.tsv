@@ -742,3 +742,5 @@ CREATE VIRTUAL TABLE t USING fts5(a) ;; INSERT INTO t VALUES('x') ;; SELECT * FR
  ;; CREATE VIRTUAL TABLE t USING dbstat(zz)	-	no such database: zz
  ;; CREATE VIRTUAL TABLE sqlite_t USING rtree(k,a,b)	-	object name reserved for internal use: sqlite_t
 CREATE TABLE t(a) ;; CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT RAISE(FAIL, NEW.a || ' bad'); END ;; INSERT INTO t VALUES(7)	-	7 bad
+CREATE TABLE t(a) ;; CREATE TRIGGER r AFTER INSERT ON t BEGIN INSERT INTO gone VALUES(1); END ;; ALTER TABLE t RENAME TO z	-	error in trigger r: no such table: main.gone
+CREATE TABLE t(a) ;; CREATE TRIGGER r AFTER INSERT ON t BEGIN DELETE FROM gone; END ;; ALTER TABLE t RENAME COLUMN a TO b	-	error in trigger r: no such table: main.gone

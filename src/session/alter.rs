@@ -983,6 +983,14 @@ impl<S: Storage> Connection<S> {
                 if self.catalog.find(&self.catalog_arena, n).is_none()
                     && self.catalog.find_view(&self.catalog_arena, n).is_none()
                 {
+                    #[cfg(feature = "error_text")]
+                    return Err(says!(
+                        arena,
+                        UnknownTable,
+                        "no such table: {}",
+                        self.qn_in(n)
+                    ));
+                    #[cfg(not(feature = "error_text"))]
                     return Err(err(SchemaKind::UnknownTable));
                 }
             }

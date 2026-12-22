@@ -38,7 +38,7 @@ database) was stored (`attach`). `REINDEX nosuch.x` is
 **Evidence.** Of 896 probed statements (435 of them the main list, where
 277 differed on main), 70 still differ in message, offset or in whether
 they fail, most of them probes that lack a set-up statement in one of the
-two engines. `tests/fixtures/error_text_v17.tsv` holds the 740 statements
+two engines. `tests/fixtures/error_text_v17.tsv` holds the 742 statements
 that agree, with the 3.54.1 amalgamation's message and offset (through
 apsw 3.54.1.0); `tests/error_text_v17.rs` runs each on hipp, and each on
 the pin's shell. Also there: a note never outlives its error, routed
@@ -50,7 +50,7 @@ source with `xtask/src/oracle.rs`'s options): all green, after
 `tests/query.rs` took the duplicate view's error at prepare.
 
 **Size.** tiny -16 B, full +144 B, max +652 B (the
-trigger and REINDEX fixes, codegen), xl +48,960 B. Justification for xl: over
+trigger and REINDEX fixes, codegen), xl +49,128 B. Justification for xl: over
 200 messages, each a format string and its call; the leaf is past what
 `max` has left (6 KB), so it is xl's, which stays 95 KB inside its
 1.25 MiB budget. Two helpers
@@ -74,8 +74,11 @@ parser (24 KB); they use the caller's now.
   SET` of a generated column, ADD COLUMN `b AS (b)`. Refused where the pin
   accepts: `INSERT` into a table whose VIRTUAL column calls `date('now')`
   (the pin fails when it is read).
+- Refused where the pin accepts: ALTER TABLE beside a trigger that calls
+  an unknown function (the pin's rename does not resolve functions).
 - Phase: a module argument's error and ALTER's `after add column` errors
-  come from `prepare` in hipp and from the first `step` on the pin.
+  come from `prepare` in hipp and from the first `step` on the pin; a
+  foreign key mismatch from `PRAGMA foreign_key_check` the reverse.
 
 ### Parity: TEMP triggers on main tables (2026-12-14, issue #57, first part)
 

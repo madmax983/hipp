@@ -3735,7 +3735,7 @@ impl<S: Storage> Connection<S> {
     }
 
     /// `n`, an object of this database.
-    #[cfg(all(feature = "error_text", feature = "indexes"))]
+    #[cfg(all(feature = "error_text", any(feature = "indexes", feature = "triggers")))]
     fn qn_in<'a>(&'a self, n: &'a [u8]) -> Qn<'a> {
         #[cfg(feature = "attach")]
         if let Some(own) = &self.alias {
