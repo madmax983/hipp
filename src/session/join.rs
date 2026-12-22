@@ -1058,10 +1058,7 @@ impl<S: Storage> Connection<S> {
             // `fts5`): one plan per branch, their costs and rows
             // summed, needing what the branches read.
             #[cfg(feature = "fts5")]
-            if vt.tab.module == crate::vtab::Module::Fts5
-                && !cands.iter().any(|c| c.0.op == Op::Match)
-                && !left
-            {
+            if vt.tab.is_fts() && !cands.iter().any(|c| c.0.op == Op::Match) && !left {
                 for (ci, c) in conj.iter().enumerate() {
                     if on_of.get(ci).copied().flatten().is_some()
                         || !matches!(c, RExpr::Binary(crate::sql::BinOp::Or, ..))
@@ -1094,7 +1091,15 @@ impl<S: Storage> Connection<S> {
                                 }
                             }
                             RExpr::Binary(crate::sql::BinOp::Eq, l, r) => {
-                                if let Some(k) = col_of(l).filter(|k| *k < 0) {
+                                #[cfg(feature = "fts4")]
+                                let docid = vt
+                                    .tab
+                                    .fts3
+                                    .as_deref()
+                                    .map_or(-1, |c| c.cols.len() as i32 + 1);
+                                #[cfg(not(feature = "fts4"))]
+                                let docid = -1;
+                                if let Some(k) = col_of(l).filter(|k| *k < 0 || *k == docid) {
                                     push(k, Op::Eq, r, &mut bc);
                                 }
                             }

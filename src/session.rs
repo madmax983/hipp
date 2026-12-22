@@ -146,6 +146,8 @@ mod drive;
 mod fkey;
 #[cfg(feature = "planner")]
 mod flatten;
+#[cfg(feature = "fts4")]
+mod fts3;
 #[cfg(feature = "fts5")]
 mod fts5;
 #[cfg(feature = "planner")]
@@ -1675,6 +1677,10 @@ pub struct Connection<S: Storage> {
     /// with no `secure-delete` row, a rolled-back setting stays).
     #[cfg(feature = "fts5_delete")]
     fts_sd: AVec<(AVec<u8>, bool)>,
+    /// Per fts3 / fts4 table, its `automerge` setting once read
+    /// (`Fts3Table::nAutoincrmerge`).
+    #[cfg(feature = "fts4")]
+    ft3_auto: AVec<(AVec<u8>, i64)>,
     /// The last dropped statement's arena, when it stayed in its
     /// first chunk: the next `prepare` takes it instead of allocating
     /// (and zeroing) a new chunk (`HomedArena`).
@@ -1772,6 +1778,8 @@ impl<S: Storage> Connection<S> {
             fts_ver: AVec::new(),
             #[cfg(feature = "fts5_delete")]
             fts_sd: AVec::new(),
+            #[cfg(feature = "fts4")]
+            ft3_auto: AVec::new(),
             spare_arena: crate::arena::ArenaSlot::default(),
         };
         #[cfg(feature = "utf16")]
@@ -5965,7 +5973,13 @@ impl<S: Storage> Connection<S> {
                 .chain(having.iter())
                 .chain(order_by.iter().map(|(e, _)| e))
                 .any(|e| {
-                    crate::query::any_scalar(e, &|f| matches!(f, crate::query::ScalarFn::Fts5(_)))
+                    crate::query::any_scalar(e, &|f| {
+                        #[cfg(feature = "fts4")]
+                        if matches!(f, crate::query::ScalarFn::Fts3(_)) {
+                            return true;
+                        }
+                        matches!(f, crate::query::ScalarFn::Fts5(_))
+                    })
                 })
         {
             return Err(Error::Schema {
@@ -7098,10 +7112,10 @@ impl<S: Storage> Connection<S> {
 
     /// Roll back the connection's open transaction, if any.
     pub async fn rollback(&mut self) -> Result<(), S::Error> {
-        #[cfg(feature = "fts5_delete")]
+        #[cfg(any(feature = "fts5_delete", feature = "fts4"))]
         let ck0 = self.pager.schema_cookie();
         self.pager.rollback().await?;
-        #[cfg(feature = "fts5_delete")]
+        #[cfg(any(feature = "fts5_delete", feature = "fts4"))]
         if self.pager.schema_cookie() != ck0 {
             self.fts5_schema_reset();
         }
@@ -8952,7 +8966,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         }
         // A statement after which the pin reloads its schema forgets
         // the fts5 tables' connection state (v0.17 review fix).
-        #[cfg(feature = "fts5_delete")]
+        #[cfg(any(feature = "fts5_delete", feature = "fts4"))]
         if self.reloads_schema(r.is_ok(), was_txn, ck0) {
             self.conn.fts5_schema_reset();
         }

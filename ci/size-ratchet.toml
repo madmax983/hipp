@@ -432,7 +432,11 @@ justify_over = 16384
 # +16 B (Bolt): table interior pages measure and write divider
 # varints without a per-cell allocation (bolt_overflow instructions
 # -9.8% at n=1000, dhat blocks -59.0%); codegen shift, tiny -160 B.
-ratchet = 1042272
+# +968 B (v0.17, #62): statements that change the schema flush an fts5
+# table's pending terms inside a transaction (the pin's xSavepoint),
+# EXPLAIN QUERY PLAN prints an OR of full-text searches as MULTI-INDEX
+# OR, and dbstat / fts5vocab tables can be renamed.
+ratchet = 1043240
 budget = 1048576
 statics_budget = 8192
 justify_over = 32768
@@ -623,7 +627,11 @@ justify_over = 32768
 # (+14,336 B over #9's figure).
 # -24 B (Bolt): table interior pages measure and write divider
 # varints without a per-cell allocation (bolt_overflow).
-ratchet = 1164276
+# +110,808 B (v0.17, #62): the `fts4` leaf (FTS3 / FTS4: tokenizers,
+# options, query language and cursor, segment reader / writer /
+# incremental merge, snippet / offsets / matchinfo, integrity check,
+# fts4aux, fts3tokenize), and max's +968 B. STATUS.md.
+ratchet = 1275084
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768

@@ -27,6 +27,7 @@ sql,vtab
 sql,vtab,rtree
 sql,vtab,without_rowid,math,fts5
 sql,vtab,without_rowid,math,fts5,fts5_delete
+sql,vtab,without_rowid,math,fts5,fts4
 sql,explain
 sql,journal_modes
 sql,pragma_lists

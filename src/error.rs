@@ -881,6 +881,27 @@ pub enum SchemaKind {
     /// the table keeps no content to fill the rest from.
     #[cfg(feature = "fts5_delete")]
     Fts5ContentlessSubset,
+    /// Module arguments `fts3`, `fts4`, `fts4aux` or `fts3tokenize`
+    /// refuses (v0.17, `fts4`; "unknown tokenizer: x", "unrecognized
+    /// parameter: x=1", "error parsing prefix parameter: x", ...; the
+    /// connection's message has the pin's words). Fix the CREATE
+    /// VIRTUAL TABLE arguments.
+    #[cfg(feature = "fts4")]
+    Fts4Definition,
+    /// A MATCH expression of an fts3 / fts4 table that does not parse,
+    /// or nests too deeply (v0.17, `fts4`; "malformed MATCH
+    /// expression: [...]").
+    #[cfg(feature = "fts4")]
+    Fts4Query,
+    /// An fts3 / fts4 auxiliary function called with the wrong
+    /// arguments (v0.17, `fts4`; "illegal first argument to
+    /// offsets", "unrecognized matchinfo request: q").
+    #[cfg(feature = "fts4")]
+    Fts4Function,
+    /// An fts3 / fts4 row whose docid is taken or missing, or whose
+    /// language id is negative (v0.17, `fts4`; "constraint failed").
+    #[cfg(feature = "fts4")]
+    Fts4Constraint,
 }
 
 /// Sub-kind for `Error::Parse` — no strings, just the class of failure.

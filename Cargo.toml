@@ -33,7 +33,7 @@ default = ["std", "xl"]
 # `max`'s 1 MiB budget (ADR 0003 closed it to leaves that do not
 # fit). Std builds (the CLI, the differential tests) use it; CI
 # ratchets its size separately (budget 1.25 MiB).
-xl = ["max", "fts5_delete", "planner", "temp_triggers"]
+xl = ["max", "fts5_delete", "fts4", "planner", "temp_triggers"]
 # Everything (ADR 0002): `full` plus the heavyweight leaves (window
 # functions, triggers, foreign keys, JSON, ...) that do not fit
 # `full`'s 512 KiB embedded budget. Std builds (the CLI, the
@@ -359,6 +359,19 @@ fts5 = ["vtab", "without_rowid", "math"]
 # no-op (`src/fts5/sdel.rs`, `session::fts5`). Without it those
 # writes are refused. Implies `fts5`.
 fts5_delete = ["fts5"]
+# FTS3 and FTS4 full-text search as the pin's fts3 extension (issue
+# #62; ADR 0004: past `max`, in `xl`) -- CREATE VIRTUAL TABLE ... USING
+# fts3 / fts4(cols, tokenize=simple | porter | unicode61, prefix=,
+# content=, languageid=, notindexed=, order=, matchinfo=, compress=,
+# uncompress=) with the pin's shadow tables (%_content, %_segments,
+# %_segdir, %_docsize, %_stat) byte for byte, its pending-terms
+# flushes, segment merges and incremental merges; the enhanced query
+# syntax through MATCH, snippet(), offsets(), matchinfo(), optimize(),
+# the special INSERT commands and integrity-check, the fts4aux and
+# fts3tokenize modules (`src/fts3/`, `session::fts3`). Without it those
+# modules are "no such module". Shares the Unicode tables and the
+# session's full-text hooks with fts5, so it implies `fts5`.
+fts4 = ["fts5"]
 # TEMP triggers on main tables, as the pin runs them (issue #57; ADR
 # 0004: past `max`, in `xl`) -- `CREATE TEMP TRIGGER ... ON t` (or
 # `ON main.t`) binds to main's `t`, fires before main's own triggers in

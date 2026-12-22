@@ -540,6 +540,14 @@ impl SchemaKind {
                 C::ERROR,
                 "cannot UPDATE a subset of columns on fts5 contentless-delete table",
             ),
+            #[cfg(feature = "fts4")]
+            Self::Fts4Definition => (C::ERROR, "malformed fts4 table definition"),
+            #[cfg(feature = "fts4")]
+            Self::Fts4Query => (C::ERROR, "malformed MATCH expression"),
+            #[cfg(feature = "fts4")]
+            Self::Fts4Function => (C::ERROR, "illegal argument to an fts4 function"),
+            #[cfg(feature = "fts4")]
+            Self::Fts4Constraint => (C::CONSTRAINT, "constraint failed"),
         }
     }
 }

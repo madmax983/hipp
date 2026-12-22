@@ -15,6 +15,58 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### Parity: FTS3 and FTS4 (2026-12-22, issue #62)
+
+**Built** (new `xl` leaf `fts4`, implying `fts5`; ADR 0004 / 0006). The
+pin's fts3 extension: `src/fts3/` holds what needs no database
+(`tok`: simple, porter, unicode61 over fts5's Unicode tables; `config`:
+the constructor's arguments; `expr`: the enhanced query syntax with its
+balancing and depth limit; `eval`: `fts3EvalNextRow` / `TestExpr` /
+NEAR trimming, deferred tokens, `matchinfo`'s statistics; `doclist` and
+`seg`: position lists, pending terms, segment reader / writer, the
+incremental writer; `aux`: snippet / offsets / matchinfo / optimize) and
+`src/session/fts3.rs` the shadow-table work (flushes, level merges and
+promotion, `merge=` / `automerge=` with its hint, optimize, rebuild,
+integrity checksum, content= / contentless tables, fts4aux). It shares
+fts5's hooks for savepoints, commits and row handles. The planner takes
+MATCH, docid `=` / range / IN, language id `=` / IN, ORDER BY docid and an
+OR of searches as `fts3BestIndexMethod` does.
+
+**Evidence.** `tests/fts4_v17.rs` (vs the live 3.54.1 pin): definitions
+and their messages, every shadow table byte for byte after writes,
+savepoints, rollbacks and special commands, queries and functions, query
+plans, tokenizers, fts4aux, content / contentless / compressed tables,
+language ids, triggers and views, ten kinds of damaged index, 48
+generated workloads, and 16 files written by the two engines in turn.
+Unit tests in each `src/fts3` module, one feeding random bytes to the
+doclist reader. While building it, a scratch fuzzer compared random
+workloads too (small and large rows, transactions, `total_changes()`,
+auto_vacuum); its last 640 seeds showed no difference. `tests/vtab_v16.rs`'s unknown-module test used fts4
+as the module hipp lacks; it now renames the module in the file.
+
+**Size.** tiny +0, full +0, max +968 B (the fts5 fixes in CHANGELOG.md),
+xl +110,808 B. Justification for xl: the issue's feature, a second
+full-text engine whose formats and merge policy share nothing with
+fts5's beyond the Unicode tables (the pin's is about 13,000 lines of C).
+It stays inside the 1.25 MiB budget, 35.6 KB left, and a build that does
+not want it can list max's features plus `planner`.
+
+**Honest gaps.**
+- On an fts3 (not fts4) table, `merge=` / `automerge=` creating `%_stat`
+  inside a savepoint that is then rolled back makes the pin's COMMIT fail
+  ("SQL logic error"); hipp commits.
+- `CREATE TEMP TABLE` in a transaction flushes pending terms in the pin,
+  not in hipp: the segments differ, the answers do not.
+- FTS tables in TEMP or attached databases are `Unsupported`, as every
+  virtual table is.
+- `fts3_tokenizer()` answers as the pin does by default (one argument:
+  NULL or "unknown tokenizer"; two: "fts3tokenize disabled"). There is no
+  API to register a tokenizer.
+- MATCH where no index can serve it says "unable to use function in the
+  requested context" without naming the function (fts5's too).
+- `RETURNING` on UPDATE / DELETE and UPSERT are refused, as in the pin,
+  but as `Unsupported`, without the pin's message.
+
 ### Parity: TEMP triggers on main tables (2026-12-14, issue #57, first part)
 
 **Built** (new `xl` leaf `temp_triggers` = `triggers` + `attach`; ADR

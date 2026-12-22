@@ -10,6 +10,8 @@
 //!   EXISTS-to-join.
 //! - `fts5_delete`: FTS5 deletes on `contentless_delete=1` tables
 //!   (tombstones) and `secure-delete`.
+//! - `fts4`: FTS3 and FTS4 full-text search, `fts4aux` and
+//!   `fts3tokenize`.
 //! - `temp_triggers`: TEMP triggers on main tables, whose bodies may
 //!   write main, TEMP and attached tables, undone together.
 //!
@@ -50,6 +52,7 @@ fn main() {
         one_row(&mut db).await;
         compound_merge(&mut db).await;
         fts5_delete(&mut db).await;
+        fts4(&mut db).await;
         temp_triggers(&mut db).await;
     });
     println!("\nxl: ok");
@@ -447,6 +450,54 @@ async fn fts5_delete(db: &mut Db) {
     )
     .await;
     check(db, "PRAGMA integrity_check", &["ok"]).await;
+}
+
+async fn fts4(db: &mut Db) {
+    section("FTS3 and FTS4 full-text search (feature `fts4`)");
+    exec_all(
+        db,
+        &[
+            "CREATE VIRTUAL TABLE mail USING fts4(subject, body, tokenize=porter)",
+            "INSERT INTO mail (docid, subject, body) VALUES
+                (1, 'database software', 'installing the new database'),
+                (2, 'lunch', 'the database people are eating'),
+                (3, 'release notes', 'a new release of the software')",
+        ],
+    )
+    .await;
+    check(
+        db,
+        "SELECT docid, subject FROM mail WHERE mail MATCH 'install* OR subject:lunch'",
+        &["1|database software", "2|lunch"],
+    )
+    .await;
+    check(
+        db,
+        "SELECT docid, snippet(mail, '[', ']', '...') FROM mail WHERE mail MATCH 'new NEAR/2 releases'",
+        &["3|a [new] [release] of the software"],
+    )
+    .await;
+    check(
+        db,
+        "SELECT docid, offsets(mail), hex(matchinfo(mail, 'pcn')) FROM mail WHERE mail MATCH 'lunch'",
+        &["2|0 0 0 5|010000000200000003000000"],
+    )
+    .await;
+    // The terms of an index, and a tokenizer on its own.
+    exec(db, "CREATE VIRTUAL TABLE terms USING fts4aux(mail)").await;
+    check(
+        db,
+        "SELECT term, documents, occurrences FROM terms WHERE col = '*' AND term BETWEEN 'd' AND 'l'",
+        &["databas|2|3", "eat|1|1", "instal|1|1"],
+    )
+    .await;
+    check(
+        db,
+        "SELECT token, start, end FROM fts3tokenize WHERE input = 'Full text'",
+        &["full|0|4", "text|5|9"],
+    )
+    .await;
+    exec(db, "INSERT INTO mail(mail) VALUES ('integrity-check')").await;
 }
 
 async fn temp_triggers(db: &mut Db) {

@@ -77,6 +77,15 @@ pub enum Module {
     /// `fts5vocab` (leaf `fts5`).
     #[cfg(feature = "fts5")]
     Fts5Vocab,
+    /// `fts3` (`four: false`) and `fts4` (leaf `fts4`).
+    #[cfg(feature = "fts4")]
+    Fts3 { four: bool },
+    /// `fts4aux` (leaf `fts4`).
+    #[cfg(feature = "fts4")]
+    Fts4aux,
+    /// `fts3tokenize` (eponymous too; leaf `fts4`).
+    #[cfg(feature = "fts4")]
+    Fts3tokenize,
     /// `pragma_integrity_check` (`quick: false`) and
     /// `pragma_quick_check` (v0.17, with `attach`): the pin's
     /// eponymous pragma virtual tables, whose filter runs the check
@@ -139,12 +148,54 @@ pub struct VTab {
     /// instance).
     #[cfg(feature = "fts5")]
     pub vocab: Option<alloc::boxed::Box<(AVec<u8>, u8)>>,
+    /// fts3 / fts4: the table definition (leaf `fts4`; `fts4aux`
+    /// keeps its table's name in `schema`).
+    #[cfg(feature = "fts4")]
+    pub fts3: Option<alloc::boxed::Box<crate::fts3::config::Config>>,
+    /// fts3tokenize: the tokenizer.
+    #[cfg(feature = "fts4")]
+    pub tok3: Option<alloc::boxed::Box<crate::fts3::tok::Tokenizer>>,
 }
 
 impl VTab {
     /// The columns `*` reads (hidden ones are always last here).
     pub fn visible(&self) -> usize {
         self.cols.iter().take_while(|c| !c.hidden).count()
+    }
+
+    /// Whether it is a full-text table (fts5, fts3 or fts4).
+    #[cfg(feature = "fts5")]
+    pub fn is_fts(&self) -> bool {
+        #[cfg(feature = "fts4")]
+        if self.fts3.is_some() {
+            return true;
+        }
+        self.fts.is_some()
+    }
+
+    /// Declare fts3 / fts4 table `name` as `cfg` defines it
+    /// (`fts3DeclareVtab`).
+    #[cfg(feature = "fts4")]
+    ///
+    /// # Errors
+    /// `Fts4Definition`: a column named twice.
+    pub fn fts3_declare(
+        &mut self,
+        name: &[u8],
+        cfg: crate::fts3::config::Config,
+    ) -> Result<(), SchemaKind> {
+        if cfg.names_clash(name) {
+            return Err(SchemaKind::Fts4Definition);
+        }
+        self.cols.clear();
+        for c in cfg.cols.iter() {
+            self.cols.push(VCol::new(c.as_slice(), b"", false));
+        }
+        for n in [name, b"docid", cfg.langid_name(), FTS3_ROW] {
+            self.cols.push(VCol::new(n, b"", true));
+        }
+        self.fts3 = Some(alloc::boxed::Box::new(cfg));
+        Ok(())
     }
 
     /// The hidden columns' indexes, in order (where a table-valued
@@ -185,6 +236,15 @@ pub struct VtSrc {
     /// is an error only then).
     #[cfg(feature = "fts5")]
     pub content_used: bool,
+    /// Whether it reads an fts3 / fts4 table's hidden table column (an
+    /// auxiliary function), and calls `optimize()`.
+    #[cfg(feature = "fts4")]
+    pub aux_used: bool,
+    #[cfg(feature = "fts4")]
+    pub optimize: bool,
+    /// fts4aux: it delivers the ORDER BY (`orderByConsumed`).
+    #[cfg(feature = "fts4")]
+    pub ordered: bool,
     /// A WHERE term `a OR b OR ...` whose branches are each full-text
     /// constraints (MATCH, `t = q`, `rowid =`; leaf `fts5`): one
     /// filter per branch (idxNum, idxStr, arguments, and the rowid
@@ -351,6 +411,16 @@ impl Module {
             } else if eq(name, b"fts5vocab") {
                 return Some(Module::Fts5Vocab);
             }
+            #[cfg(feature = "fts4")]
+            if eq(name, b"fts3") {
+                return Some(Module::Fts3 { four: false });
+            } else if eq(name, b"fts4") {
+                return Some(Module::Fts3 { four: true });
+            } else if eq(name, b"fts4aux") {
+                return Some(Module::Fts4aux);
+            } else if eq(name, b"fts3tokenize") {
+                return Some(Module::Fts3tokenize);
+            }
             #[cfg(feature = "attach")]
             if eq(name, b"pragma_integrity_check") {
                 return Some(Module::Pragma { quick: false });
@@ -375,6 +445,10 @@ impl Vtab for Module {
             fts: None,
             #[cfg(feature = "fts5")]
             vocab: None,
+            #[cfg(feature = "fts4")]
+            fts3: None,
+            #[cfg(feature = "fts4")]
+            tok3: None,
         };
         match self {
             Module::Series => {
@@ -461,6 +535,32 @@ impl Vtab for Module {
                 }
                 tab.vocab = Some(alloc::boxed::Box::new((tabname.clone(), kind)));
             }
+            #[cfg(feature = "fts4")]
+            Module::Fts3 { four } => {
+                let cfg = crate::fts3::config::Config::parse(*four, args)
+                    .map_err(|_| SchemaKind::Fts4Definition)?;
+                tab.fts3_declare(name, cfg)?;
+            }
+            #[cfg(feature = "fts4")]
+            Module::Fts4aux => {
+                let [t] = args else {
+                    return Err(SchemaKind::Fts4Definition);
+                };
+                tab.schema = crate::fts3::tok::dequote(t);
+                for n in [&b"term"[..], b"col", b"documents", b"occurrences"] {
+                    tab.cols.push(VCol::new(n, b"", false));
+                }
+                tab.cols.push(VCol::new(b"languageid", b"", true));
+            }
+            #[cfg(feature = "fts4")]
+            Module::Fts3tokenize => {
+                tab.tok3 = Some(alloc::boxed::Box::new(
+                    fts3_tokenizer(name, args).map_err(|_| SchemaKind::Fts4Definition)?,
+                ));
+                for n in [&b"input"[..], b"token", b"start", b"end", b"position"] {
+                    tab.cols.push(VCol::new(n, b"", false));
+                }
+            }
             #[cfg(feature = "rtree")]
             Module::Check => {
                 tab.cols.push(VCol::new(b"rtreecheck", b"", false));
@@ -491,6 +591,27 @@ impl Vtab for Module {
             Module::Fts5 => fts5_best_index(tab, info),
             #[cfg(feature = "fts5")]
             Module::Fts5Vocab => Ok(()),
+            #[cfg(feature = "fts4")]
+            Module::Fts3 { .. } => {
+                fts3_best_index(tab.visible() as i32, info);
+                Ok(())
+            }
+            #[cfg(feature = "fts4")]
+            Module::Fts4aux => {
+                fts4aux_best_index(info);
+                Ok(())
+            }
+            #[cfg(feature = "fts4")]
+            Module::Fts3tokenize => {
+                info.cost = 5e98;
+                let input = |c: &Cons| c.usable && c.col == 0 && c.op == Op::Eq;
+                if let Some(i) = info.cons.iter().position(input) {
+                    info.idx_num = 1;
+                    info.set(i, 1, true);
+                    info.cost = 1.0;
+                }
+                Ok(())
+            }
             Module::Series => series_best_index(info),
             Module::Dbstat => {
                 dbstat_best_index(info);
@@ -532,6 +653,10 @@ impl Vtab for Module {
             Module::Rtree { .. } => false,
             #[cfg(feature = "fts5")]
             Module::Fts5 | Module::Fts5Vocab => false,
+            #[cfg(feature = "fts4")]
+            Module::Fts3tokenize => true,
+            #[cfg(feature = "fts4")]
+            Module::Fts3 { .. } | Module::Fts4aux => false,
             #[cfg(feature = "attach")]
             Module::Pragma { .. } => true,
         }
@@ -542,6 +667,8 @@ impl Vtab for Module {
             Module::Dbstat => true,
             #[cfg(feature = "fts5")]
             Module::Fts5 | Module::Fts5Vocab => true,
+            #[cfg(feature = "fts4")]
+            Module::Fts3 { .. } | Module::Fts4aux | Module::Fts3tokenize => true,
             #[cfg(feature = "rtree")]
             Module::Rtree { .. } => true,
             _ => false,
@@ -553,6 +680,10 @@ impl Vtab for Module {
         if matches!(self, Module::Fts5) {
             return true;
         }
+        #[cfg(feature = "fts4")]
+        if matches!(self, Module::Fts3 { .. }) {
+            return true;
+        }
         #[cfg(feature = "rtree")]
         if matches!(self, Module::Rtree { .. }) {
             return true;
@@ -561,6 +692,12 @@ impl Vtab for Module {
     }
 
     fn shadow_name(&self, suffix: &[u8]) -> bool {
+        #[cfg(feature = "fts4")]
+        if matches!(self, Module::Fts3 { .. }) {
+            return FTS3_SHADOWS
+                .iter()
+                .any(|s| crate::sql::parser::eq_ci(&s[1..], suffix));
+        }
         #[cfg(feature = "fts5")]
         if matches!(self, Module::Fts5) {
             return [b"content" as &[u8], b"docsize", b"config", b"data", b"idx"]
@@ -575,6 +712,178 @@ impl Vtab for Module {
         }
         let _ = suffix;
         false
+    }
+}
+
+/// The shadow tables of an fts3 / fts4 table, in the order
+/// xDestroy drops them.
+#[cfg(feature = "fts4")]
+pub const FTS3_SHADOWS: [&[u8]; 5] = [b"_segments", b"_segdir", b"_docsize", b"_stat", b"_content"];
+
+/// A last hidden column of an fts3 / fts4 table, which no SQL can name
+/// (it holds a NUL): the row's handle, for the auxiliary functions
+/// (the pin's table column is a pointer, NULL to everything else).
+#[cfg(feature = "fts4")]
+pub const FTS3_ROW: &[u8] = b"\0row";
+
+/// `fts3BestIndexMethod`'s idxNum flags: the arguments after the
+/// search's own (0 none, 1 a docid, 2 + n a MATCH on column n).
+#[cfg(feature = "fts4")]
+pub const FTS3_LANGID: i32 = 0x1_0000;
+#[cfg(feature = "fts4")]
+pub const FTS3_GE: i32 = 0x2_0000;
+#[cfg(feature = "fts4")]
+pub const FTS3_LE: i32 = 0x4_0000;
+
+/// The message of a constructor that failed without one.
+#[cfg(feature = "fts4")]
+fn constructor_failed(name: &[u8]) -> AVec<u8> {
+    let mut m = AVec::new();
+    m.extend_from_slice(b"vtable constructor failed: ");
+    m.extend_from_slice(name);
+    m
+}
+
+/// `fts3tokConnectMethod`'s tokenizer: the message when it is unknown.
+#[cfg(feature = "fts4")]
+fn fts3_tokenizer(table: &[u8], args: &[&[u8]]) -> Result<crate::fts3::tok::Tokenizer, AVec<u8>> {
+    use crate::fts3::tok::{TokErr, Tokenizer, dequote};
+    let a: AVec<AVec<u8>> = args.iter().map(|a| dequote(a)).collect();
+    let (name, rest) = match a.as_slice() {
+        [n, r @ ..] => (n.as_slice(), r),
+        [] => (&b"simple"[..], &[][..]),
+    };
+    Tokenizer::create(name, rest).map_err(|e| match e {
+        TokErr::Unknown(n) => {
+            let mut m = AVec::new();
+            m.extend_from_slice(b"unknown tokenizer: ");
+            m.extend_from_slice(n.as_slice());
+            m
+        }
+        // (No message of its own.)
+        TokErr::Args => constructor_failed(table),
+    })
+}
+
+#[cfg(feature = "fts4")]
+impl Module {
+    /// Why connecting table `name` of an fts3-family module with
+    /// `args` fails.
+    ///
+    /// # Errors
+    /// The pin's message.
+    pub fn fts3_check(self, name: &[u8], args: &[&[u8]]) -> Result<(), AVec<u8>> {
+        match self {
+            Module::Fts3 { four } => {
+                let cfg = crate::fts3::config::Config::parse(four, args).map_err(|e| e.0)?;
+                if cfg.names_clash(name) {
+                    return Err(constructor_failed(name));
+                }
+                Ok(())
+            }
+            Module::Fts4aux if args.len() != 1 => {
+                let mut m = AVec::new();
+                m.extend_from_slice(b"invalid arguments to fts4aux constructor");
+                Err(m)
+            }
+            Module::Fts3tokenize => fts3_tokenizer(name, args).map(|_| ()),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// `fts3BestIndexMethod`.
+#[cfg(feature = "fts4")]
+fn fts3_best_index(ncol: i32, info: &mut IndexInfo) {
+    info.cost = 5_000_000.0;
+    let (mut cons, mut lang, mut ge, mut le) = (None, None, None, None);
+    for (i, c) in info.cons.iter().enumerate() {
+        if !c.usable {
+            if c.op == Op::Match {
+                info.idx_num = 0;
+                info.cost = 1e50;
+                info.rows = 1 << 50;
+                return;
+            }
+            continue;
+        }
+        let docid = c.col < 0 || c.col == ncol + 1;
+        if cons.is_none() && c.op == Op::Eq && docid {
+            info.idx_num = 1;
+            info.cost = 1.0;
+            cons = Some(i);
+        }
+        if c.op == Op::Match && (0..=ncol).contains(&c.col) {
+            info.idx_num = 2 + c.col;
+            info.cost = 2.0;
+            cons = Some(i);
+        }
+        if c.op == Op::Eq && c.col == ncol + 2 {
+            lang = Some(i);
+        }
+        if docid && matches!(c.op, Op::Ge | Op::Gt) {
+            ge = Some(i);
+        }
+        if docid && matches!(c.op, Op::Le | Op::Lt) {
+            le = Some(i);
+        }
+    }
+    let mut n = 0;
+    for (c, flag, omit) in [
+        (cons, 0, true),
+        (lang, FTS3_LANGID, false),
+        (ge, FTS3_GE, false),
+        (le, FTS3_LE, false),
+    ] {
+        if let Some(i) = c {
+            n += 1;
+            info.idx_num |= flag;
+            info.set(i, n, omit);
+        }
+    }
+    if let [(c, desc)] = info.order.as_slice()
+        && (*c < 0 || *c == ncol + 1)
+    {
+        info.idx_str
+            .extend_from_slice(if *desc { b"DESC" } else { b"ASC" });
+        info.consumed = true;
+    }
+}
+
+/// `fts3auxBestIndexMethod`.
+#[cfg(feature = "fts4")]
+fn fts4aux_best_index(info: &mut IndexInfo) {
+    info.consumed = matches!(info.order.as_slice(), [(0, false)]);
+    let (mut eq, mut ge, mut le, mut lang) = (None, None, None, None);
+    for (i, c) in info.cons.iter().enumerate().filter(|(_, c)| c.usable) {
+        match (c.col, c.op) {
+            (0, Op::Eq) => eq = Some(i),
+            (0, Op::Lt | Op::Le) => le = Some(i),
+            (0, Op::Gt | Op::Ge) => ge = Some(i),
+            (4, Op::Eq) => lang = Some(i),
+            _ => {}
+        }
+    }
+    let mut n = 0;
+    if let Some(i) = eq {
+        n += 1;
+        info.idx_num = 1;
+        info.set(i, n, false);
+        info.cost = 5.0;
+    } else {
+        info.cost = 20000.0;
+        for (c, flag) in [(ge, 2), (le, 4)] {
+            if let Some(i) = c {
+                n += 1;
+                info.idx_num |= flag;
+                info.set(i, n, false);
+                info.cost /= 2.0;
+            }
+        }
+    }
+    if let Some(i) = lang {
+        info.set(i, n + 1, false);
+        info.cost -= 1.0;
     }
 }
 

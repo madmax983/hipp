@@ -6,7 +6,7 @@ hipp = { git = "https://github.com/madmax983/hipp" }   # default features: std +
 hipp = { git = "https://github.com/madmax983/hipp", default-features = false, features = ["xl"] }
 ```
 
-**Budget:** 1.25 MiB of code on thumbv7em (ratchet 1,164,300 B). `no_std`.
+**Budget:** 1.25 MiB of code on thumbv7em (ratchet 1,275,084 B). `no_std`.
 It is the default profile.
 **Example:** [`examples/xl.rs`](../../examples/xl.rs).
 
@@ -14,13 +14,14 @@ It is the default profile.
 cargo run --example xl --no-default-features --features xl
 ```
 
-xl is [max](max.md) plus the three leaves that do not fit max's 1 MiB
+xl is [max](max.md) plus the four leaves that do not fit max's 1 MiB
 (ADR 0004):
 
 | feature | adds |
 |---|---|
 | `planner` | SQLite's query planner past single-table access paths: cost-based join order (`wherePathSolver`), automatic indexes and Bloom filters, `sqlite_stat1` estimates, MULTI-INDEX OR, the min() / max() lookup, skip-scans, the IN operator's statistics rules, the subquery flattener, WHERE push-down, unused-column removal, EXISTS-to-join |
 | `fts5_delete` | FTS5 deletes on `contentless_delete=1` tables (tombstone pages) and `secure-delete` |
+| `fts4` | FTS3 and FTS4 full-text search, with SQLite's shadow tables, plus the `fts4aux` and `fts3tokenize` modules |
 | `temp_triggers` | TEMP triggers on main tables: bodies that write main, TEMP and attached tables, undone together, committed through one super-journal |
 
 **The planner changes speed, never results.** Without it (in full and max)
@@ -292,6 +293,58 @@ ok
 ```
 
 Without `fts5_delete`, those writes are refused.
+
+## FTS3 and FTS4 full-text search (`fts4`)
+
+The older full-text modules, for files that already use them (new tables
+are better served by [FTS5](max.md#fts5-full-text-search-fts5)):
+
+```sql
+CREATE VIRTUAL TABLE mail USING fts4(subject, body, tokenize=porter);
+INSERT INTO mail (docid, subject, body) VALUES
+  (1, 'database software', 'installing the new database'),
+  (2, 'lunch', 'the database people are eating'),
+  (3, 'release notes', 'a new release of the software');
+```
+
+```text
+sqlite> SELECT docid, subject FROM mail WHERE mail MATCH 'install* OR subject:lunch'
+1|database software
+2|lunch
+sqlite> SELECT docid, snippet(mail, '[', ']', '...') FROM mail WHERE mail MATCH 'new NEAR/2 releases'
+3|a [new] [release] of the software
+sqlite> SELECT docid, offsets(mail), hex(matchinfo(mail, 'pcn')) FROM mail WHERE mail MATCH 'lunch'
+2|0 0 0 5|010000000200000003000000
+```
+
+`docid` is the rowid. The table options are `tokenize=` (`simple`,
+`porter`, `unicode61`), `prefix=`, `order=`, `content=` (an external table,
+or empty for none), `languageid=`, `notindexed=`, `matchinfo=fts3` and
+`compress=` / `uncompress=`. Queries take the enhanced syntax (phrases,
+`prefix*`, `^`, `column:`, `NEAR/n`, AND / OR / NOT, parentheses).
+`snippet()`, `offsets()`, `matchinfo()` and `optimize()` work, and so do the
+special INSERT commands (`'optimize'`, `'rebuild'`, `'integrity-check'`,
+`'merge=X,Y'`, `'automerge=N'`).
+
+`fts4aux` lists an index's terms, and `fts3tokenize` runs a tokenizer:
+
+```text
+sqlite> CREATE VIRTUAL TABLE terms USING fts4aux(mail)
+sqlite> SELECT term, documents, occurrences FROM terms WHERE col = '*' AND term BETWEEN 'd' AND 'l'
+databas|2|3
+eat|1|1
+instal|1|1
+sqlite> SELECT token, start, end FROM fts3tokenize WHERE input = 'Full text'
+full|0|4
+text|5|9
+```
+
+The shadow tables are byte-compatible with SQLite's, so either engine can
+write the same file in turn. Not built: the `icu` tokenizer (the pinned
+SQLite lacks it too), custom tokenizers registered from C, and FTS tables
+in TEMP or attached databases (`Error::Unsupported`, as for every virtual
+table). Without `fts4`, a file holding such a table opens, and statements
+that touch the table are refused ("no such module").
 
 ## TEMP triggers on main tables (`temp_triggers`)
 

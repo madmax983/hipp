@@ -5,6 +5,28 @@ All notable changes to hipp. Versions follow the milestones in
 
 ## Unreleased (0.17)
 
+### FTS3 and FTS4 full-text search (issue #62)
+
+- New leaf feature `fts4` (in `xl`, the default profile; at about 110 KB it
+  does not fit `max`): `CREATE VIRTUAL TABLE ... USING fts3(...)` /
+  `fts4(...)` with every table option of SQLite's (`tokenize=simple |
+  porter | unicode61`, `prefix=`, `order=`, `content=`, `languageid=`,
+  `notindexed=`, `matchinfo=`, `compress=` / `uncompress=`), the enhanced
+  query syntax through MATCH, `snippet()`, `offsets()`, `matchinfo()`,
+  `optimize()`, the special INSERT commands, `PRAGMA integrity_check`,
+  RENAME and DROP, and the `fts4aux` and `fts3tokenize` modules. The shadow
+  tables are byte-compatible with SQLite's, so a file SQLite wrote with such
+  a table can now be read and written. New `SchemaKind`s:
+  `Fts4Definition`, `Fts4Query`, `Fts4Function` and `Fts4Constraint`.
+- FTS5 (with `fts5`): inside a transaction, `CREATE TABLE` / `INDEX` /
+  `VIEW`, `DROP TABLE` / `INDEX`, `ALTER TABLE`, `REINDEX` and `ANALYZE` now
+  flush the terms gathered so far, as in SQLite, so the segments are the
+  ones SQLite writes. `EXPLAIN QUERY PLAN` shows an OR of full-text
+  searches as `MULTI-INDEX OR`.
+- `ALTER TABLE ... RENAME TO` works on `dbstat` and `fts5vocab` tables,
+  and dropping a table that does not exist but has a shadow table's name
+  is "no such table" rather than "may not be dropped".
+
 ### Performance: table interior pages are written without a per-cell allocation
 
 - Rewriting a table B-tree interior page (on every leaf split) used to

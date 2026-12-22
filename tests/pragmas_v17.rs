@@ -432,10 +432,18 @@ fn list_pragmas_describe_this_build() {
         "rtree_i32",
         #[cfg(feature = "fts5")]
         "fts5vocab",
+        #[cfg(feature = "fts4")]
+        "fts4aux",
+        #[cfg(feature = "fts4")]
+        "fts3",
         #[cfg(feature = "fts5")]
         "fts5",
+        #[cfg(feature = "fts4")]
+        "fts4",
         #[cfg(feature = "rtree")]
         "rtree",
+        #[cfg(feature = "fts4")]
+        "fts3tokenize",
     ]
     .to_vec();
     let mut want = vec![

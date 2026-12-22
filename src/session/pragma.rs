@@ -1375,6 +1375,10 @@ impl<S: Storage> Connection<S> {
             let (tab, _) = found?;
             let mut cid = 0i64;
             for c in tab.cols.iter() {
+                #[cfg(feature = "fts4")]
+                if c.name.as_slice() == crate::vtab::FTS3_ROW {
+                    continue;
+                }
                 if c.hidden && !x {
                     continue;
                 }
@@ -2643,7 +2647,7 @@ impl<S: Storage> Statement<'_, S> {
                 self.conn.prag.writable_schema = boolean(arg);
                 // `RESET` reparses the schema (v0.17 review fix,
                 // `fts5_delete`: the fts5 tables' state goes).
-                #[cfg(feature = "fts5_delete")]
+                #[cfg(any(feature = "fts5_delete", feature = "fts4"))]
                 if eq_ci(arg, b"reset") {
                     self.conn.fts5_schema_reset();
                 }
@@ -2741,6 +2745,10 @@ impl<S: Storage> Statement<'_, S> {
         };
         // The tables (with their indexes) in hash order.
         let mut tables: AVec<CheckedTable> = AVec::new();
+        // The fts3 / fts4 tables, each with the count of tables before
+        // it (its module's xIntegrity; leaf `fts4`).
+        #[cfg(feature = "fts4")]
+        let mut fts3: AVec<(usize, AVec<u8>)> = AVec::new();
         {
             let ca = &self.conn.catalog_arena;
             for o in self.conn.hash_order().iter() {
@@ -2748,6 +2756,16 @@ impl<S: Storage> Statement<'_, S> {
                     Obj::Table(t) => (handle_bytes(ca, t.name), t.root),
                     Obj::Schema => (b"sqlite_master", 1),
                     Obj::View(_) => continue,
+                    #[cfg(feature = "fts4")]
+                    Obj::Vtab(v)
+                        if v.tab.as_ref().is_ok_and(|t| t.fts3.is_some())
+                            && only
+                                .as_ref()
+                                .is_none_or(|o| eq_ci(o.as_slice(), handle_bytes(ca, v.name))) =>
+                    {
+                        fts3.push((tables.len(), copy_vec(handle_bytes(ca, v.name))));
+                        continue;
+                    }
                     #[cfg(feature = "vtab")]
                     Obj::Vtab(_) => continue,
                 };
@@ -2841,7 +2859,16 @@ impl<S: Storage> Statement<'_, S> {
             }
         }
         // 3. Row checks.
+        #[cfg(feature = "fts4")]
+        let mut at = 0;
+        // (`enumerate` would grow the builds without `fts4`.)
+        #[cfg_attr(feature = "fts4", allow(clippy::explicit_counter_loop))]
         for (tname, root, _) in tables.iter() {
+            #[cfg(feature = "fts4")]
+            {
+                self.ft3_checks(&fts3, at, &mut out).await?;
+                at += 1;
+            }
             if out.stop || *root == 1 {
                 continue;
             }
@@ -2850,7 +2877,29 @@ impl<S: Storage> Statement<'_, S> {
                 break;
             }
         }
+        #[cfg(feature = "fts4")]
+        if self.deferred.is_none() {
+            self.ft3_checks(&fts3, tables.len(), &mut out).await?;
+        }
         Ok(out.finish(self.deferred.is_some()))
+    }
+
+    /// The findings of the fts3 / fts4 tables of `v` at place `at`.
+    #[cfg(feature = "fts4")]
+    async fn ft3_checks(
+        &mut self,
+        v: &AVec<(usize, AVec<u8>)>,
+        at: usize,
+        out: &mut Out,
+    ) -> Result<(), S::Error> {
+        for (_, n) in v.iter().filter(|x| x.0 == at) {
+            if !out.stop
+                && let Some(m) = self.ft3_check(n.as_slice()).await?
+            {
+                out.emit(m);
+            }
+        }
+        Ok(())
     }
 
     /// Check one table's rows: NOT NULL, STRICT types, CHECK

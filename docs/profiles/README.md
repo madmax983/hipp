@@ -61,6 +61,7 @@ identically.
 | `function_list`, `module_list`, `pragma_list`, `compile_options` | `pragma_lists` | | | ✓ | ✓ |
 | Cost-based join order, automatic indexes, Bloom filters, MULTI-INDEX OR, skip-scan, flattener | `planner` | | | | ✓ |
 | FTS5 contentless-delete tombstones, secure-delete | `fts5_delete` | | | | ✓ |
+| FTS3 / FTS4 full-text search, `fts4aux`, `fts3tokenize` | `fts4` | | | | ✓ |
 | `FileStorage`, system clock and zone, VACUUM INTO a file | `std` | add to any profile | | | |
 
 "(opt-in)" means the feature works on top of tiny without the rest of
