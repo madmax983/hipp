@@ -12,6 +12,8 @@
 //!   (tombstones) and `secure-delete`.
 //! - `temp_triggers`: TEMP triggers on main tables, whose bodies may
 //!   write main, TEMP and attached tables, undone together.
+//! - `functions`: SQL functions the application defines: scalar,
+//!   aggregate and window ones, and the REGEXP operator.
 //!
 //! The planner changes how fast a query runs, never what it returns:
 //! a `max` build answers every query here identically, in FROM order.
@@ -27,7 +29,10 @@ mod common;
 
 use common::{check, exec, exec_all, fails, plan, section};
 use hipp::storage::{AttachTarget, block_on};
-use hipp::{Config, Connection, MemStorage};
+use hipp::{
+    Aggregate, Config, Connection, Context, FunctionError, FunctionFlags, MemStorage, OwnedValue,
+    WindowAggregate,
+};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -51,6 +56,7 @@ fn main() {
         compound_merge(&mut db).await;
         fts5_delete(&mut db).await;
         temp_triggers(&mut db).await;
+        functions(&mut db).await;
     });
     println!("\nxl: ok");
 }
@@ -497,4 +503,99 @@ async fn temp_triggers(db: &mut Db) {
         .await
         .expect("open archive");
     check(&mut other, "SELECT item FROM gone", &["pen", "ink"]).await;
+}
+
+/// `product(x)`: the product of the values in a group or a frame.
+#[derive(Default)]
+struct Product(Vec<i64>);
+
+impl Aggregate for Product {
+    fn step(&mut self, c: &Context<'_>) -> Result<(), FunctionError> {
+        self.0.push(c.int(0));
+        Ok(())
+    }
+    fn finish(mut self, c: &Context<'_>) -> Result<OwnedValue, FunctionError> {
+        self.value(c)
+    }
+}
+
+impl WindowAggregate for Product {
+    fn inverse(&mut self, _: &Context<'_>) -> Result<(), FunctionError> {
+        self.0.remove(0); // the oldest row leaves the frame first
+        Ok(())
+    }
+    fn value(&mut self, _: &Context<'_>) -> Result<OwnedValue, FunctionError> {
+        let p = self.0.iter().try_fold(1_i64, |p, x| p.checked_mul(*x));
+        Ok(p.ok_or("product too large")?.into())
+    }
+}
+
+async fn functions(db: &mut Db) {
+    section("Application-defined functions (feature `functions`)");
+    // Deterministic: an index may hold its results.
+    db.create_scalar_function("initials", 1, FunctionFlags::DETERMINISTIC, |c| {
+        Ok(c.text(0).map(|t| {
+            t.split_whitespace()
+                .filter_map(|w| w.chars().next())
+                .collect::<String>()
+        }))
+    })
+    .expect("define initials");
+    exec_all(
+        db,
+        &[
+            "CREATE TABLE author (id INTEGER PRIMARY KEY, name TEXT, books INTEGER)",
+            "INSERT INTO author (name, books) VALUES ('Ursula Le Guin', 3), ('Iain Banks', 5), ('Octavia Butler', 4)",
+            "CREATE INDEX author_initials ON author(initials(name))",
+        ],
+    )
+    .await;
+    check(
+        db,
+        "SELECT initials(name) FROM author ORDER BY id",
+        &["ULG", "IB", "OB"],
+    )
+    .await;
+    plan(
+        db,
+        "SELECT name FROM author WHERE initials(name) = 'IB'",
+        &["SEARCH author USING INDEX author_initials (<expr>=?)"],
+    )
+    .await;
+    check(
+        db,
+        "SELECT name FROM author WHERE initials(name) = 'IB'",
+        &["Iain Banks"],
+    )
+    .await;
+    // `x REGEXP p` calls `regexp(p, x)`, which SQLite leaves to the
+    // application too. This one knows `^` alone.
+    db.create_scalar_function("regexp", 2, FunctionFlags::DETERMINISTIC, |c| {
+        let (Some(p), Some(x)) = (c.text(0), c.text(1)) else {
+            return Ok(None);
+        };
+        Ok(Some(match p.strip_prefix('^') {
+            Some(p) => x.starts_with(p),
+            None => x.contains(&p),
+        }))
+    })
+    .expect("define regexp");
+    check(
+        db,
+        "SELECT name FROM author WHERE name REGEXP '^O'",
+        &["Octavia Butler"],
+    )
+    .await;
+    // An aggregate that also takes an OVER clause.
+    db.create_window_function("product", 1, FunctionFlags::DETERMINISTIC, Product::default)
+        .expect("define product");
+    check(db, "SELECT product(books) FROM author", &["60"]).await;
+    check(
+        db,
+        "SELECT product(books) OVER (ORDER BY id ROWS 1 PRECEDING) FROM author",
+        &["3", "15", "20"],
+    )
+    .await;
+    // Its error ends the statement.
+    fails(db, "SELECT product(id * 4611686018427387904) FROM author").await;
 }

@@ -220,7 +220,9 @@ justify_over = 4096
 # main (#9, PR #94): measured 522,356.
 # -208 B (Bolt): table interior pages measure and write divider
 # varints without a per-cell allocation (bolt_overflow).
-ratchet = 522148
+# +104 B (v0.17, #67): layout (`query::resolve_agg` is its own function
+# so that `functions`, in xl, can share it).
+ratchet = 522252
 budget = 524288
 statics_budget = 8192
 justify_over = 16384
@@ -432,7 +434,8 @@ justify_over = 16384
 # +16 B (Bolt): table interior pages measure and write divider
 # varints without a per-cell allocation (bolt_overflow instructions
 # -9.8% at n=1000, dhat blocks -59.0%); codegen shift, tiny -160 B.
-ratchet = 1042272
+# +4 B (v0.17, #67): layout (`query::resolve_agg` is its own function).
+ratchet = 1042276
 budget = 1048576
 statics_budget = 8192
 justify_over = 32768
@@ -623,7 +626,10 @@ justify_over = 32768
 # (+14,336 B over #9's figure).
 # -24 B (Bolt): table interior pages measure and write divider
 # varints without a per-cell allocation (bolt_overflow).
-ratchet = 1164276
+# +32,504 B (v0.17, #67): the `functions` leaf (application-defined
+# scalar, aggregate and window functions: registry, lookup, the REGEXP
+# and MATCH operators, flags, errors; ADR 0010). STATUS.md.
+ratchet = 1196780
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768
