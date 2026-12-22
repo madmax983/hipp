@@ -589,6 +589,59 @@ impl<S: Storage> Connection<S> {
         Ok(names)
     }
 
+    /// `flatten_core` for an UPDATE ... FROM (v0.17, #99): the pin runs
+    /// it as `SELECT <SET expressions>, rowid FROM target, <FROM>
+    /// WHERE ...`, so its FROM subqueries, views and CTEs flatten and
+    /// take WHERE terms as a SELECT's do. `ast` is the FROM clause,
+    /// `plans` the target and its sources, `items` the SET expressions
+    /// and the target's rowid.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn flatten_update(
+        &self,
+        arena: &Arena,
+        target: crate::sql::FromSource,
+        ast: &[crate::sql::FromSource],
+        plans: &mut AVec<SourcePlan>,
+        cur: &mut crate::query::ScopeGroup,
+        items: &mut AVec<RExpr>,
+        filter: &mut Option<RExpr>,
+    ) -> Result<(), S::Error> {
+        if ast.iter().all(|f| f.derived.is_none()) {
+            return Ok(());
+        }
+        let mut stmt =
+            crate::sql::parser::star_select(target.table, None, None, AVec::new(), arena);
+        stmt.from.clear();
+        stmt.from.push(target);
+        for f in ast {
+            stmt.from.push(f.clone());
+        }
+        let mut p = Parts {
+            sources: plans,
+            cur,
+            items,
+            filter,
+            group_by: &mut AVec::new(),
+            having: &mut None,
+            order_by: &mut AVec::new(),
+            limit: &mut None,
+            result_names: &[],
+            result_named: &[],
+            has_agg: false,
+            raw: false,
+        };
+        // (The bodies to merge were planned with access paths, for the
+        // executor that joins them to each target row.)
+        for (i, f) in ast.iter().enumerate().filter(|(_, f)| f.flat) {
+            self.flat_raw.set(true);
+            let r = self.replan_flat(arena, f, &[], &mut p, i + 1);
+            self.flat_raw.set(false);
+            r?;
+        }
+        self.flatten_core(arena, &stmt, &[], (0, 0), p)?;
+        Ok(())
+    }
+
     /// The pin's `pushDownWhereTerms`: a WHERE term (or a term of the
     /// subquery's own inner / LEFT JOIN ON clause) that reads only the
     /// columns of a FROM subquery that is not flattened, by

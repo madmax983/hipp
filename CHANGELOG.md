@@ -18,6 +18,9 @@ All notable changes to hipp. Versions follow the milestones in
   gives them when SQLite walks an index. `max` keeps the whole-table reads.
 - With `planner` too, FROM subqueries, views and CTEs over another
   database's tables are flattened into the query that reads them.
+- `UPDATE ... FROM` a subquery, view or CTE is flattened as SQLite does it
+  (with `planner`, in one database too). When several source rows match one
+  target row, the row that wins is now SQLite's in the shapes this covers.
 - `INSERT INTO temp.t SELECT ...` reading main accepts bound parameters
   (it was refused), in every profile with `attach`.
 - `EXPLAIN QUERY PLAN` of a TEMP `INSERT ... SELECT` or `CREATE TEMP TABLE

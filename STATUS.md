@@ -32,34 +32,36 @@ expression indexes, `INDEXED BY`, automatic indexes, statistics and join
 order all apply. A storage error while serving is the statement's error; a
 statement dropped part-way leaves nothing to undo.
 
+UPDATE ... FROM (`planner`, any database) flattens its FROM subqueries,
+views and CTEs and pushes WHERE terms into the others
+(`Connection::flatten_update`), as the pin's SELECT for it does. When
+several source rows match one target row, the plan decides which wins, so
+this was a different answer, not only a slower plan.
+
 Also: FROM subqueries, views and CTEs over other databases' tables flatten
 (`Expander::foreign_table`; in main's queries too); a TEMP `INSERT ...
 SELECT` that reads main takes parameters (refused before) by running on
 the TEMP database; EXPLAIN QUERY PLAN describes the TEMP writes main feeds
 (it printed nothing) and prints a stored view's table names as the pin does.
 
-**Evidence.** `tests/attach_index_v17.rs`, 11 tests against the live
+**Evidence.** `tests/attach_index_v17.rs`, 12 tests against the live
 3.54.1 pin: 32 write shapes on five targets (file, `:memory:`, TEMP;
 qualified and not), each comparing the plan, the rows and the written
 table with its rowids; the same on a WAL, UTF-16, 1 KiB-page main with
 uncommitted changes; plans after ANALYZE, DROP INDEX and DROP TABLE;
-subqueries, views and CTEs; parameters; storage that waits, fails at
+subqueries, views and CTEs; ten UPDATE ... FROM shapes on a main, an
+attached and a TEMP table; parameters; storage that waits, fails at
 every read in turn, and statements dropped at every point. Correlated
 lookups over 2,000 rows stay within 60 device reads. About 50,000
 generated statements were compared with the pin and with the build before.
 
-**Size.** tiny +0, full +0, max +1,920 B, xl +8,072 B. In `max` the leaf
+**Size.** tiny +0, full +0, max +1,920 B, xl +8,568 B. In `max` the leaf
 measured +6,288 B, which left 16 B of its 1 MiB budget, so it is an `xl`
 leaf.
 
 **Honest gaps.**
 - `max` keeps the whole-table reads: the same values, but rows (and the
   rowids an unordered INSERT ... SELECT gives) in rowid / key order.
-- UPDATE ... FROM a view or subquery is still not flattened, in one
-  database or across several (v0.17's note below). When several source
-  rows match one target row, the one that wins can differ from the pin's.
-  Before this unit such an update across databases read its sources in
-  rowid order, which happened to agree more often.
 - `UPDATE` / `DELETE ... WHERE col = (SELECT ...)` scans the written table
   where the pin seeks it by an index on `col` (in one database too).
 - A main view written into a statement of another database takes a
@@ -8349,7 +8351,7 @@ is its measured figure.
   refused by the expansion's flattening rules (decided before the
   plan's simplification), so it stays a co-routine where the pin
   flattens it.
-- UPDATE ... FROM: no flattening or push-down (rows are the pin's, and
+- (closed in v0.17: #99) UPDATE ... FROM: no flattening or push-down (rows are the pin's, and
   unread columns are not computed; the plan keeps its co-routine).
 - Parent-INSERT child scans do not count INSERT triggers that would
   make the write multi-row in every case, nor the upsert's own

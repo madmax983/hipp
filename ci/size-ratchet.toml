@@ -629,13 +629,14 @@ justify_over = 32768
 # (+14,336 B over #9's figure).
 # -24 B (Bolt): table interior pages measure and write divider
 # varints without a per-cell allocation (bolt_overflow).
-# +8,072 B (v0.17, #99): the `attach_index` leaf (writes of attached
+# +8,568 B (v0.17, #99): the `attach_index` leaf (writes of attached
 # and TEMP tables plan their reads of other databases with those
 # databases' indexes and statistics and read them page by page
 # through their own pagers: `session::far`, `FarLink`), FROM
 # subqueries, views and CTEs over other databases' tables flattened,
+# UPDATE ... FROM flattened (`flatten_update`, +496 B)
 # and `max`'s +1,920 B.
-ratchet = 1172348
+ratchet = 1172844
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768

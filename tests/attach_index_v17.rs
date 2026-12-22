@@ -417,6 +417,50 @@ WITH q AS (SELECT * FROM aux.t) SELECT z FROM q WHERE y = 9
     same("flat", &s);
 }
 
+/// UPDATE ... FROM a subquery, view or CTE is flattened as a SELECT's
+/// is, in one database or across several: the plan, and which source
+/// row wins when several match.
+#[test]
+fn update_from_flattens() {
+    let mut s = lines(SETUP);
+    s.extend(lines(
+        "
+CREATE TABLE n(id INTEGER PRIMARY KEY, a TEXT, b INT);
+INSERT INTO n VALUES (1, '7', 5), (2, 'b', 2), (3, '9', 7), (4, '5', 1);
+CREATE INDEX na ON n(a DESC);
+CREATE TABLE own(x INTEGER PRIMARY KEY, y, z);
+INSERT INTO own SELECT * FROM aux.t;
+CREATE VIEW mv AS SELECT id, a, b, c FROM m WHERE b > 2;
+CREATE VIEW mj AS SELECT m.id AS id, n.a AS a, n.b AS b, m.c AS c FROM m JOIN n ON n.a = m.b;
+",
+    ));
+    for (t, bare) in [("own", "own"), ("aux.t", "t"), ("temp.tt", "tt")] {
+        for q in lines(
+            "
+UPDATE {T} SET z = mv.a FROM mv WHERE mv.b = {t}.y
+UPDATE {T} SET z = mv.id FROM mv WHERE mv.a > 'A'
+UPDATE {T} SET z = mv.b FROM mv WHERE mv.id < {t}.x
+UPDATE {T} SET z = mj.b FROM mj WHERE mj.id BETWEEN 2 AND 6
+UPDATE {T} SET z = mj.c FROM mj WHERE mj.a = {t}.y RETURNING x, z
+UPDATE {T} SET z = s.b FROM (SELECT * FROM m WHERE c > 1) AS s WHERE s.id >= 4
+UPDATE {T} SET z = s.b FROM (SELECT * FROM m WHERE c > 1) AS s, n WHERE n.b = s.b
+UPDATE {T} SET z = s.b FROM n LEFT JOIN (SELECT * FROM m WHERE b > 5) AS s ON s.b = n.b
+UPDATE {T} SET z = s.k FROM (SELECT max(id) AS k, b FROM m GROUP BY b) AS s WHERE s.b = {t}.y
+WITH q AS (SELECT id, b FROM m WHERE b > 2) UPDATE {T} SET z = q.id FROM q WHERE q.b = {t}.y
+",
+        ) {
+            let q = q.replace("{T}", t).replace("{t}", bare);
+            s.push("SAVEPOINT s".to_string());
+            s.push(format!("EXPLAIN QUERY PLAN {q}"));
+            s.push(q);
+            s.push(format!("SELECT * FROM {t}"));
+            s.push("ROLLBACK TO s".to_string());
+            s.push("RELEASE s".to_string());
+        }
+    }
+    same("update-from", &s);
+}
+
 /// The lent statistics are main's own: ANALYZE changes the plans.
 #[test]
 fn plans_follow_statistics_and_schema() {

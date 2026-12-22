@@ -4932,6 +4932,7 @@ impl<S: Storage> Connection<S> {
                 table,
                 alias,
                 indexed,
+                from.as_slice(),
                 from_plans.as_slice(),
                 &cur,
                 filter.as_ref(),
@@ -5030,7 +5031,8 @@ impl<S: Storage> Connection<S> {
     /// `planner`): the target and the FROM sources as one join,
     /// ordered by the join planner (`plan_join`), with the WHERE
     /// clause, the SET expressions and the target's rowid laid out
-    /// for that order. `None` when the planner does not take the
+    /// for that order, FROM subqueries flattened first
+    /// (`flatten_update`). `None` when the planner does not take the
     /// join: the FROM sources are then joined onto each target row in
     /// FROM order.
     #[cfg(feature = "planner")]
@@ -5042,6 +5044,7 @@ impl<S: Storage> Connection<S> {
         table: &crate::arena::ABytes,
         alias: &Option<crate::arena::ABytes>,
         indexed: Option<crate::sql::IndexHint>,
+        ast: &[crate::sql::FromSource],
         from: &[SourcePlan],
         cur: &crate::query::ScopeGroup,
         filter: Option<&RExpr>,
@@ -5092,6 +5095,9 @@ impl<S: Storage> Connection<S> {
         }
         items.push(RExpr::Rowid(scope.first_src));
         let mut filt = filter.cloned();
+        self.flatten_update(
+            arena, target, ast, &mut plans, &mut scope, &mut items, &mut filt,
+        )?;
         let joined = self.plan_join(
             arena,
             &mut plans,

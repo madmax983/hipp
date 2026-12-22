@@ -7621,7 +7621,12 @@ pub fn parse_trigger_step_tokens<E>(
 /// `SELECT *[, extra ...] FROM table [AS alias] [WHERE filter]` as an
 /// AST (v0.16, `triggers`): the rows an UPDATE / DELETE of a view
 /// hands its INSTEAD OF triggers.
-#[cfg(any(feature = "triggers", feature = "rtree", feature = "fts5"))]
+#[cfg(any(
+    feature = "triggers",
+    feature = "rtree",
+    feature = "fts5",
+    feature = "planner"
+))]
 pub fn star_select(
     table: ABytes,
     alias: Option<ABytes>,
