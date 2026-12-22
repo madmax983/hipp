@@ -1969,9 +1969,12 @@ impl<S: Storage> Connection<S> {
             None => self.pager.storage().open_attached(target),
         };
         let Some(storage) = storage else {
-            return Err(Error::Schema {
-                kind: SchemaKind::CannotOpenDatabase,
-            });
+            let kind = SchemaKind::CannotOpenDatabase;
+            #[cfg(feature = "sql")]
+            self.env
+                .notes
+                .note(kind, &[b"unable to open database: ", file]);
+            return Err(Error::Schema { kind });
         };
         // A file this connection already has open is refused: two
         // pagers over one file would each cache pages the other

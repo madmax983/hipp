@@ -15,6 +15,70 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### Parity: the rest of the shell (2026-12-22, issue #65)
+
+**Built** (`hipp-cli`, from `src/shell.c.in` and `ext/qrf/qrf.c` at
+3.54.1). The commands the shell refused: `.import` (`import`), `.backup`
+/ `.save` / `.restore` / `.clone` / `.connection` and every `.open`
+option that needs no VFS (`files`), `.output` / `.once` / `.excel` /
+`.www` with their options (`output`), `.testcase` / `.check`
+(`testcase`), `.trace` (`trace`), `.sha3sum` / `.selftest` with
+`sha3()` / `sha3_query()` (`sha3`), `.prompt` (`prompt`), `.dbtotxt`,
+`.shell`, `.cd`, `.explain`, `.crlf`, `.timeout`, `.limit` changes, and
+the pin's prefix rules. Every `.mode` name and option (`mode`,
+`render`). The command line in the pin's two passes, the start-up file
+and the `-init` one (`options`). Script bytes that are not UTF-8
+(`scan`). The database is one `Store` (`store`), a file or memory, so
+either attaches the other, and `ATTACH` reads URIs.
+
+Library, found on the way: parameters in a table-valued function's
+arguments were never bound (`sql::bind`; a silent wrong answer, so fixed
+ungated); `Connection::backup_image` / `restore_image` /
+`set_depth_limits` (`session::backup`), `Storage::is_read_only`,
+`FileStorage::open_read_only`; a failed ATTACH names its file.
+
+Fixed in the old commands, found with random scripts: `.tables` left out
+virtual tables; `.schema`, `.fullschema`, `.tables`, `.indexes` and
+`.dump` did not follow the mode's escapes, limits, headers, row count and
+`--multiinsert`.
+
+**Evidence.** `hipp-cli/tests/cli_v17_shell_parity.rs`: about 500 scripts
+and command lines compared with the live pin's shell (stdout, stderr,
+status, files made), each test listing every case that differs.
+`cli_v17_shell.rs` compares `.help X` for every command. The previous
+shell's binary as `HIPP_ORACLE` over `cargo test -p hipp-cli`: nothing
+it printed changed but `.help`. `tests/shell_api_v17.rs`: the library
+part, with images that are no database and a read-only file unchanged
+byte for byte.
+
+**Size.** tiny +0, full +104 B, max +160 B, xl +168 B (the binding fix,
+the read-only check, ATTACH's message).
+
+**Honest gaps.**
+- Refused by name for want of anything behind them: `.auth .dbconfig
+  .diskused .expert .filectrl .imposter .intck .lint .load .progress
+  .testctrl .vfsinfo .vfslist .vfsname`, `.log FILE`, `.stats on`, `.eqp
+  trigger|full`, `--append`, and `-append -eqpfull -memtrace -pcachetrace
+  -safe -stats -vfs -vfstrace`. `.limit` changes only the depth limits
+  and `worker_threads`.
+- `EXPLAIN QUERY PLAN` rows shown raw (`.explain off`) have hipp's node
+  ids, not the pin's bytecode addresses. `.import`'s messages for an
+  unknown `--schema` and for a view are the library's, which leave the
+  name out.
+- After `--ifmt` / `--fpfmt` with `--once`, `.tables` or `.indexes` the pin
+  reads freed memory (`modeDup`; an assertion where they are on) and loses
+  the format; hipp keeps it. In `split` mode with widths set the pin can
+  loop for ever; hipp does not.
+- `.databases` shows no `temp` line after `.indexes` or `.fullschema`
+  (the pin opens its TEMP database to run them).
+- `.databases` shows no `read-txn`; `.trace` shows no trigger statements
+  or the shell's own; `.dbtotxt` works where the pinned build has no
+  `sqlite_dbpage`.
+- A pragma function whose argument is another table's column
+  (`pragma_table_info(t.name)`) is still refused; `.sha3sum`'s text
+  check does without.
+- The same file attached twice to one connection is still refused.
+
 ### Parity: TEMP triggers on main tables (2026-12-14, issue #57, first part)
 
 **Built** (new `xl` leaf `temp_triggers` = `triggers` + `attach`; ADR

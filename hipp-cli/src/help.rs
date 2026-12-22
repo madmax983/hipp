@@ -1,13 +1,30 @@
-//! `.help` (v0.17, `shell` unit): the pinned shell's help text for the
-//! dot-commands hipp implements, verbatim (the pin's `azHelp` entries
-//! and its `.mode` / `.output` / `.once` usage texts, captured from the
-//! live pin), and its lookup rules.
+//! `.help` (v0.17): the pinned shell's help text, verbatim (its `azHelp`
+//! entries and the usage texts of its larger commands), and its lookup
+//! rules. It lists every command the pin's build has, also the few hipp
+//! refuses by name when they are run (`crate::shell`).
 
-/// The pin's help entries for the commands hipp has, in its order: a
-/// first line (`.name ...`) and its detail lines (indented).
-pub const ENTRIES: &str = r#".bail on|off             Stop after hitting an error.  Default OFF
+/// The pin's help entries (`azHelp`, as its build has them): for each
+/// command a first line (`.name ...`, or `,name ...` for one the pin does
+/// not list) and its detail lines (indented).
+pub const ENTRIES: &str = r#".auth ON|OFF             Show authorizer callbacks
+   Options:
+     --deny GLOB           Return SQLITE_DENY if pattern matches
+     --ignore GLOB         Return SQLITE_IGNORE if pattern matches
+.backup ?DB? FILE        Backup DB (default "main") to FILE
+   Options:
+       --append            Use the appendvfs
+       --async             Write to FILE without journal and fsync()
+.bail on|off             Stop after hitting an error.  Default OFF
+.cd DIRECTORY            Change the working directory to DIRECTORY
 .changes on|off          Show number of rows changed by SQL
+.check OPTIONS ...       Verify the results of a .testcase
+.clone NEWDB             Clone data into NEWDB from the existing database
+.connection [close] [#]  Open or close an auxiliary database connection
+.crlf ?on|off?           Whether or not to use \r\n line endings
 .databases               List names and files of attached databases
+.dbconfig ?op? ?val?     List or change sqlite3_db_config() options
+.dbtotxt                 Hex dump of the database file
+.diskused ?SCHEMA?       Report database space and size stats
 .dump ?OBJECTS?          Render database content as SQL
    Options:
      --data-only            Output only INSERT statements
@@ -20,16 +37,32 @@ pub const ENTRIES: &str = r#".bail on|off             Stop after hitting an erro
 .eqp on|off|full|...     Enable or disable automatic EXPLAIN QUERY PLAN
    Other Modes:
       trigger               Like "full" but also show trigger bytecode
+.excel                   Display the output of next command in spreadsheet
+   --bom                   Put a UTF8 byte-order mark on intermediate file
 .exit ?CODE?             Exit this program with return-code CODE
+.expert                  EXPERIMENTAL. Suggest indexes for queries
+.explain ?on|off|auto?   Change the EXPLAIN formatting mode.  Default: auto
+.filectrl CMD ...        Run various sqlite3_file_control() operations
+   --schema SCHEMA         Use SCHEMA instead of "main"
+   --help                  Show CMD details
 .fullschema ?--indent?   Show schema and the content of sqlite_stat tables
 .headers on|off          Turn display of headers on or off
 .help ?-all? ?PATTERN?   Show help text for PATTERN
+.import FILE TABLE       Import data from FILE into TABLE
+.imposter INDEX TABLE    Create imposter table TABLE on index INDEX
 .indexes ?PATTERN?       Show names of indexes matching PATTERN
    -a|--all                Also show system-generated indexes
    --expr                  Show only expression indexes
    --sys                   Show only system-generated indexes
+.intck ?STEPS?           Run an incremental integrity check on the db
 .limit ?LIMIT? ?VAL?     Display or change the value of an SQLITE_LIMIT
+.lint OPTIONS            Report potential schema issues.
+     Options:
+        fkey-indexes     Find missing foreign key indexes
+.load FILE ?ENTRY?       Load an extension library
+.log FILE|on|off         Turn logging on or off.  FILE can be stderr/stdout
 .mode ?MODE? ?OPTIONS?   Set output mode
+.nonce STRING            Suspend safe mode for one command if nonce matches
 .nullvalue STRING        Use STRING in place of NULL values
 .once ?OPTIONS? ?FILE?   Output for the next SQL command only to FILE
 .open ?OPTIONS? ?FILE?   Close existing database and reopen FILE
@@ -53,20 +86,138 @@ pub const ENTRIES: &str = r#".bail on|off             Stop after hitting an erro
                            PARAMETER should start with one of: $ : @ ?
    unset PARAMETER         Remove PARAMETER from the binding table
 .print STRING...         Print literal STRING
+.progress N              Invoke progress handler after every N opcodes
+   --limit N                 Interrupt after N progress callbacks
+   --once                    Do no more than one progress interrupt
+   --quiet|-q                No output except at interrupts
+   --reset                   Reset the count for each input and interrupt
+   --timeout S               Halt after running for S seconds
+.prompt MAIN CONTINUE    Replace the standard prompts
+   --hard-reset              Unset SQLITE_PS1/2 and then --reset
+   --no-color                Disable color prompts. Use --color to re-enable
+   --reset                   Revert to default prompts
+   --show                    Show the current prompt strings
+   --                        No more options. Subsequent args are prompts
 .quit                    Stop interpreting input stream, exit if primary.
 .read FILE               Read input from FILE or command output
     If FILE begins with "|", it is a command that generates the input.
+.restore ?DB? FILE       Restore content of DB (default "main") from FILE
+.save ?OPTIONS? FILE     Write database to FILE (an alias for .backup ...)
+.scanstats on|off|est    Turn sqlite3_stmt_scanstatus() metrics on or off
 .schema ?PATTERN?        Show the CREATE statements matching PATTERN
    Options:
       --indent             Try to pretty-print the schema
       --nosys              Omit objects whose names start with "sqlite_"
+,selftest ?OPTIONS?      Run tests defined in the SELFTEST table
+    Options:
+       --init               Create a new SELFTEST table
+       -v                   Verbose output
+,separator COL ?ROW?     Change the column and row separators
+.sha3sum ...             Compute a SHA3 hash of database content
+    Options:
+      --schema              Also hash the sqlite_schema table
+      --sha3-224            Use the sha3-224 algorithm
+      --sha3-256            Use the sha3-256 algorithm (default)
+      --sha3-384            Use the sha3-384 algorithm
+      --sha3-512            Use the sha3-512 algorithm
+    Any other argument is a LIKE pattern for tables to hash
+.shell CMD ARGS...       Run CMD ARGS... in a system shell
+,show                    Show the current values for various settings
+.stats ?ARG?             Show stats or turn stats on or off
+   off                      Turn off automatic stat display
+   on                       Turn on automatic stat display
+   stmt                     Show statement stats
+   vmstep                   Show the virtual machine step count only
+.system CMD ARGS...      Run CMD ARGS... in a system shell
 .tables ?TABLE?          List names of tables matching LIKE pattern TABLE
+.testcase NAME           Begin a test case.
+,testctrl CMD ...        Run various sqlite3_test_control() operations
+                           Run ".testctrl" with no arguments for details
+.timeout MS              Try opening locked tables for MS milliseconds
 .timer on|off|once       Turn SQL timer on or off.
+.trace ?OPTIONS?         Output each SQL statement as it is run
+    FILE                    Send output to FILE
+    stdout                  Send output to stdout
+    stderr                  Send output to stderr
+    off                     Disable tracing
+    --expanded              Expand query parameters
+    --plain                 Show SQL as it is input
+    --stmt                  Trace statement execution (SQLITE_TRACE_STMT)
+    --profile               Profile statements (SQLITE_TRACE_PROFILE)
+    --row                   Trace each row (SQLITE_TRACE_ROW)
+    --close                 Trace connection close (SQLITE_TRACE_CLOSE)
 .version                 Show source, library and compiler versions
+.vfsinfo ?AUX?           Information about the top-level VFS
+.vfslist                 List all available VFSes
+.vfsname ?AUX?           Print the name of the VFS stack
+,width NUM1 NUM2 ...     Set minimum column widths for columnar output
+     Negative values right-justify
+.www                     Display output of the next command in web browser
+    --plain                 Show results as text/plain, not as HTML
 "#;
 
-/// `.help mode`: the pin's usage text.
-pub const USAGE_MODE: &str = r#"USAGE: .mode [MODE] [OPTIONS]
+/// The usage text of the commands that have one, shown instead of their
+/// entry.
+const USAGE: [(&str, &str); 7] = [
+    (
+        ".check",
+        r#"USAGE: .check [OPTIONS] PATTERN
+
+Verify results of commands since the most recent .testcase command.
+Restore output to the console, unless --keep is used.
+
+If PATTERN starts with "<<ENDMARK" then the actual pattern is taken from
+subsequent lines of text up to the first line that begins with ENDMARK.
+All pattern lines and the ENDMARK are discarded.
+
+Options:
+  --exact                Do an exact comparison including leading and
+                         trailing whitespace.
+  --glob                 Treat PATTERN as a GLOB
+  --keep                 Do not reset the testcase.  More .check commands
+                         will follow.
+  --notglob              Output should not match PATTERN
+  --show                 Write testcase output to the screen, for debugging.
+"#,
+    ),
+    (
+        ".import",
+        r#"USAGE: .import [OPTIONS] FILE TABLE
+
+Import CSV or similar text from FILE into TABLE.  If TABLE does
+not exist, it is created using the first row of FILE as the column
+names.  If FILE begins with "|" then it is a command that is run
+and the output from the command is used as the input data.  If
+FILE begins with "<<" followed by a label, then content is read from
+the script until the first line that matches the label.
+
+The content of FILE is interpreted using RFC-4180 ("CSV") quoting
+rules unless the current mode is "ascii" or "tabs" or unless one
+the --ascii option is used.
+
+The column and row separators must be single ASCII characters.  If
+multiple characters or a Unicode character are specified for the
+separators, then only the first byte of the separator is used.  Except,
+if the row separator is \n and the mode is not --ascii, then \r\n is
+understood as a row separator too.
+
+Options:
+  --ascii         Do not use RFC-4180 quoting.  Use \037 and \036
+                  as column and row separators on input, unless other
+                  delimiters are specified using --colsep and/or --rowsep
+  --colsep CHAR   Use CHAR as the column separator.
+  --csv           Input is standard RFC-4180 CSV.
+  --esc CHAR      Use CHAR as an escape character in unquoted CSV inputs.
+  --qesc CHAR     Use CHAR as an escape character in quoted CSV inputs.
+  --rowsep CHAR   Use CHAR as the row separator.
+  --schema S      When creating TABLE, put it in schema S
+  --skip N        Ignore the first N rows of input
+  -v              Verbose mode
+"#,
+    ),
+    (
+        ".mode",
+        r#"USAGE: .mode [MODE] [OPTIONS]
 
 Change the output mode to MODE and/or apply OPTIONS to the output mode.
 Arguments are processed from left to right.  If no arguments, show the
@@ -138,10 +289,31 @@ Options:
   --wordwrap BOOLEAN       Enable/disable word wrapping
   --wrap N                 Wrap columns wider than N characters
   --ww                     Shorthand for "--wordwrap on"
-"#;
+"#,
+    ),
+    (
+        ".once",
+        r#"USAGE: .once [OPTIONS] FILE ...
 
-/// `.help output`: the pin's usage text.
-pub const USAGE_OUTPUT: &str = r#"USAGE: .output [OPTIONS] [FILE]
+Write the output for the next line of SQL or the next dot-command into
+FILE.  If FILE begins with "|" then it is a program into which output
+is written. The FILE argument should be omitted if one of the -e, -w,
+or -x options is used.
+
+Options:
+  -e                Capture output into a temporary file then bring up
+                    a text editor on that temporary file.
+  --plain           Use plain text rather than HTML tables with -w
+  -w                Capture output into an HTML file then bring up that
+                    file in a web browser
+  -x                Show the output in a spreadsheet.  Output is
+                    written to a temp file as CSV then the spreadsheet
+                    is launched when
+"#,
+    ),
+    (
+        ".output",
+        r#"USAGE: .output [OPTIONS] [FILE]
 
 Begin redirecting output to FILE.  Or if FILE is omitted, revert
 to sending output to the console.  If FILE begins with "|" then
@@ -171,43 +343,50 @@ Options:
   -x                Show the output in a spreadsheet.  Output is
                     written to a temp file as CSV then the spreadsheet
                     is launched when
-"#;
+"#,
+    ),
+    (
+        ".stats",
+        r#"USAGE: .stats [OPTIONS] ...
 
-/// `.help once`: the pin's usage text.
-pub const USAGE_ONCE: &str = r#"USAGE: .once [OPTIONS] FILE ...
-
-Write the output for the next line of SQL or the next dot-command into
-FILE.  If FILE begins with "|" then it is a program into which output
-is written. The FILE argument should be omitted if one of the -e, -w,
-or -x options is used.
+Show status information about the database and database connection.
+The stats setting is persistent, unless the --once option is used.
+Options are cumulative and are processed from left to right.
+If no options are given, that is the same as ".stats all --once".
 
 Options:
-  -e                Capture output into a temporary file then bring up
-                    a text editor on that temporary file.
-  --plain           Use plain text rather than HTML tables with -w
-  -w                Capture output into an HTML file then bring up that
-                    file in a web browser
-  -x                Show the output in a spreadsheet.  Output is
-                    written to a temp file as CSV then the spreadsheet
-                    is launched when
-"#;
+  all          Show all available stats.
+  io           Show I/O stats (Linux only).
+  mem          Show basic memory usage.
+  off          Show nothing.  Turn off stat display.
+  on           Shorthand for "stmt xmem".
+  --once       Show the stats once. Do not change the default stats display.
+  reset        Reset "max" values after next display of each that value.
+  stmt         Show information about the last SQL statement.
+  vmstep       Show the number of virtual machine steps taken.
+  xmem         Show detailed memory status information
+  xstmt        Show details about each SQL statement
+"#,
+    ),
+    (
+        ".testcase",
+        r#"USAGE: .testcase [OPTIONS] NAME
 
-/// The extended usage text a command has instead of its entry.
-fn usage_of(first_line: &str) -> Option<&'static str> {
-    let name = first_line.split(' ').next().unwrap_or("");
-    match name {
-        ".mode" => Some(USAGE_MODE),
-        ".output" => Some(USAGE_OUTPUT),
-        ".once" => Some(USAGE_ONCE),
-        _ => None,
-    }
-}
+Start a new test case identified by NAME.  All output
+through the next ".check" command is captured for comparison. See the
+".check" command for additional informatioon.
+
+Options:
+  --error-prefix TEXT       Change error message prefix text to TEXT
+"#,
+    ),
+];
 
 /// The entries: each a first line and its detail lines.
 fn entries() -> Vec<Vec<&'static str>> {
     let mut out: Vec<Vec<&str>> = Vec::new();
     for l in ENTRIES.lines() {
-        if l.starts_with('.') || out.is_empty() {
+        if l.starts_with(['.', ',']) || out.is_empty() {
             out.push(vec![l]);
         } else if let Some(e) = out.last_mut() {
             e.push(l);
@@ -216,54 +395,52 @@ fn entries() -> Vec<Vec<&'static str>> {
     out
 }
 
-/// `.help [PATTERN]` as the pin answers it: every first line with no
-/// pattern (or `-a`, `-all`, `--all`); the entries whose first line
-/// globs `.PATTERN*` (case-sensitive), with the details (or the usage
-/// text) when only one does; else every entry with a line LIKE
-/// `%PATTERN%`; else `Nothing matches`.
+/// `.help [PATTERN]` as the pin answers it: the listed commands' first
+/// lines with no pattern (or `-a`, `-all`, `--all`); with `0`, the
+/// entries of the unlisted ones; else the listed commands whose first
+/// line globs `.PATTERN*` (case-sensitive), with the details (or the
+/// usage text) when only one does; else every listed entry with a line
+/// LIKE `%PATTERN%`; else `Nothing matches`.
 pub fn help(pattern: Option<&str>) -> String {
     let all = entries();
     let mut out = String::new();
+    let mut put = |l: &str| {
+        out.push_str(l);
+        out.push('\n');
+    };
     let pat = match pattern {
-        None | Some("-a" | "-all" | "--all") => {
-            for e in &all {
-                out.push_str(e[0]);
-                out.push('\n');
+        None | Some("-a" | "-all" | "--all") => "",
+        Some("0") => {
+            for e in all.iter().filter(|e| e[0].starts_with(',')) {
+                put(&e[0].replacen(',', ".", 1));
+                e[1..].iter().for_each(|l| put(l));
             }
             return out;
         }
         Some(p) => p.strip_prefix('.').unwrap_or(p),
     };
-    let glob_pat = format!(".{pat}*");
-    let hits: Vec<&Vec<&str>> = all
-        .iter()
-        .filter(|e| glob(glob_pat.as_bytes(), e[0].as_bytes()))
-        .collect();
-    if hits.len() == 1 {
-        let e = hits[0];
-        if let Some(u) = usage_of(e[0]) {
-            return u.to_string();
+    let start = format!(".{pat}*");
+    let globs = |s: &str| glob(start.as_bytes(), s.as_bytes());
+    let hits: Vec<usize> = (0..all.len()).filter(|i| globs(all[*i][0])).collect();
+    if let [i] = hits.as_slice() {
+        if let Some((_, text)) = USAGE.iter().find(|u| globs(u.0)) {
+            return (*text).to_string();
         }
-        for l in e {
-            out.push_str(l);
-            out.push('\n');
-        }
+        // (The pin's loop stops short of its table's last line.)
+        let e = &all[*i];
+        let last = i + 1 == all.len() && e.len() > 1;
+        e[..e.len() - usize::from(last)].iter().for_each(|l| put(l));
         return out;
     }
     if !hits.is_empty() {
-        for e in hits {
-            out.push_str(e[0]);
-            out.push('\n');
-        }
+        hits.iter().for_each(|i| put(all[*i][0]));
         return out;
     }
-    let like_pat = format!("%{pat}%");
-    for e in &all {
-        if e.iter().any(|l| like(like_pat.as_bytes(), l.as_bytes())) {
-            for l in e {
-                out.push_str(l);
-                out.push('\n');
-            }
+    let pat = pattern.unwrap_or("");
+    let part = format!("%{pat}%");
+    for e in all.iter().filter(|e| e[0].starts_with('.')) {
+        if e.iter().any(|l| like(part.as_bytes(), l.as_bytes())) {
+            e.iter().for_each(|l| put(l));
         }
     }
     if out.is_empty() {

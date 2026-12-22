@@ -131,6 +131,10 @@ let mut db = Connection::open(storage, Config::default()).await?;
 
 Sidecars are named as SQLite names them: `app.db-journal`, and with `wal`
 `app.db-wal`. `FileStorage::anonymous(memory)` is a private temporary file.
+`FileStorage::open_read_only(path)` (feature `sql`) opens an existing file without write
+access: a statement that writes to it, or to a file it attaches, fails with
+`Schema { kind: ReadOnlyDatabase }`, while its TEMP tables still work. (Your
+own `Storage` gets the same by returning `true` from `is_read_only`.)
 See [`examples/file_db.rs`](../examples/file_db.rs).
 
 ### Your own
@@ -435,7 +439,9 @@ How memory works:
   `max_expr_depth`, `max_parser_depth`, `max_nesting` (views / CTEs) and
   `max_trigger_depth`. The defaults fit a 2 MiB thread in a release build.
   `Config::stack_budget(bytes)` derives limits from the stack you have.
-  `depth_limits(expr, parser)` sets them directly.
+  `depth_limits(expr, parser)` sets them directly, and
+  `db.set_depth_limits(expr, parser, trigger)` changes them on an open
+  connection (feature `sql`).
 - `max_vtab_rows` (feature `vtab`) caps how many virtual-table rows a
   statement may hold in memory at once (so `generate_series(1)` cannot
   exhaust the heap).
@@ -609,6 +615,13 @@ let cfg = Config::default()
 - `Config::vacuum_into(writer)` (feature `sql`) is called with the target
   name and the finished image when `VACUUM INTO 'name'` runs. Under `std` the
   default writes a new file and refuses one that already holds data.
+- **Backup** (feature `sql`): `db.backup_image(b"main")` returns the bytes of
+  the database file as last committed, WAL included, and
+  `db.restore_image(b"main", bytes)` replaces a database with such an image in
+  one crash-safe transaction. The two connections may have different storage,
+  so this also moves a database between a file and memory. Both take an
+  attached name, and both fail with `Error::OperationInFlight` inside a
+  transaction.
 - **ATTACH** (feature `attach`): `db.set_attach_hook(|target| ...)` maps the
   name in `ATTACH 'name' AS x` (`AttachTarget::File(name)`, `Memory`,
   `Temporary`) to storage of the main database's type, or returns `None` for

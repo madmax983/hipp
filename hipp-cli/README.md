@@ -6,12 +6,9 @@ modes, dot-commands and error messages. Its output can be diffed byte for
 byte against the real shell's, and its main job is the differential test
 suite (`hipp-cli/tests/`). It also works for exploring a database.
 
-An SQL error prints the pin's line (`Parse error near line 3: near ";":
-syntax error`, `Error in 2nd command line argument: UNIQUE constraint
-failed`,
-with the `^--- error here` context of a parse error). Where the pin's
-message names an object (`no such table: t`), hipp's leaves the name
-out, and only a parse error carries the context lines.
+An SQL error prints the pin's line (`Parse error near line 3: no such
+column: bad`, `Error in 2nd command line argument: UNIQUE constraint failed:
+t.a`), with the `^--- error here` context where the pin shows it.
 
 It is a separate `std` crate in the workspace, built on the default (`xl`)
 profile. It adds 0 bytes to the core library's builds.
@@ -53,56 +50,82 @@ $ printf '.mode json\nSELECT * FROM t;\n' | hipp demo.db
 {"a":2,"b":null}]
 ```
 
-**Interactive.** Run `hipp demo.db` in a terminal. There is no line editing.
+**Interactive.** Run `hipp demo.db` in a terminal. The prompts are the
+pin's (`.prompt` changes them). There is no line editing.
 
 ## Options
 
-These are taken, as the `sqlite3` shell takes them (each also spelled `--x`):
+The command line is the `sqlite3` shell's (each option also spelled `--x`).
+`-help` prints the whole list.
 
 | option | |
 |---|---|
 | `-help`, `-version` | usage, and `3.54.1 ... hipp-0.16.0` |
 | `-list`, `-csv`, `-column`, `-line`, `-box`, `-markdown`, `-table`, `-quote`, `-json`, `-tabs`, `-ascii`, `-html`, `-psql` | the output mode |
-| `-header`, `-noheader` | column headers on or off |
-| `-separator SEP`, `-newline SEP`, `-nullvalue TEXT` | output formatting |
-| `-cmd COMMAND` | run COMMAND before reading stdin |
-| `-bail` | stop at the first error |
-| `-echo` | print each input before running it |
-| `-batch` | force batch I/O |
-| `-noinit` | do not read `~/.sqliterc` |
+| `-header`, `-noheader`, `-separator SEP`, `-newline SEP`, `-nullvalue TEXT`, `-escape MODE`, `-screenwidth N` | output formatting |
+| `-readonly`, `-ifexists`, `-nofollow`, `-deserialize`, `-maxsize N` | how the database is opened |
+| `-cmd COMMAND`, `-init FILE`, `-noinit` | what runs first. A start-up file is read as the pin reads it |
+| `-bail`, `-echo`, `-eqp`, `-batch`, `-interactive` | how input runs |
 | `--`, `-` | end of options |
 
-`-help` prints the `sqlite3` shell's full option list. The options not in the
-table above (`-readonly`, `-vfs`, `-deserialize`, `-safe`, ...) are refused
-by name:
+A database may be named by a URI: `file:demo.db?mode=ro`.
+
+The options that set SQLite's own memory use (`-heap`, `-mmap`, `-pagecache`,
+`-lookaside`, `-threadsafe`) are read and change nothing. These are refused
+by name: `-append`, `-eqpfull`, `-memtrace`, `-pcachetrace`, `-safe`,
+`-stats`, `-vfs`, `-vfstrace`.
 
 ```text
-$ hipp -readonly demo.db "SELECT 1"
-hipp: Error: option not supported by hipp: -readonly
+$ hipp -safe demo.db "SELECT 1"
+hipp: Error: option not supported by hipp: -safe
 ```
 
 ## Dot-commands
 
+A command may be shortened wherever the pin's shell takes the short form
+(`.ta`, `.sc`, `.h`).
+
 | command | |
 |---|---|
-| `.tables [PATTERN]`, `.indexes [TABLE]` | list tables / indexes |
-| `.schema [--indent] [--nosys] [PATTERN]`, `.fullschema` | show the schema (LIKE / GLOB patterns) |
-| `.dump [--data-only] [--nosys] [--preserve-rowids] [--newlines] [TABLE]` | SQL text that recreates the database |
-| `.databases` | the main, temp and attached databases |
-| `.open FILE` | open another database |
-| `.read FILE` | run a script |
-| `.mode MODE` | `list`, `csv`, `column`, `line`, `box`, `markdown`, `table`, `quote`, `json`, `tabs`, `insert`, `ascii`, `html`, `tcl`, `c`, `jatom`, `jobject`, `qbox`, `psql`, `count`, `off` |
-| `.headers on\|off`, `.separator`, `.nullvalue`, `.width` | formatting |
-| `.output [FILE]`, `.once FILE` | send output to a file |
-| `.parameter set\|unset\|clear\|list\|init` | bound parameters, bound by name as the `sqlite3` shell binds them |
-| `.print`, `.echo`, `.bail`, `.changes`, `.timer`, `.limit`, `.show` | the shell's settings and helpers |
-| `.eqp on\|off` | show each statement's query plan before it runs |
-| `.version` | the version lines |
-| `.help [PATTERN]` | help text |
+| `.tables`, `.indexes`, `.schema`, `.fullschema`, `.databases` | the schema |
+| `.dump`, `.sha3sum`, `.dbtotxt`, `.selftest` | the content, as SQL, a hash, a hex dump, or checked |
+| `.import FILE TABLE` | load CSV or other separated text, from a file, a command (`"\|cmd"`) or the script itself (`<<END`) |
+| `.open`, `.connection`, `.backup`, `.save`, `.restore`, `.clone` | databases and copies of them |
+| `.mode`, `.headers`, `.separator`, `.nullvalue`, `.width`, `.crlf` | formatting: every output mode of the pin, and every `.mode` option |
+| `.output`, `.once`, `.excel`, `.www` | where output goes: a file, a command, a spreadsheet, a browser |
+| `.testcase`, `.check` | test scripts |
+| `.parameter` | bound parameters, bound by name |
+| `.read`, `.shell`, `.system`, `.cd`, `.print` | scripts and the system |
+| `.echo`, `.bail`, `.changes`, `.timer`, `.eqp on\|off`, `.explain`, `.trace`, `.show`, `.limit`, `.timeout`, `.prompt`, `.version`, `.help` | settings and helpers |
 | `.exit [N]`, `.quit` | leave |
 
-`.import` is not implemented, and nor are the shell's other commands. They
-are refused by name.
+### What is refused
+
+These need something hipp does not have. Each is refused by name (`Error:
+.expert is not supported by hipp`), and `.help` lists them because the pin's
+does:
+
+- `.auth`, `.dbconfig`, `.diskused`, `.expert`, `.filectrl`, `.imposter`,
+  `.intck`, `.lint`, `.load`, `.progress`, `.testctrl`, `.vfsinfo`,
+  `.vfslist`, `.vfsname`;
+- `.log` to a file, `.stats on`, `.eqp trigger` and `.eqp full` (hipp has no
+  bytecode to list), and `--append` on `.open` and `.backup`;
+- `.limit` changes `expr_depth`, `parser_depth`, `trigger_depth` and
+  `worker_threads` only.
+
+`.recover`, `.dbinfo`, `.archive`, `.session`, `.iotrace` and `.unmodule` are
+unknown commands, as they are in the pinned build.
+
+### Known differences
+
+- `.databases` does not show `read-txn`.
+- `EXPLAIN QUERY PLAN` rows shown raw (`.explain off`) have hipp's own ids.
+- `.trace` does not show the statements of triggers, or those the shell runs
+  for its own commands.
+- `.dbtotxt` works. The pinned build lacks the table it reads and prints
+  an error.
+- An input line that is not UTF-8 is kept byte for byte in a string literal.
+  Elsewhere in SQL it is refused.
 
 ## Parameters and query plans
 

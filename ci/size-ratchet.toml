@@ -220,7 +220,10 @@ justify_over = 4096
 # main (#9, PR #94): measured 522,356.
 # -208 B (Bolt): table interior pages measure and write divider
 # varints without a per-cell allocation (bolt_overflow).
-ratchet = 522148
+# +104 B (v0.17, #65): parameters in a table-valued function's arguments
+# are bound (they read as NULL) and the pager asks its storage whether
+# it is read only before a write.
+ratchet = 522252
 budget = 524288
 statics_budget = 8192
 justify_over = 16384
@@ -432,7 +435,10 @@ justify_over = 16384
 # +16 B (Bolt): table interior pages measure and write divider
 # varints without a per-cell allocation (bolt_overflow instructions
 # -9.8% at n=1000, dhat blocks -59.0%); codegen shift, tiny -160 B.
-ratchet = 1042272
+# +160 B (v0.17, #65): parameters in a table-valued function's arguments
+# are bound (they read as NULL) and the pager asks its storage whether
+# it is read only before a write; a failed ATTACH names the file.
+ratchet = 1042432
 budget = 1048576
 statics_budget = 8192
 justify_over = 32768
@@ -623,7 +629,10 @@ justify_over = 32768
 # (+14,336 B over #9's figure).
 # -24 B (Bolt): table interior pages measure and write divider
 # varints without a per-cell allocation (bolt_overflow).
-ratchet = 1164276
+# +168 B (v0.17, #65): parameters in a table-valued function's arguments
+# are bound (they read as NULL) and the pager asks its storage whether
+# it is read only before a write; a failed ATTACH names the file.
+ratchet = 1164444
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768

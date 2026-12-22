@@ -1188,9 +1188,10 @@ impl<S: Storage> Pager<S> {
             CommitStage::Writing => return Ok(()),
             _ => return Err(Error::OperationInFlight),
         }
-        // `PRAGMA query_only` (v0.17, `sql`).
+        // `PRAGMA query_only` (v0.17, `sql`), or storage opened to
+        // read only.
         #[cfg(feature = "sql")]
-        if self.query_only {
+        if self.query_only || self.storage.is_read_only() {
             return Err(Error::Schema {
                 kind: crate::error::SchemaKind::ReadOnlyDatabase,
             });

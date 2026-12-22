@@ -5,6 +5,38 @@ All notable changes to hipp. Versions follow the milestones in
 
 ## Unreleased (0.17)
 
+### The shell: the rest of the pin's commands, options and modes (issue #65)
+
+- **Fixed: a parameter in a table-valued function's arguments was never
+  bound** (`json_each(?1)`, `pragma_table_info(?1)`, `generate_series(1, ?1)`)
+  and read as NULL, a silent wrong answer in the library.
+- New `hipp` commands: `.import`, `.backup`, `.save`, `.restore`, `.clone`,
+  `.connection`, `.sha3sum`, `.selftest`, `.dbtotxt`, `.testcase`, `.check`,
+  `.trace`, `.prompt`, `.excel`, `.www`, `.shell`, `.system`, `.cd`,
+  `.explain`, `.crlf`, `.timeout`. `.limit` can change the depth limits.
+- `.open` takes `--new`, `--readonly`, `--ifexists`, `--nofollow`,
+  `--deserialize`, `--hexdb` and `--maxsize`, and URIs. `.output` and `.once`
+  take commands, `-e`, `-x`, `-w`, `--bom`, `--show`, `--keep` and
+  `--error-prefix`.
+- `.mode` has every mode and option of the pin (`-v`, `--reset`, `--quote`,
+  `--align`, `--wrap`, `--limits`, ...), and commands may be shortened as in
+  the pin.
+- The command line takes `-readonly`, `-ifexists`, `-nofollow`,
+  `-deserialize`, `-init`, `-interactive`, `-escape`, `-screenwidth`, `-eqp`
+  and the pin's other options, and the start-up file is read. The prompts and
+  `.help` text are the pin's.
+- A database in memory can `ATTACH` a file, and `ATTACH` takes URIs, in the
+  shell. Script input that is not UTF-8 is kept in string literals.
+- Fixed: `.tables` left out virtual tables, and `.schema`, `.fullschema`,
+  `.tables`, `.indexes` and `.dump` ignored the mode's escapes, limits,
+  headers, row count and `--multiinsert`.
+- What stays refused, by name, is listed in `hipp-cli/README.md`.
+- New library API: `Connection::backup_image` / `restore_image` (whole
+  database images), `FileStorage::open_read_only` and
+  `Storage::is_read_only`, and `Connection::set_depth_limits`.
+- A failed ATTACH names the file (`unable to open database: x.db`), and
+  "Expression tree is too large" names the limit in force.
+
 ### Performance: table interior pages are written without a per-cell allocation
 
 - Rewriting a table B-tree interior page (on every leaf split) used to

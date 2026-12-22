@@ -1,77 +1,35 @@
-//! The shell's input loop and dot-commands (v0.17, `shell` unit): the
-//! pinned SQLite 3.54.1 shell's `process_input` and `do_meta_command`
-//! for the commands hipp has, probed on the live pin (STATUS.md's
-//! `shell` notes): dot-command lines and their argument parsing
-//! (quotes, backslash escapes in `"..."`, a trailing `;` dropped),
-//! unique command prefixes (`.h` is `.headers`), the error messages
-//! (`Usage: ...`, the `line N: ` / `argv[N]: ` caret form), `.bail`,
-//! `.echo`, `.changes`, `.timer`, `.output` / `.once`, `.read` and the
-//! settings `.mode`, `.headers`, `.separator`, `.nullvalue` and
-//! `.width` the renderer (`render`) reads.
+//! The shell's session: its input loop, the SQL it runs and its
+//! dot-commands (`process_input`, `runOneSqlLine` and `do_meta_command`
+//! of SQLite 3.54.1's `shell.c`; v0.17). A dot-command is found by its
+//! name or a prefix of it (`.h` is `.headers`) and fails with the pin's
+//! messages (`Usage: ...`, or the line with a pointer to the word that
+//! is wrong). The larger commands have modules of their own:
+//! [`mode`](crate::mode), [`output`](crate::output),
+//! [`files`](crate::files), [`import`](crate::import),
+//! [`testcase`](crate::testcase), [`trace`](crate::trace) and
+//! [`prompt`](crate::prompt).
 
 use std::io::{BufRead, Write};
 
 use hipp::storage::block_on;
 
-use crate::render::{Mode, Settings, Titles};
-use crate::{Db, Params};
+use crate::args::{ArgError, Args, Fault, boolean_value, fail, integer_value};
+use crate::db::Db;
+use crate::files::Opening;
+use crate::mode::Modes;
+use crate::output::Output;
+use crate::prompt::Prompts;
+use crate::render::{MAX_WIDTH, Switch};
+use crate::scan::{Scan, complete};
+use crate::testcase::Tests;
+use crate::trace::Trace;
+use crate::{Params, err};
 
-/// Where results go: standard output, a file (`.output FILE`,
-/// `.once FILE`), a pipe (`|command`) or nowhere (`.output off`).
-pub enum Output {
-    Stdout(std::io::BufWriter<std::io::Stdout>),
-    File(std::io::BufWriter<std::fs::File>),
-    Pipe(std::process::Child),
-    Off,
-}
+/// The deepest `.read` inside `.read` (`MAX_INPUT_NESTING`).
+const MAX_NESTING: usize = 25;
 
-impl Write for Output {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        match self {
-            Output::Stdout(w) => w.write(buf),
-            Output::File(w) => w.write(buf),
-            Output::Pipe(c) => match c.stdin.as_mut() {
-                Some(s) => s.write(buf),
-                None => Ok(buf.len()),
-            },
-            Output::Off => Ok(buf.len()),
-        }
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        match self {
-            Output::Stdout(w) => w.flush(),
-            Output::File(w) => w.flush(),
-            Output::Pipe(c) => match c.stdin.as_mut() {
-                Some(s) => s.flush(),
-                None => Ok(()),
-            },
-            Output::Off => Ok(()),
-        }
-    }
-}
-
-impl Output {
-    pub fn stdout() -> Output {
-        Output::Stdout(std::io::BufWriter::new(std::io::stdout()))
-    }
-
-    /// End this output: a file flushed, a pipe's command waited for.
-    fn close(self) {
-        match self {
-            Output::Stdout(mut w) => {
-                let _ = w.flush();
-            }
-            Output::File(mut w) => {
-                let _ = w.flush();
-            }
-            Output::Pipe(mut c) => {
-                drop(c.stdin.take());
-                let _ = c.wait();
-            }
-            Output::Off => {}
-        }
-    }
-}
+/// The connections `.connection` switches between.
+const CONNECTIONS: usize = 5;
 
 /// `.timer`: off, on, or on for the next SQL only.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -83,29 +41,14 @@ pub enum Timer {
 
 /// Everything of the session but its database.
 pub struct Io {
-    pub set: Settings,
+    pub modes: Modes,
     pub out: Output,
-    /// `.show`'s `output:` (the file name, or `stdout`).
-    pub out_name: String,
-    /// The pin's `outCount`: a `.once` output ends after the next SQL
-    /// or dot-command.
-    pub once: u8,
-    pub echo: bool,
-    pub bail: bool,
     pub changes: bool,
-    /// `.eqp on`: each statement's query plan shown before it runs.
-    pub eqp: bool,
     pub timer: Timer,
+    /// The seconds the last timed SQL took: the `$TIMER` parameter.
+    pub last_time: f64,
     pub params: Params,
-}
-
-/// Where an input line came from, for the caret errors' prefix.
-#[derive(Clone)]
-pub enum Ctx {
-    /// The N-th command-line argument (one-shot mode).
-    Argv(usize),
-    /// Line N of standard input (`None`) or of a `.read` file.
-    Line(Option<String>, usize),
+    pub trace: Trace,
 }
 
 /// Where an SQL statement came from, as the pin names it in an SQL
@@ -159,263 +102,122 @@ pub fn sql_error_line(at: &SqlAt, m: &str) -> String {
     format!("{} {tail}", at.prefix(kind))
 }
 
-impl Ctx {
-    fn prefix(&self) -> String {
-        match self {
-            Ctx::Argv(n) => format!("argv[{n}]: "),
-            Ctx::Line(None, n) => format!("line {n}: "),
-            Ctx::Line(Some(f), n) => format!("{f}:{n}: "),
-        }
-    }
-}
-
 /// Whether an open error says the file is not a database (the pin's
 /// `SQLITE_NOTADB`, which it reports only once a page is read).
-fn not_a_database(e: &str) -> bool {
+pub fn not_a_database(e: &str) -> bool {
     // (`open_db` reports the error's message: `BadMagic`,
     // `TruncatedHeader` and `UnsupportedPageSize` all read so.)
     e == "file is not a database"
 }
 
+/// The database cannot be had: a file that does not open ends the shell,
+/// as the pin's `open_db` does.
+fn cannot_open(e: &str) -> Fault {
+    err!("Error: {e}");
+    if crate::files::no_such_database(e) {
+        Fault::Exit(1)
+    } else {
+        Fault::Said
+    }
+}
+
 /// What the input loop does after a dot-command.
 pub enum Flow {
     Continue,
-    /// `.quit`: stop reading this input (the program, at the top).
+    /// `.quit`, `.exit`, `.exit 0`: stop reading this input (the
+    /// program, at the top).
     Quit,
-    /// `.exit` / `.exit 0`: end the program with the session's status.
-    Exit,
     /// `.exit N`: end the program with status N (its low byte).
     ExitWith(u8),
 }
 
-/// A dot-command failed; its message is printed already.
-pub struct Failed;
+/// What a dot-command comes to.
+pub type Done = Result<Flow, Fault>;
 
-/// The pin's `integerValue`: a decimal or `0x` hexadecimal prefix, an
-/// optional size suffix (`KiB`, `MB`, ...), 0 for none.
-pub fn integer_value(arg: &str) -> i64 {
-    let b = arg.as_bytes();
-    let mut i = 0;
-    let neg = match b.first() {
-        Some(b'-') => {
-            i = 1;
-            true
-        }
-        Some(b'+') => {
-            i = 1;
-            false
-        }
-        _ => false,
-    };
-    let mut v: i64 = 0;
-    if b.get(i) == Some(&b'0') && matches!(b.get(i + 1), Some(b'x' | b'X')) {
-        i += 2;
-        while let Some(d) = b.get(i).and_then(|c| (*c as char).to_digit(16)) {
-            v = v.wrapping_mul(16).wrapping_add(i64::from(d));
-            i += 1;
-        }
-    } else {
-        while let Some(d) = b.get(i).and_then(|c| (*c as char).to_digit(10)) {
-            v = v.wrapping_mul(10).wrapping_add(i64::from(d));
-            i += 1;
-        }
-        const SUFFIX: [(&str, i64); 9] = [
-            ("KiB", 1024),
-            ("MiB", 1024 * 1024),
-            ("GiB", 1024 * 1024 * 1024),
-            ("KB", 1000),
-            ("MB", 1_000_000),
-            ("GB", 1_000_000_000),
-            ("K", 1000),
-            ("M", 1_000_000),
-            ("G", 1_000_000_000),
-        ];
-        let rest = &arg[i..];
-        if let Some((_, m)) = SUFFIX.iter().find(|(s, _)| rest.eq_ignore_ascii_case(s)) {
-            v = v.wrapping_mul(*m);
-        }
-    }
-    if neg { v.wrapping_neg() } else { v }
-}
-
-/// The pin's `booleanValue`: digits (or `0x` hex) as a number, `on` /
-/// `yes` true, `off` / `no` false; anything else is false with the
-/// pin's warning on stderr.
-pub fn boolean_value(arg: &str) -> bool {
-    let b = arg.as_bytes();
-    let digits = if b.starts_with(b"0x") {
-        b[2..].iter().all(u8::is_ascii_hexdigit)
-    } else {
-        !b.is_empty() && b.iter().all(u8::is_ascii_digit)
-    };
-    if digits {
-        return integer_value(arg) & 0xffff_ffff != 0;
-    }
-    if arg.eq_ignore_ascii_case("on") || arg.eq_ignore_ascii_case("yes") {
-        return true;
-    }
-    if arg.eq_ignore_ascii_case("off") || arg.eq_ignore_ascii_case("no") {
-        return false;
-    }
-    eprintln!("ERROR: Not a boolean value: \"{arg}\". Assuming \"no\".");
-    false
-}
-
-/// The pin's `resolve_backslashes`, for a `"..."` argument.
-fn resolve_backslashes(z: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(z.len());
-    let mut i = 0;
-    while i < z.len() {
-        let mut c = z[i];
-        if c == b'\\' && i + 1 < z.len() {
-            i += 1;
-            c = z[i];
-            c = match c {
-                b'a' => 7,
-                b'b' => 8,
-                b't' => b'\t',
-                b'n' => b'\n',
-                b'v' => 11,
-                b'f' => 12,
-                b'r' => b'\r',
-                b'x' => {
-                    let mut v = 0u8;
-                    let mut n = 0;
-                    while n < 2 {
-                        let Some(d) = z.get(i + 1).and_then(|c| (*c as char).to_digit(16)) else {
-                            break;
-                        };
-                        v = (v << 4) | d as u8;
-                        i += 1;
-                        n += 1;
-                    }
-                    v
-                }
-                b'0'..=b'7' => {
-                    let mut v = c - b'0';
-                    for _ in 0..2 {
-                        match z.get(i + 1) {
-                            Some(d @ b'0'..=b'7') => {
-                                v = (v << 3).wrapping_add(d - b'0');
-                                i += 1;
-                            }
-                            _ => break,
-                        }
-                    }
-                    v
-                }
-                c => c,
-            };
-        }
-        out.push(c);
-        i += 1;
-    }
-    out
-}
-
-/// A dot-command line's arguments as the pin's `do_meta_command` splits
-/// them: blank-separated words after the leading `.` (so `. print x`
-/// is `.print x`, and a line of only `.` has none); a word starting
-/// with `'` or `"` runs to its closing quote (a `"..."` word with its
-/// backslash escapes resolved, and cut at the first NUL one makes, as
-/// the pin's C strings are). Each with the offset of its first
-/// character in the line. A trailing `;` (after trailing blanks) is not
-/// part of the command. The first word is the command's name, without
-/// the `.`.
-pub fn tokens(line: &str) -> Vec<(String, usize)> {
-    raw_tokens(line)
-        .into_iter()
-        .map(|(w, o)| (String::from_utf8_lossy(&w).into_owned(), o))
-        .collect()
-}
-
-/// `tokens` as bytes: a `"..."` escape can make any byte (`"\xff"`),
-/// which `.separator`, `.nullvalue`, `.print` and `.mode`'s values keep.
-pub fn raw_tokens(line: &str) -> Vec<(Vec<u8>, usize)> {
-    let mut z = line.trim_end_matches(|c: char| c.is_ascii_whitespace());
-    if let Some(s) = z.strip_suffix(';') {
-        z = s;
-    }
-    let b = z.as_bytes();
-    let mut out = Vec::new();
-    let mut h = usize::from(b.first() == Some(&b'.'));
-    loop {
-        while h < b.len() && b[h].is_ascii_whitespace() {
-            h += 1;
-        }
-        if h >= b.len() {
-            return out;
-        }
-        if b[h] == b'\'' || b[h] == b'"' {
-            let delim = b[h];
-            h += 1;
-            let start = h;
-            while h < b.len() && b[h] != delim {
-                if b[h] == b'\\' && delim == b'"' && h + 1 < b.len() {
-                    h += 1;
-                }
-                h += 1;
-            }
-            let word = &b[start..h.min(b.len())];
-            let word = if delim == b'"' {
-                let mut w = resolve_backslashes(word);
-                if let Some(nul) = w.iter().position(|c| *c == 0) {
-                    w.truncate(nul);
-                }
-                w
-            } else {
-                word.to_vec()
-            };
-            out.push((word, start));
-            if h < b.len() {
-                h += 1;
-            }
-        } else {
-            let start = h;
-            while h < b.len() && !b[h].is_ascii_whitespace() {
-                h += 1;
-            }
-            out.push((b[start..h].to_vec(), start));
-        }
-    }
-}
-
-/// The dot-commands hipp has and the shortest prefix of each the pin
-/// takes (`.h` is `.headers`, `.hel` `.help`; probed one prefix at a
-/// time on the pin).
+/// The dot-commands in the order the pin looks for them, each with the
+/// shortest prefix of it the pin takes (its whole length: no prefix).
+/// Those the pin's own build leaves out (`.archive`, `.dbinfo`,
+/// `.recover`, `.session`, ...) are unknown here as there.
 const COMMANDS: &[(&str, usize)] = &[
+    ("auth", 1),
+    ("backup", 3),
+    ("save", 3),
     ("bail", 3),
+    ("binary", 3),
+    ("breakpoint", 3),
+    ("cd", 2),
     ("changes", 3),
+    ("check", 3),
+    ("clone", 1),
+    ("connection", 1),
+    ("crlf", 4),
+    ("crnl", 4),
     ("databases", 2),
+    ("dbconfig", 3),
+    ("dbtotxt", 3),
+    ("diskused", 8),
     ("dump", 1),
     ("echo", 1),
-    ("eqp", 2),
-    ("exit", 2),
-    ("fullschema", 2),
+    ("eqp", 1),
+    ("exit", 1),
+    ("explain", 1),
+    ("expert", 1),
+    ("filectrl", 1),
+    ("fullschema", 1),
     ("headers", 1),
-    ("help", 3),
-    ("indexes", 2),
+    ("help", 1),
+    ("import", 1),
+    ("imposter", 1),
+    ("indices", 1),
+    ("indexes", 1),
+    ("intck", 1),
     ("limits", 5),
+    ("lint", 3),
+    ("load", 1),
+    ("log", 1),
     ("mode", 1),
+    ("nonce", 5),
     ("nullvalue", 1),
-    ("once", 2),
     ("open", 2),
     ("output", 1),
+    ("once", 1),
+    ("excel", 5),
+    ("www", 3),
     ("parameter", 3),
     ("print", 3),
+    ("progress", 3),
+    ("prompt", 1),
     ("quit", 1),
     ("read", 3),
-    ("schema", 3),
-    ("separator", 2),
-    ("show", 3),
+    ("restore", 3),
+    ("scanstats", 1),
+    ("scanstatus", 1),
+    ("schema", 1),
+    ("selecttrace", 11),
+    ("treetrace", 9),
+    ("selftest", 4),
+    ("separator", 1),
+    ("sha3sum", 4),
+    ("shell", 1),
+    ("system", 1),
+    ("show", 1),
+    ("stats", 1),
     ("tables", 2),
+    ("testcase", 8),
+    ("testctrl", 8),
+    ("timeout", 5),
     ("timer", 5),
+    ("trace", 1),
     ("version", 1),
-    ("width", 2),
+    ("vfsinfo", 1),
+    ("vfslist", 1),
+    ("vfsname", 1),
+    ("wheretrace", 1),
+    ("width", 1),
 ];
 
 /// The command a dot-command's first word (its name, without the `.`)
-/// names, if hipp has it.
+/// names.
 pub fn command(w: &str) -> Option<&'static str> {
     COMMANDS
         .iter()
@@ -423,90 +225,52 @@ pub fn command(w: &str) -> Option<&'static str> {
         .map(|(name, _)| *name)
 }
 
-/// The pin's one-line usage errors.
-fn usage(text: &str) -> Result<Flow, Failed> {
-    eprintln!("{text}");
-    Err(Failed)
+/// Input being read: standard input, a `.read` file or a pipe.
+pub struct Source {
+    from: Box<dyn BufRead>,
 }
 
-/// The quick scan of one input line (the pin's `quickscan`): whether
-/// it leaves the text inside a string, quoted name or block comment,
-/// whether it holds anything but blanks and comments, and whether it
-/// ends (before blanks and comments) on a `;`.
-#[derive(Clone, Copy, Default)]
-pub struct Scan {
-    wait: u8,
-    dark: bool,
-    semi: bool,
-}
+impl Source {
+    pub fn new(from: Box<dyn BufRead>) -> Source {
+        Source { from }
+    }
 
-impl Scan {
-    pub fn line(mut self, l: &str) -> Scan {
-        let b = l.as_bytes();
-        let mut i = 0;
-        while i < b.len() {
-            if self.wait != 0 {
-                let c = b[i];
-                i += 1;
-                if self.wait == b'*' {
-                    if c == b'*' && b.get(i) == Some(&b'/') {
-                        i += 1;
-                        self.wait = 0;
-                    }
-                } else if c == self.wait {
-                    if self.wait != b']' && b.get(i) == Some(&self.wait) {
-                        i += 1;
-                    } else {
-                        self.wait = 0;
-                    }
-                }
-                continue;
-            }
-            let c = b[i];
-            i += 1;
-            match c {
-                c if c.is_ascii_whitespace() => {}
-                b'-' if b.get(i) == Some(&b'-') => return self,
-                b';' => self.semi = true,
-                b'/' if b.get(i) == Some(&b'*') => {
-                    i += 1;
-                    self.wait = b'*';
-                }
-                b'[' => {
-                    self.wait = b']';
-                    self.dark = true;
-                    self.semi = false;
-                }
-                b'`' | b'\'' | b'"' => {
-                    self.wait = c;
-                    self.dark = true;
-                    self.semi = false;
-                }
-                _ => {
-                    self.dark = true;
-                    self.semi = false;
-                }
+    /// The next line with its line end, `None` at the end.
+    pub fn raw_line(&mut self) -> Option<Vec<u8>> {
+        let mut line = Vec::new();
+        match self.from.read_until(b'\n', &mut line) {
+            Ok(n) if n > 0 => Some(line),
+            Ok(_) => None,
+            Err(e) => {
+                err!("Error: {e}");
+                None
             }
         }
-        self
     }
 
-    /// Nothing but blanks and comments, outside any of them.
-    pub fn white(&self) -> bool {
-        self.wait == 0 && !self.dark && !self.semi
+    /// The next line of input without its line end (`local_getline`).
+    /// A NUL ends what is read of its line, and the next line goes on
+    /// from there, as in the pin's C strings.
+    fn line(&mut self) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        loop {
+            let Some(mut line) = self.raw_line() else {
+                return (!out.is_empty()).then_some(out);
+            };
+            if let Some(nul) = line.iter().position(|c| *c == 0) {
+                out.extend_from_slice(&line[..nul]);
+                continue;
+            }
+            if line.last() == Some(&b'\n') {
+                line.pop();
+                if line.last() == Some(&b'\r') {
+                    line.pop();
+                }
+            }
+            out.append(&mut line);
+            return Some(out);
+        }
     }
-
-    /// Ends on a `;`, outside any string or comment.
-    pub fn semi_term(&self) -> bool {
-        self.wait == 0 && self.semi
-    }
-}
-
-/// Whether a chunk of SQL ends its last statement (only blanks and
-/// comments after the last `;`; a trigger's body taken whole).
-fn complete(sql: &str) -> bool {
-    let (stmts, done) = crate::split_script(sql);
-    done || stmts.last().is_some_and(|s| crate::no_sql(s))
 }
 
 /// The CPU seconds this process has used, user and system (Linux:
@@ -523,230 +287,197 @@ fn cpu_times() -> (f64, f64) {
     (tick(11), tick(12))
 }
 
+/// One of the connections `.connection` switches between.
+#[derive(Default)]
+pub struct Slot {
+    pub db: Option<Db>,
+    /// The database's name as given; `None` when none was.
+    pub path: Option<String>,
+    pub limits: crate::Limits,
+}
+
 /// The session: the database (opened when input first needs it), the
 /// settings and where output goes.
 pub struct Shell {
-    pub db: Option<Db>,
-    pub path: String,
+    pub slots: [Slot; CONNECTIONS],
+    pub active: usize,
+    /// How databases are opened.
+    pub opening: Opening,
     pub io: Io,
-    pub ctx: Ctx,
-    depth: usize,
-    /// The input levels below the first `.read`: 1 when the session
-    /// reads standard input (the pin counts that `process_input` toward
-    /// its nesting limit of 25), 0 for the command-line arguments.
-    pub base: usize,
-    /// Standard input is a terminal: prompts before each line.
+    pub bail: bool,
+    /// `--error-prefix`, or the command-line argument being run: what
+    /// a dot-command's error starts with in place of the input's line.
+    pub prefix: Option<String>,
+    /// The name of the input being read, `None` for standard input.
+    pub source: Option<String>,
+    /// The line of the input being read.
+    pub line: usize,
+    pub input: Option<Source>,
+    /// How many inputs are being read, one inside another.
+    nesting: usize,
+    /// The first input is a terminal: prompts before each line.
     pub interactive: bool,
+    pub prompts: Prompts,
+    pub tests: Tests,
+    /// `-backslash`: SQL has its backslash escapes resolved.
+    pub backslash: bool,
     /// The exit status a failed one-shot argument ends with, when not
     /// 1 (`.fullschema` on a file that is not a database: 26).
     pub fail_code: Option<u8>,
+    /// The shell ended at once (`.exit N`), with no more to say.
+    pub gone: bool,
     /// The databases (`main`, attached names) a write transaction the
     /// pin would hold has touched (`track_txn`).
     wtx: Vec<String>,
-    /// The line of the input being read (kept under a command-line
-    /// argument too, whose errors are named by the argument).
-    line: usize,
-    /// Where the SQL being run came from, for its error line.
-    pub sql_at: SqlAt,
-    /// The input being read: `None` for standard input, else the
-    /// `.read` source's name (SQL errors name it, also under a
-    /// command-line argument).
-    src: Option<String>,
 }
 
 impl Shell {
-    pub fn new(path: String) -> Shell {
+    pub fn new(tty: bool) -> Shell {
         Shell {
-            db: None,
-            path,
+            slots: Default::default(),
+            active: 0,
+            opening: Opening::default(),
             io: Io {
-                set: Settings::default(),
-                out: Output::stdout(),
-                out_name: "stdout".to_string(),
-                once: 0,
-                echo: false,
-                bail: false,
+                modes: Modes::new(tty),
+                out: Output::new(),
                 changes: false,
-                eqp: false,
                 timer: Timer::Off,
+                last_time: 0.0,
                 params: Params::new(),
+                trace: Trace::default(),
             },
-            ctx: Ctx::Line(None, 0),
-            depth: 0,
-            base: 0,
-            interactive: false,
-            fail_code: None,
-            wtx: Vec::new(),
+            bail: false,
+            prefix: None,
+            source: None,
             line: 0,
-            sql_at: SqlAt::Line(None, 0),
-            src: None,
+            input: None,
+            nesting: 0,
+            interactive: false,
+            prompts: Prompts::default(),
+            tests: Tests::default(),
+            backslash: false,
+            fail_code: None,
+            gone: false,
+            wtx: Vec::new(),
         }
     }
 
-    /// The database, opened now if no input has needed it yet.
-    fn db(&mut self) -> Result<&mut Db, String> {
-        if self.db.is_none() {
-            self.db = Some(crate::open_db(&self.path)?);
-        }
-        self.db.as_mut().ok_or_else(String::new)
+    /// The database's name as given.
+    pub fn path(&self) -> Option<&str> {
+        self.slots[self.active].path.as_deref()
+    }
+
+    /// The database, if it is open.
+    pub fn opened(&mut self) -> Option<&mut Db> {
+        self.slots[self.active].db.as_mut()
     }
 
     /// Print `line` when `.echo` is on.
-    pub fn echo(&mut self, line: &str) {
-        if self.io.echo {
-            let _ = self.io.out.write_all(line.as_bytes());
-            let _ = self.io.out.write_all(b"\n");
+    pub fn echo(&mut self, line: &[u8]) {
+        if self.io.modes.now.echo {
+            self.io.out.echo(line);
         }
     }
 
-    /// The caret error: the line, a caret under the argument at
-    /// `offset` with `msg`, and the hint line if any.
-    fn caret(&self, line: &str, offset: usize, msg: &str, hint: Option<&str>) -> Failed {
-        let p = self.ctx.prefix();
-        eprintln!("{p}{line}");
-        eprintln!("{p}{}^--- {msg}", " ".repeat(offset));
-        if let Some(h) = hint {
-            eprintln!("{p}{h}");
+    /// Where a dot-command's error is (`shellErrorLocation`).
+    pub fn location(&self) -> String {
+        match (&self.prefix, &self.source) {
+            (Some(p), _) => p.clone(),
+            (None, None) => format!("line {}:", self.line),
+            (None, Some(f)) => format!("{f}:{}:", self.line),
         }
-        Failed
     }
 
-    /// Point the output somewhere else (`.output` / `.once`).
-    fn redirect(&mut self, target: &str, once: bool) -> Result<(), Failed> {
-        self.reset_output();
-        if target.is_empty() || (!once && target == "stdout") {
-            return Ok(());
-        }
-        if !once && target == "off" {
-            self.io.out = Output::Off;
-            self.io.out_name = "off".to_string();
-            return Ok(());
-        }
-        let _ = self.io.out.flush();
-        if let Some(cmd) = target.strip_prefix('|') {
-            match std::process::Command::new("sh")
-                .arg("-c")
-                .arg(cmd)
-                .stdin(std::process::Stdio::piped())
-                .spawn()
-            {
-                Ok(c) => {
-                    self.io.out = Output::Pipe(c);
-                    self.io.out_name = target.to_string();
-                }
-                Err(_) => {
-                    eprintln!("Error: cannot open pipe \"{cmd}\"");
-                    return Err(Failed);
-                }
-            }
-        } else {
-            match std::fs::File::create(target) {
-                Ok(f) => {
-                    self.io.out = Output::File(std::io::BufWriter::new(f));
-                    self.io.out_name = target.to_string();
-                }
-                Err(_) => {
-                    eprintln!("Error: cannot open \"{target}\"");
-                    eprintln!("Error: cannot write to \"{target}\"");
-                    return Err(Failed);
-                }
-            }
-        }
-        if once {
-            self.io.once = 2;
-        }
-        Ok(())
-    }
-
-    /// Back to standard output (the pin's `output_reset`).
-    fn reset_output(&mut self) {
-        if !matches!(self.io.out, Output::Stdout(_)) {
-            let old = std::mem::replace(&mut self.io.out, Output::stdout());
-            old.close();
-        }
-        self.io.out_name = "stdout".to_string();
-        self.io.once = 0;
-    }
-
-    /// The end of a session: output flushed (a file closed).
+    /// The end of a session: output flushed (a file closed), temporary
+    /// files removed.
     pub fn finish(&mut self) {
-        self.reset_output();
-        let _ = self.io.out.flush();
-    }
-
-    /// After a dot-command: a `.once` output ends after the command
-    /// that follows it.
-    fn after_meta(&mut self) {
-        if self.io.once > 0 {
-            self.io.once -= 1;
-            if self.io.once == 0 {
-                self.reset_output();
-            }
-        }
+        let Io { modes, out, .. } = &mut self.io;
+        out.reset(modes);
+        out.clear_temps(true);
+        let _ = out.flush();
     }
 
     /// Run one chunk of SQL (the pin's `runOneSqlLine`): its
     /// statements in order up to the first error, timed by `.timer`,
     /// followed by the `.changes` line. `Err` when one failed (its
     /// message printed).
-    pub fn sql(&mut self, chunk: &str) -> Result<(), Failed> {
-        let stmts = crate::split_statements(chunk);
+    pub fn sql(&mut self, chunk: &[u8], at: &SqlAt) -> Result<(), Fault> {
+        let resolved;
+        let chunk = if self.backslash {
+            resolved = crate::args::resolve_backslashes(chunk);
+            &resolved
+        } else {
+            chunk
+        };
+        let chunk = match crate::scan::text(chunk, self.io.modes.now.wants_names()) {
+            Ok(t) => t,
+            Err(e) => {
+                return fail(sql_error_line(at, &format!("in prepare, {e}")));
+            }
+        };
+        let chunk = chunk.as_ref();
         if let Err(e) = self.db() {
-            eprintln!("Error: {e}");
-            return Err(Failed);
+            if not_a_database(&e) {
+                return fail(sql_error_line(at, &format!("in prepare, {e} (26)")));
+            }
+            return Err(cannot_open(&e));
         }
         let t0 = (self.io.timer != Timer::Off).then(|| (std::time::Instant::now(), cpu_times()));
         let mut res = Ok(());
         // (Each statement's place in the chunk: the pin shows the text
         // from the statement on in an error's context lines.)
         let mut cursor = 0usize;
-        for s in &stmts {
-            let at = chunk[cursor..]
+        for s in &crate::split_statements(chunk) {
+            let place = chunk[cursor..]
                 .find(s.as_str())
                 .map_or(cursor, |p| cursor + p);
-            cursor = at + s.len();
+            cursor = place + s.len();
             if crate::no_sql(s) {
                 continue;
             }
             let sql = s.trim_start();
-            let rest = chunk.get(at + (s.len() - sql.len())..).unwrap_or(sql);
-            let r = match self.db.as_mut() {
-                Some(Db::File(c)) => block_on(crate::run_statement(c, sql, rest, &mut self.io)),
-                Some(Db::Mem(c)) => block_on(crate::run_statement(c, sql, rest, &mut self.io)),
+            let rest = chunk.get(place + (s.len() - sql.len())..).unwrap_or(sql);
+            let io = &mut self.io;
+            let r = match self.slots[self.active].db.as_mut() {
+                Some(db) => block_on(crate::run_statement(&mut db.conn, sql, rest, io)),
                 None => Ok(()),
             };
             self.track_txn(sql, r.is_ok());
             if let Err(e) = r {
-                eprintln!("{}", sql_error_line(&self.sql_at, &e));
-                res = Err(Failed);
+                err!("{}", sql_error_line(at, &e));
+                res = Err(Fault::Said);
                 break;
             }
         }
         if let Some((t, (u0, s0))) = t0 {
             let (u1, s1) = cpu_times();
-            let line = format!(
-                "Run Time: real {:.6} user {:.6} sys {:.6}\n",
-                t.elapsed().as_secs_f64(),
+            self.io.last_time = t.elapsed().as_secs_f64();
+            let _ = writeln!(
+                self.io.out,
+                "Run Time: real {:.6} user {:.6} sys {:.6}",
+                self.io.last_time,
                 (u1 - u0).max(0.0),
                 (s1 - s0).max(0.0)
             );
-            let _ = self.io.out.write_all(line.as_bytes());
             if self.io.timer == Timer::Once {
                 self.io.timer = Timer::Off;
             }
         }
         if res.is_ok() && self.io.changes {
-            let (c, t) = match self.db.as_ref() {
-                Some(Db::File(c)) => (c.changes(), c.total_changes()),
-                Some(Db::Mem(c)) => (c.changes(), c.total_changes()),
+            let (c, t) = match self.slots[self.active].db.as_ref() {
+                Some(db) => (db.conn.changes(), db.conn.total_changes()),
                 None => (0, 0),
             };
             let _ = writeln!(self.io.out, "changes: {c}   total_changes: {t}");
         }
-        if self.io.once > 0 {
-            self.reset_output();
-        }
         res
+    }
+
+    /// After a chunk of SQL: a `.once` output and a `--once` mode end.
+    pub fn sql_done(&mut self) {
+        let Io { modes, out, .. } = &mut self.io;
+        out.sql_done(modes);
+        modes.sql_done();
     }
 
     /// Follow the write transactions the pin opens where hipp writes
@@ -757,7 +488,7 @@ impl Shell {
     /// set (that schema's file). Ended by a `ROLLBACK` (or a failed
     /// statement) they write nothing.
     fn track_txn(&mut self, stmt: &str, ok: bool) {
-        let Some(Db::File(c)) = self.db.as_mut() else {
+        let Some(Db { conn: c }) = self.slots[self.active].db.as_mut() else {
             return;
         };
         let word: String = stmt
@@ -834,569 +565,490 @@ impl Shell {
         }
     }
 
-    /// One dot-command line.
-    pub fn meta(&mut self, line: &str) -> Result<Flow, Failed> {
-        let r = self.meta_inner(line);
-        self.after_meta();
+    /// One dot-command line. `Err`: it failed, and its message is
+    /// printed.
+    pub fn meta(&mut self, line: &[u8]) -> Done {
+        let args = Args::parse(line);
+        self.io.out.clear_temps(false);
+        let r = match args.get(0) {
+            Some(word) => self.command(word, &args),
+            None => return Ok(Flow::Continue),
+        };
+        let r = r.or_else(|e| match e {
+            Fault::Exit(n) => Ok(Flow::ExitWith(n)),
+            Fault::Said => Err(Fault::Said),
+            Fault::Arg(e) => {
+                err!("{}", args.error(&self.location(), &e));
+                Err(Fault::Said)
+            }
+        });
+        let Io { modes, out, .. } = &mut self.io;
+        out.command_done(modes);
         r
     }
 
-    fn meta_inner(&mut self, line: &str) -> Result<Flow, Failed> {
-        let args = tokens(line);
-        let Some((word, _)) = args.first() else {
-            return Ok(Flow::Continue);
-        };
+    fn command(&mut self, word: &str, args: &Args) -> Done {
         let Some(cmd) = command(word) else {
-            eprintln!(
+            return fail(format_args!(
                 "Error: unknown command or invalid arguments:  \"{word}\". Enter \".help\" for help"
-            );
-            return Err(Failed);
+            ));
         };
-        let a: Vec<&str> = args.iter().map(|(s, _)| s.as_str()).collect();
-        let raw = raw_tokens(line);
-        let n = a.len();
+        let n = args.len();
+        let arg = args.get(1).unwrap_or("");
         match cmd {
             "bail" | "changes" | "echo" => {
                 if n != 2 {
-                    return usage(&format!("Usage: .{cmd} on|off"));
+                    return fail(format_args!("Usage: .{cmd} on|off"));
                 }
-                let v = boolean_value(a[1]);
+                let v = boolean_value(arg);
                 match cmd {
-                    "bail" => self.io.bail = v,
+                    "bail" => self.bail = v,
                     "changes" => self.io.changes = v,
-                    _ => self.io.echo = v,
+                    _ => self.io.modes.now.echo = v,
                 }
-                Ok(Flow::Continue)
+            }
+            "binary" => return fail("The \".binary\" command is deprecated."),
+            // (Hooks for a debugger, and tracing the pin's build has
+            // compiled out: they do nothing there either.)
+            "breakpoint" | "selecttrace" | "treetrace" | "wheretrace" => {}
+            "crlf" | "crnl" => {
+                if n == 2 {
+                    boolean_value(arg);
+                }
+                err!("crlf is OFF");
             }
             "eqp" => {
                 if n != 2 {
-                    return usage("Usage: .eqp off|on|trace|trigger|full");
+                    return fail("Usage: .eqp off|on|trace|trigger|full");
                 }
-                if a[1] == "full" || a[1] == "trigger" {
-                    eprintln!("Error: .eqp {} is not supported by hipp", a[1]);
-                    return Err(Failed);
+                if arg == "full" || arg == "trigger" {
+                    return fail(format_args!("Error: .eqp {arg} is not supported by hipp"));
                 }
-                self.io.eqp = boolean_value(a[1]);
-                Ok(Flow::Continue)
+                self.io.modes.now.eqp = boolean_value(arg);
+            }
+            "explain" => {
+                if n >= 2 {
+                    self.io.modes.now.explain = arg == "auto" || boolean_value(arg);
+                }
             }
             "version" => {
-                let _ = writeln!(self.io.out, "SQLite {}", crate::version_line_long());
-                let _ = writeln!(self.io.out, "rustc ({}-bit)", usize::BITS);
-                Ok(Flow::Continue)
+                let out = &mut self.io.out;
+                let _ = writeln!(out, "SQLite {}", crate::version_line_long());
+                let _ = writeln!(out, "rustc ({}-bit)", usize::BITS);
             }
             "timer" => {
                 if n != 2 {
-                    return usage("Usage: .timer on|off|once");
+                    return fail("Usage: .timer on|off|once");
                 }
-                self.io.timer = if a[1].eq_ignore_ascii_case("once") {
+                self.io.timer = if arg == "once" {
                     Timer::Once
-                } else if boolean_value(a[1]) {
+                } else if boolean_value(arg) {
                     Timer::On
                 } else {
                     Timer::Off
                 };
-                Ok(Flow::Continue)
+            }
+            "timeout" => {
+                // (hipp waits for no lock: another connection's is an
+                // error at once.)
+                self.need_db()?;
             }
             "headers" => {
                 if n != 2 {
-                    return usage("Usage: .headers off|on|always");
+                    return fail("Usage: .headers off|on|always");
                 }
-                self.io.set.titles = if a[1].eq_ignore_ascii_case("always") {
-                    Titles::Always
-                } else if boolean_value(a[1]) {
-                    Titles::On
+                self.io.modes.now.headers(if arg == "always" {
+                    Switch::Always
                 } else {
-                    Titles::Off
-                };
-                Ok(Flow::Continue)
+                    Switch::of(boolean_value(arg))
+                });
             }
             "nullvalue" => {
                 if n != 2 {
-                    return usage("Usage: .nullvalue STRING");
+                    return fail("Usage: .nullvalue STRING");
                 }
-                self.io.set.null = raw[1].0.clone();
-                Ok(Flow::Continue)
+                self.io.modes.now.spec.null = Some(args.bytes(1).to_vec());
             }
             "separator" => {
+                let spec = &mut self.io.modes.now.spec;
                 if n >= 2 {
-                    self.io.set.colsep = raw[1].0.clone();
+                    spec.colsep = Some(args.bytes(1).to_vec());
                 }
                 if n >= 3 {
-                    self.io.set.rowsep = raw[2].0.clone();
+                    spec.rowsep = Some(args.bytes(2).to_vec());
                 }
                 if !(2..=3).contains(&n) {
-                    return usage("Usage: .separator COL ?ROW?");
+                    return fail("Usage: .separator COL ?ROW?");
                 }
-                Ok(Flow::Continue)
             }
             "width" => {
-                self.io.set.widths = a[1..].iter().map(|w| integer_value(w)).collect();
-                Ok(Flow::Continue)
+                self.io.modes.now.spec.widths = args.words()[1..]
+                    .iter()
+                    .map(|w| integer_value(w).clamp(-MAX_WIDTH, MAX_WIDTH))
+                    .collect();
             }
             "print" => {
-                let words: Vec<&[u8]> = raw[1..].iter().map(|(w, _)| w.as_slice()).collect();
+                let words: Vec<&[u8]> = (1..n).map(|i| args.bytes(i)).collect();
                 let _ = self.io.out.write_all(&words.join(&b' '));
                 let _ = self.io.out.write_all(b"\n");
-                Ok(Flow::Continue)
             }
             "help" => {
-                let text = crate::help::help(a.get(1).copied());
+                let text = crate::help::help(args.get(1));
                 let _ = self.io.out.write_all(text.as_bytes());
-                Ok(Flow::Continue)
             }
             "show" => {
                 if n != 1 {
-                    return usage("Usage: .show");
+                    return fail("Usage: .show");
                 }
                 self.show();
-                Ok(Flow::Continue)
             }
-            "mode" => self.mode(line, &args),
-            "output" | "once" => {
-                let once = cmd == "once";
-                let mut file: Option<&(String, usize)> = None;
-                for t in &args[1..] {
-                    if t.0.starts_with('-') && file.is_none() {
-                        // The pin's options (a spreadsheet, an editor, a
-                        // browser, a byte-order mark, ...), which hipp
-                        // does not take; any other is unknown.
-                        let o = t.0.trim_start_matches('-');
-                        let known = t.0.len() > 1
-                            && matches!(
-                                o,
-                                "bom"
-                                    | "e"
-                                    | "error-prefix"
-                                    | "keep"
-                                    | "plain"
-                                    | "show"
-                                    | "w"
-                                    | "x"
-                            );
-                        let msg = if known {
-                            "option not supported by hipp"
-                        } else {
-                            "unknown option"
-                        };
-                        return Err(self.caret(line, t.1, msg, None));
-                    }
-                    if file.is_some() {
-                        return Err(self.caret(line, t.1, "surplus argument", None));
-                    }
-                    file = Some(t);
-                }
-                let target = file.map_or("", |t| t.0.as_str());
-                self.redirect(target, once && !target.is_empty())?;
-                Ok(Flow::Continue)
-            }
-            "read" => {
+            "stats" => self.stats(args)?,
+            "scanstats" | "scanstatus" => {
                 if n != 2 {
-                    return usage("Usage: .read FILE");
+                    return fail("Usage: .scanstats on|off|est");
                 }
-                self.read(a[1])
+                if !matches!(arg, "vm" | "est") {
+                    boolean_value(arg);
+                }
+                err!("Warning: .scanstats not available in this build.");
             }
-            "exit" => match integer_value(a.get(1).copied().unwrap_or("")) {
-                0 => Ok(Flow::Exit),
-                v => Ok(Flow::ExitWith(v as u8)),
-            },
-            "quit" => Ok(Flow::Quit),
-            "open" => self.open(&args[1..]),
-            _ => self.db_meta(cmd, line, &args),
+            "mode" => {
+                let Io { modes, out, .. } = &mut self.io;
+                modes.command(args, out)?;
+            }
+            "output" | "once" | "excel" | "www" => {
+                let Io { modes, out, .. } = &mut self.io;
+                out.command(args, modes, &mut self.prefix)?;
+            }
+            "prompt" => self.prompts.command(args, &mut self.io.out)?,
+            "testcase" => self.testcase(args)?,
+            "check" => self.check(args)?,
+            "read" => return self.read(args),
+            "exit" => {
+                return Ok(match integer_value(arg) {
+                    v if v as i32 == 0 => Flow::Quit,
+                    v => Flow::ExitWith(v as u8),
+                });
+            }
+            "quit" => return Ok(Flow::Quit),
+            "cd" => {
+                if n != 2 {
+                    return fail("Usage: .cd DIRECTORY");
+                }
+                if std::env::set_current_dir(arg).is_err() {
+                    return fail(format_args!("Cannot change to directory \"{arg}\""));
+                }
+            }
+            "shell" | "system" => {
+                if n < 2 {
+                    return fail("Usage: .system COMMAND");
+                }
+                let words: Vec<String> = args.words()[1..]
+                    .iter()
+                    .map(|w| {
+                        if w.contains(' ') {
+                            format!("\"{w}\"")
+                        } else {
+                            w.clone()
+                        }
+                    })
+                    .collect();
+                let _ = self.io.out.flush();
+                let status = crate::output::system(&words.join(" "));
+                if status != 0 {
+                    err!("System command returns {status}");
+                }
+            }
+            "log" => {
+                if n != 2 {
+                    return fail("Usage: .log FILENAME");
+                }
+                if arg != "off" {
+                    return fail("Error: .log is not supported by hipp");
+                }
+            }
+            "nonce" => {
+                if n != 2 {
+                    return fail("Usage: .nonce NONCE");
+                }
+                // (No `-nonce` is ever set, so none is right.)
+                err!("line {}: incorrect nonce: \"{arg}\"", self.line);
+                return Ok(Flow::ExitWith(1));
+            }
+            "open" => self.open(args)?,
+            "connection" => self.connection(args)?,
+            "backup" | "save" => self.backup(args)?,
+            "restore" => self.restore(args)?,
+            "clone" => self.clone_to(args)?,
+            "dbtotxt" => self.dbtotxt()?,
+            "import" => self.import(args)?,
+            "sha3sum" => self.sha3sum(args)?,
+            "selftest" => self.selftest(args)?,
+            "trace" => {
+                self.need_db()?;
+                self.io.trace.command(args)?;
+            }
+            "auth" | "dbconfig" | "diskused" | "expert" | "filectrl" | "imposter" | "intck"
+            | "lint" | "load" | "progress" | "testctrl" | "vfsinfo" | "vfslist" | "vfsname" => {
+                return fail(format_args!("Error: .{cmd} is not supported by hipp"));
+            }
+            _ => self.db_meta(cmd, args)?,
         }
+        Ok(Flow::Continue)
+    }
+
+    /// `.stats`: only turning it off, which it always is.
+    fn stats(&mut self, args: &Args) -> Result<(), Fault> {
+        const KNOWN: [&str; 14] = [
+            "stmt", "xstmt", "vmstep", "mem", "xmem", "io", "all", "reset", "once", "on", "yes",
+            "ON", "YES", "1",
+        ];
+        let mut on = args.len() == 1;
+        for (i, z) in args.words().iter().enumerate().skip(1) {
+            match crate::args::option_name(z).unwrap_or(z) {
+                "off" | "no" | "OFF" | "NO" | "0" => on = false,
+                z if KNOWN.contains(&z) => on = true,
+                z if z.starts_with(|c: char| c.is_ascii_digit()) => on = boolean_value(z),
+                _ => return Err(ArgError::new(i, "unknown argument").into()),
+            }
+        }
+        if on {
+            return fail("Error: .stats is not supported by hipp");
+        }
+        Ok(())
     }
 
     /// `.show`.
     fn show(&mut self) {
-        let s = &self.io.set;
-        let mut b: Vec<u8> = Vec::new();
-        let on = |v: bool| if v { "on" } else { "off" };
-        let _ = writeln!(b, "{:>12}: {}", "echo", on(self.io.echo));
-        let _ = writeln!(b, "{:>12}: {}", "eqp", on(self.io.eqp));
-        let _ = writeln!(b, "{:>12}: auto", "explain");
-        let _ = writeln!(b, "{:>12}: {}", "headers", s.titles_word());
-        let _ = writeln!(b, "{:>12}: {}", "mode", s.mode.name());
-        b.extend_from_slice(b"   nullvalue: ");
-        b.extend_from_slice(&crate::render::c_string(&s.null));
-        b.push(b'\n');
-        let _ = writeln!(b, "{:>12}: {}", "output", self.io.out_name);
-        b.extend_from_slice(b"colseparator: ");
-        b.extend_from_slice(&crate::render::c_string(&s.colsep));
-        b.extend_from_slice(b"\nrowseparator: ");
-        b.extend_from_slice(&crate::render::c_string(&s.rowsep));
-        b.push(b'\n');
-        let _ = writeln!(b, "{:>12}: off", "stats");
-        b.extend_from_slice(b"       width: ");
-        for w in &s.widths {
-            let _ = write!(b, "{w} ");
-        }
-        b.push(b'\n');
-        let _ = writeln!(b, "{:>12}: {}", "filename", self.path);
-        let _ = self.io.out.write_all(&b);
-    }
-
-    /// `.mode [MODE] [OPTIONS]`.
-    fn mode(&mut self, line: &str, args: &[(String, usize)]) -> Result<Flow, Failed> {
-        let raw = raw_tokens(line);
-        const HINT: Option<&str> = Some("Use \".help .mode\" for more info");
-        if args.len() == 1 {
-            let mut d = self.io.set.describe();
-            d.push(b'\n');
-            let _ = self.io.out.write_all(&d);
-            return Ok(Flow::Continue);
-        }
-        let mut words = 0;
-        let mut i = 1;
-        while i < args.len() {
-            let (t, off) = (&args[i].0, args[i].1);
-            if t.starts_with('-') && t.len() > 1 {
-                let opt = t.strip_prefix("--").unwrap_or(&t[1..]);
-                let mut value = || -> Result<(&str, &[u8]), Failed> {
-                    i += 1;
-                    match (args.get(i), raw.get(i)) {
-                        (Some((v, _)), Some((r, _))) => Ok((v.as_str(), r.as_slice())),
-                        _ => Err(self.caret(line, off, "missing argument", None)),
-                    }
-                };
-                match opt {
-                    "list" => {
-                        let _ = writeln!(
-                            self.io.out,
-                            "available modes: {}",
-                            crate::render::PIN_MODES.join(" ")
-                        );
-                    }
-                    "titles" => {
-                        let v = value()?.0;
-                        self.io.set.titles = match v {
-                            "on" => Titles::On,
-                            "off" => Titles::Off,
-                            "always" => Titles::Always,
-                            "auto" => Titles::Auto,
-                            "plain" | "sql" | "csv" | "html" | "tcl" | "json" => {
-                                return Err(self.caret(
-                                    line,
-                                    args[i].1,
-                                    "--titles value not supported by hipp",
-                                    None,
-                                ));
-                            }
-                            _ => {
-                                return Err(self.caret(
-                                    line,
-                                    args[i].1,
-                                    "bad --titles value",
-                                    Some(
-                                        "should be off, on, always, auto, plain, sql, csv, html, tcl, or json",
-                                    ),
-                                ));
-                            }
-                        };
-                    }
-                    "colsep" => self.io.set.colsep = value()?.1.to_vec(),
-                    "rowsep" => self.io.set.rowsep = value()?.1.to_vec(),
-                    "null" => self.io.set.null = value()?.1.to_vec(),
-                    "tablename" => self.io.set.table = value()?.1.to_vec(),
-                    "widths" => {
-                        let v = value()?.0;
-                        let mut ws = Vec::new();
-                        for w in v.split([',', ' ']).filter(|w| !w.is_empty()) {
-                            let ok = w.strip_prefix('-').unwrap_or(w);
-                            if ok.is_empty() || !ok.bytes().all(|c| c.is_ascii_digit()) {
-                                eprintln!(
-                                    "{}should be a comma-separated list if integers",
-                                    self.ctx.prefix()
-                                );
-                                return Err(Failed);
-                            }
-                            ws.push(integer_value(w));
-                        }
-                        self.io.set.widths = ws;
-                    }
-                    "align" | "border" | "blob-quote" | "charlimit" | "escape" | "fpfmt"
-                    | "ifmt" | "linelimit" | "limits" | "multiinsert" | "once" | "quote"
-                    | "reset" | "rowcount" | "sw" | "screenwidth" | "tag" | "textjsonb"
-                    | "titlelimit" | "v" | "verbose" | "wordwrap" | "wrap" | "ww" => {
-                        return Err(self.caret(line, off, "option not supported by hipp", None));
-                    }
-                    _ => return Err(self.caret(line, off, "bad option", HINT)),
-                }
-                i += 1;
-                continue;
-            }
-            words += 1;
-            if words == 1 {
-                match Mode::named(t) {
-                    Some(m) => self.io.set.set_mode(m),
-                    None if crate::render::PIN_MODES.contains(&t.as_str()) => {
-                        return Err(self.caret(line, off, "mode not supported by hipp", None));
-                    }
-                    None => return Err(self.caret(line, off, "unknown mode", HINT)),
-                }
-            } else if words == 2 {
-                // (The pin takes the word after any mode as the insert
-                // table's name, not only after `insert`.)
-                self.io.set.table = raw[i].0.clone();
-            } else {
-                return Err(self.caret(line, off, "bad argument", HINT));
-            }
-            i += 1;
-        }
-        Ok(Flow::Continue)
-    }
-
-    /// `.open [FILE]`: close the database (a WAL-mode log checkpointed
-    /// and removed), open the new one at once.
-    fn open(&mut self, args: &[(String, usize)]) -> Result<Flow, Failed> {
-        // The pin's `.open` options, which hipp does not take; any
-        // other is the pin's "unknown option".
-        const OPTS: &[&str] = &[
-            "append",
-            "deserialize",
-            "hexdb",
-            "ifexist",
-            "ifexists",
-            "maxsize",
-            "new",
-            "normal",
-            "nofollow",
-            "readonly",
-            "zip",
-        ];
-        if let Some((o, _)) = args.iter().find(|(a, _)| a.starts_with('-')) {
-            let name = o.trim_start_matches('-');
-            if OPTS.contains(&name) {
-                eprintln!("Error: .open option not supported by hipp: {o}");
-            } else {
-                eprintln!("unknown option: {o}");
-            }
-            return Err(Failed);
-        }
-        if args.len() > 1 {
-            eprintln!("extra argument: \"{}\"", args[1].0);
-            return Err(Failed);
-        }
-        let path = args
-            .first()
-            .map_or(":memory:", |(p, _)| p.as_str())
-            .to_string();
-        let closed = self.db.take().map(crate::close_db).unwrap_or(Ok(()));
-        let opened = crate::open_db(&path);
-        self.path = path.clone();
-        let res = match opened {
-            Ok(d) => {
-                self.db = Some(d);
-                Ok(())
-            }
-            // (The pin's `.open` reads no page: the file's error comes
-            // with the first command that does, as at start-up.)
-            Err(e) if not_a_database(&e) => Ok(()),
-            Err(e) => {
-                // The pin carries on with an in-memory database.
-                self.db = crate::open_db(":memory:").ok();
-                Err(e)
-            }
+        let m = &self.io.modes.now;
+        let s = &m.spec;
+        let text = |v: &Option<Vec<u8>>| {
+            String::from_utf8_lossy(&crate::render::c_string(v.as_deref().unwrap_or(b"")))
+                .into_owned()
         };
-        if let Err(e) = closed.and(res) {
-            eprintln!("Error: {e}");
-            return Err(Failed);
+        let on = |v: bool| if v { "on" } else { "off" }.to_string();
+        let widths: String = s.widths.iter().map(|w| format!("{w} ")).collect();
+        let lines = [
+            ("echo", on(m.echo)),
+            ("eqp", on(m.eqp)),
+            (
+                "explain",
+                if m.explain { "auto" } else { "off" }.to_string(),
+            ),
+            ("headers", m.titles_word().to_string()),
+            // (The pin means to add `--wrap` and more for a columnar mode,
+            // but asks a field it sets only while a result is shown.)
+            ("mode", m.name().to_string()),
+            ("nullvalue", text(&s.null)),
+            ("output", self.io.out.name().to_string()),
+            ("colseparator", text(&s.colsep)),
+            ("rowseparator", text(&s.rowsep)),
+            ("stats", "off".to_string()),
+            ("width", widths),
+            ("filename", self.path().unwrap_or("").to_string()),
+        ];
+        for (name, value) in lines {
+            let _ = writeln!(self.io.out, "{name:>12}: {value}");
         }
-        Ok(Flow::Continue)
+    }
+
+    /// The database, opened now; the command fails if it cannot be.
+    pub fn need_db(&mut self) -> Result<&mut Db, Fault> {
+        match self.db() {
+            Ok(_) => {}
+            Err(e) => return Err(cannot_open(&e)),
+        }
+        self.opened().ok_or(Fault::Said)
     }
 
     /// A dot-command that reads the database.
-    fn db_meta(&mut self, cmd: &str, line: &str, args: &[(String, usize)]) -> Result<Flow, Failed> {
-        crate::db_precheck(cmd, args, &|off, msg| self.caret(line, off, msg, None))?;
+    fn db_meta(&mut self, cmd: &str, args: &Args) -> Result<(), Fault> {
+        let cmd = if cmd == "indices" { "indexes" } else { cmd };
+        crate::db_precheck(cmd, args)?;
         if let Err(e) = self.db() {
             // A file that is not a database: the pin opens it without
             // reading it, so the commands that need no page of it, or
             // shrug off the error, carry on (v0.17 review fix).
             if not_a_database(&e) {
                 match cmd {
-                    "tables" | "indexes" => return Ok(Flow::Continue),
+                    "tables" | "indexes" => return Ok(()),
                     "limits" => {
-                        let a: Vec<&str> = args.iter().map(|(s, _)| s.as_str()).collect();
-                        return crate::limits(&a, &mut self.io.out).map(|()| Flow::Continue);
+                        return crate::limits(args, &mut self.slots[self.active], &mut self.io);
                     }
                     "databases" => {
                         // (The file's full name as `FileStorage` makes it.)
-                        let full = std::fs::canonicalize(&self.path)
-                            .unwrap_or_else(|_| std::path::PathBuf::from(&self.path));
-                        let _ = writeln!(self.io.out, "main: {} r/w", full.display());
-                        return Ok(Flow::Continue);
+                        let path = self.path().unwrap_or("");
+                        let full = std::fs::canonicalize(path)
+                            .map_or_else(|_| path.to_string(), |p| p.display().to_string());
+                        let full = if full.is_empty() { "\"\"" } else { &full };
+                        let _ = writeln!(self.io.out, "main: {full} r/w");
+                        return Ok(());
                     }
                     "fullschema" => {
                         // (Its statistics query fails: SQLITE_NOTADB,
                         // 26, the one-shot exit status.)
                         let _ = self.io.out.write_all(b"/* No STAT tables available */\n");
                         self.fail_code = Some(26);
-                        return Err(Failed);
+                        return Err(Fault::Said);
                     }
                     _ => {}
                 }
             }
-            eprintln!("Error: {e}");
-            return Err(Failed);
+            return Err(cannot_open(&e));
         }
-        let ctx = self.ctx.clone();
-        let r = match self.db.as_mut() {
-            Some(Db::File(c)) => {
-                block_on(crate::db_command(c, cmd, line, args, &mut self.io, &ctx))
+        if cmd == "limits" {
+            return crate::limits(args, &mut self.slots[self.active], &mut self.io);
+        }
+        let io = &mut self.io;
+        match self.slots[self.active].db.as_mut() {
+            Some(db) => {
+                let read_only = db.is_read_only();
+                block_on(crate::db_command(&mut db.conn, cmd, args, io, read_only))
             }
-            Some(Db::Mem(c)) => block_on(crate::db_command(c, cmd, line, args, &mut self.io, &ctx)),
             None => Ok(()),
-        };
-        r.map(|()| Flow::Continue)
+        }
     }
 
     /// `.read FILE`: the file as input, its errors this command's.
-    fn read(&mut self, file: &str) -> Result<Flow, Failed> {
-        if let Some(cmd) = file.strip_prefix('|') {
-            let _ = self.io.out.flush();
-            let out = std::process::Command::new("sh").arg("-c").arg(cmd).output();
-            let Ok(out) = out else {
-                eprintln!("Error: cannot open \"{cmd}\"");
-                return Err(Failed);
-            };
-            let text = String::from_utf8_lossy(&out.stdout).into_owned();
-            return self.read_from(std::io::Cursor::new(text), file);
-        }
-        let Ok(f) = std::fs::File::open(file) else {
-            eprintln!("Error: cannot open \"{file}\"");
-            return Err(Failed);
+    fn read(&mut self, args: &Args) -> Done {
+        let (2, Some(file)) = (args.len(), args.get(1)) else {
+            return fail("Usage: .read FILE");
         };
-        self.read_from(std::io::BufReader::new(f), file)
-    }
-
-    fn read_from(&mut self, input: impl BufRead, name: &str) -> Result<Flow, Failed> {
-        if self.depth + self.base >= 25 {
-            // (The line of the `.read` in the file that holds it, also
-            // under a command-line argument.)
-            let at = match &self.ctx {
-                Ctx::Line(_, n) => *n,
-                Ctx::Argv(_) => self.line.max(1),
-            };
-            eprintln!("{name}: Input nesting limit (25) reached at line {at}. Check recursion.");
-            return Err(Failed);
-        }
-        let saved = self.ctx.clone();
-        let saved_line = self.line;
-        let saved_src = self.src.replace(if name.starts_with('|') {
-            "<pipe>".to_string()
+        let _ = self.io.out.flush();
+        let Some(input) = source(file) else {
+            return fail(format_args!("Error: cannot open \"{file}\""));
+        };
+        let name = if file.starts_with('|') {
+            "<pipe>"
         } else {
-            name.to_string()
-        });
-        let saved_at = self.sql_at.clone();
-        self.depth += 1;
-        let file_ctx = match &saved {
-            Ctx::Argv(_) => None,
-            _ => Some(name.to_string()),
+            file
         };
-        let (errs, flow) = self.process(input, file_ctx);
-        self.depth -= 1;
-        self.ctx = saved;
-        self.line = saved_line;
-        self.src = saved_src;
-        self.sql_at = saved_at;
+        let (errs, flow) = self.read_from(input, name);
         match flow {
-            Flow::Exit | Flow::ExitWith(_) => Ok(flow),
-            _ if errs > 0 => Err(Failed),
+            Flow::ExitWith(_) => Ok(flow),
+            _ if errs > 0 => Err(Fault::Said),
             _ => Ok(Flow::Continue),
         }
     }
 
-    /// The pin's `process_input` over `input`: dot-command lines (a
-    /// first character `.` between statements), `#` lines skipped, SQL
-    /// gathered into chunks that end on a `;` and run as one, a line
-    /// of only blanks and comments dropped; `.echo` prints each as it
-    /// is read. `file`: the `.read` file the lines come from (`None`:
-    /// standard input, or a `.read` under a command-line argument,
-    /// whose errors name the argument). Returns the errors seen and
-    /// how the input ended.
-    pub fn process(&mut self, input: impl BufRead, file: Option<String>) -> (usize, Flow) {
-        let argv = matches!(self.ctx, Ctx::Argv(_));
+    /// Run the input `name` names, then go on with the one before it.
+    pub fn read_from(&mut self, input: Source, name: &str) -> (usize, Flow) {
+        let before = self.input.replace(input);
+        let r = self.process(Some(name));
+        self.input = before;
+        r
+    }
+
+    /// The pin's `process_input`: dot-command lines (a first character
+    /// `.` between statements), `#` lines skipped, SQL gathered into
+    /// chunks that end on a `;` and run as one, a line of only blanks
+    /// and comments dropped; `.echo` prints each as it is read. `name`:
+    /// the `.read` file the lines come from (`None`: standard input).
+    /// Returns the errors seen and how the input ended.
+    pub fn process(&mut self, name: Option<&str>) -> (usize, Flow) {
+        if self.nesting >= MAX_NESTING {
+            err!(
+                "{}: Input nesting limit ({MAX_NESTING}) reached at line {}. Check recursion.",
+                name.unwrap_or("<stdin>"),
+                self.line
+            );
+            return (1, Flow::Continue);
+        }
+        self.nesting += 1;
+        let source = std::mem::replace(&mut self.source, name.map(str::to_string));
+        let line = std::mem::take(&mut self.line);
+        let r = self.lines(name);
+        self.nesting -= 1;
+        self.source = source;
+        self.line = line;
+        r
+    }
+
+    fn lines(&mut self, name: Option<&str>) -> (usize, Flow) {
+        let prompts = self.interactive && self.nesting == 1;
         let mut errs = 0usize;
-        let mut sql = String::new();
+        let mut sql: Vec<u8> = Vec::new();
         let mut scan = Scan::default();
-        let mut lineno = 0usize;
         let mut start = 0usize;
-        let mut lines = input.lines();
-        loop {
-            if errs > 0 && self.io.bail {
-                break;
-            }
-            if self.interactive && self.depth == 0 {
-                let _ = self
-                    .io
-                    .out
-                    .write_all(if sql.is_empty() { b"hipp> " } else { b"...> " });
-            }
+        while errs == 0 || !self.bail || prompts {
             let _ = self.io.out.flush();
-            let line = match lines.next() {
-                Some(Ok(l)) => l,
-                Some(Err(e)) => {
-                    eprintln!("Error: {e}");
-                    errs += 1;
-                    break;
-                }
-                None => break,
-            };
-            lineno += 1;
-            self.line = lineno;
-            if !argv {
-                self.ctx = Ctx::Line(file.clone(), lineno);
+            if prompts {
+                let prompt = self.prompt(&sql);
+                self.io.out.uncaptured(&prompt);
+                let _ = self.io.out.flush();
             }
-            // (`lines` drops the `\n` and one `\r` before it, as the
-            // pin's `local_getline` does.)
+            let Some(line) = self.input.as_mut().and_then(Source::line) else {
+                if prompts {
+                    let _ = self.io.out.write_all(b"\n");
+                }
+                break;
+            };
+            self.line += 1;
             if sql.is_empty() {
-                let s = Scan::default().line(&line);
-                if s.white() {
+                if Scan::default().line(&line).white() {
                     self.echo(&line);
                     continue;
                 }
-                if line.starts_with('.') || line.starts_with('#') {
+                if line.starts_with(b".") || line.starts_with(b"#") {
                     self.echo(&line);
-                    if line.starts_with('#') {
+                    if line.starts_with(b"#") {
                         continue;
                     }
-                    let _ = self.io.out.flush();
                     match self.meta(&line) {
                         Ok(Flow::Continue) => {}
                         Ok(f) => return (errs, f),
-                        Err(Failed) => errs += 1,
+                        Err(_) => errs += 1,
                     }
                     continue;
                 }
-                start = lineno;
-                sql = line.trim_start().to_string();
+                start = self.line;
+                sql = line.trim_ascii_start().to_vec();
             } else {
-                sql.push('\n');
-                sql.push_str(&line);
+                sql.push(b'\n');
+                sql.extend_from_slice(&line);
             }
             scan = scan.line(&line);
             if scan.semi_term() && complete(&sql) {
                 let chunk = std::mem::take(&mut sql);
                 scan = Scan::default();
-                if !argv {
-                    self.ctx = Ctx::Line(file.clone(), start);
-                }
-                self.sql_at = SqlAt::Line(self.src.clone(), start);
                 self.echo(&chunk);
-                if self.sql(&chunk).is_err() {
-                    errs += 1;
+                let at = SqlAt::Line(name.map(str::to_string), start);
+                match self.sql(&chunk, &at) {
+                    Err(Fault::Exit(n)) => return (errs, Flow::ExitWith(n)),
+                    r => errs += usize::from(r.is_err()),
                 }
+                self.sql_done();
             } else if scan.white() {
                 let chunk = std::mem::take(&mut sql);
                 scan = Scan::default();
                 self.echo(&chunk);
             }
         }
-        if !sql.is_empty() && !(errs > 0 && self.io.bail) {
-            self.sql_at = SqlAt::Line(self.src.clone(), start);
+        if !sql.is_empty() {
             self.echo(&sql);
-            if self.sql(&sql).is_err() {
-                errs += 1;
+            let at = SqlAt::Line(name.map(str::to_string), start);
+            match self.sql(&sql, &at) {
+                Err(Fault::Exit(n)) => return (errs, Flow::ExitWith(n)),
+                r => errs += usize::from(r.is_err()),
             }
         }
         (errs, Flow::Continue)
     }
+}
+
+/// Open a file, or the output of a `|command`, as input.
+pub fn source(file: &str) -> Option<Source> {
+    if let Some(cmd) = file.strip_prefix('|') {
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(cmd)
+            .stderr(std::process::Stdio::inherit())
+            .output()
+            .ok()?;
+        return Some(Source::new(Box::new(std::io::Cursor::new(out.stdout))));
+    }
+    // (A directory opens, and fails only when read.)
+    let f = std::fs::File::open(file).ok()?;
+    f.metadata().ok().filter(|m| !m.is_dir())?;
+    Some(Source::new(Box::new(std::io::BufReader::new(f))))
 }
