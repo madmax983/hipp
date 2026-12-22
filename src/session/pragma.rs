@@ -793,6 +793,8 @@ fn coll_name(c: crate::record::Coll) -> &'static [u8] {
     match c {
         #[cfg(feature = "sql")]
         crate::record::Coll::Unknown => b"BINARY",
+        #[cfg(feature = "functions")]
+        crate::record::Coll::User(c) => c.name(),
         crate::record::Coll::Binary => b"BINARY",
         crate::record::Coll::NoCase => b"NOCASE",
         crate::record::Coll::Rtrim => b"RTRIM",
@@ -1137,7 +1139,17 @@ impl<S: Storage> Connection<S> {
             Prag::CaseSensitiveLike => AVec::new(),
             Prag::CollationList => {
                 let mut rows = AVec::new();
-                for (i, n) in [b"BINARY" as &[u8], b"NOCASE", b"RTRIM"].iter().enumerate() {
+                let mut names: AVec<&[u8]> = AVec::new();
+                #[cfg(feature = "functions")]
+                for n in self.env.notes.collations.names().into_iter().rev() {
+                    if crate::record::Coll::named(n).is_none() {
+                        names.push(n);
+                    }
+                }
+                for n in [b"BINARY" as &[u8], b"NOCASE", b"RTRIM"] {
+                    names.push(n);
+                }
+                for (i, n) in names.iter().enumerate() {
                     push_row(&mut rows, &[int(i as i64), text(n)]);
                 }
                 rows

@@ -63,4 +63,4 @@ flowchart LR
   it for each row. The results are the same; the number of calls is not.
 - A panic in a function unwinds through hipp to the caller, like a panic in
   a `Storage` implementation.
-- Custom collations (`sqlite3_create_collation`) are a separate change.
+- Custom collations are ADR 0011.

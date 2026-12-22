@@ -1,0 +1,377 @@
+# operators
+< rev rev
+< len len
+SELECT 'a' COLLATE nosuch
+= 'a'
+SELECT 'a' = 'b' COLLATE nosuch
+! 257 no such collation sequence: nosuch
+SELECT x FROM (SELECT 'a' x) ORDER BY x COLLATE nosuch
+! 257 no such collation sequence: nosuch
+SELECT 'a' < 'b' COLLATE rev, 'a' < 'b' COLLATE REV, 'a' < 'b' COLLATE "rev"
+= 0|0|0
+SELECT 'ab' = 'cd' COLLATE len, 'ab' IS 'cd' COLLATE len, 'ab' <> 'cd' COLLATE len
+= 1|1|0
+SELECT max('a', 'b' COLLATE rev), min('a' COLLATE rev, 'b')
+= 'a'|'b'
+SELECT nullif('ab', 'cd' COLLATE len)
+= NULL
+SELECT 'ab' COLLATE len IN ('cd', 'x'), 'ab' COLLATE len BETWEEN 'x' AND 'yy'
+= 1|1
+SELECT CASE 'ab' COLLATE len WHEN 'c' THEN 1 WHEN 'cd' THEN 2 END
+= 2
+SELECT 1 < 2 COLLATE rev, x'01' < x'02' COLLATE rev, 1 < 'a' COLLATE rev, NULL = 'a' COLLATE rev
+= 1|1|1|NULL
+SELECT 'é' = 'xy' COLLATE len, 'é' = 'x' COLLATE len
+= 0|1
+SELECT 'abc' COLLATE rev LIKE 'ABC'
+= 1
+# columns
+< rev rev
+< len len
+CREATE TABLE t(a TEXT COLLATE rev, b TEXT COLLATE len, c)
+INSERT INTO t VALUES('a', 'xx', 'p'), ('b', 'y', 'q'), ('c', 'zz', 'r'), (5, NULL, 1), (NULL, x'00', 'q')
+SELECT a FROM t ORDER BY a
+= NULL
+= 'c'
+= 'b'
+= 'a'
+= '5'
+SELECT a FROM t ORDER BY a DESC
+= '5'
+= 'a'
+= 'b'
+= 'c'
+= NULL
+SELECT a FROM t ORDER BY a COLLATE binary
+= NULL
+= '5'
+= 'a'
+= 'b'
+= 'c'
+SELECT count(*), b FROM t GROUP BY b
+= 1|NULL
+= 1|'y'
+= 2|'xx'
+= 1|x'00'
+SELECT DISTINCT b FROM t
+= 'xx'
+= 'y'
+= NULL
+= x'00'
+SELECT max(a), min(a) FROM t
+= '5'|'c'
+SELECT count(DISTINCT b), group_concat(a ORDER BY a) FROM t
+= 3|'c,b,a,5'
+SELECT a FROM t WHERE a < 'b'
+= 'c'
+SELECT a FROM t WHERE 'b' > a
+= 'c'
+SELECT a FROM t WHERE b = 'qq'
+= 'a'
+= 'c'
+SELECT a FROM t WHERE a IN ('a', 'c') ORDER BY a
+= 'c'
+= 'a'
+SELECT a FROM t WHERE a BETWEEN 'c' AND 'b'
+= 'b'
+= 'c'
+SELECT a FROM t WHERE a LIKE 'A%'
+= 'a'
+SELECT a FROM t UNION SELECT 'z' ORDER BY 1
+= NULL
+= 'z'
+= 'c'
+= 'b'
+= 'a'
+= '5'
+SELECT b FROM t INTERSECT SELECT 'qq'
+= 'xx'
+SELECT b FROM t EXCEPT SELECT 'qq'
+= NULL
+= 'y'
+= x'00'
+SELECT group_concat(a) OVER (ORDER BY a) FROM t
+= NULL
+= 'c'
+= 'c,b'
+= 'c,b,a'
+= 'c,b,a,5'
+SELECT b, row_number() OVER (PARTITION BY b ORDER BY a) FROM t
+= NULL|1
+= 'y'|1
+= 'zz'|1
+= 'xx'|2
+= x'00'|1
+SELECT x.a, y.a FROM t x JOIN t y ON x.b = y.b ORDER BY x.a, y.a
+= NULL|NULL
+= 'c'|'c'
+= 'c'|'a'
+= 'b'|'b'
+= 'a'|'c'
+= 'a'|'a'
+SELECT a FROM t WHERE b IN (SELECT 'qq') ORDER BY a
+= 'c'
+= 'a'
+SELECT a FROM (SELECT a, b FROM t) WHERE a > 'b'
+= 'a'
+= '5'
+SELECT upper(a) FROM t WHERE (a COLLATE len) = 'z' ORDER BY a
+= 'C'
+= 'B'
+= 'A'
+= '5'
+WITH q AS (SELECT a FROM t) SELECT * FROM q ORDER BY a LIMIT 2
+= NULL
+= 'c'
+PRAGMA index_list(t)
+# indexes
+< rev rev
+< len len
+CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT COLLATE rev, b TEXT COLLATE len, c)
+INSERT INTO t(a, b, c) VALUES('a', 'xx', 'p'), ('b', 'y', 'q'), ('c', 'zzz', 'r')
+CREATE INDEX ta ON t(a)
+CREATE UNIQUE INDEX tb ON t(b)
+CREATE INDEX tc ON t(c COLLATE rev DESC)
+CREATE INDEX te ON t(lower(c) COLLATE len) WHERE a < 'a'
+SELECT a FROM t WHERE a < 'b'
+= 'c'
+SELECT a FROM t WHERE a >= 'b' ORDER BY a
+= 'b'
+= 'a'
+SELECT a FROM t WHERE a = 'b'
+= 'b'
+SELECT a FROM t WHERE a = 'b' COLLATE binary
+= 'b'
+EXPLAIN QUERY PLAN SELECT a FROM t WHERE a < 'b'
+= 2|0|193|'SEARCH t USING COVERING INDEX ta (a<?)'
+EXPLAIN QUERY PLAN SELECT a FROM t WHERE a < 'b' COLLATE binary
+= 2|0|213|'SCAN t USING COVERING INDEX ta'
+EXPLAIN QUERY PLAN SELECT c FROM t ORDER BY c COLLATE rev
+= 3|0|209|'SCAN t USING COVERING INDEX tc'
+EXPLAIN QUERY PLAN SELECT c FROM t ORDER BY c
+= 3|0|209|'SCAN t USING COVERING INDEX tc'
+= 9|0|0|'USE TEMP B-TREE FOR ORDER BY'
+SELECT c FROM t ORDER BY c COLLATE rev
+= 'r'
+= 'q'
+= 'p'
+SELECT id FROM t WHERE b = 'q'
+= 2
+INSERT INTO t(b) VALUES('qqq')
+! 2067 UNIQUE constraint failed: t.b
+INSERT OR REPLACE INTO t(a, b) VALUES('d', 'www')
+INSERT INTO t(a, b) VALUES('e', 'mm') ON CONFLICT(b) DO UPDATE SET a = 'f'
+SELECT * FROM t ORDER BY id
+= 1|'f'|'xx'|'p'
+= 2|'b'|'y'|'q'
+= 4|'d'|'www'|NULL
+UPDATE t SET a = a || '1' WHERE a < 'd'
+DELETE FROM t WHERE a = 'd'
+SELECT a FROM t ORDER BY a
+= 'f1'
+= 'b'
+PRAGMA integrity_check
+= 'ok'
+PRAGMA index_xinfo(tc)
+= 0|3|'c'|1|'rev'|1
+= 1|-1|NULL|0|'BINARY'|0
+REINDEX rev
+REINDEX
+VACUUM
+ANALYZE
+PRAGMA integrity_check
+= 'ok'
+SELECT min(a), max(a) FROM t
+= 'f1'|'b'
+CREATE TABLE w(k TEXT COLLATE rev PRIMARY KEY, v) WITHOUT ROWID
+INSERT INTO w VALUES('a', 1), ('c', 2), ('b', 3)
+SELECT * FROM w
+= 'c'|2
+= 'b'|3
+= 'a'|1
+SELECT * FROM w WHERE k > 'b'
+= 'a'|1
+INSERT OR IGNORE INTO w VALUES('b', 4)
+SELECT count(*) FROM w
+= 3
+CREATE TABLE p(k TEXT COLLATE len PRIMARY KEY)
+INSERT INTO p VALUES('aa')
+INSERT OR IGNORE INTO p VALUES('bb')
+SELECT * FROM p
+= 'aa'
+CREATE TABLE ck(x COLLATE len CHECK (x <> 'ab'))
+INSERT INTO ck VALUES('cd')
+! 275 CHECK constraint failed: x <> 'ab'
+INSERT INTO ck VALUES('cde')
+CREATE TABLE g(x COLLATE len, y AS (x = 'ab'))
+INSERT INTO g(x) VALUES('cd'), ('c')
+SELECT * FROM g
+= 'cd'|1
+= 'c'|0
+ALTER TABLE t RENAME COLUMN a TO aa
+ALTER TABLE t ADD COLUMN d TEXT COLLATE rev
+SELECT aa FROM t ORDER BY aa
+= 'f1'
+= 'b'
+ALTER TABLE t ADD COLUMN e TEXT COLLATE nosuch
+! 257 no such collation sequence: nosuch
+# not defined
+< rev rev
+CREATE TABLE t(a TEXT COLLATE rev, c)
+CREATE INDEX ta ON t(a)
+INSERT INTO t VALUES('a', 1), ('b', 2)
+CREATE TABLE o(x)
+INSERT INTO o VALUES(1)
+~
+SELECT x FROM o
+= 1
+SELECT a FROM t ORDER BY a
+! 257 no such collation sequence: rev
+SELECT a FROM t WHERE a < 'b'
+! 257 no such collation sequence: rev
+INSERT INTO t VALUES('d', 1)
+! 257 no such collation sequence: rev
+DELETE FROM t WHERE rowid = 1
+! 257 no such collation sequence: rev
+SELECT max(a) FROM t
+! 257 no such collation sequence: rev
+CREATE INDEX q ON t(a)
+! 257 no such collation sequence: rev
+CREATE TABLE z(a COLLATE foo)
+! 257 no such collation sequence: foo
+CREATE INDEX oi ON o(x COLLATE foo)
+! 257 no such collation sequence: foo
+< rev rev
+SELECT a, c FROM t ORDER BY a
+= 'b'|2
+= 'a'|1
+INSERT INTO t VALUES('d', 2)
+SELECT a, c FROM t WHERE a < 'b'
+= 'd'|2
+PRAGMA integrity_check
+= 'ok'
+> rev
+SELECT a FROM t ORDER BY a
+! 257 no such collation sequence: rev
+INSERT INTO t VALUES('e', 1)
+! 257 no such collation sequence: rev
+> rev
+> never
+< rev rev
+DROP TABLE t
+SELECT 'a' < 'b' COLLATE rev
+= 0
+# replaced
+< mine rev
+CREATE TABLE t(a COLLATE mine)
+INSERT INTO t VALUES('a'), ('b'), ('cc')
+CREATE INDEX ta ON t(a)
+SELECT a FROM t ORDER BY a
+= 'cc'
+= 'b'
+= 'a'
+< mine len
+PRAGMA integrity_check
+= 'row 1 missing from index ta'
+= 'row 3 missing from index ta'
+REINDEX mine
+PRAGMA integrity_check
+= 'ok'
+SELECT a FROM t WHERE a = 'zz'
+= 'cc'
+# NOCASE replaced
+CREATE TABLE t(a COLLATE nocase)
+INSERT INTO t VALUES('a'), ('b'), ('A')
+SELECT * FROM t ORDER BY a
+= 'a'
+= 'A'
+= 'b'
+< nocase rev
+SELECT * FROM t ORDER BY a
+= 'b'
+= 'a'
+= 'A'
+SELECT 'a' = 'A' COLLATE nocase
+= 0
+SELECT 'abc' LIKE 'ABC'
+= 1
+# other databases
+< len len
+< rev rev
+ATTACH ':memory:' AS aux
+CREATE TABLE aux.t(a COLLATE rev, b COLLATE len UNIQUE)
+INSERT INTO aux.t VALUES('a', 'x'), ('b', 'xx')
+INSERT INTO aux.t VALUES('a', 'y')
+! 2067 UNIQUE constraint failed: t.b
+SELECT a FROM aux.t ORDER BY a
+= 'b'
+= 'a'
+CREATE TEMP TABLE s(a COLLATE rev)
+INSERT INTO s SELECT a FROM aux.t
+SELECT a FROM s ORDER BY a
+= 'b'
+= 'a'
+SELECT s.a, t.a FROM s JOIN aux.t t ON s.a < t.a
+= 'b'|'a'
+< rev fold
+SELECT a FROM aux.t ORDER BY a DESC
+= 'b'
+= 'a'
+SELECT a FROM s WHERE a = 'A'
+= 'a'
+CREATE TABLE m(x COLLATE len)
+INSERT INTO m VALUES('q')
+SELECT x FROM m WHERE x IN (SELECT b FROM aux.t)
+= 'q'
+# triggers, views, foreign keys
+< fold fold
+< len len
+PRAGMA foreign_keys = ON
+CREATE TABLE p(k TEXT COLLATE fold PRIMARY KEY)
+CREATE TABLE c(k REFERENCES p ON UPDATE CASCADE)
+INSERT INTO p VALUES('Ab')
+INSERT INTO c VALUES('aB')
+INSERT INTO c VALUES('zz')
+! 787 FOREIGN KEY constraint failed
+UPDATE p SET k = 'Cd'
+SELECT * FROM c
+= 'Cd'
+DELETE FROM p
+! 787 FOREIGN KEY constraint failed
+CREATE TABLE log(m)
+CREATE TRIGGER tr AFTER INSERT ON p WHEN new.k = 'NEW' BEGIN INSERT INTO log VALUES(new.k = 'nEw'); END
+INSERT INTO p VALUES('new')
+SELECT * FROM log
+= 1
+CREATE TEMP TRIGGER tt AFTER INSERT ON p BEGIN INSERT INTO log VALUES('t' || (new.k = 'OTHER')); END
+INSERT INTO p VALUES('other')
+SELECT * FROM log
+= 1
+= 't1'
+CREATE VIEW v AS SELECT k FROM p ORDER BY k COLLATE len, k
+SELECT * FROM v
+= 'Cd'
+= 'new'
+= 'other'
+SELECT * FROM v WHERE k = 'OTHER'
+= 'other'
+CREATE TABLE n AS SELECT k FROM p
+SELECT k FROM n WHERE k = 'OTHER'
+# UTF-16
+PRAGMA encoding = 'UTF-16le'
+< len len
+< num num
+CREATE TABLE t(a TEXT COLLATE len, n TEXT COLLATE num)
+CREATE INDEX tn ON t(n)
+INSERT INTO t VALUES('é', 'v10'), ('xy', 'v9'), ('zzz', 'v100')
+SELECT n FROM t ORDER BY n
+= 'v9'
+= 'v10'
+= 'v100'
+SELECT a FROM t WHERE a = 'q'
+= 'é'
+SELECT n FROM t WHERE n > 'w9'
+= 'v10'
+= 'v100'
+PRAGMA integrity_check
+= 'ok'

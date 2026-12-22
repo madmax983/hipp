@@ -49,6 +49,7 @@ and writes pages through the caller's `Storage`.
 | `session/pragma` | the PRAGMA statements and the integrity check | `sql` |
 | `session/pragma_lists` | `function_list`, `module_list`, `pragma_list`, `compile_options` | `pragma_lists` |
 | `function`, `session/functions` | application-defined SQL functions: the registry, the `Aggregate` / `WindowAggregate` traits, `Connection::create_*_function` (ADR 0010) | `functions` |
+| `collation` | application-defined collating sequences (`Coll::User`, ADR 0011) | `functions` |
 | `session/colnames` | result column names and declared types (`Statement::column_name` / `column_decltype`) | `sql` |
 | `session/errname` | constraint-failure messages that name the object (`UNIQUE constraint failed: t.a`), CHECK labels (ADR 0008) | `sql` |
 | `session/cte` | view and CTE expansion, the recursive-CTE queue | `sql` |

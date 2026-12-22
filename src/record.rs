@@ -434,6 +434,9 @@ pub enum Coll {
     /// runs. Compares as BINARY where nothing refused it.
     #[cfg(feature = "sql")]
     Unknown,
+    /// A collation the application defined (v0.17, `functions`).
+    #[cfg(feature = "functions")]
+    User(crate::collation::UserColl),
 }
 
 impl Coll {
@@ -452,6 +455,18 @@ impl Coll {
             None
         }
     }
+
+    /// `named`, the application's collations first (`functions`).
+    #[cfg(any(feature = "query", feature = "indexes"))]
+    #[cfg_attr(not(feature = "functions"), allow(unused_variables))]
+    #[inline(always)]
+    pub(crate) fn lookup(name: &[u8], arena: &crate::arena::Arena) -> Option<Coll> {
+        #[cfg(feature = "functions")]
+        if let Some(c) = arena.functions().and_then(|n| n.collations.find(name)) {
+            return Some(Coll::User(c));
+        }
+        Self::named(name)
+    }
 }
 
 /// Compare two TEXT byte strings under a collation (v0.16).
@@ -459,6 +474,8 @@ pub fn compare_text(a: &[u8], b: &[u8], coll: Coll) -> core::cmp::Ordering {
     match coll {
         #[cfg(feature = "sql")]
         Coll::Unknown => a.cmp(b),
+        #[cfg(feature = "functions")]
+        Coll::User(c) => c.compare(a, b),
         Coll::Binary => a.cmp(b),
         Coll::NoCase => {
             // The pin's sqlite3StrNICmp over the shorter length:

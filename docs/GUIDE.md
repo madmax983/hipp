@@ -269,6 +269,21 @@ db.create_window_function("product", 1, FunctionFlags::DETERMINISTIC, Product::d
 The [xl example](profiles/xl.md#application-defined-functions-functions)
 runs all of these.
 
+`create_collation` defines a collating sequence: how two strings compare,
+wherever a column or a `COLLATE` names it.
+
+```rust
+let number = |s: &[u8]| s.iter().filter(|c| c.is_ascii_digit())
+    .fold(0_u64, |n, c| n.saturating_mul(10).saturating_add(u64::from(c - b'0')));
+db.create_collation("by_number", move |a, b| number(a).cmp(&number(b)).then(a.cmp(b)))?;
+// SELECT tag FROM release ORDER BY tag COLLATE by_number     -- v9 before v10
+```
+
+The comparison gets UTF-8 and must be a total order that never changes,
+because an index keeps its rows in that order in the file. Define it again
+each time you open a file that uses it. Until then its tables are refused with
+"no such collation sequence".
+
 ## 5. Bound parameters
 
 Feature `params` (in `full` and up; it also works on top of tiny). Prepare
