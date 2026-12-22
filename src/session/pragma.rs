@@ -1514,7 +1514,7 @@ impl<S: Storage> Connection<S> {
                     (_, Some(Affinity::Integer)) => copy_vec(b"INT"),
                     (_, Some(Affinity::Real)) => copy_vec(b"REAL"),
                     (_, Some(Affinity::Text)) => copy_vec(b"TEXT"),
-                    (_, None) => AVec::new(),
+                    (_, None | Some(Affinity::None)) => AVec::new(),
                 };
                 types.push(ty);
             }

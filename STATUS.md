@@ -15,6 +15,34 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### Parity: affinity of computed subquery columns (2026-12-22, issue #89)
+
+**Built** (ungated, ADR 0001). `record::Affinity::None` (`sql`) is the
+pin's `SQLITE_AFF_NONE`: `derived_col_affinity` and `plan_rec_ref` give
+it to a FROM subquery's, view's or CTE's column no arm of which has an
+affinity, where they gave BLOB. It is `CmpClass::None` to a comparison,
+so TEXT against it converts; it stores, casts and declares as BLOB, and
+constant propagation treats both alike (`Affinity::untyped`, the pin's
+`<=SQLITE_AFF_BLOB`). A table-valued function's column stays BLOB. The
+planner's two workarounds for the missing distinction (`none_col`, the
+`none` closure of `equivalences`) and `JSrc::affs` are gone: the column
+says it. Two bugs of the same kind the fuzzing found: `if_null_row`
+hid a CAST's affinity (and a unary plus's collation) in a merged LEFT
+JOIN, and a `json_each` column, read through `Op::EachValue` and the
+like, compared as an expression.
+
+**Evidence.** `tests/sub_affinity_v17.rs` (rows from the 3.54.1 library,
+with and without indexes). Random joins, LEFT JOINs, EXISTS and
+correlated subqueries over computed subqueries, views, CTEs, compounds
+and `json_each`, against the 3.54.1 library: 13,200 queries, 805
+mismatches on main, 7 here, all of them #108.
+
+**Size.** tiny +0, full +12 B, max +168 B, xl +32 B.
+
+**Honest gaps.**
+- A flattened subquery's computed column loses its implicit BINARY
+  collation against a NOCASE column on the right (#108, on main too).
+
 ### Parity: TEMP triggers on main tables (2026-12-14, issue #57, first part)
 
 **Built** (new `xl` leaf `temp_triggers` = `triggers` + `attach`; ADR

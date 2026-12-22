@@ -1059,13 +1059,7 @@ pub(crate) fn or_in(
         // The pin's `okToChngToIN`: a value with an affinity of its
         // own must have the key's (v0.17 fix: `x.c0 = y.c1 OR x.c0 =
         // y.c2` probed a TEXT key with REAL values, losing rows).
-        let aff = |e: &RExpr| match strip(e) {
-            RExpr::Column(_, a, _) | RExpr::Cast(_, a) | RExpr::AffLiteral(_, Some(a), _) => {
-                Some(*a)
-            }
-            RExpr::Rowid(_) => Some(Affinity::Integer),
-            _ => None,
-        };
+        let aff = |e: &RExpr| crate::query::raw_affinity(strip(e));
         if !plus && aff(v).is_some_and(|a| Some(a) != aff(kk)) {
             return None;
         }

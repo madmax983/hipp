@@ -1477,6 +1477,8 @@ pub fn item_result_affinity(r: &RExpr) -> Option<Affinity> {
     match r {
         // (A trigger's `new.rowid` keeps its INTEGER affinity: v0.17
         // review fix.)
+        #[cfg(feature = "sql")]
+        RExpr::Column(_, Affinity::None, _) | RExpr::AffLiteral(_, Some(Affinity::None), _) => None,
         RExpr::Column(_, aff, _) | RExpr::Cast(_, aff) | RExpr::AffLiteral(_, Some(aff), _) => {
             Some(*aff)
         }
@@ -1486,7 +1488,28 @@ pub fn item_result_affinity(r: &RExpr) -> Option<Affinity> {
         // (v0.16 review fix: `(SELECT (SELECT i FROM c)) = '1'`
         // over INTEGER i was 0).
         RExpr::SubScalar(p) => result_affinity(p),
+        #[cfg(feature = "json")]
+        x if each_column(x) => Some(Affinity::Blob),
         _ => None,
+    }
+}
+
+/// Whether `e` reads a `json_each` / `json_tree` column through its
+/// decoding call (`ScopeSource::column_ref`): a typeless table
+/// column to a comparison (BLOB), not an expression (#89).
+#[cfg(feature = "json")]
+fn each_column(e: &RExpr) -> bool {
+    matches!(e, RExpr::Scalar(ScalarFn::Json(f), _) if f.op.is_each_column())
+}
+
+/// `item_result_affinity`, telling a FROM subquery's affinity-less
+/// column (`Affinity::None`, the pin's `SQLITE_AFF_NONE`) from an
+/// expression with none at all (its 0), as `okToChngToIN` does.
+#[cfg(feature = "expr_index")]
+pub(crate) fn raw_affinity(e: &RExpr) -> Option<Affinity> {
+    match e {
+        RExpr::Column(_, a, _) | RExpr::AffLiteral(_, Some(a), _) => Some(*a),
+        _ => item_result_affinity(e),
     }
 }
 
@@ -5532,6 +5555,9 @@ fn bool_val(b: bool) -> OwnedValue {
 /// differ from INSERT affinity's whole-string rule.
 pub fn cast_value(v: &OwnedValue, aff: Affinity) -> OwnedValue {
     match aff {
+        // (No CAST names it.)
+        #[cfg(feature = "sql")]
+        Affinity::None => v.clone(),
         Affinity::Blob => match v {
             OwnedValue::Text(t) => OwnedValue::Blob(t.clone()),
             OwnedValue::Integer(_) | OwnedValue::Real(_) => match to_text(v) {
@@ -5910,6 +5936,8 @@ fn class_of_affinity(aff: Affinity) -> CmpClass {
         Affinity::Integer | Affinity::Real | Affinity::Numeric => CmpClass::Numeric,
         Affinity::Text => CmpClass::Text,
         Affinity::Blob => CmpClass::Blob,
+        #[cfg(feature = "sql")]
+        Affinity::None => CmpClass::None,
     }
 }
 
@@ -5923,6 +5951,8 @@ fn cmp_class(e: &RExpr) -> CmpClass {
         // A rowid reference behaves as an INTEGER-affinity
         // column (oracle-probed: `rowid = '1'` matches rowid 1).
         RExpr::Rowid(_) => CmpClass::Numeric,
+        #[cfg(feature = "json")]
+        x if each_column(x) => CmpClass::Blob,
         _ => CmpClass::None,
     }
 }
@@ -6045,15 +6075,6 @@ pub(crate) fn index_probe_aff(key: &RExpr, val: &RExpr) -> Option<Option<Affinit
     }
 }
 
-/// Whether `e` has a TEXT comparison affinity of its own (v0.17,
-/// `planner`): against a FROM subquery's affinity-less column
-/// (`SQLITE_AFF_NONE`) it makes the comparison TEXT, which the pin's
-/// `sqlite3IndexAffinityOk` refuses for that column's index.
-#[cfg(feature = "planner")]
-pub(crate) fn text_class(e: &RExpr) -> bool {
-    cmp_class(e) == CmpClass::Text
-}
-
 /// How an index lookup converts the items of a written `key IN
 /// (list)` (v0.16, `expr_index`): by the left operand's comparison
 /// affinity alone (`adjust_in`).
@@ -6086,6 +6107,8 @@ fn apply_cmp_affinity(v: OwnedValue, aff: Affinity) -> OwnedValue {
             _ => v,
         },
         Affinity::Blob => v,
+        #[cfg(feature = "sql")]
+        Affinity::None => v,
     }
 }
 
@@ -6214,6 +6237,9 @@ pub fn expr_coll(e: &RExpr) -> Option<Coll> {
             RExpr::AffLiteral(_, _, Some(c)) => return Some(*c),
             RExpr::Collate(_, c) => return Some(*c),
             RExpr::Cast(x, _) | RExpr::Pos(x) => p = x,
+            // (A table column's, declared without one.)
+            #[cfg(feature = "json")]
+            x if each_column(x) => return Some(Coll::Binary),
             _ if has_explicit_coll(p) => p = explicit_child(p)?,
             _ => return None,
         }
@@ -8528,7 +8554,7 @@ fn propagate(e: &mut RExpr, binds: &[ConstBind], i: usize, operand: bool) {
     if let Some((key, ..)) = prop_key(e) {
         if let Some((_, def, with, aff)) = binds.iter().find(|b| b.0 == key)
             && *def != i
-            && (operand || *aff != Affinity::Blob)
+            && (operand || !aff.untyped())
         {
             *e = with.clone();
         }

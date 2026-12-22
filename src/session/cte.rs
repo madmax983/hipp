@@ -2161,7 +2161,7 @@ impl<S: Storage> Connection<S> {
         let mut defaults = AVec::new();
         for (i, n) in shape.names.iter().enumerate() {
             let aff = shape.affs.as_slice().get(i).copied().flatten();
-            cols.push((n.clone(), aff.unwrap_or(crate::record::Affinity::Blob)));
+            cols.push((n.clone(), aff.unwrap_or(crate::record::Affinity::None)));
             affs.push(crate::record::Affinity::Blob);
             defaults.push(OwnedValue::Null);
         }

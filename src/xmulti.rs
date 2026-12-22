@@ -338,11 +338,7 @@ pub fn in_key<'x>(
             chng.push(i);
         }
     }
-    let aff = |e: &RExpr| match strip(e) {
-        RExpr::Column(_, a, _) | RExpr::Cast(_, a) | RExpr::AffLiteral(_, Some(a), _) => Some(*a),
-        RExpr::Rowid(_) => Some(crate::record::Affinity::Integer),
-        _ => None,
-    };
+    let aff = |e: &RExpr| crate::query::raw_affinity(strip(e));
     let mut prev: Option<usize> = None;
     for _ in 0..2 {
         let cand = ts.iter().find(|(k, _, _)| {

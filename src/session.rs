@@ -6490,7 +6490,11 @@ impl<S: Storage> Connection<S> {
             // its cores, as on the pin (ungated fix: `(SELECT
             // text_col ... UNION ALL SELECT 5)` compared as
             // TEXT).
-            let aff = derived_col_affinity(&dplan, i, *aff);
+            let mut aff = derived_col_affinity(&dplan, i, *aff);
+            // (A table-valued function's is a typeless table column.)
+            if s.derived.is_none() && aff == crate::record::Affinity::None {
+                aff = crate::record::Affinity::Blob;
+            }
             if realify && aff == crate::record::Affinity::Real {
                 real_cols.push(i);
             }
@@ -19262,8 +19266,9 @@ fn pick_rep_sub<E>(
 
 /// A derived table's column `i` comparison affinity (v0.9; the
 /// compound demotion since v0.16): the result item's, demoted
-/// across a compound's cores (`rules::compound_affinity`); BLOB for
-/// none.
+/// across a compound's cores (`rules::compound_affinity`), or none
+/// (#89: BLOB, which never made a comparison with a TEXT column
+/// TEXT).
 #[cfg(feature = "sql")]
 fn derived_col_affinity(
     plan: &crate::query::SubPlan,
@@ -19271,5 +19276,5 @@ fn derived_col_affinity(
     aff: Option<crate::record::Affinity>,
 ) -> crate::record::Affinity {
     crate::rules::compound_affinity(aff, plan, plan.compound.as_slice(), i)
-        .unwrap_or(crate::record::Affinity::Blob)
+        .unwrap_or(crate::record::Affinity::None)
 }
