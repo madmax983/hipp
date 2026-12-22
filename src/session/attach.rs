@@ -2524,6 +2524,7 @@ impl<S: Storage> Statement<'_, S> {
                     });
                 }))
                 .await;
+            #[cfg(feature = "attach_index")]
             drop(host);
             let Some((ran, r)) = out else {
                 return Err(Error::Unsupported);
