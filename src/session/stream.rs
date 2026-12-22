@@ -840,6 +840,10 @@ impl<S: Storage> Statement<'_, S> {
         }
         if lv.cache.is_none() {
             let rows = if let Some(dp) = sp.derived.as_deref() {
+                #[cfg(feature = "pragma_settings")]
+                let flip = super::xindex::flipped(sp);
+                #[cfg(feature = "pragma_settings")]
+                let need = if flip { None } else { need };
                 let inner = if dp.mat != 0 {
                     self.shared_rows(dp, &RowData::empty(), need).await?
                 } else {
@@ -849,6 +853,10 @@ impl<S: Storage> Statement<'_, S> {
                 for mut r in inner {
                     crate::rules::real_row(r.as_mut_slice(), dp.real_cols.as_slice());
                     rows.push((r, None));
+                }
+                #[cfg(feature = "pragma_settings")]
+                if flip {
+                    rows.as_mut_slice().reverse();
                 }
                 Some(rows)
             } else if sp.temp && !super::planned_foreign(sp) {

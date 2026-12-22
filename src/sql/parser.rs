@@ -3693,10 +3693,15 @@ impl<'a> Parser<'a> {
         // call, which only a full-text table's constraint consumes.
         #[cfg(feature = "fts5")]
         if self.eat_kw(b"MATCH") {
+            // (As written: errors name it so.)
+            let name = match self.ident_at(self.pos.wrapping_sub(1)) {
+                Some((h, ..)) => handle_bytes(self.arena, h),
+                None => b"match",
+            };
             let r = self.operand::<E>(2, BP_REL)?;
             self.node::<E>(lh, lk)?;
             self.negated::<E>(neg)?;
-            return self.pattern_call::<E>(b"match", r, l, None, neg);
+            return self.pattern_call::<E>(name, r, l, None, neg);
         }
         if self.eat_kw(b"BETWEEN") {
             // The lower bound runs to the BETWEEN's own AND; the

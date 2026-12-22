@@ -187,6 +187,12 @@ struct Expander<'c> {
     /// and `ca` are that database's then).
     #[cfg(feature = "attach")]
     db: Option<usize>,
+    /// The expander of the TEMP connection, whose own stored bodies are
+    /// not checked, and `PRAGMA trusted_schema` (v0.17; `trust`).
+    #[cfg(feature = "pragma_settings")]
+    own_temp: bool,
+    #[cfg(feature = "pragma_settings")]
+    trusted: bool,
 }
 
 fn schema_err<E>(kind: SchemaKind) -> Error<E> {
@@ -231,6 +237,10 @@ impl<S: Storage> Connection<S> {
             tmp: self.temp.as_deref().map(|c| (&c.catalog, &c.catalog_arena)),
             #[cfg(feature = "attach")]
             db: None,
+            #[cfg(feature = "pragma_settings")]
+            own_temp: self.is_temp,
+            #[cfg(feature = "pragma_settings")]
+            trusted: self.setting(super::settings::Flag::TrustedSchema),
         }
     }
 
@@ -469,12 +479,27 @@ impl<S: Storage> Connection<S> {
         v: &crate::schema::ViewDef,
     ) -> Result<AVec<AVec<u8>>, S::Error> {
         let ckpt = arena.checkpoint();
+        let r = self
+            .expand_view(arena, v)
+            .and_then(|(select, cols)| self.select_names(arena, &select, cols));
+        arena.rewind(ckpt);
+        r
+    }
+
+    /// `view_names` of a view that reads `select`, its column list
+    /// `cols`.
+    pub(super) fn select_names(
+        &self,
+        arena: &Arena,
+        select: &SelectStmt,
+        cols: AVec<ABytes>,
+    ) -> Result<AVec<AVec<u8>>, S::Error> {
+        let ckpt = arena.checkpoint();
         let r = (|| -> Result<AVec<AVec<u8>>, S::Error> {
-            let (select, cols) = self.expand_view(arena, v)?;
             // The pin's `sqlite3ViewGetColumnNames`: the SELECT is
             // resolved, not coded, and its columns take their types
             // (v0.17 review fix: only those collations are looked up).
-            let plan = self.plan_uncoded(&select, arena, false)?;
+            let plan = self.plan_uncoded(select, arena, false)?;
             crate::query::lead_colls::<S::Error>(&plan)?;
             // A column list names the columns whatever the SELECT's
             // width (the pin checks that only when the view is read).
@@ -1095,6 +1120,8 @@ impl Expander<'_> {
             for e in args.as_mut_slice() {
                 self.expr::<E>(e)?;
             }
+            #[cfg(feature = "pragma_settings")]
+            self.trust_table::<E>(handle_bytes(self.arena, f.table))?;
             return Ok(());
         }
         if f.cte.is_some() {
@@ -1138,6 +1165,8 @@ impl Expander<'_> {
             }
             return Ok(());
         }
+        #[cfg(feature = "pragma_settings")]
+        self.trust_table::<E>(name.as_slice())?;
         #[cfg(feature = "attach")]
         if self.att_source::<E>(f, name.as_slice())? {
             return Ok(());
@@ -1164,6 +1193,23 @@ impl Expander<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Whether the walk is in the body of a view or trigger stored in
+    /// main or an attached database (v0.17, `pragma_settings`).
+    #[cfg(feature = "pragma_settings")]
+    fn stored_body(&self) -> bool {
+        self.fix_main && (!self.own_temp || self.db.is_some())
+    }
+
+    /// Refuse FROM name `name` there when it is a virtual table the
+    /// schema is not trusted with (`trust::table`).
+    #[cfg(feature = "pragma_settings")]
+    fn trust_table<E>(&self, name: &[u8]) -> Result<(), E> {
+        if !self.stored_body() {
+            return Ok(());
+        }
+        super::trust::table(self.arena, self.catalog, self.ca, name, self.trusted)
     }
 
     /// The pin reuses one materialization for a view that a FROM
@@ -1622,7 +1668,17 @@ impl Expander<'_> {
                     self.expr::<E>(x)?;
                 }
             }
-            Expr::Func { args, clause, .. } => {
+            Expr::Func {
+                args,
+                clause,
+                #[cfg(feature = "pragma_settings")]
+                name,
+                ..
+            } => {
+                #[cfg(feature = "pragma_settings")]
+                if !self.trusted && self.stored_body() {
+                    super::trust::function::<E>(self.arena, handle_bytes(self.arena, *name))?;
+                }
                 for x in args.as_mut_slice() {
                     self.expr::<E>(x)?;
                 }

@@ -591,7 +591,7 @@ pub fn plan_rules<E>(
                 });
             }
             #[cfg(feature = "sql")]
-            if crate::query::any_scalar(&r, &crate::query::ScalarFn::nondeterministic) {
+            if crate::query::any_scalar(&r, &crate::query::ScalarFn::varies_in_schema) {
                 return Err(Error::Schema {
                     kind: SchemaKind::NonDeterministic,
                 });

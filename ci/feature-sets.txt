@@ -30,6 +30,8 @@ sql,vtab,without_rowid,math,fts5,fts5_delete
 sql,explain
 sql,journal_modes
 sql,pragma_lists
+sql,pragma_settings
+sql,vtab,attach,pragma_tables
 sql,triggers,attach
 sql,temp_triggers
 sql,indexes,expr_index,planner

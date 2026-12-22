@@ -64,7 +64,15 @@ pub(super) enum Reindex {
     /// table).
     Table(AVec<u8>),
     Index(AVec<u8>),
+    /// `REINDEX EXPRESSIONS` (v0.17): every index with an expression
+    /// column, and those of a table or index of that name.
+    #[cfg(feature = "expr_index")]
+    Exprs,
 }
+
+/// The name `REINDEX` reads as "every expression index".
+#[cfg(feature = "expr_index")]
+const EXPRESSIONS: &[u8] = b"expressions";
 
 /// What an ANALYZE measures.
 #[derive(Debug, Clone)]
@@ -228,6 +236,10 @@ impl<S: Storage> Connection<S> {
             None => {
                 if let Some(c) = Coll::named(n) {
                     return Ok(Reindex::Coll(c));
+                }
+                #[cfg(feature = "expr_index")]
+                if eq_ci(n, EXPRESSIONS) {
+                    return Ok(Reindex::Exprs);
                 }
             }
         }
@@ -508,7 +520,7 @@ impl<S: Storage> Statement<'_, S> {
                 self.vacuum(Some(name.as_slice())).await?
             }
             Maint::Reindex(r) => {
-                let every = matches!(r, Reindex::All | Reindex::Coll(_));
+                let every = !matches!(r, Reindex::Table(_) | Reindex::Index(_));
                 let r = self.reindex(&r).await;
                 self.finish_write(r).await?;
                 // A plain `REINDEX` (or one of a collation) rebuilds
@@ -1002,6 +1014,14 @@ impl<S: Storage> Statement<'_, S> {
                 Reindex::Coll(c) => ix.columns.iter().any(|k| k.col.is_some() && k.coll == *c),
                 Reindex::Table(t) => eq_ci(handle_bytes(ca, ix.table), t.as_slice()),
                 Reindex::Index(n) => eq_ci(handle_bytes(ca, ix.name), n.as_slice()),
+                #[cfg(feature = "expr_index")]
+                Reindex::Exprs => {
+                    ix.ext
+                        .as_ref()
+                        .is_some_and(|e| e.exprs.iter().any(Option::is_some))
+                        || eq_ci(handle_bytes(ca, ix.table), EXPRESSIONS)
+                        || eq_ci(handle_bytes(ca, ix.name), EXPRESSIONS)
+                }
             };
             if hit {
                 names.push(copy_vec(handle_bytes(ca, ix.name)));

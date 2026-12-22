@@ -165,6 +165,19 @@ pub(super) struct FtWrite {
     pub returning: AVec<RExpr>,
 }
 
+impl FtWrite {
+    /// The column `PRAGMA count_changes` gives this write: none for
+    /// an UPDATE, which the pin does not count in a virtual table.
+    #[cfg(feature = "pragma_settings")]
+    pub(super) fn count_label(&self) -> Option<&'static str> {
+        match &self.kind {
+            FtKind::Insert { .. } => Some("rows inserted"),
+            FtKind::Change { sets: Some(_), .. } => None,
+            FtKind::Change { .. } => Some("rows deleted"),
+        }
+    }
+}
+
 fn quote_sq(name: &[u8], out: &mut AVec<u8>) {
     out.push(b'\'');
     for b in name.iter() {

@@ -485,6 +485,13 @@ pub(super) fn ic_fn(n: &[u8]) -> bool {
         && (eq_ci(n, b"pragma_integrity_check") || eq_ci(n, b"pragma_quick_check"))
 }
 
+/// `n` names a `pragma_*` function main runs for every database (leaf
+/// `pragma_tables`: `Statement::pragma_tvf` runs the PRAGMA there, which
+/// finds its object as the pin does).
+pub(super) fn prag_fn(n: &[u8]) -> bool {
+    cfg!(feature = "pragma_tables") && n.get(..7).is_some_and(|p| eq_ci(p, b"pragma_"))
+}
+
 /// A CREATE VIEW's text (tokens `t`, the view's name `vh`) as `name
 /// [(columns)] AS body`: the offsets of the column list (empty when
 /// absent: it ends where it starts) and of the body.
@@ -807,6 +814,18 @@ impl<S: Storage> Connection<S> {
                 {
                     return Ok(Route::Main);
                 }
+                // `table_info` of a TEMP view over main tables: main
+                // plans the view (`temp_view_select`, v0.17).
+                #[cfg(feature = "pragma_tables")]
+                if let Some(v) = value
+                    && schema.is_none_or(|h| eq_ci(handle_bytes(arena, h), b"temp"))
+                    && super::pragma::names_columns(handle_bytes(arena, *name))
+                    && self
+                        .temp_view_select(handle_bytes(arena, *v), arena)?
+                        .is_some()
+                {
+                    return Ok(Route::Main);
+                }
                 Some((
                     schema,
                     value.is_some_and(|v| self.temp_taken(handle_bytes(arena, v))),
@@ -856,6 +875,20 @@ impl<S: Storage> Connection<S> {
         let mut views: AVec<AVec<u8>> = AVec::new();
         // The `temp` tokens that qualify a column, not a name.
         let mut col_quals: AVec<usize> = AVec::new();
+        // The statement's reads run on main (leaf `pragma_tables`): a
+        // query, or a write fed by one (`fed_route`). An UPDATE or
+        // DELETE of a temp table runs there whole.
+        let main_reads = match &ast {
+            Ast::Select(_) | Ast::CreateTable { .. } => true,
+            Ast::With { body, .. } => matches!(&**body, Ast::Select(_)),
+            Ast::Insert {
+                select: Some(_),
+                upsert: None,
+                returning,
+                ..
+            } => returning.is_empty(),
+            _ => false,
+        } || self.target_in_main(&ast, t, arena);
         for (h, kind) in names.iter() {
             let n = handle_bytes(arena, *h);
             // A name the parser copied (`x IN [schema.]t`) is found
@@ -867,15 +900,15 @@ impl<S: Storage> Connection<S> {
                         && !routed.as_slice().contains(&k)
                 })
             });
-            if *kind == Kind::Func || ic_fn(n) {
+            let on_main = ic_fn(n) || (main_reads && prag_fn(n));
+            if *kind == Kind::Func || ic_fn(n) || prag_fn(n) {
                 // (Its `temp.` qualifier is ignored on main.)
-                if ic_fn(n)
-                    && let Some(i) = i
-                {
+                if on_main && let Some(i) = i {
                     routed.push(i);
                 }
                 main += usize::from(
                     i.and_then(|i| qualifier(t, i, arena)) == Some(false)
+                        || on_main
                         || self.func_reads_main(t, i, n, arena),
                 );
                 continue;
@@ -1151,6 +1184,43 @@ impl<S: Storage> Connection<S> {
         c.catalog.find_view(&c.catalog_arena, name)
     }
 
+    /// `SELECT * FROM` the TEMP view `name` as main's statement, the
+    /// view (and those it reads) written in as `inline_temp_views` does
+    /// (v0.17, `pragma_tables`): what `PRAGMA table_info` describes.
+    /// `None` when there is no such view, or when it reads nothing of
+    /// main (the temp database plans it).
+    #[cfg(feature = "pragma_tables")]
+    pub(super) fn temp_view_select(
+        &self,
+        name: &[u8],
+        arena: &Arena,
+    ) -> Result<Option<crate::sql::SelectStmt>, S::Error> {
+        if self.temp_view(name).is_none() {
+            return Ok(None);
+        }
+        let (mut order, mut refs) = (AVec::new(), AVec::new());
+        if !self
+            .temp_view_closure(name, &mut order, &mut refs, 0, arena)?
+            .1
+        {
+            return Ok(None);
+        }
+        let mut sql = copy_vec(b"WITH ");
+        for (i, (_, cte)) in order.iter().enumerate() {
+            if i > 0 {
+                sql.extend_from_slice(b", ");
+            }
+            sql.extend_from_slice(cte.as_slice());
+        }
+        sql.extend_from_slice(b" SELECT * FROM ");
+        sql.extend_from_slice(super::alter::quoted(name).as_slice());
+        let ast = crate::sql::parse::<S::Error>(sql.as_slice(), arena, self.lim())?;
+        match self.expand_ast(arena, &ast)?.unwrap_or(ast) {
+            Ast::Select(s) => Ok(Some(s)),
+            _ => Err(Error::Unsupported),
+        }
+    }
+
     /// Add the TEMP view `name` and the TEMP views it reads to
     /// `order` (each after the ones it reads), with its text as a
     /// common table expression, and the names they read to `refs`.
@@ -1193,8 +1263,8 @@ impl<S: Storage> Connection<S> {
         let (mut reads_temp, mut reads_main) = (false, false);
         for (h, kind) in names.iter() {
             let n = handle_bytes(arena, *h);
-            if *kind == Kind::Func || ic_fn(n) {
-                reads_main |= self.func_reads_main(t, tok_index(t, *h), n, arena);
+            if *kind == Kind::Func || ic_fn(n) || prag_fn(n) {
+                reads_main |= prag_fn(n) || self.func_reads_main(t, tok_index(t, *h), n, arena);
                 continue;
             }
             if *kind == Kind::Qual {
@@ -1461,6 +1531,10 @@ impl<S: Storage> Connection<S> {
             c.is_temp = true;
             // Its errors surface as this connection's (v0.17, #54).
             c.env.notes = self.env.notes.clone();
+            #[cfg(feature = "pragma_settings")]
+            {
+                c.env.flags = self.env.flags.clone();
+            }
             // The TEMP database stores text as main does (v0.16,
             // `utf16`).
             #[cfg(feature = "utf16")]
@@ -1639,6 +1713,10 @@ impl<'c, S: Storage> Statement<'c, S> {
                     let step: Boxed<'_, Result<Step, MemError>> = Box::pin(st.step());
                     match step.await {
                         Ok(Step::Done) => return Ok::<(), Error<MemError>>(()),
+                        // (A CTAS returns no row: not the count of
+                        // `PRAGMA count_changes`.)
+                        #[cfg(feature = "pragma_settings")]
+                        Ok(_) if create.is_some() => continue,
                         Ok(_) => {}
                         Err(e) => {
                             #[cfg(feature = "temp_triggers")]
@@ -2028,9 +2106,15 @@ impl<S: Storage> Connection<S> {
                 kind: SchemaKind::ColumnCountMismatch,
             });
         }
+        // (An INSERT's row count, `PRAGMA count_changes`.)
+        #[cfg(feature = "pragma_settings")]
+        let width =
+            usize::from(create.is_none() && self.setting(super::settings::Flag::CountChanges));
+        #[cfg(not(feature = "pragma_settings"))]
+        let width = 0;
         Ok(super::Plan::Temp {
             sql: insert,
-            width: 0,
+            width,
             feed: Some(Box::new(TempFeed {
                 select,
                 create,

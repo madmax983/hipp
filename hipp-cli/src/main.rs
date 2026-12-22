@@ -55,9 +55,11 @@ pub enum Db {
 fn open_db(path: &str) -> Result<Db, String> {
     block_on(async {
         if path == ":memory:" {
-            let conn = Connection::open(MemStorage::memory_db(), cli_config())
+            let mut conn = Connection::open(MemStorage::memory_db(), cli_config())
                 .await
                 .map_err(|e| format!("{e}"))?;
+            // (The pin's shell opens every database so.)
+            conn.set_trusted_schema(false);
             Ok(Db::Mem(conn))
         } else {
             // (The pin shell's `open_db` message.)
@@ -65,9 +67,10 @@ fn open_db(path: &str) -> Result<Db, String> {
                 format!("unable to open database \"{path}\": unable to open database file")
             })?;
             let fs = lazy::LazyFile::new(fs);
-            let conn = Connection::open(fs, cli_config())
+            let mut conn = Connection::open(fs, cli_config())
                 .await
                 .map_err(|e| format!("{e}"))?;
+            conn.set_trusted_schema(false);
             Ok(Db::File(conn))
         }
     })

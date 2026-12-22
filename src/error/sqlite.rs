@@ -388,6 +388,12 @@ impl SchemaKind {
                 C::ERROR,
                 "temporary storage cannot be changed from within a transaction",
             ),
+            #[cfg(feature = "pragma_settings")]
+            Self::NotWritableDirectory => (C::ERROR, "not a writable directory"),
+            #[cfg(feature = "pragma_settings")]
+            Self::UnsafeFunction => (C::ERROR, "unsafe use of a function"),
+            #[cfg(feature = "pragma_settings")]
+            Self::UnsafeVirtualTable => (C::ERROR, "unsafe use of virtual table"),
             Self::TableHasTriggers => (C::ERROR, "table has triggers this build cannot run"),
             #[cfg(feature = "triggers")]
             Self::DuplicateTrigger => (C::ERROR, "trigger already exists"),

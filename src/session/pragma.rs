@@ -96,6 +96,9 @@ pub(super) enum Prag {
     #[cfg(feature = "vtab")]
     WritableSchema,
     SchemaVersion,
+    /// A pragma of leaf `pragma_settings` (v0.17).
+    #[cfg(feature = "pragma_settings")]
+    Set(super::settings::Setting),
     Synchronous,
     TableInfo,
     TableList,
@@ -201,6 +204,12 @@ pub(super) fn lookup<E>(name: &[u8]) -> Result<Option<Prag>, E> {
             return Ok(Some(*p));
         }
     }
+    #[cfg(feature = "pragma_settings")]
+    for (n, p) in super::settings::SETTINGS.iter() {
+        if eq_ci(n.as_bytes(), name) {
+            return Ok(Some(*p));
+        }
+    }
     if REFUSED.split(' ').any(|n| eq_ci(n.as_bytes(), name)) {
         return Err(Error::Unsupported);
     }
@@ -257,6 +266,10 @@ impl Prag {
     /// A setting of the connection, not of one database: a
     /// `temp.` (or `main.`) qualifier is ignored, as on the pin.
     pub(super) fn connection_wide(self) -> bool {
+        #[cfg(feature = "pragma_settings")]
+        if let Prag::Set(s) = self {
+            return s.connection_wide();
+        }
         #[cfg(feature = "foreign_keys")]
         if self == Prag::DeferForeignKeys {
             return true;
@@ -343,6 +356,20 @@ impl Prag {
 
     /// The single result column's name of a value pragma.
     fn value_name(self) -> &'static str {
+        // (Two whose column has a name of its own on the pin.)
+        if self == Prag::BusyTimeout {
+            return "timeout";
+        }
+        #[cfg(feature = "pragma_settings")]
+        if let Prag::Set(s) = self {
+            if s == super::settings::Setting::DefaultCacheSize {
+                return "cache_size";
+            }
+            return super::settings::SETTINGS
+                .iter()
+                .find(|(_, p)| *p == self)
+                .map_or("", |(n, _)| n);
+        }
         #[cfg(feature = "foreign_keys")]
         if self == Prag::DeferForeignKeys {
             return "defer_foreign_keys";
@@ -360,14 +387,59 @@ impl Prag {
         if self == Prag::IncrementalVacuum {
             return 0;
         }
+        if self == Prag::CaseSensitiveLike {
+            return 0;
+        }
+        #[cfg(feature = "pragma_settings")]
+        if matches!(self, Prag::Set(s) if s.silent(false)) {
+            return 0;
+        }
         match self.columns().len() {
             0 => 1,
             n => n,
         }
     }
 
+    /// A setting the pin answers with no row, and no column, when it
+    /// is given a value (its `PragFlg_NoColumns1`).
+    fn silent_set(self) -> bool {
+        #[cfg(feature = "foreign_keys")]
+        if self == Prag::DeferForeignKeys {
+            return true;
+        }
+        #[cfg(feature = "vtab")]
+        if self == Prag::WritableSchema {
+            return true;
+        }
+        #[cfg(feature = "pragma_settings")]
+        if let Prag::Set(s) = self {
+            return s.silent(true);
+        }
+        matches!(
+            self,
+            Prag::ApplicationId
+                | Prag::AutoVacuum
+                | Prag::CacheSize
+                | Prag::CellSizeCheck
+                | Prag::Encoding
+                | Prag::ForeignKeys
+                | Prag::IgnoreCheckConstraints
+                | Prag::PageSize
+                | Prag::QueryOnly
+                | Prag::RecursiveTriggers
+                | Prag::SchemaVersion
+                | Prag::Synchronous
+                | Prag::TempStore
+                | Prag::UserVersion
+        )
+    }
+
     /// No table-valued form on the pin (v0.16).
     fn no_table(self) -> bool {
+        #[cfg(feature = "pragma_settings")]
+        if matches!(self, Prag::Set(s) if s.no_table()) {
+            return true;
+        }
         // (The pin's `mmap_size` has no result flag, so no table.)
         if self == Prag::MmapSize {
             return true;
@@ -401,6 +473,32 @@ impl Prag {
             return true;
         }
         false
+    }
+
+    /// The table-valued form's hidden columns: `arg`, for a pragma
+    /// that takes a name, and `schema`, for one that reads a database
+    /// (not `table_list`).
+    fn hidden(self) -> (bool, bool) {
+        let arg = self.takes_name();
+        #[cfg(feature = "pragma_settings")]
+        if let Prag::Set(s) = self {
+            return (false, !s.connection_wide());
+        }
+        let schema = self != Prag::TableList
+            && (arg
+                || matches!(
+                    self,
+                    Prag::AutoVacuum
+                        | Prag::CacheSize
+                        | Prag::JournalMode
+                        | Prag::PageCount
+                        | Prag::PageSize
+                        | Prag::Synchronous
+                        | Prag::MaxPageCount
+                )
+                || self.sized_journal()
+                || self.locking());
+        (arg, schema)
     }
 
     /// Takes a table / index name argument.
@@ -467,6 +565,9 @@ pub(super) struct PragState {
     /// database attached later takes.
     #[cfg(feature = "journal_modes")]
     pub lock_exclusive: bool,
+    /// The settings of leaf `pragma_settings` that are no flag.
+    #[cfg(feature = "pragma_settings")]
+    pub stored: super::settings::Stored,
 }
 
 impl PragState {
@@ -492,7 +593,10 @@ pub(super) struct PragmaPlan {
 
 impl PragmaPlan {
     pub(super) fn width(&self) -> usize {
-        self.prag.map_or(0, Prag::width)
+        match self.prag {
+            Some(p) if self.arg.is_none() || !p.silent_set() => p.width(),
+            _ => 0,
+        }
     }
 }
 
@@ -504,15 +608,15 @@ pub(super) type Rows = AVec<AVec<OwnedValue>>;
 /// indexes (name, root page, whether partial).
 type CheckedTable = (AVec<u8>, u32, AVec<(AVec<u8>, u32, bool)>);
 
-fn text(b: &[u8]) -> OwnedValue {
+pub(super) fn text(b: &[u8]) -> OwnedValue {
     OwnedValue::Text(copy_vec(b))
 }
 
-fn int(i: i64) -> OwnedValue {
+pub(super) fn int(i: i64) -> OwnedValue {
     OwnedValue::Integer(i)
 }
 
-fn row1(v: OwnedValue) -> Rows {
+pub(super) fn row1(v: OwnedValue) -> Rows {
     let mut r = AVec::new();
     r.push(v);
     let mut rows = AVec::new();
@@ -612,8 +716,15 @@ pub(super) fn get_int32(z: &[u8]) -> Option<i32> {
     Some(if neg { -v } else { v } as i32)
 }
 
+/// Whether pragma `name` lists a table's columns: `table_info` or
+/// `table_xinfo`.
+#[cfg(feature = "pragma_tables")]
+pub(super) fn names_columns(name: &[u8]) -> bool {
+    eq_ci(name, b"table_info") || eq_ci(name, b"table_xinfo")
+}
+
 /// The pin's `sqlite3Atoi`: `get_int32` or 0.
-fn atoi(z: &[u8]) -> i32 {
+pub(super) fn atoi(z: &[u8]) -> i32 {
     get_int32(z).unwrap_or(0)
 }
 
@@ -644,11 +755,17 @@ fn safety_level(z: &[u8], omit_full: bool, dflt: u8) -> u8 {
 
 /// The pin's `sqlite3GetBoolean`: a number is true unless 0
 /// (`256` is true), else `safety_level`'s words.
-fn boolean(z: &[u8]) -> bool {
+pub(super) fn boolean(z: &[u8]) -> bool {
     if z.first().is_some_and(|c| c.is_ascii_digit()) {
         return atoi(z) != 0;
     }
     safety_level(z, true, 0) != 0
+}
+
+/// `boolean`, a word the pin does not know reading as `dflt`.
+#[cfg(feature = "pragma_settings")]
+pub(super) fn boolean_or(z: &[u8], dflt: bool) -> bool {
+    boolean(z) || dflt && safety_level(z, true, 9) == 9
 }
 
 /// `p` without its value: the query form.
@@ -697,7 +814,7 @@ fn atoi64(z: &[u8]) -> i64 {
 /// The pin's `sqlite3DecOrHexToI64` when it succeeds (v0.17): the
 /// whole value (spaces around it allowed) is `0x` and at most 16 hex
 /// digits, or an optionally signed decimal integer within 64 bits.
-fn dec_or_hex(z: &[u8]) -> Option<i64> {
+pub(super) fn dec_or_hex(z: &[u8]) -> Option<i64> {
     if let Some(h) = z.strip_prefix(b"0x").or_else(|| z.strip_prefix(b"0X")) {
         let n = h.iter().take_while(|c| c.is_ascii_hexdigit()).count();
         return (n > 0 && n <= 16 && n == h.len()).then(|| atoi64(z));
@@ -787,6 +904,44 @@ fn shown_type(decl: &[u8]) -> AVec<u8> {
         }
         t => copy_vec(t),
     }
+}
+
+/// The collation of item `k` of the first parenthesized list of the
+/// CREATE TABLE or CREATE INDEX text `sql`, as written there (the pin
+/// reports `COLLATE nocase` so): the last `COLLATE` of the item, inside
+/// parentheses too for an index's. `None` when that is not `c`.
+#[cfg(feature = "pragma_tables")]
+fn written_coll<E>(
+    sql: &[u8],
+    k: usize,
+    index: bool,
+    c: crate::record::Coll,
+    arena: &Arena,
+) -> Option<AVec<u8>> {
+    use crate::sql::lexer::Tok;
+    let toks = crate::sql::parser::tokens::<E>(sql, arena).ok()?;
+    let (mut depth, mut item) = (0usize, 0usize);
+    let mut after = false;
+    let mut found = None;
+    for t in toks.iter() {
+        let was = core::mem::replace(&mut after, false);
+        match t.tok {
+            Tok::LParen => depth += 1,
+            Tok::RParen if depth <= 1 => break,
+            Tok::RParen => depth -= 1,
+            Tok::Comma if depth == 1 => item += 1,
+            Tok::Ident(h, _) if item == k && (depth == 1 || (index && depth > 1)) => {
+                let w = handle_bytes(arena, h);
+                if was {
+                    found = Some(w);
+                } else {
+                    after = eq_ci(w, b"COLLATE");
+                }
+            }
+            _ => {}
+        }
+    }
+    found.filter(|w| eq_ci(w, coll_name(c))).map(copy_vec)
 }
 
 fn coll_name(c: crate::record::Coll) -> &'static [u8] {
@@ -933,6 +1088,14 @@ impl<S: Storage> Connection<S> {
         }
         // hipp has no temp database: a known pragma against it
         // is refused (an unknown one is still ignored).
+        // (But for `table_info` of a TEMP view over main tables, which
+        // the router leaves here.)
+        #[cfg(feature = "pragma_tables")]
+        let own = temp;
+        #[cfg(not(feature = "pragma_tables"))]
+        let own = false;
+        #[cfg(feature = "pragma_tables")]
+        let temp = temp && !matches!(prag, Some(Prag::TableInfo | Prag::TableXinfo));
         if temp && prag.is_some_and(|p| !p.connection_wide()) {
             return Err(Error::Unsupported);
         }
@@ -975,8 +1138,22 @@ impl<S: Storage> Connection<S> {
             prag,
             arg,
             numeric,
-            main_only: schema.is_some(),
+            main_only: schema.is_some() && !own,
         })))
+    }
+
+    /// Discard the TEMP database (the pin's `invalidateTempStorage`),
+    /// which a transaction forbids.
+    pub(super) fn discard_temp(&mut self) -> Result<(), S::Error> {
+        if self.temp.is_some() {
+            if self.explicit_txn {
+                return Err(Error::Schema {
+                    kind: SchemaKind::TempStoreInTransaction,
+                });
+            }
+            self.temp = None;
+        }
+        Ok(())
     }
 
     /// The schema's tables, views and virtual tables in the order the
@@ -1122,6 +1299,8 @@ impl<S: Storage> Connection<S> {
             Prag::CompileOptions | Prag::FunctionList | Prag::ModuleList | Prag::PragmaList => {
                 self.list_rows(prag)
             }
+            #[cfg(feature = "pragma_settings")]
+            Prag::Set(s) => self.setting_rows(s),
             Prag::BusyTimeout => row1(int(i64::from(self.prag.busy_timeout))),
             Prag::ForeignKeys => row1(int(i64::from(self.prag.foreign_keys))),
             #[cfg(feature = "foreign_keys")]
@@ -1169,6 +1348,14 @@ impl<S: Storage> Connection<S> {
                     );
                 }
                 rows
+            }
+            #[cfg(feature = "pragma_tables")]
+            Prag::TableInfo | Prag::TableXinfo
+                if !p.main_only
+                    && arg.is_some_and(|a| self.temp_view(a).is_some())
+                    && let Some(s) = self.temp_view_select(arg.unwrap_or_default(), arena)? =>
+            {
+                self.view_rows(arena, &s, AVec::new(), prag == Prag::TableXinfo)?
             }
             Prag::TableInfo | Prag::TableXinfo => match arg {
                 Some(a) => self.table_info_rows(arena, a, prag == Prag::TableXinfo)?,
@@ -1287,6 +1474,16 @@ impl<S: Storage> Connection<S> {
                         let mut r = r.clone();
                         if let Some(v) = r.as_mut_slice().first_mut() {
                             *v = text(b"temp");
+                        }
+                        // A view over main tables is planned here, as
+                        // for `table_info`.
+                        #[cfg(feature = "pragma_tables")]
+                        if let Some(OwnedValue::Text(n)) = r.as_slice().get(1)
+                            && let Ok(Some(s)) = self.temp_view_select(n.as_slice(), arena)
+                            && let Ok(names) = self.select_names(arena, &s, AVec::new())
+                            && let Some(v) = r.as_mut_slice().get_mut(3)
+                        {
+                            *v = int(names.len() as i64);
                         }
                         rows.push(r);
                     }
@@ -1447,30 +1644,44 @@ impl<S: Storage> Connection<S> {
             return Ok(rows);
         }
         if let Some(v) = self.catalog.find_view(ca, name) {
-            // The view's columns as planned (v0.16: views execute);
-            // one that cannot be planned is the planner's error, as
-            // on the pin ("no such table: ...").
-            let names = self.view_names(arena, v)?;
-            let mut types = self.view_types(arena, v);
-            if types.len() != names.len() {
-                // A column list of another length than the SELECT
-                // (planned anyway, as on the pin): no types.
-                types = AVec::new();
-            }
-            for (i, c) in names.iter().enumerate() {
-                let ty = types.as_slice().get(i).cloned().unwrap_or_default();
-                let mut r = AVec::new();
-                r.push(int(i as i64));
-                r.push(text(c.as_slice()));
-                r.push(OwnedValue::Text(ty));
+            let (select, cols) = self.expand_view(arena, v)?;
+            return self.view_rows(arena, &select, cols, x);
+        }
+        Ok(rows)
+    }
+
+    /// `table_info` / `table_xinfo` of a view that reads `select`, its
+    /// column list `cols`: the columns as planned (v0.16: views
+    /// execute); one that cannot be planned is the planner's error, as
+    /// on the pin ("no such table: ...").
+    fn view_rows(
+        &self,
+        arena: &Arena,
+        select: &crate::sql::SelectStmt,
+        cols: AVec<ABytes>,
+        x: bool,
+    ) -> Result<Rows, S::Error> {
+        let mut rows = AVec::new();
+        let names = self.select_names(arena, select, cols)?;
+        let mut types = self.view_types(arena, select);
+        if types.len() != names.len() {
+            // A column list of another length than the SELECT
+            // (planned anyway, as on the pin): no types.
+            types = AVec::new();
+        }
+        for (i, c) in names.iter().enumerate() {
+            let ty = types.as_slice().get(i).cloned().unwrap_or_default();
+            let mut r = AVec::new();
+            r.push(int(i as i64));
+            r.push(text(c.as_slice()));
+            r.push(OwnedValue::Text(ty));
+            r.push(int(0));
+            r.push(OwnedValue::Null);
+            r.push(int(0));
+            if x {
                 r.push(int(0));
-                r.push(OwnedValue::Null);
-                r.push(int(0));
-                if x {
-                    r.push(int(0));
-                }
-                rows.push(r);
             }
+            rows.push(r);
         }
         Ok(rows)
     }
@@ -1483,12 +1694,11 @@ impl<S: Storage> Connection<S> {
     /// view's SELECT is planned with the views and CTEs it reads
     /// expanded as derived tables (`Connection::expand_view`); a
     /// SELECT hipp cannot plan gives no types.
-    fn view_types(&self, arena: &Arena, v: &crate::schema::ViewDef) -> AVec<AVec<u8>> {
+    fn view_types(&self, arena: &Arena, select: &crate::sql::SelectStmt) -> AVec<AVec<u8>> {
         let mut out = AVec::new();
         let ckpt = arena.checkpoint();
         let r = (|| -> Result<AVec<AVec<u8>>, S::Error> {
-            let (select, _) = self.expand_view(arena, v)?;
-            let plan = self.plan_uncoded(&select, arena, false)?;
+            let plan = self.plan_uncoded(select, arena, false)?;
             let mut types = AVec::new();
             let w = plan.width();
             for i in 0..w {
@@ -1670,6 +1880,23 @@ impl<S: Storage> Connection<S> {
             return Ok(rows);
         };
         let n = ix.columns.len();
+        // Key column `i`'s collation `c`, as the index's text or else
+        // the text of its table column `k` spells it (v0.17,
+        // `pragma_tables`; the canonical name without it).
+        #[cfg(not(feature = "pragma_tables"))]
+        let spelled =
+            |_: Option<usize>, _: Option<usize>, c: crate::record::Coll| text(coll_name(c));
+        #[cfg(feature = "pragma_tables")]
+        let sc = scratch();
+        #[cfg(feature = "pragma_tables")]
+        let spelled = |i: Option<usize>, k: Option<usize>, c| {
+            let of =
+                |sql, k, index| written_coll::<S::Error>(handle_bytes(ca, sql), k, index, c, &sc);
+            i.zip(ix.sql)
+                .and_then(|(i, q)| of(q, i, true))
+                .or_else(|| of(t.sql, k?, false))
+                .map_or_else(|| text(coll_name(c)), OwnedValue::Text)
+        };
         for (i, c) in ix.columns.iter().enumerate() {
             let col = c.col.or(t.rowid_alias);
             // An expression column (v0.16, `expr_index`): cid -2,
@@ -1699,7 +1926,7 @@ impl<S: Storage> Connection<S> {
             r.push(cname);
             if x {
                 r.push(int(i64::from(c.desc)));
-                r.push(text(coll_name(c.coll)));
+                r.push(spelled(Some(i), c.col, c.coll));
                 r.push(int(1));
             }
             rows.push(r);
@@ -1724,7 +1951,7 @@ impl<S: Storage> Connection<S> {
                             int(k as i64),
                             cname,
                             int(i64::from(desc)),
-                            text(coll_name(coll)),
+                            spelled(None, Some(k), coll),
                             int(0),
                         ],
                     );
@@ -1927,21 +2154,7 @@ CAST(NULL AS TEXT) AS tbl_name, CAST(NULL AS INT) AS rootpage, CAST(NULL AS TEXT
         // that takes a name, `schema` for one that reads a database
         // (not table_list); more arguments are its "too many
         // arguments on pragma_x() - max N".
-        let has_arg = prag.takes_name();
-        let has_schema = prag != Prag::TableList
-            && (has_arg
-                || matches!(
-                    prag,
-                    Prag::AutoVacuum
-                        | Prag::CacheSize
-                        | Prag::JournalMode
-                        | Prag::PageCount
-                        | Prag::PageSize
-                        | Prag::Synchronous
-                        | Prag::MaxPageCount
-                )
-                || prag.sized_journal()
-                || prag.locking());
+        let (has_arg, has_schema) = prag.hidden();
         if vals.len() > usize::from(has_arg) + usize::from(has_schema) {
             return Err(Error::Schema {
                 kind: SchemaKind::WrongArgumentCount,
@@ -2212,6 +2425,161 @@ fn item_aff(plan: &crate::query::SubPlan, e: &RExpr) -> Option<Affinity> {
 // Statement-time execution: writes and the integrity check.
 // ----------------------------------------------------------------
 
+/// The virtual table of `pragma_*` function `name` (leaf
+/// `pragma_tables`; the pin's `sqlite3PragmaVtabRegister` and
+/// `pragmaVtabConnect`): the pragma's result columns, then `arg` and
+/// `schema` HIDDEN. `None`: no pragma, or one with no table form.
+/// (`pragma_integrity_check` / `pragma_quick_check` are
+/// `Module::Pragma`.)
+#[cfg(feature = "pragma_tables")]
+pub(super) fn tvf_tab(name: &[u8]) -> Option<crate::vtab::VTab> {
+    use crate::vtab::{Module, VCol, Vtab};
+    let (pre, rest) = name.split_at_checked(7)?;
+    if !eq_ci(pre, b"pragma_") {
+        return None;
+    }
+    let p = lookup::<()>(rest).ok().flatten()?;
+    if p.no_table()
+        || matches!(
+            p,
+            Prag::CaseSensitiveLike | Prag::IntegrityCheck | Prag::QuickCheck
+        )
+    {
+        return None;
+    }
+    let mut tab = Module::PragFn.connect(rest, &[], false).ok()?;
+    for c in column_names(rest).iter() {
+        tab.cols.push(VCol::new(c.as_slice(), b"", false));
+    }
+    let (arg, schema) = match p {
+        Prag::Optimize => (true, false),
+        #[cfg(feature = "foreign_keys")]
+        Prag::ForeignKeyCheck => (true, true),
+        _ => p.hidden(),
+    };
+    for (has, n) in [(arg, &b"arg"[..]), (schema, b"schema")] {
+        if has {
+            tab.cols.push(VCol::new(n, b"", true));
+        }
+    }
+    Some(tab)
+}
+
+#[cfg(feature = "pragma_tables")]
+impl<S: Storage> Statement<'_, S> {
+    /// The rows (at most `need`) of pragma function `tab` for the
+    /// filter's arguments `argv`: the pin's `pragmaVtabFilter`, which
+    /// prepares and runs `PRAGMA "schema".name='arg'`. Rowids count
+    /// from 1; the k-th hidden column reads the k-th of (`arg`,
+    /// `schema`), so `schema` alone reads NULL, as on the pin.
+    pub(super) async fn pragma_tvf(
+        &mut self,
+        tab: &crate::vtab::VTab,
+        argv: &[OwnedValue],
+        need: Option<usize>,
+    ) -> Result<AVec<(AVec<OwnedValue>, Option<i64>)>, S::Error> {
+        // As the pin's `%s`, up to a NUL.
+        let txt = |v: &OwnedValue| match v {
+            OwnedValue::Null => None,
+            v => super::attach::value_text(v)
+                .as_slice()
+                .split(|b| *b == 0)
+                .next()
+                .map(copy_vec),
+        };
+        let mut az = [None, None];
+        let first = usize::from(
+            !tab.cols
+                .iter()
+                .any(|c| c.hidden && c.name.as_slice() == b"arg"),
+        );
+        for (slot, v) in az.iter_mut().skip(first).zip(argv) {
+            *slot = txt(v);
+        }
+        let name = tab.schema.as_slice();
+        // `optimize` runs ANALYZE, which would change the schema under
+        // this statement: its debug form (mask bit 1) says whether there
+        // is anything to run, and only then is it refused.
+        let mut would_run = false;
+        if eq_ci(name, b"optimize") {
+            let mask = az[0]
+                .as_ref()
+                .map_or(0xfffe, |a| dec_or_hex(a.as_slice()).unwrap_or(0));
+            would_run = mask & 1 == 0;
+        }
+        let mut sql = copy_vec(b"PRAGMA ");
+        if let Some(s) = &az[1] {
+            sql.extend_from_slice(super::alter::quoted(s.as_slice()).as_slice());
+            sql.push(b'.');
+        }
+        sql.extend_from_slice(name);
+        if would_run {
+            let mask = az[0]
+                .as_ref()
+                .map_or(0xfffe, |a| dec_or_hex(a.as_slice()).unwrap_or(0));
+            sql.push(b'=');
+            dec(mask | 1, &mut sql);
+        } else if let Some(a) = &az[0] {
+            sql.extend_from_slice(b"='");
+            for b in a.iter() {
+                sql.push(*b);
+                if *b == b'\'' {
+                    sql.push(b'\'');
+                }
+            }
+            sql.push(b'\'');
+        }
+        let text = core::str::from_utf8(sql.as_slice()).map_err(|_| Error::Unsupported)?;
+        // The other databases' tables this statement reads stay its own
+        // (`prepare` would forget them).
+        let ext = core::mem::take(&mut *self.conn.ext.borrow_mut());
+        let was = core::mem::replace(&mut self.conn.prag_nest, true);
+        let r = self.conn.pragma_nested(text, need).await;
+        self.conn.prag_nest = was;
+        *self.conn.ext.borrow_mut() = ext;
+        let rows = r?;
+        if would_run && !rows.is_empty() {
+            return Err(Error::Unsupported);
+        }
+        let hidden = tab.cols.len() - tab.visible();
+        let mut out = AVec::new();
+        for (i, mut r) in rows.into_iter().enumerate() {
+            for a in az.iter().take(hidden) {
+                r.push(a.clone().map_or(OwnedValue::Null, OwnedValue::Text));
+            }
+            out.push((r, Some(i as i64 + 1)));
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(feature = "pragma_tables")]
+impl<S: Storage> Connection<S> {
+    /// The rows of the PRAGMA statement `text`, run inside another
+    /// statement (`prag_nest`).
+    async fn pragma_nested(&mut self, text: &str, need: Option<usize>) -> Result<Rows, S::Error> {
+        let prep: Prep<'_, '_, S> = Box::pin(self.prepare(text));
+        let mut st = prep.await?;
+        let mut rows = AVec::new();
+        while need.is_none_or(|n| rows.len() < n) {
+            let step: core::pin::Pin<Box<dyn core::future::Future<Output = _> + '_>> =
+                Box::pin(st.step());
+            if step.await? == Step::Done {
+                break;
+            }
+            let mut r = AVec::new();
+            for i in 0..st.column_count() {
+                r.push(
+                    st.column_value(i)
+                        .map_or(OwnedValue::Null, OwnedValue::from_value),
+                );
+            }
+            rows.push(r);
+        }
+        Ok(rows)
+    }
+}
+
 impl<S: Storage> Statement<'_, S> {
     /// Step a PRAGMA: compute its rows on the first step, then
     /// serve them; an error met after some integrity rows were
@@ -2333,6 +2701,15 @@ impl<S: Storage> Statement<'_, S> {
         }
         if prag == Prag::Optimize {
             return self.optimize(p.arg.as_ref().map(|a| a.as_slice())).await;
+        }
+        #[cfg(feature = "pragma_settings")]
+        {
+            if let Prag::Set(s) = prag {
+                return self.run_setting(s, &p).await;
+            }
+            if prag == Prag::CacheSize {
+                self.load_cache_size().await?;
+            }
         }
         let Some(arg) = p.arg.as_ref().map(|a| copy_vec(a.as_slice())) else {
             return self.conn.pragma_rows(&self.arena, &p);
@@ -2527,14 +2904,7 @@ impl<S: Storage> Statement<'_, S> {
                     _ => 0,
                 };
                 if ts != self.conn.prag.temp_store {
-                    if self.conn.temp.is_some() {
-                        if self.conn.explicit_txn {
-                            return Err(Error::Schema {
-                                kind: SchemaKind::TempStoreInTransaction,
-                            });
-                        }
-                        self.conn.temp = None;
-                    }
+                    self.conn.discard_temp()?;
                     self.conn.prag.temp_store = ts;
                 }
                 Ok(AVec::new())

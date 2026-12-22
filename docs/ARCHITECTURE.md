@@ -48,6 +48,7 @@ and writes pages through the caller's `Storage`.
 | `session/stream` | streamed top-level queries, which hold no source rows | `sql` |
 | `session/pragma` | the PRAGMA statements and the integrity check | `sql` |
 | `session/pragma_lists` | `function_list`, `module_list`, `pragma_list`, `compile_options` | `pragma_lists` |
+| `session/settings`, `session/trust` | the settings pragmas; what `trusted_schema` refuses in views, triggers, CHECKs and DEFAULTs | `pragma_settings` |
 | `session/colnames` | result column names and declared types (`Statement::column_name` / `column_decltype`) | `sql` |
 | `session/errname` | constraint-failure messages that name the object (`UNIQUE constraint failed: t.a`), CHECK labels (ADR 0008) | `sql` |
 | `session/cte` | view and CTE expansion, the recursive-CTE queue | `sql` |

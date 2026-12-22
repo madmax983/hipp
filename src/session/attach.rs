@@ -304,7 +304,7 @@ fn ident<'a>(t: &[Token], i: usize, arena: &'a Arena) -> Option<&'a [u8]> {
 
 /// The value's text, as the pin's `sqlite3_value_text` gives an ATTACH
 /// operand: NULL is empty.
-fn value_text(v: &OwnedValue) -> AVec<u8> {
+pub(super) fn value_text(v: &OwnedValue) -> AVec<u8> {
     let mut out = AVec::new();
     match v {
         OwnedValue::Null => {}
@@ -1013,9 +1013,10 @@ impl<S: Storage> Connection<S> {
             // (A query reading `pragma_integrity_check` checks every
             // database: main runs it, v0.17.)
             (None, None, Ast::Select(_))
-                if names
-                    .iter()
-                    .any(|(h, _)| super::temp::ic_fn(handle_bytes(arena, *h))) =>
+                if names.iter().any(|(h, _)| {
+                    let n = handle_bytes(arena, *h);
+                    super::temp::ic_fn(n) || super::temp::prag_fn(n)
+                }) =>
             {
                 Loc::Main
             }
@@ -1992,6 +1993,10 @@ impl<S: Storage> Connection<S> {
         c.alias = Some(copy_vec(name));
         // Its errors surface as this connection's (v0.17, #54).
         c.env.notes = self.env.notes.clone();
+        #[cfg(feature = "pragma_settings")]
+        {
+            c.env.flags = self.env.flags.clone();
+        }
         // v0.17: `query_only` holds there; it takes the default
         // locking mode (`journal_modes`).
         c.set_query_only(self.prag.query_only);

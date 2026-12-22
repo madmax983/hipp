@@ -6,7 +6,7 @@ hipp = { git = "https://github.com/madmax983/hipp" }   # default features: std +
 hipp = { git = "https://github.com/madmax983/hipp", default-features = false, features = ["xl"] }
 ```
 
-**Budget:** 1.25 MiB of code on thumbv7em (ratchet 1,164,300 B). `no_std`.
+**Budget:** 1.25 MiB of code on thumbv7em (ratchet 1,179,940 B). `no_std`.
 It is the default profile.
 **Example:** [`examples/xl.rs`](../../examples/xl.rs).
 
@@ -14,7 +14,7 @@ It is the default profile.
 cargo run --example xl --no-default-features --features xl
 ```
 
-xl is [max](max.md) plus the three leaves that do not fit max's 1 MiB
+xl is [max](max.md) plus the five leaves that do not fit max's 1 MiB
 (ADR 0004):
 
 | feature | adds |
@@ -22,6 +22,8 @@ xl is [max](max.md) plus the three leaves that do not fit max's 1 MiB
 | `planner` | SQLite's query planner past single-table access paths: cost-based join order (`wherePathSolver`), automatic indexes and Bloom filters, `sqlite_stat1` estimates, MULTI-INDEX OR, the min() / max() lookup, skip-scans, the IN operator's statistics rules, the subquery flattener, WHERE push-down, unused-column removal, EXISTS-to-join |
 | `fts5_delete` | FTS5 deletes on `contentless_delete=1` tables (tombstone pages) and `secure-delete` |
 | `temp_triggers` | TEMP triggers on main tables: bodies that write main, TEMP and attached tables, undone together, committed through one super-journal |
+| `pragma_tables` | the `pragma_*` functions as table sources: joined to other tables, `arg` and `schema` as hidden columns, `pragma_foreign_key_check` and `temp.pragma_*` |
+| `pragma_settings` | the settings pragmas max refuses: `trusted_schema`, `count_changes`, `reverse_unordered_selects`, `automatic_index`, `legacy_alter_table`, `full_column_names` / `short_column_names`, `default_cache_size` and the stored-only ones |
 
 **The planner changes speed, never results.** Without it (in full and max)
 joins run in FROM order, each table read by its own best access path. OR
@@ -332,6 +334,78 @@ whose body writes another database, and `ALTER TABLE` RENAME, RENAME
 COLUMN or DROP COLUMN of a main table that has TEMP triggers (ADD COLUMN
 works). Without `temp_triggers` (in max) any TEMP trigger on a main table
 is refused.
+
+## Pragma functions as tables (`pragma_tables`)
+
+A `pragma_*` function reads its argument from another table of the query,
+from a call argument, or from a term on its hidden `arg` column:
+
+```sql
+CREATE TABLE author (id INTEGER PRIMARY KEY, name TEXT);
+CREATE TABLE book (id INTEGER PRIMARY KEY, title TEXT, author REFERENCES author);
+INSERT INTO book VALUES (1, 'Dune', 9);
+```
+
+```text
+sqlite> SELECT m.name, group_concat(c.name) FROM sqlite_schema m JOIN pragma_table_info(m.name) c WHERE m.name IN ('author', 'book') GROUP BY m.name
+author|id,name
+book|id,title,author
+sqlite> SELECT name FROM pragma_table_info WHERE arg = 'author'
+id
+name
+sqlite> SELECT "table", parent FROM pragma_foreign_key_check
+book|author
+```
+
+Without `pragma_tables` (in max) a pragma function takes constant arguments
+only.
+
+## Settings pragmas (`pragma_settings`)
+
+`trusted_schema` off refuses a view, trigger, CHECK or DEFAULT that uses a
+function or virtual table SQLite does not mark innocuous. `dbstat` is
+refused there whatever the setting. The library starts with it on and the
+CLI with it off, as SQLite's do:
+
+```sql
+CREATE VIEW author_columns AS SELECT name FROM pragma_table_info('author');
+```
+
+```text
+sqlite> SELECT * FROM author_columns
+id
+name
+sqlite> PRAGMA trusted_schema = OFF
+sqlite> SELECT * FROM author_columns
+Error: Schema { kind: UnsafeVirtualTable }
+```
+
+`count_changes` makes a top-level INSERT, UPDATE or DELETE return its row
+count, and `reverse_unordered_selects` turns every loop round that no ORDER
+BY fixes, to find queries that rely on an order they never asked for:
+
+```text
+sqlite> PRAGMA count_changes = ON
+sqlite> INSERT INTO author VALUES (1, 'Ann'), (2, 'Bob')
+2
+sqlite> PRAGMA count_changes = OFF
+sqlite> PRAGMA reverse_unordered_selects = ON
+sqlite> SELECT name FROM author
+Bob
+Ann
+```
+
+`automatic_index` off plans no automatic index. `legacy_alter_table` leaves
+other objects' text alone when a table is renamed. `full_column_names` and
+`short_column_names` name result columns. `default_cache_size` is stored in
+the file header.
+
+These are stored and reported as SQLite reports them, but change nothing in
+hipp: `cache_spill`, `checkpoint_fullfsync`, `empty_result_callbacks`,
+`fullfsync`, `hard_heap_limit`, `read_uncommitted`, `soft_heap_limit`,
+`temp_store_directory` (TEMP databases are in memory) and `threads`
+(always 0). The heap limits do not limit the heap: use the limits in
+`Config`. They are per connection here, and per process in SQLite.
 
 ## Known differences
 

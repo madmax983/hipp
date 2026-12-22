@@ -2691,6 +2691,10 @@ impl<'c, S: Storage> Statement<'c, S> {
                         )
                         .await?
                     {
+                        #[cfg(feature = "pragma_settings")]
+                        {
+                            self.count.0 += 1;
+                        }
                         self.instead_returning(&ip, new.as_slice()).await?;
                     }
                 }
@@ -2715,10 +2719,18 @@ impl<'c, S: Storage> Statement<'c, S> {
                         )
                         .await?
                     {
+                        #[cfg(feature = "pragma_settings")]
+                        {
+                            self.count.0 += 1;
+                        }
                         self.instead_returning(&ip, new.as_slice()).await?;
                     }
                 }
                 TrigEvent::Delete => {
+                    #[cfg(feature = "pragma_settings")]
+                    {
+                        self.count.0 += 1;
+                    }
                     let old = r.get(..ip.ncols).unwrap_or(r);
                     if self
                         .fire(

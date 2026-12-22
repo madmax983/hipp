@@ -388,6 +388,23 @@ impl ScalarFn {
             false
         }
     }
+
+    /// Whether a generated column or index may not call it: also the
+    /// extension functions the pin registers without
+    /// `SQLITE_DETERMINISTIC` though they always answer the same
+    /// (v0.17, #55; they were accepted).
+    #[cfg(feature = "sql")]
+    pub fn varies_in_schema(self) -> bool {
+        #[cfg(feature = "fts5")]
+        if matches!(self, ScalarFn::Match | ScalarFn::Fts5(_)) {
+            return true;
+        }
+        #[cfg(feature = "rtree")]
+        if matches!(self, ScalarFn::RtreeNode | ScalarFn::RtreeDepth) {
+            return true;
+        }
+        self.nondeterministic()
+    }
 }
 
 /// Whether any function call in `e` (outside subquery plans)
@@ -5610,6 +5627,11 @@ pub struct Env {
     /// databases' connections, whose errors surface as its own.
     #[cfg(feature = "sql")]
     pub(crate) notes: alloc::rc::Rc<crate::error::Notes>,
+    /// The flag pragmas of leaf `pragma_settings`
+    /// (`session::settings::Flag` bits): one set per connection,
+    /// shared with its TEMP and attached databases' connections.
+    #[cfg(feature = "pragma_settings")]
+    pub(crate) flags: alloc::rc::Rc<core::cell::Cell<u32>>,
     #[cfg(feature = "sql")]
     pub last_rowid: core::cell::Cell<i64>,
     #[cfg(feature = "sql")]
@@ -5678,6 +5700,10 @@ impl Env {
         Env {
             #[cfg(feature = "sql")]
             notes: alloc::rc::Rc::default(),
+            #[cfg(feature = "pragma_settings")]
+            flags: alloc::rc::Rc::new(core::cell::Cell::new(
+                crate::session::settings::DEFAULT_FLAGS,
+            )),
             #[cfg(feature = "sql")]
             last_rowid: core::cell::Cell::new(0),
             #[cfg(feature = "sql")]

@@ -63,6 +63,21 @@ pub(super) enum VtPlan {
     Fts5Write(Box<super::fts5::FtWrite>),
 }
 
+impl VtPlan {
+    /// The column `PRAGMA count_changes` gives this write
+    /// (`Statement::count_label`).
+    #[cfg(all(feature = "pragma_settings", any(feature = "rtree", feature = "fts5")))]
+    pub(super) fn count_label(&self) -> Option<&'static str> {
+        match self {
+            #[cfg(feature = "rtree")]
+            VtPlan::Write(w) => w.count_label(),
+            #[cfg(feature = "fts5")]
+            VtPlan::Fts5Write(w) if w.returning.is_empty() => w.count_label(),
+            _ => None,
+        }
+    }
+}
+
 /// `(column values, rowid)` rows a module produced.
 type VRows = AVec<(AVec<OwnedValue>, Option<i64>)>;
 
@@ -354,6 +369,15 @@ impl<S: Storage> Connection<S> {
         {
             return None;
         }
+        // (A statement run on another database's connection answers a
+        // pragma function there, `pragma_source`.)
+        #[cfg(feature = "pragma_tables")]
+        if self.alias.is_none()
+            && !self.is_temp
+            && let Some(t) = super::pragma::tvf_tab(name)
+        {
+            return Some(Ok((t, false)));
+        }
         let m = Module::lookup(name)?;
         if !m.eponymous() {
             return None;
@@ -598,7 +622,16 @@ impl<S: Storage> Connection<S> {
             }
             let hidden = vt.tab.hidden_cols();
             #[cfg(feature = "attach")]
-            let in_loops = matches!(vt.tab.module, Module::Series | Module::Pragma { .. });
+            let in_loops = {
+                let m = vt.tab.module;
+                #[cfg(feature = "pragma_tables")]
+                let m = if m == Module::PragFn {
+                    Module::Pragma { quick: false }
+                } else {
+                    m
+                };
+                matches!(m, Module::Series | Module::Pragma { .. })
+            };
             #[cfg(not(feature = "attach"))]
             let in_loops = vt.tab.module == Module::Series;
             let push_term =
@@ -1787,6 +1820,8 @@ impl<S: Storage> Statement<'_, S> {
                 let (rows, e) = self.integrity_tvf(argv.as_slice(), quick).await?;
                 whole(rows, e, need)
             }
+            #[cfg(feature = "pragma_tables")]
+            Module::PragFn => self.pragma_tvf(&vt.tab, argv.as_slice(), need).await,
         }
     }
 

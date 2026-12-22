@@ -777,6 +777,7 @@ impl<S: Storage> Connection<S> {
                     col: usize::MAX,
                     name: AVec::new(),
                 },
+                false,
             );
             arena.rewind(ckpt);
             r?;
@@ -792,6 +793,7 @@ impl<S: Storage> Connection<S> {
         sql: &[u8],
         table: &[u8],
         op: &AlterOp,
+        bare: bool,
     ) -> Result<AVec<Ed>, S::Error> {
         let lim = self.lim();
         let (ast, toks) = crate::sql::parser::parse_with_tokens::<S::Error>(sql, arena, lim)?;
@@ -822,6 +824,9 @@ impl<S: Storage> Connection<S> {
                 }
                 AlterOp::Drop { .. } => {}
             }
+        }
+        if bare {
+            return Ok(eds);
         }
         // The NEW / OLD rows bind to NULLs for planning.
         let Ok((names, colls, alias, view)) = self.trigger_columns_of(on, arena) else {
@@ -1221,8 +1226,15 @@ impl<'c, S: Storage> Statement<'c, S> {
             self.conn.cfg.stmt_init,
             self.conn.cfg.stmt_max,
         );
+        // `PRAGMA legacy_alter_table`: a rename edits no other object's
+        // body, and no view or trigger is resolved.
+        #[cfg(feature = "pragma_settings")]
+        let legacy = self.conn.setting(settings::Flag::LegacyAlterTable);
+        #[cfg(not(feature = "pragma_settings"))]
+        let legacy = false;
+        let bare = legacy && matches!(op, AlterOp::Rename { .. });
         // TEMP views reading this main table (`temp_views_read`).
-        if self.conn.temp_views_read(tn, &arena) {
+        if !bare && self.conn.temp_views_read(tn, &arena) {
             return Err(Error::Unsupported);
         }
         // TEMP triggers on this main table, or (in the TEMP database)
@@ -1277,19 +1289,20 @@ impl<'c, S: Storage> Statement<'c, S> {
             let ckpt = arena.checkpoint();
             let new_sql = if eq_ci(row.ty.as_slice(), b"table") {
                 let own = eq_ci(row.name.as_slice(), tn);
-                Some(self.edit_table(sql, own, tn, &op, &arena)?)
+                Some(self.edit_table(sql, own, tn, &op, bare, &arena)?)
             } else if eq_ci(row.ty.as_slice(), b"index") && eq_ci(row.tbl.as_slice(), tn) {
                 Some(edit_index::<S::Error>(
                     sql,
                     tn,
                     &op,
+                    bare.then(|| row.name.as_slice()),
                     &arena,
                     self.conn.lim(),
                 )?)
             } else if cfg!(feature = "triggers") && eq_ci(row.ty.as_slice(), b"trigger") {
                 #[cfg(feature = "triggers")]
                 {
-                    let eds = self.conn.trace_trigger(&arena, sql, tn, &op)?;
+                    let eds = self.conn.trace_trigger(&arena, sql, tn, &op, bare)?;
                     if eds.is_empty() {
                         None
                     } else {
@@ -1298,7 +1311,7 @@ impl<'c, S: Storage> Statement<'c, S> {
                 }
                 #[cfg(not(feature = "triggers"))]
                 None
-            } else if eq_ci(row.ty.as_slice(), b"view") {
+            } else if !bare && eq_ci(row.ty.as_slice(), b"view") {
                 let (from, hits) = self.conn.trace_view(&arena, row.name.as_slice(), sql, tn)?;
                 let mut eds = AVec::new();
                 match &op {
@@ -1432,7 +1445,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         // Phase 3: every view must still plan ("error in view v
         // after rename").
         let mut views = AVec::new();
-        for v in self.conn.catalog.views.iter() {
+        for v in self.conn.catalog.views.iter().filter(|_| !legacy) {
             views.push(copy_vec(handle_bytes(&self.conn.catalog_arena, v.name)));
         }
         for vn in views.iter() {
@@ -1451,7 +1464,9 @@ impl<'c, S: Storage> Statement<'c, S> {
         // Every trigger must still plan ("error in trigger t after
         // rename", v0.16, `triggers`).
         #[cfg(feature = "triggers")]
-        self.conn.check_triggers(&arena)?;
+        if !legacy {
+            self.conn.check_triggers(&arena)?;
+        }
         // Phase 4: DROP COLUMN rewrites every row without it.
         if let AlterOp::Drop { col, .. } = &op
             && layout.as_slice().get(*col).is_some_and(|l| l.0)
@@ -1472,6 +1487,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         own: bool,
         tn: &[u8],
         op: &AlterOp,
+        bare: bool,
         arena: &Arena,
     ) -> Result<AVec<u8>, S::Error> {
         let w = walk_table::<S::Error>(sql, arena, self.conn.lim())?;
@@ -1480,15 +1496,25 @@ impl<'c, S: Storage> Statement<'c, S> {
             AlterOp::Rename { new } => {
                 if own {
                     eds.push(edit_for(sql, w.name, new.as_slice(), true));
-                    for (_, (q, _, _)) in w.exprs.iter() {
+                    for (_, (q, _, c)) in w.exprs.iter() {
                         if let Some((o, qn)) = q
                             && eq_ci(qn.as_slice(), tn)
                         {
+                            if bare {
+                                return Err(stale_ref(
+                                    arena,
+                                    b"table ",
+                                    new.as_slice(),
+                                    qn.as_slice(),
+                                    c.as_slice(),
+                                ));
+                            }
                             eds.push(edit_for(sql, *o, new.as_slice(), true));
                         }
                     }
                 }
-                for ((o, p), _) in w.refs.iter() {
+                let refs = !bare || self.conn.prag.foreign_keys;
+                for ((o, p), _) in w.refs.iter().filter(|_| refs) {
                     if eq_ci(p.as_slice(), tn) {
                         eds.push(edit_for(sql, *o, new.as_slice(), true));
                     }
@@ -1684,11 +1710,30 @@ fn auto_index_name(name: &[u8], old: &[u8], new: &[u8]) -> AVec<u8> {
     }
 }
 
+/// `PRAGMA legacy_alter_table` leaves a constraint's `old.column` as
+/// written, which the pin's check after the rename then refuses.
+fn stale_ref<E>(arena: &Arena, what: &[u8], name: &[u8], table: &[u8], col: &[u8]) -> Error<E> {
+    crate::error::named(
+        arena,
+        SchemaKind::UnknownColumn,
+        &[
+            b"error in ",
+            what,
+            name,
+            b" after rename: no such column: ",
+            table,
+            b".",
+            col,
+        ],
+    )
+}
+
 /// An index's text edited for `op` on its table `tn`.
 fn edit_index<E>(
     sql: &[u8],
     tn: &[u8],
     op: &AlterOp,
+    bare: Option<&[u8]>,
     arena: &Arena,
     lim: Limits,
 ) -> Result<AVec<u8>, E> {
@@ -1697,10 +1742,19 @@ fn edit_index<E>(
     match op {
         AlterOp::Rename { new } => {
             eds.push(edit_for(sql, to, new.as_slice(), true));
-            for (q, _, _) in refs.iter() {
+            for (q, _, c) in refs.iter() {
                 if let Some((o, qn)) = q
                     && eq_ci(qn.as_slice(), tn)
                 {
+                    if let Some(index) = bare {
+                        return Err(stale_ref(
+                            arena,
+                            b"index ",
+                            index,
+                            qn.as_slice(),
+                            c.as_slice(),
+                        ));
+                    }
                     eds.push(edit_for(sql, *o, new.as_slice(), true));
                 }
             }

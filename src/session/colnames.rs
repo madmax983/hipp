@@ -86,6 +86,58 @@ struct Src {
     rowid: Option<Col>,
     using: AVec<AVec<u8>>,
     natural: bool,
+    /// The table's own name (a subquery's alias): `PRAGMA
+    /// full_column_names` writes it before the column's.
+    #[cfg(feature = "pragma_settings")]
+    real: AVec<u8>,
+    /// What `*` writes before a column's name then: the alias, else
+    /// `real`.
+    #[cfg(feature = "pragma_settings")]
+    star: AVec<u8>,
+}
+
+/// The pin's name for a FROM subquery without an alias. (Its number is
+/// kept with `explain`; a build without that leaf prints 0.)
+#[cfg(feature = "pragma_settings")]
+fn unnamed(d: &SelectStmt) -> AVec<u8> {
+    let mut out = copy_vec(b"(subquery-");
+    #[cfg(feature = "explain")]
+    pragma::dec(i64::from(d.sel), &mut out);
+    #[cfg(not(feature = "explain"))]
+    {
+        let _ = d;
+        out.push(b'0');
+    }
+    out.push(b')');
+    out
+}
+
+/// `table.column`.
+#[cfg(feature = "pragma_settings")]
+fn dotted(table: &[u8], name: &[u8]) -> AVec<u8> {
+    let mut out = copy_vec(table);
+    out.push(b'.');
+    out.extend_from_slice(name);
+    out
+}
+
+/// The name of FROM source `f`'s table as the schema spells it.
+#[cfg(feature = "pragma_settings")]
+fn real_name<T: Storage>(c: &Connection<T>, name: &[u8]) -> Option<AVec<u8>> {
+    // (The schema table goes by its first name there.)
+    if crate::schema::Catalog::is_schema_name(name) && !c.is_temp {
+        return Some(copy_vec(b"sqlite_master"));
+    }
+    if c.is_temp && (eq_ci(name, b"sqlite_temp_schema") || eq_ci(name, b"sqlite_temp_master")) {
+        return Some(copy_vec(b"sqlite_temp_master"));
+    }
+    let ca = &c.catalog_arena;
+    c.catalog
+        .objects
+        .iter()
+        .map(|h| handle_bytes(ca, *h))
+        .find(|n| eq_ci(n, name))
+        .map(copy_vec)
 }
 
 /// What one database knows of a table or view name.
@@ -275,22 +327,62 @@ impl<'a, S: Storage> Namer<'a, S> {
             }
             Ast::Insert {
                 table, returning, ..
-            } => self.returning(*table, None, returning.as_slice()),
+            } => self.write(*table, None, returning.as_slice(), "rows inserted"),
             Ast::Update {
                 table,
                 alias,
                 returning,
                 ..
-            } => self.returning(*table, *alias, returning.as_slice()),
+            } => self.write(*table, *alias, returning.as_slice(), "rows updated"),
             Ast::Delete {
                 table, returning, ..
-            } => self.returning(*table, None, returning.as_slice()),
+            } => self.write(*table, None, returning.as_slice(), "rows deleted"),
             Ast::Pragma { name, .. } => pragma::column_names(handle_bytes(self.arena, *name))
                 .iter()
                 .map(|n| col(n.as_slice(), None))
                 .collect(),
             _ => AVec::new(),
         }
+    }
+
+    /// `real_name` in the first database that has it, TEMP first.
+    #[cfg(feature = "pragma_settings")]
+    fn real(&self, name: &[u8]) -> AVec<u8> {
+        let conn = self.conn;
+        conn.temp
+            .as_deref()
+            .and_then(|t| real_name(t, name))
+            .or_else(|| real_name(conn, name))
+            .or_else(|| conn.attached.iter().find_map(|a| real_name(&*a.conn, name)))
+            .unwrap_or_else(|| copy_vec(name))
+    }
+
+    /// The naming flags `(full, short)`; the pin's defaults inside a
+    /// subquery or view.
+    #[cfg(feature = "pragma_settings")]
+    fn naming(&self) -> (bool, bool) {
+        use super::settings::Flag;
+        (
+            self.conn.setting(Flag::FullColumnNames),
+            self.conn.setting(Flag::ShortColumnNames),
+        )
+    }
+
+    /// The columns of an INSERT / UPDATE / DELETE: its RETURNING
+    /// clause's, else the count `PRAGMA count_changes` returns.
+    fn write(
+        &mut self,
+        table: crate::arena::ABytes,
+        alias: Option<crate::arena::ABytes>,
+        items: &'a [SelectItem],
+        label: &str,
+    ) -> AVec<Col> {
+        #[cfg(feature = "pragma_settings")]
+        if items.is_empty() {
+            return core::iter::once(col(label.as_bytes(), None)).collect();
+        }
+        let _ = label;
+        self.returning(table, alias, items)
     }
 
     /// A RETURNING clause's columns, over the target table.
@@ -310,6 +402,10 @@ impl<'a, S: Storage> Namer<'a, S> {
             rowid: found.and_then(|f| f.rowid),
             using: AVec::new(),
             natural: false,
+            #[cfg(feature = "pragma_settings")]
+            real: self.real(tname.as_slice()),
+            #[cfg(feature = "pragma_settings")]
+            star: self.real(tname.as_slice()),
         });
         self.items(items, srcs.as_slice(), false)
     }
@@ -374,7 +470,7 @@ impl<'a, S: Storage> Namer<'a, S> {
                                             .any(|pc| eq_ci(pc.name.as_slice(), c.name.as_slice()))
                                     }));
                             if !shared {
-                                out.push(c.clone());
+                                out.push(self.star(s, c, sub));
                             }
                         }
                     }
@@ -383,7 +479,7 @@ impl<'a, S: Storage> Namer<'a, S> {
                     let t = handle_bytes(self.arena, *t);
                     if let Some(s) = srcs.iter().find(|s| eq_ci(s.key.as_slice(), t)) {
                         for c in s.cols.iter().filter(|c| !c.hidden) {
-                            out.push(c.clone());
+                            out.push(self.star(s, c, sub));
                         }
                     }
                 }
@@ -404,6 +500,19 @@ impl<'a, S: Storage> Namer<'a, S> {
         out
     }
 
+    /// Column `c` of source `s` as `*` names it: with its table when
+    /// `full_column_names` is on and `short_column_names` off.
+    fn star(&self, s: &Src, c: &Col, sub: bool) -> Col {
+        #[cfg(feature = "pragma_settings")]
+        if !sub && self.naming() == (true, false) {
+            let mut c = c.clone();
+            c.name = dotted(s.star.as_slice(), c.name.as_slice());
+            return c;
+        }
+        let _ = (s, sub);
+        c.clone()
+    }
+
     /// An unaliased result expression's name. At the top a column
     /// reference is named by its source's column (a double-quoted
     /// string that names none by its text); in a subquery by its
@@ -421,6 +530,20 @@ impl<'a, S: Storage> Namer<'a, S> {
                 return copy_vec(n);
             }
             let t = table.map(|t| handle_bytes(self.arena, t));
+            #[cfg(feature = "pragma_settings")]
+            match self.naming() {
+                (false, false) => return self.bytes(text),
+                (true, _) => {
+                    for s in srcs {
+                        if t.is_none_or(|t| eq_ci(s.key.as_slice(), t))
+                            && let Some(c) = resolve(core::slice::from_ref(s), None, n)
+                        {
+                            return dotted(s.real.as_slice(), c.name.as_slice());
+                        }
+                    }
+                }
+                _ => {}
+            }
             if let Some(c) = resolve(srcs, t, n) {
                 return c.name;
             }
@@ -489,6 +612,18 @@ impl<'a, S: Storage> Namer<'a, S> {
                 }
             };
             out.push(Src {
+                #[cfg(feature = "pragma_settings")]
+                star: match (&f.derived, f.alias) {
+                    (_, Some(_)) => key.clone(),
+                    (Some(d), None) => unnamed(d),
+                    (None, None) => self.real(name.as_slice()),
+                },
+                #[cfg(feature = "pragma_settings")]
+                real: match (&f.derived, f.alias) {
+                    (Some(_), Some(_)) => key.clone(),
+                    (Some(d), None) => unnamed(d),
+                    (None, _) => self.real(name.as_slice()),
+                },
                 key,
                 cols,
                 rowid,

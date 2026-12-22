@@ -111,7 +111,7 @@ impl<S: Storage> Connection<S> {
                     kind: SchemaKind::MisusedWindow,
                 });
             }
-            if crate::query::any_scalar(r, &crate::query::ScalarFn::nondeterministic) {
+            if crate::query::any_scalar(r, &crate::query::ScalarFn::varies_in_schema) {
                 return Err(Error::Schema {
                     kind: SchemaKind::NonDeterministic,
                 });
@@ -1573,6 +1573,10 @@ impl<S: Storage> Connection<S> {
         // RIGHT / FULL joins emit each right row's no-match: every
         // source keeps its whole table.
         if sources.iter().any(|s| s.kind.pads_left()) {
+            #[cfg(feature = "pragma_settings")]
+            if self.reads_reversed(info, sources.len()) {
+                self.reverse_whole(arena, sources, offsets, first_src);
+            }
             return Ok(());
         }
         self.plan_accesses_from(
@@ -1661,6 +1665,30 @@ impl<S: Storage> Connection<S> {
             let Some(sp) = sources.get(i) else { break };
             // (A table of another database is planned with its own
             // catalog: `owner`, v0.17.)
+            // `PRAGMA reverse_unordered_selects` reads the schema table
+            // backwards too.
+            #[cfg(feature = "pragma_settings")]
+            if sp.root == 1 && sp.derived.is_none() && sp.tvf == 0 && !sp.temp {
+                if self.reads_reversed(info, n) {
+                    let s = Src {
+                        base: 0,
+                        ncols: sp.ncols,
+                        src: 0,
+                        rowid_alias: None,
+                    };
+                    let tab = Table {
+                        width: 0,
+                        indexes: &[],
+                        wr: false,
+                        hint: sp.hint,
+                        notnull: &[],
+                        #[cfg(feature = "planner")]
+                        rows: 0,
+                    };
+                    plans.push((i, reversed(None, &s, &tab)));
+                }
+                continue;
+            }
             if sp.derived.is_some() || sp.root <= 1 || sp.rec != 0 {
                 continue;
             }
@@ -1982,6 +2010,13 @@ impl<S: Storage> Connection<S> {
                 }
                 a
             };
+            // `PRAGMA reverse_unordered_selects`.
+            #[cfg(feature = "pragma_settings")]
+            let chosen = if order.is_empty() && self.reads_reversed(info, n) {
+                Some(reversed(chosen, &s, &tab))
+            } else {
+                chosen
+            };
             // (A lone source's output estimate, for a FROM subquery's
             // `nSelectRow`: `whereShortCut`'s 1, else the best loop's.)
             #[cfg(feature = "planner")]
@@ -2240,7 +2275,11 @@ impl<S: Storage> Connection<S> {
         let no_or = ors.is_empty();
         #[cfg(not(feature = "planner"))]
         let no_or = true;
-        if ts.is_empty() && no_or && !wr && !forced {
+        #[cfg(feature = "pragma_settings")]
+        let flip = update.is_some() && self.setting(settings::Flag::ReverseUnordered);
+        #[cfg(not(feature = "pragma_settings"))]
+        let flip = false;
+        if ts.is_empty() && no_or && !wr && !forced && !flip {
             return Ok(None);
         }
         // The pin's one-pass UPDATE (`WHERE_ONEPASS_MULTIROW`), with
@@ -2350,6 +2389,12 @@ impl<S: Storage> Connection<S> {
                 .cloned()
                 .collect();
             crate::xmulti::choose(&q, &s, &tab, ts.as_slice(), ors.as_slice(), false, &avail)
+        };
+        #[cfg(feature = "pragma_settings")]
+        let chosen = if flip {
+            Some(reversed(chosen, &s, &tab))
+        } else {
+            chosen
         };
         let Some(mut acc) = chosen else {
             return Ok(None);
@@ -2775,4 +2820,159 @@ fn like_passes(
     let at = acc.eq.len();
     let desc = acc.desc.as_slice().get(at).is_some_and(|o| o.desc);
     Some((text, Some(blob), acc.reverse != desc))
+}
+
+/// Turn access path `a` around for `PRAGMA
+/// reverse_unordered_selects`: every loop of it backwards, the branches
+/// of a MULTI-INDEX OR loop each in its turn.
+#[cfg(feature = "pragma_settings")]
+pub(super) fn reverse_all(a: &mut crate::xplan::IdxAccess) {
+    a.reverse = true;
+    #[cfg(feature = "planner")]
+    if let Some(o) = a.or.as_deref_mut() {
+        for b in o.subs.as_mut_slice() {
+            if let Some(x) = b.acc.as_mut() {
+                x.reverse = true;
+            }
+        }
+    }
+}
+
+/// Whether subquery source `sp` is read backwards
+/// (`Connection::reverse_subqueries`).
+#[cfg(feature = "pragma_settings")]
+pub(super) fn flipped(sp: &SourcePlan) -> bool {
+    sp.access
+        .as_deref()
+        .is_some_and(|a| a.reverse && a.auto.is_none())
+}
+
+/// `chosen` read backwards, or the whole table in its own order
+/// backwards when no path was chosen (`PRAGMA
+/// reverse_unordered_selects`).
+#[cfg(feature = "pragma_settings")]
+fn reversed(
+    chosen: Option<crate::xplan::IdxAccess>,
+    s: &crate::xplan::Src,
+    tab: &crate::xplan::Table<'_>,
+) -> crate::xplan::IdxAccess {
+    let mut a = chosen.unwrap_or_else(|| {
+        let l = crate::xplan::Loop {
+            ix: if tab.wr {
+                tab.indexes.iter().position(|m| m.covers_all)
+            } else {
+                None
+            },
+            eq: AVec::new(),
+            lo: None,
+            hi: None,
+            run: 0,
+            out: 0,
+            sorted: 0,
+            reverse: false,
+            bignull: None,
+            or: None,
+            skip: 0,
+        };
+        crate::xplan::lower(s, tab, &[], &l, false)
+    });
+    reverse_all(&mut a);
+    a
+}
+
+#[cfg(feature = "pragma_settings")]
+impl<S: Storage> Connection<S> {
+    /// `PRAGMA reverse_unordered_selects` turns this core's loops: it
+    /// is on, and no order is asked of them (an ORDER BY, a GROUP BY,
+    /// a DISTINCT; an aggregate's ORDER BY is dropped).
+    fn reads_reversed(&self, info: &CoreInfo<'_>, n: usize) -> bool {
+        self.setting(settings::Flag::ReverseUnordered)
+            && (info.has_agg || info.order_by.is_empty())
+            && info.group_by.is_empty()
+            && (n == 1 || info.has_agg || !info.distinct)
+    }
+
+    /// Turn the subqueries this core reads from a table they fill
+    /// (`PRAGMA reverse_unordered_selects`): not a co-routine, whose
+    /// rows come as it yields them, nor, as the pin has it, a CTE
+    /// `AS MATERIALIZED` with an ORDER BY of its own.
+    pub(super) fn reverse_subqueries(&self, sources: &mut [SourcePlan], info: &CoreInfo<'_>) {
+        if !self.reads_reversed(info, sources.len())
+            || info.has_agg
+                && info.having.is_none()
+                && crate::xmulti::minmax(info.items, info.order_by, false, &|_| true).is_some()
+        {
+            return;
+        }
+        for i in 0..sources.len() {
+            let turn = sources
+                .get(i)
+                .and_then(|s| s.derived.as_deref().map(|d| (s, d)))
+                .is_some_and(|(s, d)| {
+                    let uses = |m: u32| {
+                        sources
+                            .iter()
+                            .filter(|s| s.derived.as_deref().is_some_and(|d| d.mat == m))
+                            .count()
+                    };
+                    s.tvf == 0
+                        && s.rec == 0
+                        && (d.mat != 0 || !super::flatten::coroutine_at(sources, i))
+                        && (d.mat == 0 || super::sub_spec(d).is_empty() || uses(d.mat) > 1)
+                });
+            if turn && let Some(sp) = sources.get_mut(i) {
+                let s = crate::xplan::Src {
+                    base: 0,
+                    ncols: sp.ncols,
+                    src: 0,
+                    rowid_alias: None,
+                };
+                let tab = crate::xplan::Table {
+                    width: 0,
+                    indexes: &[],
+                    wr: false,
+                    hint: crate::query::Hint::Any,
+                    notnull: &[],
+                    #[cfg(feature = "planner")]
+                    rows: 0,
+                };
+                sp.access = Some(Box::new(reversed(None, &s, &tab)));
+            }
+        }
+    }
+
+    /// Every table of a core that reads its tables whole (a RIGHT or
+    /// FULL JOIN), backwards.
+    fn reverse_whole(
+        &self,
+        arena: &Arena,
+        sources: &mut [SourcePlan],
+        offsets: &[usize],
+        first_src: usize,
+    ) {
+        for (i, sp) in sources.iter_mut().enumerate() {
+            if sp.derived.is_some() || sp.root <= 1 || sp.rec != 0 || sp.tvf != 0 {
+                continue;
+            }
+            let Some(o) = self.owner(sp) else { continue };
+            let Some(t) = o.table(sp.root) else { continue };
+            let s = crate::xplan::Src {
+                base: offsets.get(i).copied().unwrap_or(0),
+                ncols: sp.ncols,
+                src: first_src + i,
+                rowid_alias: sp.rowid_alias,
+            };
+            let (width, models) = o.table_models(arena, t, &s);
+            let tab = crate::xplan::Table {
+                width,
+                indexes: models.as_slice(),
+                wr: !t.has_rowid(),
+                hint: sp.hint,
+                notnull: &[],
+                #[cfg(feature = "planner")]
+                rows: 0,
+            };
+            sp.access = Some(Box::new(reversed(None, &s, &tab)));
+        }
+    }
 }

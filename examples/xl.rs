@@ -12,6 +12,10 @@
 //!   (tombstones) and `secure-delete`.
 //! - `temp_triggers`: TEMP triggers on main tables, whose bodies may
 //!   write main, TEMP and attached tables, undone together.
+//! - `pragma_tables`: the `pragma_*` functions as table sources, joined
+//!   to other tables.
+//! - `pragma_settings`: `trusted_schema`, `count_changes`,
+//!   `reverse_unordered_selects` and the other settings pragmas.
 //!
 //! The planner changes how fast a query runs, never what it returns:
 //! a `max` build answers every query here identically, in FROM order.
@@ -51,6 +55,7 @@ fn main() {
         compound_merge(&mut db).await;
         fts5_delete(&mut db).await;
         temp_triggers(&mut db).await;
+        pragmas(&mut db).await;
     });
     println!("\nxl: ok");
 }
@@ -497,4 +502,57 @@ async fn temp_triggers(db: &mut Db) {
         .await
         .expect("open archive");
     check(&mut other, "SELECT item FROM gone", &["pen", "ink"]).await;
+}
+
+async fn pragmas(db: &mut Db) {
+    section("Pragma functions as tables (feature `pragma_tables`)");
+    exec_all(
+        db,
+        &[
+            "CREATE TABLE author (id INTEGER PRIMARY KEY, name TEXT)",
+            "CREATE TABLE book (id INTEGER PRIMARY KEY, title TEXT, author REFERENCES author)",
+            "INSERT INTO book VALUES (1, 'Dune', 9)",
+        ],
+    )
+    .await;
+    check(
+        db,
+        "SELECT m.name, group_concat(c.name) FROM sqlite_schema m JOIN pragma_table_info(m.name) c
+          WHERE m.name IN ('author', 'book') GROUP BY m.name",
+        &["author|id,name", "book|id,title,author"],
+    )
+    .await;
+    check(
+        db,
+        "SELECT name FROM pragma_table_info WHERE arg = 'author'",
+        &["id", "name"],
+    )
+    .await;
+    check(
+        db,
+        "SELECT \"table\", parent FROM pragma_foreign_key_check",
+        &["book|author"],
+    )
+    .await;
+    section("Settings pragmas (feature `pragma_settings`)");
+    exec(
+        db,
+        "CREATE VIEW author_columns AS SELECT name FROM pragma_table_info('author')",
+    )
+    .await;
+    check(db, "SELECT * FROM author_columns", &["id", "name"]).await;
+    exec(db, "PRAGMA trusted_schema = OFF").await;
+    fails(db, "SELECT * FROM author_columns").await;
+    exec(db, "PRAGMA trusted_schema = ON").await;
+    exec(db, "PRAGMA count_changes = ON").await;
+    check(
+        db,
+        "INSERT INTO author VALUES (1, 'Ann'), (2, 'Bob')",
+        &["2"],
+    )
+    .await;
+    exec(db, "PRAGMA count_changes = OFF").await;
+    exec(db, "PRAGMA reverse_unordered_selects = ON").await;
+    check(db, "SELECT name FROM author", &["Bob", "Ann"]).await;
+    exec(db, "PRAGMA reverse_unordered_selects = OFF").await;
 }

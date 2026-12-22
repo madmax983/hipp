@@ -546,6 +546,22 @@ pub enum SchemaKind {
     /// discards the TEMP database. Change it outside the transaction.
     #[cfg(feature = "sql")]
     TempStoreInTransaction,
+    /// `PRAGMA temp_store_directory` named a path that is not there or
+    /// cannot be written (v0.17, `pragma_settings`; the pin's "not a
+    /// writable directory"). Without `std` every path is refused.
+    #[cfg(feature = "pragma_settings")]
+    NotWritableDirectory,
+    /// With `PRAGMA trusted_schema` off, a view, trigger, CHECK or
+    /// DEFAULT calls a function that is not known to be innocuous
+    /// (v0.17, `pragma_settings`; the pin's "unsafe use of X()").
+    #[cfg(feature = "pragma_settings")]
+    UnsafeFunction,
+    /// A view or trigger reads a virtual table the schema is not
+    /// trusted with: `dbstat` always, the pragma functions and
+    /// `fts5vocab` while `PRAGMA trusted_schema` is off (v0.17,
+    /// `pragma_settings`; "unsafe use of virtual table "X"").
+    #[cfg(feature = "pragma_settings")]
+    UnsafeVirtualTable,
     /// A write to a table (or view) that has triggers, in a build
     /// without the `triggers` feature (v0.16, every profile): the
     /// triggers would not fire, so the write is refused rather

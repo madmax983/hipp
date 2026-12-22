@@ -15,6 +15,66 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### Parity: the last pragmas (2026-12-22, issue #55, rest)
+
+**Built.** Two `xl` leaves (ADR 0004; `max` has no room for them).
+`pragma_tables`: `vtab::Module::PragFn`, the pin's eponymous pragma
+tables; the filter runs `PRAGMA "schema".name='arg'` as a nested statement
+(`Connection::prag_nest`), so the argument may be another source's column
+or a term on hidden `arg` / `schema`. `temp_view_select` lets main plan a
+TEMP view for `table_info` / `table_list`; `written_coll` gives
+`index_xinfo` the collation as written. `pragma_settings`: the 18 refused
+pragmas, flags in `Env::flags` (shared by TEMP and attached connections),
+the rest in `settings::Stored`. `session::trust` holds what
+`trusted_schema` refuses: the expander asks it for each FROM name and call
+in a non-TEMP view or trigger body, CREATE TABLE and the writes for CHECK
+and DEFAULT texts. `reverse_unordered_selects` turns the access plans
+(`xindex`, `join`) and materialised subqueries round. The CLI opens with
+`trusted_schema` off, as the pin's shell.
+Ungated: value-setting pragmas have 0 columns, `busy_timeout`'s column is
+`timeout`, `REINDEX EXPRESSIONS` (`expr_index`), and functions the pin
+registers non-deterministic (`rtreenode`, `rtreedepth`, the FTS5 auxiliary
+functions, MATCH) are refused in generated columns and indexes, where
+hipp accepted them.
+
+**Evidence.** `hipp-cli/tests/cli_v17_pragma_rest.rs`: 207 scripts with the
+pin's recorded output and error message, checked against the live pin in
+CI too. `tests/pragma_settings_v17.rs`: the library default, the counted
+write's row, nested pragmas in a transaction and a trigger.
+`examples/xl.rs` checks the documented output. `cargo test
+--workspace` against the 3.54.1 shell built from its tagged source: 1,500
+passed, none failed.
+
+**Size.** tiny +0, full +356 B and max +532 B (the ungated fixes), xl
++15,664 B (the two leaves). Justification for xl: it finishes the pragma
+surface (#55), 1.3% of xl's code, inside its 1.25 MiB budget; `max` had
+6,304 B left.
+
+**Honest gaps.**
+- Stored only, nothing to change in hipp: `cache_spill`,
+  `checkpoint_fullfsync`, `empty_result_callbacks`, `fullfsync`, the heap
+  limits (per connection, not per process), `read_uncommitted`,
+  `temp_store_directory` (its writability test reads the permission bits;
+  without `std` every path is refused), `threads`.
+- `reverse_unordered_selects`: `INSERT INTO w SELECT * FROM t` between
+  identical tables is read backwards; the pin's transfer optimisation
+  copies it forwards.
+- `PRAGMA page_size` does not reach the TEMP database, so
+  `temp.cache_spill` counts 4096-byte pages after one.
+- With `full_column_names` on and `short_column_names` off, `*` in a FROM
+  subquery names its columns `t.a` on the pin (so `SELECT a FROM (SELECT *
+  FROM t)` fails there); hipp names them `a`.
+- `sqlite_schema` is not ordered by the join planner: `FROM
+  pragma_table_info(m.name), sqlite_schema m` (the argument's table last)
+  is refused, and `sqlite_schema m, t WHERE m.rowid = t.x` runs in FROM
+  order.
+- `index_xinfo`: a UNIQUE / PRIMARY KEY constraint's own COLLATE prints in
+  the canonical spelling; `a COLLATE x COLLATE y` counts as an expression.
+- An untrusted function in a generated column or index is refused as
+  non-deterministic where the pin says "unsafe use of".
+- `rtreecheck()` in a CHECK is refused when trusted (it reads the
+  database); a quoted function name (`"abs"(1)`) is a syntax error.
+
 ### Parity: TEMP triggers on main tables (2026-12-14, issue #57, first part)
 
 **Built** (new `xl` leaf `temp_triggers` = `triggers` + `attach`; ADR
@@ -1524,7 +1584,8 @@ uy`, then "database disk image is malformed"; `LIMIT 2` gives two rows
 and no error; `count(*)` gives the error only; `(NULL, 'main')` is
 `ok`. A non-TEMP view or trigger over a pragma table is "unsafe use of
 virtual table" in the pin's shell (`trusted_schema=0`); hipp keeps the
-library default, as for `pragma_table_info` and `dbstat` before. Views:
+library default, as for `pragma_table_info` and `dbstat` before
+(closed later in v0.17 by `pragma_settings`). Views:
 `UPDATE aux.t SET c = (SELECT y2 FROM mv WHERE mv.x = t.a)` (a main
 view), `INSERT INTO tt SELECT * FROM aux.av`, a TEMP view over
 `aux.t` read by a TEMP write, a view with a column list, a view over a
@@ -16593,7 +16654,7 @@ shadow-table writes, queries and checks ≈ 32 KiB; 173,744 B of the
   right of a RIGHT / FULL join whose table-valued arguments read the
   left side (its ON clause no longer counts: review fix).
 - `dbstat` inside a view or trigger runs (the pin's "unsafe use of
-  virtual table").
+  virtual table"; closed in v0.17 by `pragma_settings`).
 - PRAGMA integrity_check does not run the R*Tree's xIntegrity (use
   `rtreecheck()`); `rtreecheck` reads only `main`.
 - `last_insert_rowid()` after an R*Tree UPDATE / DELETE of a
@@ -17036,6 +17097,7 @@ OR, a LEFT JOIN's ON constraints).
   shell because it sets `trusted_schema=0` (the library default is
   1). hipp has no `trusted_schema` (the same holds for `dbstat` and
   `rtreedepth()` in views): it behaves as the library default.
+  (Closed in v0.17: `pragma_settings`.)
 
 **Probing notes (live pin):** tombstone pages are
 `FTS5_TOMBSTONE_ROWID(segid, pg)`; the page for a rowid is `rowid %

@@ -84,6 +84,14 @@ pub enum Module {
     /// `arg` (always a table name) and `schema`.
     #[cfg(feature = "attach")]
     Pragma { quick: bool },
+    /// Any other `pragma_*` table-valued function (leaf
+    /// `pragma_tables`): the pin's eponymous pragma virtual tables,
+    /// whose filter runs `PRAGMA "schema".name='arg'`. The pragma's
+    /// name is in [`VTab::schema`]; its hidden columns are `arg` (a
+    /// pragma that takes one) and `schema` (one that reads one
+    /// database).
+    #[cfg(feature = "pragma_tables")]
+    PragFn,
 }
 
 /// The internal name `rtreecheck()` calls resolve to (a FROM source
@@ -103,7 +111,7 @@ pub struct VCol {
 }
 
 impl VCol {
-    fn new(name: &[u8], decl: &'static [u8], hidden: bool) -> VCol {
+    pub(crate) fn new(name: &[u8], decl: &'static [u8], hidden: bool) -> VCol {
         let mut n = AVec::new();
         n.extend_from_slice(name);
         VCol {
@@ -130,7 +138,8 @@ pub struct VTab {
     pub ndim2: u8,
     /// R*Tree: auxiliary `+columns`.
     pub naux: u8,
-    /// dbstat: the schema argument (`dbstat(aux)`), empty for main.
+    /// dbstat: the schema argument (`dbstat(aux)`), empty for main;
+    /// a pragma function: the pragma's name.
     pub schema: AVec<u8>,
     /// fts5: the table definition (leaf `fts5`).
     #[cfg(feature = "fts5")]
@@ -480,6 +489,9 @@ impl Vtab for Module {
                 tab.cols.push(VCol::new(b"arg", b"", true));
                 tab.cols.push(VCol::new(b"schema", b"", true));
             }
+            // Its columns are the pragma's (`session::pragma::tvf_tab`).
+            #[cfg(feature = "pragma_tables")]
+            Module::PragFn => tab.schema.extend_from_slice(name),
         }
         Ok(tab)
     }
@@ -519,7 +531,9 @@ impl Vtab for Module {
                 Ok(())
             }
             #[cfg(feature = "attach")]
-            Module::Pragma { .. } => pragma_best_index(info),
+            Module::Pragma { .. } => pragma_best_index(info, 1),
+            #[cfg(feature = "pragma_tables")]
+            Module::PragFn => pragma_best_index(info, tab.visible()),
         }
     }
 
@@ -534,6 +548,8 @@ impl Vtab for Module {
             Module::Fts5 | Module::Fts5Vocab => false,
             #[cfg(feature = "attach")]
             Module::Pragma { .. } => true,
+            #[cfg(feature = "pragma_tables")]
+            Module::PragFn => true,
         }
     }
 
@@ -578,21 +594,26 @@ impl Vtab for Module {
     }
 }
 
-/// The pin's `pragmaVtabBestIndex`: an `=` on `arg` (column 1) and
-/// then on `schema` (column 2) become the filter's two arguments, both
-/// omitted; an unusable `=` on either makes the plan unusable; without
-/// one on `arg`, `schema`'s is not used either. idxNum stays 0.
+/// The pin's `pragmaVtabBestIndex`: an `=` on the first hidden column
+/// (`first`: `arg`, or `schema` for a pragma with no argument) and then
+/// on the second become the filter's two arguments, both omitted; an
+/// unusable `=` on either makes the plan unusable; without one on the
+/// first, the second's is not used either. idxNum stays 0.
 #[cfg(feature = "attach")]
-fn pragma_best_index(info: &mut IndexInfo) -> Result<(), BestErr> {
+fn pragma_best_index(info: &mut IndexInfo, first: usize) -> Result<(), BestErr> {
     let mut seen = [None, None];
     for (i, c) in info.cons.iter().enumerate() {
-        if c.col < 1 || c.op != Op::Eq {
+        let Some(k) = usize::try_from(c.col)
+            .ok()
+            .and_then(|k| k.checked_sub(first))
+            .filter(|_| c.op == Op::Eq)
+        else {
             continue;
-        }
+        };
         if !c.usable {
             return Err(BestErr::Unusable);
         }
-        if let Some(s) = seen.get_mut((c.col - 1) as usize) {
+        if let Some(s) = seen.get_mut(k) {
             *s = Some(i);
         }
     }

@@ -136,7 +136,11 @@ mod errname;
 /// A boxed `Connection::prepare` future (v0.16, `explain`: the
 /// EXPLAIN QUERY PLAN prepare recurses; v0.17, a TEMP trigger
 /// program prepares its statements while one runs).
-#[cfg(any(feature = "explain", feature = "temp_triggers"))]
+#[cfg(any(
+    feature = "explain",
+    feature = "temp_triggers",
+    feature = "pragma_tables"
+))]
 type Prep<'a, 'f, S> = core::pin::Pin<
     Box<dyn core::future::Future<Output = Result<Statement<'a, S>, <S as Storage>::Error>> + 'f>,
 >;
@@ -160,12 +164,16 @@ mod merge;
 mod pragma;
 #[cfg(feature = "rtree")]
 mod rtree;
+#[cfg(feature = "pragma_settings")]
+pub(crate) mod settings;
 #[cfg(feature = "sql")]
 mod stream;
 #[cfg(feature = "sql")]
 mod temp;
 #[cfg(feature = "triggers")]
 mod trigger;
+#[cfg(feature = "pragma_settings")]
+mod trust;
 #[cfg(feature = "vtab")]
 mod vtab;
 #[cfg(feature = "expr_index")]
@@ -1607,6 +1615,11 @@ pub struct Connection<S: Storage> {
     /// fix: a view over `pragma_table_list` listed itself without end).
     #[cfg(feature = "sql")]
     listing: core::cell::Cell<bool>,
+    /// A `pragma_*` function's PRAGMA is running inside a statement
+    /// (leaf `pragma_tables`): it is part of that statement, as a
+    /// trigger program's statements are.
+    #[cfg(feature = "pragma_tables")]
+    prag_nest: bool,
     /// The recursive CTEs whose recursive SELECTs are being
     /// planned (v0.16, `sql`): each one's id and column shape,
     /// which its recursive reference takes (`plan_rec_ref`). A
@@ -1740,6 +1753,8 @@ impl<S: Storage> Connection<S> {
             uncoded: core::cell::Cell::new(false),
             #[cfg(feature = "sql")]
             listing: core::cell::Cell::new(false),
+            #[cfg(feature = "pragma_tables")]
+            prag_nest: false,
             #[cfg(feature = "sql")]
             rec_scope: core::cell::Cell::new(AVec::new()),
             #[cfg(feature = "query")]
@@ -1917,6 +1932,8 @@ impl<S: Storage> Connection<S> {
         #[cfg(not(feature = "temp_triggers"))]
         #[allow(unused_variables)]
         let nested = false;
+        #[cfg(feature = "pragma_tables")]
+        let nested = nested || self.prag_nest;
         #[cfg(feature = "datetime")]
         let clock_id = if nested {
             self.env.now_owner.get()
@@ -2154,6 +2171,8 @@ impl<S: Storage> Connection<S> {
             ret_pos: 0,
             #[cfg(feature = "sql")]
             ret_loaded: false,
+            #[cfg(feature = "pragma_settings")]
+            count: (0, false),
             #[cfg(feature = "sql")]
             deferred: None,
             #[cfg(feature = "sql")]
@@ -2641,6 +2660,8 @@ impl<S: Storage> Connection<S> {
                 // pin refuses at once.)
                 let mut kept = AVec::new();
                 for h in checks.iter() {
+                    #[cfg(feature = "pragma_settings")]
+                    self.trust_text(arena, handle_bytes(arena, *h))?;
                     if !crate::rules::has_big_hex::<S::Error>(
                         handle_bytes(arena, *h),
                         arena,
@@ -3774,6 +3795,10 @@ impl<S: Storage> Connection<S> {
         if self.prag.ignore_checks {
             checks.clear();
         }
+        #[cfg(feature = "pragma_settings")]
+        for c in checks.iter() {
+            self.trust_text(arena, c)?;
+        }
         #[cfg(feature = "sql")]
         let strict = t.strict;
         #[cfg(not(feature = "sql"))]
@@ -3839,6 +3864,8 @@ impl<S: Storage> Connection<S> {
         let Some(h) = c.default_expr else {
             return Ok((literal_owned(&self.catalog_arena, c.default), None));
         };
+        #[cfg(feature = "pragma_settings")]
+        self.trust_text(arena, handle_bytes(&self.catalog_arena, h))?;
         let (r, row) = crate::rules::prepare_default::<S::Error>(
             handle_bytes(&self.catalog_arena, h),
             arena,
@@ -5270,7 +5297,13 @@ impl<S: Storage> Connection<S> {
     /// simple shape whose only legacy failure is `Unsupported`
     /// (a general WHERE predicate) also falls through to it.
     fn plan_select(&self, stmt: &SelectStmt, arena: &Arena) -> Result<Plan, S::Error> {
-        if select_is_simple(stmt) {
+        // (`PRAGMA reverse_unordered_selects`: the general planner
+        // reads a table backwards.)
+        #[cfg(feature = "pragma_settings")]
+        let plain = !self.setting(settings::Flag::ReverseUnordered);
+        #[cfg(not(feature = "pragma_settings"))]
+        let plain = true;
+        if plain && select_is_simple(stmt) {
             match self.plan_legacy_select(stmt, arena) {
                 Ok(p) => return Ok(p),
                 Err(e) => {
@@ -6154,6 +6187,25 @@ impl<S: Storage> Connection<S> {
         };
         #[cfg(feature = "planner")]
         self.plan_out.set(-1);
+        #[cfg(feature = "pragma_settings")]
+        self.reverse_subqueries(
+            sources.as_mut_slice(),
+            &xindex::CoreInfo {
+                items: items.as_slice(),
+                filter: None,
+                group_by: group_by.as_slice(),
+                having: having.as_ref(),
+                order_by: if keyed {
+                    merge_key.as_slice()
+                } else {
+                    order_by.as_slice()
+                },
+                has_agg,
+                distinct: stmt.distinct && !exists,
+                limit: None,
+                also_reads: &[],
+            },
+        );
         // v0.17 (`planner`): a join of tables in the pin's order
         // (`session::join`), the core laid out in it.
         #[cfg(feature = "planner")]
@@ -7502,6 +7554,11 @@ pub struct Statement<'c, S: Storage> {
     ret_pos: usize,
     #[cfg(feature = "sql")]
     ret_loaded: bool,
+    /// `PRAGMA count_changes` (leaf `pragma_settings`): how far the
+    /// pin's count of this write is from `changes()`, and whether its
+    /// row has been returned.
+    #[cfg(feature = "pragma_settings")]
+    count: (i64, bool),
     /// An error to report after the rows already produced (v0.16,
     /// `sql`: an integrity check that met a corrupt page).
     #[cfg(feature = "sql")]
@@ -7637,6 +7694,10 @@ impl<S: Storage> Connection<S> {
     /// TABLE's inline DELETE) is running: its statements commit,
     /// roll back and check nothing themselves.
     pub(super) fn in_program(&self) -> bool {
+        #[cfg(feature = "pragma_tables")]
+        if self.prag_nest {
+            return true;
+        }
         #[cfg(feature = "triggers")]
         if self.in_trigger() {
             return true;
@@ -8508,6 +8569,8 @@ impl<'c, S: Storage> Statement<'c, S> {
             ret_pos: 0,
             #[cfg(feature = "sql")]
             ret_loaded: false,
+            #[cfg(feature = "pragma_settings")]
+            count: (0, false),
             #[cfg(feature = "sql")]
             deferred: None,
             #[cfg(feature = "sql")]
@@ -8598,6 +8661,18 @@ impl<'c, S: Storage> Statement<'c, S> {
                 $r
             };
         }
+        // The row `PRAGMA count_changes` adds was the last.
+        #[cfg(feature = "pragma_settings")]
+        let counting = {
+            if self.phase == Phase::Fresh {
+                self.count = (0, false);
+            }
+            if self.count.1 {
+                self.current.clear();
+                return Ok(Step::Done);
+            }
+            self.count_label().is_some()
+        };
         // An EXPLAIN QUERY PLAN returns its rows and nothing else.
         #[cfg(feature = "explain")]
         if matches!(self.plan, Plan::Explain(_)) {
@@ -9004,6 +9079,19 @@ impl<'c, S: Storage> Statement<'c, S> {
                 );
             }
             kept!(self.conn.rebuild_catalog().await)?;
+        }
+        #[cfg(feature = "pragma_settings")]
+        if counting && matches!(r, Ok(Step::Done)) {
+            let n = match &self.plan {
+                #[cfg(feature = "triggers")]
+                Plan::Instead(_) => 0,
+                _ => self.conn.env.changes.get(),
+            };
+            self.current.clear();
+            self.current
+                .push(OwnedValue::Integer(n.saturating_add(self.count.0)));
+            self.count.1 = true;
+            return Ok(Step::Row);
         }
         // A UTF-16 database's result text is what the pin's
         // `sqlite3_column_text` shows (v0.16, `utf16`): an unpaired
@@ -11825,6 +11913,11 @@ impl<'c, S: Storage> Statement<'c, S> {
             .await?;
         }
         #[cfg(feature = "sql")]
+        // (The pin's `count_changes` leaves an upsert's updates out.)
+        #[cfg(feature = "pragma_settings")]
+        {
+            self.count.0 -= 1;
+        }
         self.conn.env.note_change();
         self.push_insert_returning(new_rec.as_slice(), new_rowid)
             .await?;
@@ -13058,6 +13151,11 @@ impl<'c, S: Storage> Statement<'c, S> {
         if !self.conn.explicit_txn {
             auto_commit_all!(self.conn)?;
         }
+        // (`PRAGMA count_changes` counts the rows the WHERE found.)
+        #[cfg(feature = "pragma_settings")]
+        {
+            self.count.0 = rows.len() as i64 - self.conn.env.pending.get();
+        }
         #[cfg(feature = "sql")]
         self.conn.env.finish(true);
         Ok(())
@@ -13742,6 +13840,10 @@ impl<'c, S: Storage> Statement<'c, S> {
                     // `need` bounds the first source only (the outer
                     // loop the reader stops early).
                     let need = if src_rows.is_empty() { need } else { None };
+                    #[cfg(feature = "pragma_settings")]
+                    let flip = xindex::flipped(sp);
+                    #[cfg(feature = "pragma_settings")]
+                    let need = if flip { None } else { need };
                     let inner = if d.mat != 0 {
                         self.shared_rows(d, outer, need).await?
                     } else {
@@ -13752,6 +13854,10 @@ impl<'c, S: Storage> Statement<'c, S> {
                         let mut r = r.clone();
                         crate::rules::real_row(r.as_mut_slice(), d.real_cols.as_slice());
                         rows.push((r, None));
+                    }
+                    #[cfg(feature = "pragma_settings")]
+                    if flip {
+                        rows.as_mut_slice().reverse();
                     }
                     src_rows.push(rows);
                     continue;
@@ -16561,6 +16667,10 @@ impl<'c, S: Storage> Statement<'c, S> {
     /// (see `Connection::prepare`) reports 0 until it is
     /// stepped.
     pub fn column_count(&self) -> usize {
+        #[cfg(feature = "pragma_settings")]
+        if self.count_label().is_some() {
+            return 1;
+        }
         match &self.plan {
             Plan::Scan { out, .. } => out.len(),
             #[cfg(feature = "query")]
