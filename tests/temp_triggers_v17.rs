@@ -136,12 +136,14 @@ async fn run_on(db: &mut Connection<FileStorage>, stmts: &[String]) -> Vec<Block
 }
 
 /// Run on a thread with the stack the trigger depth limit (1000)
-/// needs in a debug build, as `tests/triggers_v16.rs` does.
+/// needs in a debug build, as `tests/triggers_v16.rs` does. A level
+/// that crosses databases takes about 0.5 MB there, a little more with
+/// the `vm` feature.
 fn hipp_run(dir: &Path, stmts: &[String]) -> Vec<Block> {
     let dir = dir.to_path_buf();
     let stmts = stmts.to_vec();
     std::thread::Builder::new()
-        .stack_size(512 * 1024 * 1024)
+        .stack_size(1024 * 1024 * 1024)
         .spawn(move || {
             block_on(async {
                 let fs = FileStorage::open(dir.join("main.db")).expect("fs open");
