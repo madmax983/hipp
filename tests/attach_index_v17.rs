@@ -777,3 +777,50 @@ fn dropped_part_way() {
         }
     });
 }
+
+/// An application's function (leaf `functions`) in main's expression
+/// index, read by a write of an attached and of a TEMP table: the lent
+/// catalog knows it, so the index is sought.
+#[cfg(feature = "functions")]
+#[test]
+fn a_lent_index_on_an_application_function() {
+    use hipp::FunctionFlags;
+    block_on(async {
+        let mut db = Connection::open(MemStorage::new(), Config::default())
+            .await
+            .expect("open");
+        db.create_scalar_function(
+            "half",
+            1,
+            FunctionFlags::DETERMINISTIC,
+            |c| Ok(c.int(0) / 2),
+        )
+        .expect("define");
+        for s in [
+            "CREATE TABLE m(id INTEGER PRIMARY KEY, a INT)",
+            "INSERT INTO m VALUES (1, 20), (2, 40), (3, 61)",
+            "CREATE INDEX mh ON m(half(a))",
+            "ATTACH ':memory:' AS aux",
+            "CREATE TABLE aux.t(x, y)",
+            "INSERT INTO aux.t VALUES (10, 0), (30, 0), (5, 0)",
+            "CREATE TEMP TABLE tt AS SELECT * FROM aux.t",
+        ] {
+            rows(&mut db, s).await;
+        }
+        for t in ["aux.t", "tt"] {
+            let q = format!("UPDATE {t} SET y = (SELECT half(m.id * 10) FROM m WHERE half(a) = x)");
+            let plan = rows(&mut db, &format!("EXPLAIN QUERY PLAN {q}")).await;
+            assert!(
+                plan.iter()
+                    .any(|l| l.ends_with("SEARCH m USING INDEX mh (<expr>=?)")
+                        || l.ends_with("SEARCH m USING COVERING INDEX mh (<expr>=?)")),
+                "{plan:?}"
+            );
+            rows(&mut db, &q).await;
+            assert_eq!(
+                rows(&mut db, &format!("SELECT x, y FROM {t}")).await,
+                ["10|5", "30|15", "5|"]
+            );
+        }
+    });
+}
