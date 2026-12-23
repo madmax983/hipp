@@ -3029,7 +3029,8 @@ impl<S: Storage> Statement<'_, S> {
         let indexes = if quick {
             AVec::new()
         } else {
-            self.conn.write_index_plans(&scratch(), tname)?
+            self.conn
+                .write_index_plans(&scratch().with_functions(&self.conn.env.notes), tname)?
         };
         #[cfg(feature = "indexes")]
         let inames: AVec<AVec<u8>> = {

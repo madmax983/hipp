@@ -888,7 +888,8 @@ impl<S: Storage> Connection<S> {
     /// the TEMP database, or a TEMP view (which may).
     fn crosses(&self, t: &crate::schema::TriggerDef) -> bool {
         use super::super::temp::{Kind, ast_names, eponymous, qualifier, tok_index};
-        let arena = Arena::new(Scope::Statement, self.cfg.stmt_init, self.cfg.stmt_max);
+        let arena = Arena::new(Scope::Statement, self.cfg.stmt_init, self.cfg.stmt_max)
+            .with_functions(&self.env.notes);
         let sql = handle_bytes(&self.catalog_arena, t.sql);
         for (when, a, b) in spans(t.when, t.steps.as_slice()).iter() {
             arena.reset();
@@ -1665,7 +1666,8 @@ impl<S: Storage> Statement<'_, S> {
             Scope::Statement,
             self.conn.cfg.stmt_init,
             self.conn.cfg.stmt_max,
-        );
+        )
+        .with_functions(&self.conn.env.notes);
         self.conn.explicit_txn
             && crate::sql::parser::parse::<S::Error>(sql, &arena, self.conn.lim())
                 .is_ok_and(|ast| !self.conn.cross_may_abort(sql, &ast, db, &arena))

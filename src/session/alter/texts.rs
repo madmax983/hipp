@@ -27,6 +27,7 @@ use crate::query::SourceDesc;
 use crate::sql::lexer::Token;
 use crate::sql::parser::Limits;
 use crate::storage::{MemError, MemStorage};
+use alloc::rc::Rc;
 
 type Boxed<'x, T> = core::pin::Pin<Box<dyn core::future::Future<Output = T> + 'x>>;
 
@@ -39,6 +40,9 @@ const MAIN: usize = 1;
 #[derive(Debug, Clone)]
 pub(in crate::session) struct Env {
     dbs: AVec<Db>,
+    /// The connection's notes, which hold the functions the application
+    /// defined (`functions`): a text may call one.
+    notes: Rc<crate::error::Notes>,
 }
 
 #[derive(Debug, Clone)]
@@ -483,7 +487,8 @@ impl Texts {
         op: &AlterOp,
     ) -> Result<Traced, MemError> {
         let c = &self.scratch;
-        let arena = Arena::new(Scope::Statement, c.cfg.stmt_init, c.cfg.stmt_max);
+        let arena = Arena::new(Scope::Statement, c.cfg.stmt_init, c.cfg.stmt_max)
+            .with_functions(&c.env.notes);
         let r = self.env.rename(sql, None, &arena, c.lim())?;
         self.make(r.needs.clone(), &arena).await?;
         let tn = scratch_name(self.db, table);
@@ -572,6 +577,7 @@ async fn scratch(env: &Env) -> Result<Box<Connection<MemStorage>>, MemError> {
         names.push(d.name.clone());
     }
     c.trig.scratch = Some(names);
+    c.env.notes = Rc::clone(&env.notes);
     Ok(c)
 }
 
@@ -625,7 +631,10 @@ impl<S: Storage> Connection<S> {
                 }
             }
         }
-        Some(Env { dbs })
+        Some(Env {
+            dbs,
+            notes: Rc::clone(&self.env.notes),
+        })
     }
 
     /// Before an ALTER TABLE of this database's `table`: every TEMP
@@ -754,7 +763,8 @@ impl<S: Storage> Connection<S> {
     /// trigger's row, so it doesn't take the trigger over; if no other
     /// table has the name, the trigger is on none.
     async fn bind_again(&mut self, env: &Env) -> Result<(), S::Error> {
-        let arena = Arena::new(Scope::Statement, self.cfg.stmt_init, self.cfg.stmt_max);
+        let arena = Arena::new(Scope::Statement, self.cfg.stmt_init, self.cfg.stmt_max)
+            .with_functions(&self.env.notes);
         let lim = self.lim();
         let mut early = env.clone();
         if let Some(d) = early.dbs.as_mut_slice().get_mut(TEMP) {

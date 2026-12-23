@@ -1401,7 +1401,8 @@ impl<'c, S: Storage> Statement<'c, S> {
             Scope::Statement,
             self.conn.cfg.stmt_init,
             self.conn.cfg.stmt_max,
-        );
+        )
+        .with_functions(&self.conn.env.notes);
         // TEMP views reading this main table (`temp_views_read`).
         #[cfg(not(feature = "temp_triggers"))]
         if self.conn.temp_views_read(tn, &arena) {
