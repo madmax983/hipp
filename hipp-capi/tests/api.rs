@@ -443,9 +443,20 @@ fn sql_that_is_not_utf8_is_refused() {
 }
 
 #[test]
-fn plain_explain_is_refused() {
+fn plain_explain_needs_the_bytecode_vm() {
     let db = Db::open(":memory:");
-    assert_eq!(db.exec("EXPLAIN SELECT 1"), SQLITE_ERROR);
+    if cfg!(feature = "vm") {
+        let s = db.prepare("EXPLAIN SELECT 1");
+        // SAFETY: a valid statement.
+        unsafe {
+            assert_eq!(sqlite3_stmt_isexplain(s), 1);
+            assert_eq!(sqlite3_column_count(s), 8);
+            assert_eq!(sqlite3_step(s), SQLITE_ROW);
+            sqlite3_finalize(s);
+        }
+    } else {
+        assert_eq!(db.exec("EXPLAIN SELECT 1"), SQLITE_ERROR);
+    }
     let s = db.prepare("SELECT 1");
     // SAFETY: valid pointers.
     unsafe {

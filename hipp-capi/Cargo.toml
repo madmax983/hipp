@@ -16,5 +16,10 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 [dependencies]
 hipp = { path = ".." }
 
+[features]
+# hipp's hidden bytecode VM (ADR 0005), for `cargo test --workspace
+# --features vm`: the one build whose engine runs a plain EXPLAIN.
+vm = ["hipp/vm"]
+
 [build-dependencies]
 cc = "1"
