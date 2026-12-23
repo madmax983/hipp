@@ -222,7 +222,10 @@ justify_over = 4096
 # varints without a per-cell allocation (bolt_overflow).
 # +104 B (v0.17, #67): layout (`query::resolve_agg` is its own function
 # so that `functions`, in xl, can share it).
-ratchet = 522252
+# -264 B (v0.17, #67): `Storage::read_only` (a write to such a database
+# is refused before it starts) and no result columns for a PRAGMA that
+# sets a value. The step's write check, regrouped, is smaller. STATUS.md.
+ratchet = 521988
 budget = 524288
 statics_budget = 8192
 justify_over = 16384
@@ -340,7 +343,7 @@ justify_over = 16384
 # (~2.7 KB), integrity_check's per-database runs (`run_kept`), attached
 # WITHOUT ROWID handles cleared per statement; offset -152 B.
 # 995,268 -> 997,308 (v0.17 order_eqp, ungated correctness; STATUS.md):
-# +2,040 B, the `full` growth plus a scalar / EXISTS subquery planned
+# +2,016 B, the `full` growth plus a scalar / EXISTS subquery planned
 # for the pin's LIMIT (`expr_index`) and the IN operator's Bloom filter
 # / VALUES plan lines (`explain`, `Walk::blooms`).
 # 997,308 -> 1,001,204 (v0.17 stmt_txn review fixes, `attach` / `vtab`
@@ -434,14 +437,17 @@ justify_over = 16384
 # +16 B (Bolt): table interior pages measure and write divider
 # varints without a per-cell allocation (bolt_overflow instructions
 # -9.8% at n=1000, dhat blocks -59.0%); codegen shift, tiny -160 B.
-# +2,040 B (v0.17, #99): `max` stays without the `xl` leaf
+# +2,016 B (v0.17, #99): `max` stays without the `xl` leaf
 # `attach_index`. What remains: a TEMP `INSERT ... SELECT` with
 # parameters (refused before) and EXPLAIN QUERY PLAN of a TEMP write
 # main feeds (it printed nothing), a stored view's names printed as
 # the pin prints them (`view_cte`), and routed statements running
 # through `far::Lent` / `apart` in both builds.
 # +4 B (v0.17, #67): layout (`query::resolve_agg` is its own function).
-ratchet = 1044316
+# +184 B (v0.17, #67): `Storage::read_only` (a write to such a database
+# is refused before it starts) and no result columns for a PRAGMA that
+# sets a value. STATUS.md.
+ratchet = 1044476
 budget = 1048576
 statics_budget = 8192
 justify_over = 32768
@@ -632,17 +638,20 @@ justify_over = 32768
 # (+14,336 B over #9's figure).
 # -24 B (Bolt): table interior pages measure and write divider
 # varints without a per-cell allocation (bolt_overflow).
-# +9,128 B (v0.17, #99): the `attach_index` leaf (writes of attached
+# +9,184 B (v0.17, #99): the `attach_index` leaf (writes of attached
 # and TEMP tables plan their reads of other databases with those
 # databases' indexes and statistics and read them page by page
 # through their own pagers: `session::far`, `FarLink`), FROM
 # subqueries, views and CTEs over other databases' tables flattened,
 # UPDATE ... FROM flattened (`flatten_update`, +496 B)
-# and `max`'s +1,920 B.
+# and `max`'s +2,016 B.
 # +32,504 B (v0.17, #67): the `functions` leaf (application-defined
 # scalar, aggregate and window functions: registry, lookup, the REGEXP
 # and MATCH operators, flags, errors; ADR 0010). STATUS.md.
-ratchet = 1205908
+# +128 B (v0.17, #67): `Storage::read_only` (a write to such a database
+# is refused before it starts) and no result columns for a PRAGMA that
+# sets a value. STATUS.md.
+ratchet = 1206092
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768

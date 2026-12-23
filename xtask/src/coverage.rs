@@ -11,8 +11,7 @@ use crate::{gates, util};
 
 /// Files the report leaves out: dependencies, the standard library,
 /// tests, examples and the other workspace packages.
-const IGNORE: &str =
-    r"(/\.cargo/|/rustc/|/rustlib/|/tests/|/examples/|hipp-cli/|runtimes/|xtask/|src/bin/)";
+const IGNORE: &str = r"(/\.cargo/|/rustc/|/rustlib/|/tests/|/examples/|hipp-cli/|hipp-capi/|runtimes/|xtask/|src/bin/)";
 
 /// `rustc`: `$RUSTC`, else the one on `PATH` (the pinned toolchain).
 fn rustc() -> sh::CommandBuilder {
