@@ -1220,7 +1220,8 @@ impl<'c, S: Storage> Statement<'c, S> {
             Scope::Statement,
             self.conn.cfg.stmt_init,
             self.conn.cfg.stmt_max,
-        );
+        )
+        .with_functions(&self.conn.env.notes);
         // TEMP views reading this main table (`temp_views_read`).
         if self.conn.temp_views_read(tn, &arena) {
             return Err(Error::Unsupported);

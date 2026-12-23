@@ -222,7 +222,10 @@ justify_over = 4096
 # varints without a per-cell allocation (bolt_overflow).
 # +12 B (v0.17, #89): a wrong answer fixed ungated: a computed
 # subquery column has no affinity (`Affinity::None`).
-ratchet = 522160
+# +104 B (v0.17, #67): layout (`query::resolve_agg` is its own function
+# so that `functions`, in xl, can share it).
+# Merged with #89: measured 522,272.
+ratchet = 522272
 budget = 524288
 statics_budget = 8192
 justify_over = 16384
@@ -437,7 +440,9 @@ justify_over = 16384
 # +208 B (v0.17, #89): a wrong answer fixed ungated: a computed
 # subquery column has no affinity (`Affinity::None`), and `json_each`
 # columns compare as the table columns they are.
-ratchet = 1042480
+# +4 B (v0.17, #67): layout (`query::resolve_agg` is its own function).
+# Merged with #89: measured 1,042,508.
+ratchet = 1042508
 budget = 1048576
 statics_budget = 8192
 justify_over = 32768
@@ -632,7 +637,11 @@ justify_over = 32768
 # subquery column has no affinity (`Affinity::None`), `json_each` columns
 # compare as BLOB / BINARY table columns, a merged LEFT JOIN keeps a
 # CAST column's affinity.
-ratchet = 1164340
+# +32,504 B (v0.17, #67): the `functions` leaf (application-defined
+# scalar, aggregate and window functions: registry, lookup, the REGEXP
+# and MATCH operators, flags, errors; ADR 0010). STATUS.md.
+# Merged with #89: measured 1,196,708.
+ratchet = 1196708
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768

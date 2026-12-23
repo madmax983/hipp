@@ -22,6 +22,28 @@ All notable changes to hipp. Versions follow the milestones in
   equals a TEXT column's `'2'`, nor `'a'` a NOCASE column's `'A'` in
   `j.value = t.c`.
 
+### Application-defined SQL functions (issue #67, ADR 0010)
+
+- New leaf feature `functions` (in `xl`, the default profile). An application
+  defines its own SQL functions in Rust:
+  `Connection::create_scalar_function`, `create_aggregate_function`,
+  `create_window_function` and `remove_function`, with the traits
+  `Aggregate` and `WindowAggregate`, `Context`, `FunctionFlags` and
+  `FunctionError`. Lookup by argument count, replacing built-in functions,
+  the DETERMINISTIC / DIRECTONLY / INNOCUOUS rules, JSON subtypes, error
+  codes and messages, and `PRAGMA function_list` follow SQLite.
+- `x REGEXP p` and `x MATCH q` call `regexp(p, x)` and `match(q, x)`, and
+  LIKE and GLOB call an application's `like()` and `glob()`.
+- With `functions`: a quoted name may call a function (`"abs"(-1)`), and
+  BETWEEN computes its left operand once.
+- The messages for a non-deterministic function in an index now say "index
+  expressions" or "partial index WHERE clauses" (every profile with
+  `expr_index`); they said "generated columns".
+- With the `vm` feature, an ORDER BY term that is a result column is no
+  longer computed a second time, so `SELECT random() ... ORDER BY 1` is in
+  order.
+- New `ResultCode::from_raw`.
+
 ### Performance: table interior pages are written without a per-cell allocation
 
 - Rewriting a table B-tree interior page (on every leaf split) used to
