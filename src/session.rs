@@ -7130,6 +7130,13 @@ impl<S: Storage> Connection<S> {
         self.env.last_rowid.get()
     }
 
+    /// Set what `last_insert_rowid()` returns until the next insert
+    /// (v0.17, #67, `sql`; the pin's `sqlite3_set_last_insert_rowid`).
+    #[cfg(feature = "sql")]
+    pub fn set_last_insert_rowid(&self, rowid: i64) {
+        self.env.last_rowid.set(rowid);
+    }
+
     /// The rows the most recent successful INSERT, UPDATE or DELETE
     /// changed (v0.16, `sql`; the pin's `sqlite3_changes64`, also
     /// `changes()`): inserted rows (REPLACE's deletions not
@@ -8568,6 +8575,14 @@ impl<'c, S: Storage> Statement<'c, S> {
         self.conn.error_message()
     }
 
+    /// The connection the statement borrows (v0.17, #67), for what it
+    /// reports while a statement is alive: `changes()`,
+    /// `last_insert_rowid()`, `in_explicit_transaction()`, ...
+    #[must_use]
+    pub const fn connection(&self) -> &Connection<S> {
+        self.conn
+    }
+
     /// Keep `e` as what this statement's `step` failed with (v0.17,
     /// #54; `Connection::error_message`).
     #[cfg(feature = "sql")]
@@ -8680,21 +8695,21 @@ impl<'c, S: Storage> Statement<'c, S> {
             // refused before it starts, rows or not, as the pin's
             // OP_Transaction refuses it (DDL meets the pager's check
             // when it writes: an IF [NOT] EXISTS no-op is allowed).
-            if self.conn.prag.query_only
-                && matches!(
-                    self.plan,
-                    Plan::Insert { .. } | Plan::BeginImmediate | Plan::Maint(_)
-                ) | {
-                    #[cfg(feature = "write")]
-                    {
-                        matches!(self.plan, Plan::Update { .. } | Plan::Delete { .. })
-                    }
-                    #[cfg(not(feature = "write"))]
-                    {
-                        false
-                    }
+            // A read-only file refuses a write to its tables likewise.
+            let writes = matches!(self.plan, Plan::Insert { .. }) || {
+                #[cfg(feature = "write")]
+                {
+                    matches!(self.plan, Plan::Update { .. } | Plan::Delete { .. })
                 }
-                && !self.query_only_ok()
+                #[cfg(not(feature = "write"))]
+                {
+                    false
+                }
+            };
+            if (writes && self.conn.storage().read_only())
+                || (self.conn.prag.query_only
+                    && (writes || matches!(self.plan, Plan::BeginImmediate | Plan::Maint(_)))
+                    && !self.query_only_ok())
             {
                 return kept!(Err(Error::Schema {
                     kind: SchemaKind::ReadOnlyDatabase,
