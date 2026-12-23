@@ -32,7 +32,9 @@ and DEFAULT texts. An application's function (`functions`) goes by its
 own flags where its call is resolved (`query::user_fn`). `reverse_unordered_selects` turns the access plans
 (`xindex`, `join`) and materialised subqueries round. The CLI opens with
 `trusted_schema` off, as the pin's shell.
-Ungated: value-setting pragmas have 0 columns, `busy_timeout`'s column is
+`sqlite3_db_config()` in `hipp-capi` switches `trusted_schema` and
+`legacy_alter_table` (compared in `probes/about.c`).
+Ungated: `busy_timeout`'s column is
 `timeout`, `REINDEX EXPRESSIONS` (`expr_index`), and functions the pin
 registers non-deterministic (`rtreenode`, `rtreedepth`, the FTS5 auxiliary
 functions, MATCH) are refused in generated columns and indexes, where
@@ -45,11 +47,11 @@ write's row, nested pragmas in a transaction and a trigger.
 `tests/fixtures/functions` has 123 more pin-answered statements for
 `trusted_schema` with application functions, ALTER TABLE included.
 `examples/xl.rs` checks the documented output. `cargo test
---workspace` against the 3.54.1 shell built from its tagged source: 1,511
+--workspace` against the 3.54.1 shell built from its tagged source: 1,540
 passed, none failed.
 
-**Size.** tiny +0, full +356 B and max +484 B (the ungated fixes), xl
-+15,596 B (the two leaves). Justification for xl: it finishes the pragma
+**Size.** tiny +0, full +212 B and max +348 B (the ungated fixes), xl
++15,500 B (the two leaves). Justification for xl: it finishes the pragma
 surface (#55), 1.3% of xl's code, inside its 1.25 MiB budget; `max` had
 6,304 B left.
 
@@ -83,6 +85,47 @@ surface (#55), 1.3% of xl's code, inside its 1.25 MiB budget; `max` had
   every ALTER TABLE; hipp refuses the statements that use that CHECK,
   column or index. It also refuses reading the table's other columns, and
   a DELETE of every row, which the pin allows.
+
+### SQLite's C interface (2026-12-22, issue #67, first part)
+
+**Built** (ADR 0013, superseding decision D3). `hipp-capi`: a shared and a
+static `libsqlite3` over the engine, 277 of the pin's 281 exported names.
+The four hooks that cannot report an error are left out. At most one
+statement of a connection holds the engine: the others keep their text,
+values and row, a query part-way through is read to its end into memory,
+and an idle one is prepared again. The one C file (`csrc/variadic.c`)
+reads variadic arguments, which stable Rust cannot. `cargo xtask capi`
+compares C programs with the pin and `--install` lays the library out.
+In the core: `Storage::read_only()`, `FileStorage::open_read_only()`,
+`Statement::connection()`, `Connection::set_last_insert_rowid()`, and
+zero result columns for a PRAGMA that sets a value
+(`PragFlg_NoColumns1`; `case_sensitive_like` never has any, and no
+table-valued form).
+
+**Evidence.** Five C programs (`hipp-capi/probes/`: values and binding,
+errors, statements, text and formatting, files and connections) print
+the same on the pin and on hipp, against both libraries; the exported
+names are compared too. `hipp-capi/tests/api.rs` covers what a comparison
+cannot (threads, limits, refusals). `tests/capi_support_v17.rs` covers the
+core's additions. By hand: valgrind finds no memory error in the five
+programs, and of the 466 tests of Python 3.12's `sqlite3` module run on
+the library, 330 pass, 3 are skipped and 133 fail: 131 on features
+listed in ADR 0013, one on `PRAGMA count_changes`, one on FTS4, which
+the compared SQLite build lacks as well.
+
+**Size.** tiny +0, full -264 B, max +184 B, xl +128 B.
+
+**Honest gaps.** ADR 0013 has the list: functions and collations (the
+engine has functions now, not connected here yet), hooks, backup, blob I/O, C virtual tables, authorizers,
+a second connection to a file being written (and no locks against other
+processes), `interrupt` inside a computation that reads no page,
+RETURNING writes committed at the first step, and a statement prepared
+again whenever two alternate. `ABORT_ROLLBACK`
+is not raised for a query pending at a ROLLBACK, `sqlite3_open16()`
+makes a UTF-8 database, `sqlite3_db_status()` counters read 0,
+`sqlite3_stmt_status()` counts runs only, and `sqlite3_value_frombind()`
+is always 0. `hipp-capi` is outside the coverage gate (its probes run in
+other processes). The install layout is made for Linux only.
 
 ### Parity: application-defined SQL functions (2026-12-22, issue #67, one part)
 

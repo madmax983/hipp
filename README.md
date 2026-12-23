@@ -30,8 +30,10 @@ your code ──► hipp (Rust API, async, no runtime) ──► Storage trait �
 - **No panics on bad input or full memory.** Every failure is a named
   `hipp::Error` variant. Arena exhaustion is `Error::ArenaExhausted`, not an
   abort.
-- **Not a drop-in for libsqlite3.** hipp is a Rust library with no
-  `sqlite3_*` C ABI, and that will not change (see [Limits](#limits)).
+- **SQLite's C interface, in its own crate.** [`hipp-capi`](hipp-capi/README.md)
+  builds a `libsqlite3` with the `sqlite3_*` functions over hipp. C programs
+  linked to it are compared with SQLite 3.54.1 in CI. What hipp lacks returns
+  an error (see [Limits](#limits)).
 
 Version: **0.16.0** released. 0.17 (the SQLite-parity backlog) is in
 progress on `main`. See [`CHANGELOG.md`](CHANGELOG.md).
@@ -99,9 +101,9 @@ grows a profile past its ratchet (`ci/size-ratchet.toml`; ADR 0003 / 0004).
 | profile | cargo flags | code size (ratchet) | budget | what you get |
 |---|---|---|---|---|
 | [`tiny`](docs/profiles/tiny.md) | `default-features = false` | ≤ 77,480 B | 128 KiB | rowid tables, INSERT, full scans and rowid lookups, transactions, rollback journal and crash recovery |
-| [`full`](docs/profiles/full.md) | `features = ["full"]` | ≤ 522,608 B | 512 KiB | + the core SQL dialect: indexes, expressions, joins, aggregates, UPDATE / DELETE, subqueries, upsert, views, CTEs, PRAGMA, savepoints, bound parameters, math functions |
-| [`max`](docs/profiles/max.md) | `features = ["max"]` | ≤ 1,042,760 B | 1 MiB | + window functions, triggers, foreign keys, JSON / JSONB, expression and partial indexes, WITHOUT ROWID, UTF-16, WAL, date / time, ATTACH, auto-vacuum, virtual tables, R*Tree, FTS5, EXPLAIN QUERY PLAN |
-| [`xl`](docs/profiles/xl.md) | `features = ["xl"]` (the default, with `std`) | ≤ 1,212,376 B | 1.25 MiB | + SQLite's cost-based join planner, automatic indexes, Bloom filters, MULTI-INDEX OR, skip-scans, the subquery flattener; FTS5 tombstones and secure-delete; application-defined SQL functions |
+| [`full`](docs/profiles/full.md) | `features = ["full"]` | ≤ 522,200 B | 512 KiB | + the core SQL dialect: indexes, expressions, joins, aggregates, UPDATE / DELETE, subqueries, upsert, views, CTEs, PRAGMA, savepoints, bound parameters, math functions |
+| [`max`](docs/profiles/max.md) | `features = ["max"]` | ≤ 1,042,808 B | 1 MiB | + window functions, triggers, foreign keys, JSON / JSONB, expression and partial indexes, WITHOUT ROWID, UTF-16, WAL, date / time, ATTACH, auto-vacuum, virtual tables, R*Tree, FTS5, EXPLAIN QUERY PLAN |
+| [`xl`](docs/profiles/xl.md) | `features = ["xl"]` (the default, with `std`) | ≤ 1,212,408 B | 1.25 MiB | + SQLite's cost-based join planner, automatic indexes, Bloom filters, MULTI-INDEX OR, skip-scans, the subquery flattener; FTS5 tombstones and secure-delete; application-defined SQL functions |
 
 Every profile is `no_std`. Add `std` to any of them for `FileStorage`, the
 system clock and time zone, and `VACUUM INTO` a file. Engine statics
@@ -165,8 +167,10 @@ These are left out of every profile on purpose:
   runs as SQLite's `locking_mode=EXCLUSIVE` does: the wal-index lives in heap
   memory and no `-shm` file is written. Open each database from one
   connection.
-- **No `sqlite3_*` C ABI, ever** (decision D3). hipp is not a drop-in
-  replacement for libsqlite3.
+- **The C interface covers what the engine does.** Custom functions and
+  collations, hooks, online backup, incremental blob I/O and virtual tables
+  in C are missing from it (the table in
+  [ADR 0013](docs/adr/0013-a-sqlite3-c-interface.md)).
 - **No loadable extensions.** An application defines its own SQL functions in
   Rust instead ([usage guide](docs/GUIDE.md#your-own-sql-functions-feature-functions)).
 - **No plain `EXPLAIN` bytecode listing.** hipp executes a tree, not

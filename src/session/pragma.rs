@@ -440,8 +440,8 @@ impl Prag {
         if matches!(self, Prag::Set(s) if s.no_table()) {
             return true;
         }
-        // (The pin's `mmap_size` has no result flag, so no table.)
-        if self == Prag::MmapSize {
+        // (The pin's flags give these no result, so no table.)
+        if matches!(self, Prag::MmapSize | Prag::CaseSensitiveLike) {
             return true;
         }
         #[cfg(feature = "autovacuum")]
@@ -592,6 +592,8 @@ pub(super) struct PragmaPlan {
 }
 
 impl PragmaPlan {
+    /// The result columns: none for a setting given a value (the pin's
+    /// `PragFlg_NoColumns1`; v0.17, #67).
     pub(super) fn width(&self) -> usize {
         match self.prag {
             Some(p) if self.arg.is_none() || !p.silent_set() => p.width(),
