@@ -62,6 +62,7 @@ identically.
 | Cost-based join order, automatic indexes, Bloom filters, MULTI-INDEX OR, skip-scan, flattener | `planner` | | | | ✓ |
 | `pragma_*` functions joined to other tables, with hidden `arg` / `schema` columns | `pragma_tables` | | | | ✓ |
 | `trusted_schema`, `count_changes`, `reverse_unordered_selects` and the other settings pragmas | `pragma_settings` | | | | ✓ |
+| Application-defined SQL functions (scalar, aggregate, window), the REGEXP operator | `functions` | | | | ✓ |
 | FTS5 contentless-delete tombstones, secure-delete | `fts5_delete` | | | | ✓ |
 | `FileStorage`, system clock and zone, VACUUM INTO a file | `std` | add to any profile | | | |
 

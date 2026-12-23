@@ -6,7 +6,7 @@ hipp = { git = "https://github.com/madmax983/hipp" }   # default features: std +
 hipp = { git = "https://github.com/madmax983/hipp", default-features = false, features = ["xl"] }
 ```
 
-**Budget:** 1.25 MiB of code on thumbv7em (ratchet 1,179,940 B). `no_std`.
+**Budget:** 1.25 MiB of code on thumbv7em (ratchet 1,212,376 B). `no_std`.
 It is the default profile.
 **Example:** [`examples/xl.rs`](../../examples/xl.rs).
 
@@ -14,7 +14,7 @@ It is the default profile.
 cargo run --example xl --no-default-features --features xl
 ```
 
-xl is [max](max.md) plus the five leaves that do not fit max's 1 MiB
+xl is [max](max.md) plus the six leaves that do not fit max's 1 MiB
 (ADR 0004):
 
 | feature | adds |
@@ -24,6 +24,7 @@ xl is [max](max.md) plus the five leaves that do not fit max's 1 MiB
 | `temp_triggers` | TEMP triggers on main tables: bodies that write main, TEMP and attached tables, undone together, committed through one super-journal |
 | `pragma_tables` | the `pragma_*` functions as table sources: joined to other tables, `arg` and `schema` as hidden columns, `pragma_foreign_key_check` and `temp.pragma_*` |
 | `pragma_settings` | the settings pragmas max refuses: `trusted_schema`, `count_changes`, `reverse_unordered_selects`, `automatic_index`, `legacy_alter_table`, `full_column_names` / `short_column_names`, `default_cache_size` and the stored-only ones |
+| `functions` | SQL functions the application defines: scalar, aggregate and window ones, in place of a built-in one if it likes, and the REGEXP operator |
 
 **The planner changes speed, never results.** Without it (in full and max)
 joins run in FROM order, each table read by its own best access path. OR
@@ -341,20 +342,20 @@ A `pragma_*` function reads its argument from another table of the query,
 from a call argument, or from a term on its hidden `arg` column:
 
 ```sql
-CREATE TABLE author (id INTEGER PRIMARY KEY, name TEXT);
-CREATE TABLE book (id INTEGER PRIMARY KEY, title TEXT, author REFERENCES author);
+CREATE TABLE writer (id INTEGER PRIMARY KEY, name TEXT);
+CREATE TABLE book (id INTEGER PRIMARY KEY, title TEXT, writer REFERENCES writer);
 INSERT INTO book VALUES (1, 'Dune', 9);
 ```
 
 ```text
-sqlite> SELECT m.name, group_concat(c.name) FROM sqlite_schema m JOIN pragma_table_info(m.name) c WHERE m.name IN ('author', 'book') GROUP BY m.name
-author|id,name
-book|id,title,author
-sqlite> SELECT name FROM pragma_table_info WHERE arg = 'author'
+sqlite> SELECT m.name, group_concat(c.name) FROM sqlite_schema m JOIN pragma_table_info(m.name) c WHERE m.name IN ('writer', 'book') GROUP BY m.name
+book|id,title,writer
+writer|id,name
+sqlite> SELECT name FROM pragma_table_info WHERE arg = 'writer'
 id
 name
 sqlite> SELECT "table", parent FROM pragma_foreign_key_check
-book|author
+book|writer
 ```
 
 Without `pragma_tables` (in max) a pragma function takes constant arguments
@@ -363,20 +364,21 @@ only.
 ## Settings pragmas (`pragma_settings`)
 
 `trusted_schema` off refuses a view, trigger, CHECK or DEFAULT that uses a
-function or virtual table SQLite does not mark innocuous. `dbstat` is
+function or virtual table SQLite does not mark innocuous, or an
+application's function registered without `INNOCUOUS`. `dbstat` is
 refused there whatever the setting. The library starts with it on and the
 CLI with it off, as SQLite's do:
 
 ```sql
-CREATE VIEW author_columns AS SELECT name FROM pragma_table_info('author');
+CREATE VIEW writer_columns AS SELECT name FROM pragma_table_info('writer');
 ```
 
 ```text
-sqlite> SELECT * FROM author_columns
+sqlite> SELECT * FROM writer_columns
 id
 name
 sqlite> PRAGMA trusted_schema = OFF
-sqlite> SELECT * FROM author_columns
+sqlite> SELECT * FROM writer_columns
 Error: Schema { kind: UnsafeVirtualTable }
 ```
 
@@ -386,11 +388,11 @@ BY fixes, to find queries that rely on an order they never asked for:
 
 ```text
 sqlite> PRAGMA count_changes = ON
-sqlite> INSERT INTO author VALUES (1, 'Ann'), (2, 'Bob')
+sqlite> INSERT INTO writer VALUES (1, 'Ann'), (2, 'Bob')
 2
 sqlite> PRAGMA count_changes = OFF
 sqlite> PRAGMA reverse_unordered_selects = ON
-sqlite> SELECT name FROM author
+sqlite> SELECT name FROM writer
 Bob
 Ann
 ```
@@ -407,7 +409,49 @@ hipp: `cache_spill`, `checkpoint_fullfsync`, `empty_result_callbacks`,
 (always 0). The heap limits do not limit the heap: use the limits in
 `Config`. They are per connection here, and per process in SQLite.
 
+## Application-defined functions (`functions`)
+
+The application defines `initials(name)`, a deterministic scalar function,
+`regexp(pattern, text)`, which the REGEXP operator calls, and `product(x)`, an
+aggregate that also runs over a window. The
+[usage guide](../GUIDE.md#your-own-sql-functions-feature-functions) shows
+the Rust side:
+
+```sql
+CREATE TABLE author (id INTEGER PRIMARY KEY, name TEXT, books INTEGER);
+INSERT INTO author (name, books) VALUES ('Ursula Le Guin', 3), ('Iain Banks', 5), ('Octavia Butler', 4);
+CREATE INDEX author_initials ON author(initials(name));
+```
+
+```text
+sqlite> SELECT initials(name) FROM author ORDER BY id
+ULG
+IB
+OB
+sqlite> EXPLAIN QUERY PLAN SELECT name FROM author WHERE initials(name) = 'IB'
+`--SEARCH author USING INDEX author_initials (<expr>=?)
+sqlite> SELECT name FROM author WHERE initials(name) = 'IB'
+Iain Banks
+sqlite> SELECT name FROM author WHERE name REGEXP '^O'
+Octavia Butler
+sqlite> SELECT product(books) FROM author
+60
+sqlite> SELECT product(books) OVER (ORDER BY id ROWS 1 PRECEDING) FROM author
+3
+15
+20
+```
+
+Lookup, argument counts, flags and error messages follow SQLite. Without
+`functions` (in max) only the built-in functions exist, and REGEXP is a
+syntax error.
+
 ## Known differences
+
+A deterministic function called with constants runs once per row, where
+SQLite runs it once per statement. A GROUP BY term, or the argument of a
+min() / max(), may be computed twice for a row. Only a function that counts
+its calls can tell.
 
 xl's plans follow SQLite 3.54.1's planner. Remaining differences are listed
 in [`STATUS.md`](../../STATUS.md) under each unit's "Still open".

@@ -1,0 +1,1159 @@
+# lookup by name and argument count
++ s f -1 D
++ s f 2 D
++ s g 1 D
++ s z 0 D
+SELECT f()
+= 'f-1()'
+SELECT f(1)
+= 'f-1(1)'
+SELECT f(1, 2)
+= 'f2(1,2)'
+SELECT F(1, 2, 3)
+= 'f-1(1,2,3)'
+SELECT f(1, x'00ff', 1.5, NULL, 'a')
+= 'f-1(1,x'00ff',1.5,NULL,'a')'
+SELECT f(*)
+= 'f-1()'
+SELECT g(*)
+! 1 wrong number of arguments to function g()
+SELECT z(*)
+= 'z0()'
+SELECT g()
+! 1 wrong number of arguments to function g()
+SELECT g(1, 2)
+! 1 wrong number of arguments to function g()
+SELECT g(DISTINCT 1), f(DISTINCT 1, 2)
+= 'g1(1)'|'f2(1,2)'
+SELECT g(1) FILTER (WHERE 1)
+! 1 FILTER may not be used with non-aggregate g()
+SELECT g(1 ORDER BY 1)
+! 1 ORDER BY may not be used with non-aggregate g()
+SELECT g(1) OVER ()
+! 1 g() may not be used as a window function
+SELECT nosuch(1)
+! 1 no such function: nosuch
+SELECT "f"(1), [f](1)
+= 'f-1(1)'|'f-1(1)'
+SELECT g(g(1)), g(f(1, 2) || 'x'), f(1, g(2))
+= 'g1('g1(1)')'|'g1('f2(1,2)x')'|'f2(1,'g1(2)')'
+SELECT f(nosuch)
+! 1 no such column: nosuch
+# built-in functions replaced and removed
+SELECT upper('a')
+= 'A'
++ s upper 1 D
+SELECT upper('a'), UPPER(1)
+= 'upper1('a')'|'upper1(1)'
+SELECT upper('a', 'b')
+! 1 wrong number of arguments to function upper()
+- upper 1
+SELECT upper('a')
+! 1 wrong number of arguments to function upper()
+SELECT upper('a', 'b')
+! 1 wrong number of arguments to function upper()
++ s substr 2 D
+SELECT substr('abc', 2), substr('abc', 2, 1)
+= 'substr2('abc',2)'|'b'
++ s coalesce 2 D
+SELECT coalesce(1, 2), coalesce(1, 2, 3), ifnull(NULL, 3)
+= 'coalesce2(1,2)'|1|3
++ s abs -1 D
+SELECT abs(-1), abs(1, 2)
+= 'abs-1(-1)'|'abs-1(1,2)'
+- abs -1
+SELECT abs(-1)
+! 1 wrong number of arguments to function abs()
++ s sum 1 D
+SELECT sum(x) FROM (SELECT 1 x UNION SELECT 2)
+= 'sum1(1)'
+= 'sum1(2)'
++ s max 1 D
+SELECT max(x), max(1, 2) FROM (SELECT 1 x UNION SELECT 2)
+= 'max1(1)'|2
+= 'max1(2)'|2
++ s count 0 D
+SELECT count(*), count(1) FROM (SELECT 1 x UNION SELECT 2)
+= 'count0()'|2
+SELECT count(*) FROM (SELECT 1 x UNION SELECT 2)
+= 'count0()'
+= 'count0()'
++ s row_number 0 D
+SELECT row_number()
+= 'row_number0()'
+SELECT row_number() OVER ()
+! 1 row_number() may not be used as a window function
+SELECT rank() OVER ()
+= 1
++ s current_date 0 D
+SELECT current_date
+= 'current_date0()'
++ s likely 1 D
+SELECT likely(3)
+= 'likely1(3)'
++ s -> 2 D
+SELECT '{}' -> 'b', '{"a":1}' ->> 'a'
+= '->2('{}','b')'|1
++ a total 1 D
+SELECT total(x) FROM (SELECT 1 x UNION SELECT 2)
+= '[(1)(2)]'
+SELECT total(x) OVER () FROM (SELECT 1 x UNION SELECT 2)
+! 1 total() may not be used as a window function
+- gone 1
+SELECT gone(1)
+! 1 no such function: gone
++ s gone 1 D
+- gone 1
+SELECT gone(1)
+! 1 no such function: gone
+# operators
+SELECT 'a' REGEXP 'b'
+! 1 no such function: REGEXP
+SELECT 'a' NOT RegExp 'b'
+! 1 no such function: RegExp
+SELECT 'a' MATCH 'b'
+! 1 unable to use function MATCH in the requested context
+SELECT regexp(1)
+! 1 no such function: regexp
++ s like 2 D
++ s like 3 D
++ s glob 2 D
+SELECT 'a' LIKE 'b', 'a' LIKE 'b' ESCAPE 'c', 'a' GLOB 'b'
+= 'like2('b','a')'|'like3('b','a','c')'|'glob2('b','a')'
+SELECT 'a' NOT LIKE 'b', 'a' NOT GLOB 'b', like(1, 2)
+= 1|1|'like2(1,2)'
++ s regexp 2 D
++ s match 2 D
+SELECT 'a' REGEXP 'b', 'a' MATCH 'b'
+= 'regexp2('b','a')'|'match2('b','a')'
+SELECT 'a' NOT REGEXP 'b', 'a' NOT MATCH 'b'
+= 1|1
+SELECT 'a' REGEXP 'b' ESCAPE 'c'
+! 1 wrong number of arguments to function REGEXP()
+SELECT 1 + 2 REGEXP 3 || 4, 1 REGEXP 2 = 3
+= 'regexp2('34',3)'|0
+CREATE TABLE t(a TEXT COLLATE NOCASE)
+INSERT INTO t VALUES('abc'), ('ABD'), ('x')
+CREATE INDEX ta ON t(a)
+SELECT a FROM t WHERE a LIKE 'ab%'
+SELECT a FROM t WHERE a REGEXP 'ab' AND a LIKE 'zz'
+# only like() for three arguments
++ s like 3 D
+SELECT 'a' LIKE 'A', 'a' LIKE 'A' ESCAPE 'x'
+= 1|'like3('A','a','x')'
+# in every clause
++ i fd 1 D
++ i fn 1 -
++ s f -1 D
+CREATE TABLE t(a INTEGER PRIMARY KEY, b, c TEXT)
+INSERT INTO t VALUES(1, 10, 'x'), (2, 20, 'y'), (3, 30, 'z'), (4, 20, 'y')
+SELECT fd(b), fn(b), f(a, b) FROM t WHERE fd(b) = 20
+= 20|20|'f-1(2,20)'
+= 20|20|'f-1(4,20)'
+SELECT a FROM t WHERE fn(a) IN (1, 3)
+= 1
+= 3
+SELECT a FROM t WHERE a = fd(2)
+= 2
+SELECT a FROM t WHERE a = fn(2)
+= 2
+SELECT a FROM t WHERE a > fd(1) AND a < fn(4)
+= 2
+= 3
+SELECT fd(b), count(*) FROM t GROUP BY fd(b)
+= 10|1
+= 20|2
+= 30|1
+SELECT fn(b), sum(a) FROM t GROUP BY fn(b) HAVING fn(sum(a)) > 1
+= 20|6
+= 30|3
+SELECT a FROM t ORDER BY fd(-a)
+= 4
+= 3
+= 2
+= 1
+SELECT a FROM t ORDER BY fn(-b), a
+= 3
+= 2
+= 4
+= 1
+SELECT DISTINCT fd(b) FROM t
+= 10
+= 20
+= 30
+SELECT a FROM t ORDER BY a LIMIT fd(2) OFFSET fn(1)
+= 2
+= 3
+SELECT x.a, y.a FROM t x JOIN t y ON fd(x.b) = y.b AND x.a < y.a
+= 2|4
+SELECT x.a, y.a FROM t x LEFT JOIN t y ON y.a = fd(x.a) + 1
+= 1|2
+= 2|3
+= 3|4
+= 4|NULL
+SELECT x.a, y.a FROM t x RIGHT JOIN t y ON y.a = fn(x.a) + 1 ORDER BY 2
+= NULL|1
+= 1|2
+= 2|3
+= 3|4
+SELECT (SELECT fd(max(b)) FROM t), EXISTS (SELECT 1 FROM t WHERE fn(b) = 30)
+= 30|1
+SELECT a, (SELECT fd(count(*)) FROM t y WHERE fd(y.b) = x.b) FROM t x
+= 1|1
+= 2|2
+= 3|1
+= 4|2
+SELECT a FROM t WHERE b IN (SELECT fd(20))
+= 2
+= 4
+SELECT fd(a) FROM t UNION SELECT fd(b) FROM t ORDER BY 1
+= 1
+= 2
+= 3
+= 4
+= 10
+= 20
+= 30
+SELECT fd(a) FROM t EXCEPT SELECT fd(2) ORDER BY 1 DESC
+= 4
+= 3
+= 1
+WITH RECURSIVE r(n) AS (SELECT fd(1) UNION ALL SELECT fd(n + 1) FROM r WHERE fn(n) < 4) SELECT n FROM r
+= 1
+= 2
+= 3
+= 4
+SELECT CASE fd(a) WHEN 1 THEN f(a) ELSE fn(c) END FROM t
+= 'f-1(1)'
+= 'y'
+= 'z'
+= 'y'
+SELECT fd(a) BETWEEN fd(2) AND fn(3) FROM t
+= 0
+= 1
+= 1
+= 0
+SELECT fd(c) COLLATE NOCASE = 'X' FROM t
+= 1
+= 0
+= 0
+= 0
+SELECT y FROM (SELECT fd(b) y FROM t) WHERE y > 10
+= 20
+= 30
+= 20
+SELECT y, y FROM (SELECT fn(b) AS y FROM t LIMIT 2)
+= 10|10
+= 20|20
+SELECT fd(b) = '20' FROM t WHERE a = 2
+= 0
+SELECT typeof(fd(1)), typeof(fd(1.5)), typeof(fd('a')), typeof(fd(x'01')), typeof(fd(NULL))
+= 'integer'|'real'|'text'|'blob'|'null'
+VALUES(fd(1)), (fn(2)), (f())
+= 1
+= 2
+= 'f-1()'
+UPDATE t SET b = fd(b) + 1 WHERE fd(a) = 1
+SELECT * FROM t WHERE a = 1
+= 1|11|'x'
+UPDATE t SET b = f(q.y) FROM (SELECT fd(2) x, fn(7) y) q WHERE a = q.x RETURNING fd(b), f(a)
+= 'f-1(7)'|'f-1(2)'
+DELETE FROM t WHERE fn(a) = 3 RETURNING f(a)
+= 'f-1(3)'
+INSERT INTO t VALUES(fd(4), 1, 'c') ON CONFLICT(a) DO UPDATE SET b = f(excluded.b, b) WHERE fd(1)
+INSERT INTO t SELECT fd(a) + 10, fn(b), c FROM t WHERE a = 4
+SELECT * FROM t
+= 1|11|'x'
+= 2|'f-1(7)'|'y'
+= 4|'f-1(1,20)'|'y'
+= 14|'f-1(1,20)'|'y'
+CREATE TABLE u AS SELECT fd(a) AS x, f(b) FROM t
+SELECT * FROM u
+= 1|'f-1(11)'
+= 2|'f-1('f-1(7)')'
+= 4|'f-1('f-1(1,20)')'
+= 14|'f-1('f-1(1,20)')'
+SELECT fd(rowid), f(rowid, *) FROM u
+! 1 near "*": syntax error
+SELECT value, fd(value) FROM json_each(fd('[1,2]'))
+= 1|1
+= 2|2
+# a function that counts its calls
++ c n -1 -
+CREATE TABLE t(x)
+INSERT INTO t VALUES(1), (2), (3)
+SELECT n(1) FROM t
+= 1
+= 2
+= 3
+SELECT n()
+= 4
+SELECT n(x), n(x) FROM t
+= 5|6
+= 7|8
+= 9|10
+SELECT n()
+= 11
+SELECT n(x) FROM t ORDER BY 1 DESC
+= 14
+= 13
+= 12
+SELECT n()
+= 15
+SELECT n(x) y FROM t WHERE y > 0
+= 17
+= 19
+= 21
+SELECT n()
+= 22
+SELECT x FROM t WHERE n(1) > 0
+= 1
+= 2
+= 3
+SELECT n()
+= 26
+SELECT y, y FROM (SELECT n(x) y FROM t)
+= 27|28
+= 29|30
+= 31|32
+SELECT n()
+= 33
+SELECT y, y FROM (SELECT n(1) y)
+= 34|34
+SELECT n()
+= 35
+SELECT DISTINCT n(x) FROM t
+= 36
+= 37
+= 38
+SELECT n()
+= 39
+SELECT n(x) BETWEEN 1 AND 100 FROM t
+= 1
+= 1
+= 1
+SELECT n()
+= 43
+SELECT CASE n(x) WHEN 1 THEN 1 WHEN 2 THEN 2 END FROM t
+= NULL
+= NULL
+= NULL
+SELECT n()
+= 47
+SELECT (SELECT n(1)) FROM t
+= 48
+= 48
+= 48
+SELECT n()
+= 49
+SELECT n(1) FROM t LIMIT 2
+= 50
+= 51
+SELECT n()
+= 52
+WITH r AS (SELECT n(1) c) SELECT a.c, b.c FROM r a, r b
+= 53|53
+SELECT n()
+= 54
+WITH r AS MATERIALIZED (SELECT n(1) c) SELECT a.c, b.c FROM r a, r b
+= 55|55
+SELECT n()
+= 56
+INSERT INTO t SELECT n(x) FROM t RETURNING n(x)
+= 60
+= 61
+= 62
+SELECT n()
+= 63
+UPDATE t SET x = n(x)
+SELECT n()
+= 70
+SELECT * FROM t
+= 64
+= 65
+= 66
+= 67
+= 68
+= 69
+SELECT n()
+= 71
+DELETE FROM t WHERE n(x) > 0
+SELECT n()
+= 78
+SELECT n()
+= 79
+SELECT n()
+= 80
+# calls counted again
++ c n -1 -
+CREATE TABLE t(x)
+INSERT INTO t VALUES(1), (2), (3)
+SELECT n(x) FROM t GROUP BY n(x)
+= 1
+= 2
+= 3
+SELECT max(n(x)) FROM t
+= 6
+# aggregates
++ a a -1 D
++ a a1 1 D
++ a max2 1 D
+CREATE TABLE t(x, g)
+INSERT INTO t VALUES(1, 'a'), (2, 'b'), (3, 'a'), (2, 'a'), (NULL, 'b')
+SELECT a(x) FROM t
+= '[(1)(2)(3)(2)(NULL)]'
+SELECT a(x) FROM t WHERE 0
+= '[]'
+SELECT a() FROM t
+= '[()()()()()]'
+SELECT a(*) FROM t
+= '[()()()()()]'
+SELECT a1(*) FROM t
+! 1 wrong number of arguments to function a1()
+SELECT a1() FROM t
+! 1 wrong number of arguments to function a1()
+SELECT a(DISTINCT x) FROM t
+= '[(1)(2)(3)(NULL)]'
+SELECT a(DISTINCT x, g) FROM t
+! 1 DISTINCT aggregates must have exactly one argument
+SELECT a(DISTINCT) FROM t
+! 1 DISTINCT aggregates must have exactly one argument
+SELECT g, a(x), count(*) FROM t GROUP BY g
+= 'a'|'[(1)(3)(2)]'|3
+= 'b'|'[(2)(NULL)]'|2
+SELECT a(x ORDER BY x DESC) FROM t
+= '[(3)(2)(2)(1)(NULL)]'
+SELECT a(x, g ORDER BY g, x) FROM t
+= '[(1,'a')(2,'a')(3,'a')(NULL,'b')(2,'b')]'
+SELECT a(DISTINCT x ORDER BY x) FROM t
+= '[(NULL)(1)(2)(3)]'
+SELECT a(x) FILTER (WHERE x > 1) FROM t
+= '[(2)(3)(2)]'
+SELECT a(x) OVER () FROM t
+! 1 a() may not be used as a window function
+SELECT a(x), x FROM t
+= '[(1)(2)(3)(2)(NULL)]'|1
+SELECT x FROM t WHERE a(x)
+! 1 misuse of aggregate function a()
+SELECT a(a(x)) FROM t
+! 1 misuse of aggregate function a()
+SELECT a(sum(x)) FROM t
+! 1 misuse of aggregate function sum()
+SELECT a(x) FROM t GROUP BY g HAVING a(x) > '[(2' ORDER BY a(x)
+= '[(2)(NULL)]'
+SELECT g FROM t WHERE 0 GROUP BY g HAVING a(x)
+SELECT (SELECT a(t.x) FROM (SELECT 1)) FROM t
+= '[(1)(2)(3)(2)(NULL)]'
+SELECT (SELECT a(y.x) FROM t y WHERE y.g = t.g) FROM t
+= '[(1)(3)(2)]'
+= '[(2)(NULL)]'
+= '[(1)(3)(2)]'
+= '[(1)(3)(2)]'
+= '[(2)(NULL)]'
+SELECT a((SELECT max(x) FROM t)) FROM t
+= '[(3)(3)(3)(3)(3)]'
+SELECT a1(x) || a1(g), length(a(x)) FROM t
+= '[(1)(2)(3)(2)(NULL)][('a')('b')('a')('a')('b')]'|20
+SELECT a(x) FROM (SELECT x FROM t ORDER BY x DESC)
+= '[(3)(2)(2)(1)(NULL)]'
+SELECT s FROM (SELECT a(x) s FROM t GROUP BY g) ORDER BY s DESC
+= '[(2)(NULL)]'
+= '[(1)(3)(2)]'
+CREATE TABLE r AS SELECT g, a(x) AS l FROM t GROUP BY g
+SELECT * FROM r
+= 'a'|'[(1)(3)(2)]'
+= 'b'|'[(2)(NULL)]'
+WITH RECURSIVE q(n) AS (SELECT 1 UNION ALL SELECT a(n) FROM q) SELECT * FROM q
+! 1 recursive aggregate queries not supported
+# window functions
++ w w -1 D
++ a a 1 D
++ i fd 1 D
+CREATE TABLE t(x, g)
+INSERT INTO t VALUES(1, 'a'), (2, 'b'), (3, 'a'), (2, 'a'), (NULL, 'b')
+SELECT w(x) FROM t
+= '[(1)(2)(3)(2)(NULL)]'
+SELECT w(x) FROM t GROUP BY g
+= '[(1)(3)(2)]'
+= '[(2)(NULL)]'
+SELECT w(x) OVER () FROM t
+= '[(1)(2)(3)(2)(NULL)]'
+= '[(1)(2)(3)(2)(NULL)]'
+= '[(1)(2)(3)(2)(NULL)]'
+= '[(1)(2)(3)(2)(NULL)]'
+= '[(1)(2)(3)(2)(NULL)]'
+SELECT w(x) OVER (ORDER BY x) FROM t
+= '[(NULL)]'
+= '[(NULL)(1)]'
+= '[(NULL)(1)(2)(2)]'
+= '[(NULL)(1)(2)(2)]'
+= '[(NULL)(1)(2)(2)(3)]'
+SELECT x, w(x) OVER (ORDER BY x ROWS 1 PRECEDING) FROM t
+= NULL|'[(NULL)]'
+= 1|'[(NULL)(1)]'
+= 2|'[(1)(2)]'
+= 2|'[(2)(2)]'
+= 3|'[(2)(3)]'
+SELECT x, w(x) OVER (ORDER BY x ROWS BETWEEN fd(1) PRECEDING AND fd(1) FOLLOWING) FROM t
+! 1 frame starting offset must be a non-negative integer
+SELECT g, w(x) OVER (PARTITION BY g ORDER BY x) FROM t
+= 'a'|'[(1)]'
+= 'a'|'[(1)(2)]'
+= 'a'|'[(1)(2)(3)]'
+= 'b'|'[(NULL)]'
+= 'b'|'[(NULL)(2)]'
+SELECT w(x) OVER (ROWS BETWEEN CURRENT ROW AND 1 FOLLOWING EXCLUDE CURRENT ROW) FROM t
+= '[(2)]'
+= '[(3)]'
+= '[(2)]'
+= '[(NULL)]'
+= '[]'
+SELECT w(x) OVER (ROWS BETWEEN 2 FOLLOWING AND 3 FOLLOWING) FROM t
+= '[(3)(2)]'
+= '[(2)(NULL)]'
+= '[(NULL)]'
+= '[]'
+= '[]'
+SELECT w(x) FILTER (WHERE x > 1) OVER (ORDER BY x ROWS 1 PRECEDING) FROM t
+= '[]'
+= '[]'
+= '[(2)]'
+= '[(2)(2)]'
+= '[(2)(3)]'
+SELECT w(DISTINCT x) OVER () FROM t
+! 1 DISTINCT is not supported for window functions
+SELECT w(*) OVER (), w() OVER () FROM t
+= '[()()()()()]'|'[()()()()()]'
+= '[()()()()()]'|'[()()()()()]'
+= '[()()()()()]'|'[()()()()()]'
+= '[()()()()()]'|'[()()()()()]'
+= '[()()()()()]'|'[()()()()()]'
+SELECT w(x, g) OVER (ORDER BY g RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t
+= '[(1,'a')(3,'a')(2,'a')]'
+= '[(1,'a')(3,'a')(2,'a')]'
+= '[(1,'a')(3,'a')(2,'a')]'
+= '[(1,'a')(3,'a')(2,'a')(2,'b')(NULL,'b')]'
+= '[(1,'a')(3,'a')(2,'a')(2,'b')(NULL,'b')]'
+SELECT w(x) OVER (ORDER BY x GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t
+= '[(NULL)]'
+= '[(NULL)(1)]'
+= '[(1)(2)(2)]'
+= '[(1)(2)(2)]'
+= '[(2)(2)(3)]'
+SELECT w(x) OVER (ORDER BY x) FROM t WHERE 0
+SELECT w(fd(x)) OVER (PARTITION BY fd(g)), fd(w(x) OVER ()) FROM t
+= '[(1)(3)(2)]'|'[(1)(2)(3)(2)(NULL)]'
+= '[(1)(3)(2)]'|'[(1)(2)(3)(2)(NULL)]'
+= '[(1)(3)(2)]'|'[(1)(2)(3)(2)(NULL)]'
+= '[(2)(NULL)]'|'[(1)(2)(3)(2)(NULL)]'
+= '[(2)(NULL)]'|'[(1)(2)(3)(2)(NULL)]'
+SELECT w(sum(x)) OVER (ORDER BY g) FROM t GROUP BY g
+= '[(6)]'
+= '[(6)(2)]'
+SELECT a(w(x) OVER ()) FROM t
+! 1 misuse of window function w()
+SELECT w(x) OVER v, row_number() OVER v FROM t WINDOW v AS (ORDER BY x, g)
+= '[(NULL)]'|1
+= '[(NULL)(1)]'|2
+= '[(NULL)(1)(2)]'|3
+= '[(NULL)(1)(2)(2)]'|4
+= '[(NULL)(1)(2)(2)(3)]'|5
++ w group_concat 1 D
+SELECT group_concat(x) OVER (ORDER BY x ROWS 1 PRECEDING), group_concat(x, '-') OVER () FROM t
+= '[(NULL)]'|'1-2-3-2'
+= '[(NULL)(1)]'|'1-2-3-2'
+= '[(1)(2)]'|'1-2-3-2'
+= '[(2)(2)]'|'1-2-3-2'
+= '[(2)(3)]'|'1-2-3-2'
+# errors stop the statement
++ e bad -1 D
++ i fd 1 D
+CREATE TABLE t(a PRIMARY KEY, b)
+INSERT INTO t VALUES(1, 1), (2, 2)
+SELECT bad(1)
+! 1 boom (1)
+SELECT bad(a) FROM t
+! 1 boom (1)
+SELECT coalesce(1, bad(1)), 0 AND bad(1), 1 OR bad(1), iif(0, bad(1), 2)
+= 1|0|1|2
+SELECT a FROM t WHERE bad(b)
+! 1 boom (1)
+INSERT INTO t VALUES(3, 3), (bad(4), 4)
+! 1 boom (4)
+INSERT OR IGNORE INTO t VALUES(bad(5), 5)
+! 1 boom (5)
+UPDATE t SET b = bad(b)
+! 1 boom (1)
+UPDATE OR REPLACE t SET a = iif(a = 2, bad(a), 9)
+! 1 boom (2)
+DELETE FROM t WHERE iif(a = 2, bad(a), 1)
+! 1 boom (2)
+SELECT * FROM t
+= 1|1
+= 2|2
+SELECT (SELECT bad(a) FROM t)
+! 1 boom (1)
+SELECT count(*) FROM t GROUP BY bad(a)
+! 1 boom (1)
+SELECT sum(bad(a)) FROM t
+! 1 boom (1)
+SELECT sum(bad(a)) OVER () FROM t
+! 1 boom (1)
+BEGIN
+INSERT INTO t VALUES(6, 6)
+INSERT INTO t VALUES(7, bad(7))
+! 1 boom (7)
+COMMIT
+SELECT * FROM t
+= 1|1
+= 2|2
+= 6|6
+# the schema: a deterministic function
++ i f 1 D
+CREATE TABLE t(a, b AS (f(a)), c AS (f(a) + 1) STORED, CHECK (f(a) < 100))
+INSERT INTO t(a) VALUES(1), (2)
+INSERT INTO t(a) VALUES(100)
+! 275 CHECK constraint failed: f(a) < 100
+SELECT * FROM t WHERE b = 2
+= 2|2|3
+UPDATE t SET a = 5 WHERE c = 2
+SELECT * FROM t
+= 5|5|6
+= 2|2|3
+CREATE INDEX tb ON t(b)
+SELECT a FROM t WHERE b = 5
+= 5
+CREATE TABLE i(a, b)
+CREATE INDEX i1 ON i(f(a))
+CREATE INDEX i2 ON i(b) WHERE f(a) > 1
+CREATE UNIQUE INDEX i3 ON i(f(b))
+INSERT INTO i VALUES(1, 1), (2, 2), (3, 3)
+INSERT INTO i VALUES(4, 3)
+! 2067 UNIQUE constraint failed: index 'i3'
+INSERT OR REPLACE INTO i VALUES(4, 3)
+SELECT * FROM i WHERE f(a) = 2
+= 2|2
+SELECT * FROM i WHERE f(a) > 1 AND b = 3
+= 4|3
+SELECT * FROM i ORDER BY f(a) DESC
+= 4|3
+= 2|2
+= 1|1
+EXPLAIN QUERY PLAN SELECT * FROM i WHERE f(a) = 2
+= 3|0|62|'SEARCH i USING INDEX i1 (<expr>=?)'
+EXPLAIN QUERY PLAN SELECT * FROM i WHERE f(a) > 1 AND b = 3
+= 3|0|62|'SEARCH i USING INDEX i2 (b=?)'
+UPDATE i SET a = a + 10
+DELETE FROM i WHERE f(a) = 12
+SELECT a, b FROM i WHERE f(a) > 0
+= 11|1
+= 14|3
+REINDEX
+VACUUM
+PRAGMA integrity_check
+= 'ok'
+CREATE TABLE d(a, b DEFAULT (f(7)))
+INSERT INTO d(a) VALUES(1)
+INSERT INTO d DEFAULT VALUES
+SELECT * FROM d
+= 1|7
+= NULL|7
+CREATE VIEW v AS SELECT f(a) AS x FROM d
+SELECT * FROM v
+= 1
+= NULL
+CREATE TABLE log(m)
+CREATE TRIGGER tr AFTER INSERT ON d WHEN f(new.a) > 1 BEGIN INSERT INTO log VALUES(f(new.a) * 2); SELECT f(1); END
+INSERT INTO d VALUES(1, 1), (5, 5)
+SELECT * FROM log
+= 10
+ALTER TABLE d RENAME COLUMN a TO aa
+INSERT INTO d VALUES(6, 6)
+SELECT * FROM log
+= 10
+= 12
+ALTER TABLE d ADD COLUMN z AS (f(aa) + 1)
+SELECT * FROM d
+= 1|7|2
+= NULL|7|NULL
+= 1|1|2
+= 5|5|6
+= 6|6|7
+SELECT sql FROM sqlite_schema WHERE name = 'v'
+= 'CREATE VIEW v AS SELECT f(aa) AS x FROM d'
+- f 1
+SELECT * FROM v
+! 1 no such function: f
+SELECT * FROM t
+! 1 unknown function: f()
+INSERT INTO i VALUES(1, 9)
+! 1 unknown function: f()
+SELECT count(*) FROM i
+= 2
+# the schema: no promise
++ i f 1 -
+CREATE TABLE t(a, b AS (f(a)))
+! 1 non-deterministic functions prohibited in generated columns
+CREATE TABLE u(a CHECK (f(a)))
+INSERT INTO u VALUES(1)
+INSERT INTO u VALUES(0)
+! 275 CHECK constraint failed: f(a)
+CREATE TABLE d(a, b DEFAULT (f(7)))
+INSERT INTO d(a) VALUES(1)
+SELECT * FROM d
+= 1|7
+CREATE INDEX u1 ON u(f(a))
+! 1 non-deterministic functions prohibited in index expressions
+CREATE INDEX u2 ON u(a) WHERE f(a)
+! 1 non-deterministic functions prohibited in partial index WHERE clauses
+CREATE VIEW v AS SELECT f(1)
+SELECT * FROM v
+= 1
+CREATE TEMP TABLE ty(a, b AS (f(a)))
+! 1 non-deterministic functions prohibited in generated columns
+# the schema: a direct-only function
++ i f 1 DO
++ i ok 1 DI
+SELECT f(1), ok(1)
+= 1|1
+CREATE TABLE t(a, b AS (f(a)))
+! 1 unsafe use of f()
+CREATE TABLE u(a CHECK (f(a)))
+! 1 unsafe use of f()
+CREATE TABLE d(a, b DEFAULT (f(7)))
+INSERT INTO d(a) VALUES(1)
+! 1 unsafe use of f()
+INSERT INTO d VALUES(1, f(2))
+SELECT f(a), f(b) FROM d WHERE f(a) = 1
+= 1|2
+CREATE TABLE i(a)
+CREATE INDEX i1 ON i(f(a))
+! 1 unsafe use of f()
+CREATE INDEX i2 ON i(a) WHERE f(a)
+! 1 unsafe use of f()
+CREATE VIEW v AS SELECT f(1)
+SELECT * FROM v
+! 1 unsafe use of f()
+SELECT * FROM v, d WHERE f(d.a)
+! 1 unsafe use of f()
+CREATE VIEW vk AS SELECT ok(a) FROM d
+SELECT * FROM vk WHERE f(1)
+= 1
+CREATE TRIGGER tr AFTER INSERT ON i BEGIN SELECT f(new.a); END
+INSERT INTO i VALUES(1)
+! 1 unsafe use of f()
+SELECT count(*) FROM i
+= 0
+CREATE TEMP VIEW tv AS SELECT f(1)
+SELECT * FROM tv
+= 1
+CREATE TEMP TABLE ty(a, b AS (f(a)), c DEFAULT (f(8)))
+INSERT INTO ty(a) VALUES(1)
+SELECT * FROM ty
+= 1|1|8
+WITH q AS (SELECT f(1) x) SELECT x, (SELECT f(2)) FROM q
+= 1|2
+SELECT * FROM (SELECT f(a) y FROM d ORDER BY f(b)) WHERE y
+= 1
+# other databases
++ i f 1 D
++ a a 1 D
+ATTACH ':memory:' AS aux
+CREATE TABLE aux.t(a, b AS (f(a)))
+INSERT INTO aux.t(a) VALUES(1), (f(2))
+SELECT f(a), b FROM aux.t WHERE f(b) = 2
+= 2|2
+CREATE TEMP TABLE s(a DEFAULT (f(3)))
+INSERT INTO s DEFAULT VALUES
+INSERT INTO s SELECT f(a) FROM aux.t
+SELECT a(f(a)) FROM s
+= '[(3)(1)(2)]'
+SELECT f(s.a), f(t.b) FROM s JOIN aux.t t ON f(s.a) = t.b
+= 1|1
+= 2|2
+CREATE TABLE m(x)
+INSERT INTO m SELECT f(a) FROM s
+UPDATE aux.t SET a = f(a) + 1
+SELECT a(x), (SELECT a(b) FROM aux.t) FROM m
+= '[(3)(1)(2)]'|'[(2)(3)]'
+# foreign keys
++ i f 1 D
+PRAGMA foreign_keys = ON
+CREATE TABLE p(id INTEGER PRIMARY KEY)
+CREATE TABLE c(p DEFAULT (f(2)) REFERENCES p ON DELETE SET DEFAULT)
+INSERT INTO p VALUES(1), (2)
+INSERT INTO c VALUES(1)
+DELETE FROM p WHERE id = f(1)
+SELECT * FROM c
+= 2
+# UTF-16
+PRAGMA encoding = 'UTF-16le'
++ i f 1 D
++ s s -1 D
++ a a 1 D
+CREATE TABLE t(a TEXT, b AS (f(a)))
+INSERT INTO t(a) VALUES('héllo'), ('x')
+SELECT f(a), b, s(a, 'é'), length(f(a)), hex(f(a)) FROM t
+= 'héllo'|'héllo'|'s-1('héllo','é')'|5|'6800E9006C006C006F00'
+= 'x'|'x'|'s-1('x','é')'|1|'7800'
+SELECT a(a) FROM t
+= '[('héllo')('x')]'
+SELECT s(x'6100')
+= 's-1(x'6100')'
+# subqueries planned again, compounds, materialization
++ i f 1 D
++ a a 1 D
+CREATE TABLE t(a, b)
+INSERT INTO t VALUES(1, 2), (3, 4), (1, 5)
+CREATE INDEX ta ON t(a)
+SELECT * FROM t WHERE a = f(1) ORDER BY b
+= 1|2
+= 1|5
+SELECT * FROM t WHERE a IN (f(1), f(3)) ORDER BY b
+= 1|2
+= 3|4
+= 1|5
+SELECT * FROM t WHERE a = f(1) OR b = f(4)
+= 1|2
+= 3|4
+= 1|5
+SELECT * FROM (SELECT a, a(b) s FROM t GROUP BY a) WHERE a = 1
+= 1|'[(2)(5)]'
+SELECT * FROM (SELECT a(b) s FROM t UNION ALL SELECT f(9)) WHERE s <> 0
+= '[(2)(4)(5)]'
+= 9
+SELECT a, a(b) FROM t GROUP BY a ORDER BY a(b) DESC
+= 3|'[(4)]'
+= 1|'[(2)(5)]'
+SELECT a(DISTINCT a), a(b ORDER BY b DESC) FROM t
+= '[(1)(3)]'|'[(5)(4)(2)]'
+EXPLAIN QUERY PLAN SELECT a(DISTINCT a), a(b ORDER BY b DESC) FROM t
+= 3|0|0|'USE TEMP B-TREE FOR a(DISTINCT)'
+= 5|0|0|'USE TEMP B-TREE FOR a(ORDER BY)'
+= 7|0|216|'SCAN t'
+EXPLAIN QUERY PLAN SELECT * FROM t WHERE a = f(1)
+= 3|0|62|'SEARCH t USING INDEX ta (a=?)'
+SELECT f(a) + f(b) AS s, count(*) FROM t GROUP BY s ORDER BY s
+= 3|1
+= 6|1
+= 7|1
+CREATE TABLE w(k PRIMARY KEY, v AS (f(k))) WITHOUT ROWID
+INSERT INTO w VALUES(3), (1)
+SELECT f(k), v FROM w WHERE v > 1
+= 3|3
+# missing functions in the schema
++ i f 1 D
+CREATE TABLE d(x DEFAULT (f(1)), y)
+CREATE TABLE k(x CHECK (f(1)))
+CREATE TABLE i(x)
+CREATE INDEX i1 ON i(f(x))
+INSERT INTO i VALUES(1)
+CREATE TABLE r(x)
+CREATE TRIGGER tr AFTER INSERT ON r WHEN f(1) BEGIN SELECT 1; END
++ s upper 1 D
+CREATE TABLE up(x, y AS (upper(x)))
+- upper 1
+- f 1
+INSERT INTO d(y) VALUES(1)
+! 1 unknown function: f()
+INSERT INTO d VALUES(1, 2)
+INSERT INTO k VALUES(1)
+! 1 unknown function: f()
+SELECT * FROM k
+INSERT INTO i VALUES(2)
+! 1 unknown function: f()
+SELECT x FROM i
+= 1
+REINDEX
+! 1 unknown function: f()
+INSERT INTO r VALUES(1)
+! 1 no such function: f
+INSERT INTO up VALUES(1)
+! 1 unknown function: upper()
+SELECT * FROM up
+! 1 unknown function: upper()
+CREATE TABLE n1(x DEFAULT (nosuch(1)))
+INSERT INTO n1 DEFAULT VALUES
+! 1 unknown function: nosuch()
+CREATE TABLE n2(x CHECK (nosuch(1)))
+! 1 no such function: nosuch
+CREATE TABLE n3(x, y AS (nosuch(1)))
+! 1 no such function: nosuch
+CREATE INDEX n4 ON i(nosuch(x))
+! 1 no such function: nosuch
+# quoted names
+SELECT "abs"(-1), [abs](-1), `abs`(-1)
+= 1|1|1
+SELECT 'abs'(-1)
+! 1 near "(": syntax error
+SELECT "max"(x), "count"(*) FROM (SELECT 1 x)
+= 1|1
+SELECT "row_number"() OVER ()
+= 1
+SELECT "cast"(1)
+! 1 no such function: cast
+SELECT "raise"(1)
+! 1 no such function: raise
+SELECT "a b"(1)
+! 1 no such function: a b
+# more of the above
++ a a -1 D
++ s u 1 D
+CREATE TABLE t(x)
+INSERT INTO t VALUES(1), (2)
+VALUES(1, 2), (a(1), 2)
+! 1 misuse of aggregate: a()
+VALUES(1), (u(2)), (3)
+= 1
+= 'u1(2)'
+= 3
+INSERT INTO t VALUES(a(3))
+! 1 misuse of aggregate function a()
+INSERT INTO t VALUES(sum(3))
+! 1 misuse of aggregate function sum()
+VALUES(1, 2), (sum(1), 2)
+! 1 misuse of aggregate: sum()
+SELECT a(x) FROM t LIMIT 1 OFFSET 1
+SELECT count(*), a(x) FROM t WHERE x > 5 GROUP BY x
+SELECT * FROM t, (SELECT a(x) FROM t)
+= 1|'[(1)(2)]'
+= 2|'[(1)(2)]'
+SELECT x FROM t ORDER BY a(x)
+! 1 misuse of aggregate: a()
+SELECT 1 FROM t HAVING a(x) <> ''
+! 1 HAVING clause on a non-aggregate query
+SELECT a(x) = a(x), a(x) || u(a(x)) FROM t
+= 1|'[(1)(2)]u1('[(1)(2)]')'
+SELECT u(x) FROM t GROUP BY u(x) HAVING u(x) > 'u1(1' ORDER BY u(x) DESC
+= 'u1(2)'
+= 'u1(1)'
+SELECT group_concat(u(x), '-'), max(u(x)), min(x), x FROM t
+= 'u1(1)-u1(2)'|'u1(2)'|1|1
+CREATE TABLE s AS SELECT u(x) FROM t UNION SELECT a(x) FROM t
+SELECT * FROM s
+= '[(1)(2)]'
+= 'u1(1)'
+= 'u1(2)'
+SELECT CAST(a(x) AS BLOB) FROM t
+= x'5b2831292832295d'
+SELECT a(NULL, x'01', 1.0, 'é') FROM t
+= '[(NULL,x'01',1.0,'é')(NULL,x'01',1.0,'é')]'
+SELECT count(*) FROM t WHERE u(x) LIKE 'u1(%'
+= 2
+SELECT total_changes(), changes(), u(changes())
+= 2|2|'u1(2)'
+# the schema, not trusted
++ i f 1 D
++ i ok 1 DI
++ i dir 1 DOI
++ i free 1 -
++ a ag 1 D
++ a agi 1 DI
++ w wi 1 D
+CREATE TABLE t(a)
+INSERT INTO t VALUES(1), (2)
+CREATE VIEW vf AS SELECT f(a) x FROM t
+CREATE VIEW vok AS SELECT ok(a) x FROM t
+CREATE VIEW vdir AS SELECT dir(a) x FROM t
+CREATE VIEW vag AS SELECT ag(a) x FROM t
+CREATE VIEW vagi AS SELECT agi(a) x FROM t
+CREATE VIEW vwi AS SELECT wi(a) OVER (ORDER BY a) x FROM t
+CREATE VIEW vsub AS SELECT (SELECT f(a)) x FROM t
+CREATE TEMP VIEW tvf AS SELECT f(a) x FROM t
+CREATE TABLE c(a CHECK (f(a)))
+CREATE TABLE cok(a CHECK (ok(a)))
+CREATE TABLE d(a, b DEFAULT (f(7)))
+CREATE TABLE dfree(a, b DEFAULT (free(7)))
+CREATE TABLE g(a, b AS (f(a)))
+CREATE TABLE gok(a, b AS (ok(a)))
+CREATE TABLE i(a)
+CREATE INDEX i1 ON i(f(a))
+CREATE TABLE p(a)
+CREATE INDEX p1 ON p(a) WHERE f(a)
+CREATE TABLE r(a)
+CREATE TRIGGER rt AFTER INSERT ON r BEGIN INSERT INTO t VALUES(f(new.a)); END
+CREATE TABLE rw(a)
+CREATE TRIGGER rwt AFTER INSERT ON rw WHEN f(new.a) BEGIN SELECT 1; END
+CREATE TABLE rk(a)
+CREATE TRIGGER rkt AFTER INSERT ON rk BEGIN INSERT INTO t VALUES(ok(new.a)); END
+CREATE TABLE rtmp(a)
+CREATE TEMP TRIGGER rtt AFTER INSERT ON main.rtmp BEGIN INSERT INTO t VALUES(f(new.a)); END
+PRAGMA trusted_schema = OFF
+SELECT f(1), ok(1), dir(1), free(1)
+= 1|1|1|1
+SELECT f(x) FROM vok
+= 1
+= 2
+SELECT * FROM vf
+! 1 unsafe use of f()
+SELECT * FROM vok
+= 1
+= 2
+SELECT * FROM vdir
+! 1 unsafe use of dir()
+SELECT * FROM vag
+! 1 unsafe use of ag()
+SELECT * FROM vagi
+= '[(1)(2)]'
+SELECT * FROM vwi
+! 1 unsafe use of wi()
+SELECT * FROM vsub
+! 1 unsafe use of f()
+SELECT * FROM tvf
+= 1
+= 2
+SELECT ag(x), wi(x) FROM vok
+= '[(1)(2)]'|'[(1)(2)]'
+INSERT INTO c VALUES(1)
+! 1 unsafe use of f()
+INSERT INTO cok VALUES(1)
+INSERT INTO d(a) VALUES(1)
+! 1 unsafe use of f()
+INSERT INTO d VALUES(1, f(2))
+INSERT INTO dfree(a) VALUES(1)
+! 1 unsafe use of free()
+INSERT INTO g VALUES(1)
+! 1 unsafe use of f()
+SELECT * FROM g
+! 1 unsafe use of f()
+INSERT INTO gok VALUES(1)
+SELECT * FROM gok
+= 1|1
+INSERT INTO i VALUES(1)
+! 1 unsafe use of f()
+SELECT * FROM i
+SELECT * FROM i WHERE f(a) = 1
+INSERT INTO p VALUES(1)
+! 1 unsafe use of f()
+SELECT * FROM p WHERE f(a)
+INSERT INTO r VALUES(5)
+! 1 unsafe use of f()
+INSERT INTO rw VALUES(5)
+! 1 unsafe use of f()
+INSERT INTO rk VALUES(6)
+INSERT INTO rtmp VALUES(7)
+SELECT * FROM t
+= 1
+= 2
+= 6
+= 7
+CREATE VIEW w AS SELECT f(1)
+SELECT * FROM w
+! 1 unsafe use of f()
+CREATE TABLE c2(a CHECK (f(a)))
+! 1 unsafe use of f()
+CREATE TABLE d2(a, b DEFAULT (f(7)))
+CREATE TABLE g2(a, b AS (f(a)))
+! 1 unsafe use of f()
+CREATE INDEX t1 ON t(f(a))
+! 1 unsafe use of f()
+CREATE INDEX t2 ON t(ok(a))
+CREATE INDEX t3 ON t(a) WHERE f(a)
+! 1 unsafe use of f()
+CREATE TEMP TABLE tg(a CHECK (f(a)), b AS (f(a)), c DEFAULT (f(8)))
+INSERT INTO tg(a) VALUES(1)
+SELECT * FROM tg
+= 1|1|8
+WITH q AS (SELECT f(1) x) SELECT x, (SELECT f(2)) FROM q
+= 1|2
+SELECT (SELECT f(t.a) FROM pragma_user_version) FROM t WHERE f(a)
+= 1
+= 2
+= 6
+= 7
+PRAGMA trusted_schema = ON
+SELECT * FROM vf
+= 1
+= 2
+= 6
+= 7
+SELECT * FROM g
+INSERT INTO c VALUES(1)
+SELECT * FROM i WHERE f(a) = 1
+# built-in functions replaced, not trusted
+CREATE TABLE t(a)
+INSERT INTO t VALUES(1), (2)
+CREATE VIEW vm AS SELECT median(a) FROM t
+CREATE VIEW vu AS SELECT upper(a) FROM t
+CREATE VIEW vl AS SELECT a LIKE '1' FROM t
+CREATE VIEW vg AS SELECT a glob '1' FROM t
+PRAGMA trusted_schema = OFF
+SELECT * FROM vm
+! 1 unsafe use of median()
+SELECT * FROM vu
+= '1'
+= '2'
+SELECT * FROM vl
+= 1
+= 0
+SELECT * FROM vg
+= 1
+= 0
++ a median 1 DI
+SELECT * FROM vm
+= '[(1)(2)]'
+- median 1
+SELECT * FROM vm
+! 1 wrong number of arguments to function median()
++ a median 2 DI
+SELECT * FROM vm
+! 1 wrong number of arguments to function median()
++ s upper 1 D
+SELECT * FROM vu
+! 1 unsafe use of upper()
+SELECT upper('a')
+= 'upper1('a')'
++ s upper 1 DI
+SELECT * FROM vu
+= 'upper1(1)'
+= 'upper1(2)'
++ s like 2 D
++ s glob 2 D
+SELECT * FROM vl
+! 1 unsafe use of LIKE()
+SELECT * FROM vg
+! 1 unsafe use of glob()
+SELECT 1 LIKE 2, 3 GLOB 4
+= 'like2(2,1)'|'glob2(4,3)'
+# the schema, not trusted, in ALTER TABLE
++ i f 1 D
++ i dir 1 DO
+CREATE TABLE t(a)
+CREATE TABLE q(a)
+CREATE TABLE r(a)
+CREATE VIEW v AS SELECT f(a), dir(a) FROM t
+ALTER TABLE q RENAME TO q9
+ALTER TABLE t RENAME TO t9
+ALTER TABLE t9 RENAME COLUMN a TO b
+SELECT sql FROM sqlite_schema
+= 'CREATE TABLE "t9"(b)'
+= 'CREATE TABLE "q9"(a)'
+= 'CREATE TABLE r(a)'
+= 'CREATE VIEW v AS SELECT f(b), dir(b) FROM "t9"'
+CREATE TRIGGER rt AFTER INSERT ON r BEGIN INSERT INTO t9 VALUES(f(new.a) + dir(new.a)); SELECT f(b) FROM t9; END
+ALTER TABLE t9 RENAME TO t
+ALTER TABLE r RENAME COLUMN a TO c
+PRAGMA trusted_schema = OFF
+ALTER TABLE t RENAME TO t9
+ALTER TABLE r RENAME COLUMN c TO d
+ALTER TABLE q9 ADD COLUMN z
+ALTER TABLE q9 DROP COLUMN z
+ALTER TABLE t9 RENAME COLUMN b TO bb
+SELECT sql FROM sqlite_schema
+= 'CREATE TABLE "t9"(bb)'
+= 'CREATE TABLE "q9"(a)'
+= 'CREATE TABLE r(d)'
+= 'CREATE VIEW v AS SELECT f(bb), dir(bb) FROM "t9"'
+= 'CREATE TRIGGER rt AFTER INSERT ON r BEGIN INSERT INTO "t9" VALUES(f(new.d) + dir(new.d)); SELECT f(bb) FROM "t9"; END'
+# a DEFAULT, not trusted, in ALTER TABLE
++ i f 1 D
+CREATE TABLE q(a, k)
+CREATE TABLE c(a, z, d DEFAULT (f(1)))
+PRAGMA trusted_schema = OFF
+ALTER TABLE q DROP COLUMN k
+ALTER TABLE q RENAME COLUMN a TO b
+ALTER TABLE c RENAME TO cc
+ALTER TABLE cc RENAME COLUMN a TO aa
+SELECT sql FROM sqlite_schema
+= 'CREATE TABLE q(b)'
+= 'CREATE TABLE "cc"(aa, z, d DEFAULT (f(1)))'

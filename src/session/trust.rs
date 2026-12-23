@@ -11,8 +11,9 @@
 //! The view expander asks here for every FROM name and call it walks in
 //! such an object (`cte::Expander`). CREATE TABLE and the writes ask for
 //! the CHECK and DEFAULT texts, which no expander sees. A generated
-//! column or index key cannot name one of these functions at all: they
-//! are non-deterministic.
+//! column or index key cannot name one of these built-in functions at
+//! all: they are non-deterministic. An application's function is checked
+//! where its call is resolved (`query::user_fn`), whatever holds it.
 
 use super::settings::Flag;
 use super::*;
@@ -36,8 +37,19 @@ const NOT_INNOCUOUS: [&[u8]; 11] = [
     b"snippet",
 ];
 
-/// Refuse a call of function `name` from an untrusted schema.
-pub(super) fn function<E>(arena: &Arena, name: &[u8]) -> Result<(), E> {
+/// Refuse a call of the built-in function `name` with `n` arguments
+/// from an untrusted schema. (An application's function goes by its own
+/// flags, where the call is resolved: `query::user_fn`.)
+pub(super) fn function<E>(arena: &Arena, name: &[u8], n: usize) -> Result<(), E> {
+    #[cfg(feature = "functions")]
+    if arena
+        .functions()
+        .is_some_and(|notes| notes.functions.find(name, n) != crate::function::Found::No)
+    {
+        return Ok(());
+    }
+    #[cfg(not(feature = "functions"))]
+    let _ = n;
     if !NOT_INNOCUOUS.iter().any(|f| eq_ci(f, name)) {
         return Ok(());
     }
@@ -102,6 +114,12 @@ impl<S: Storage> Connection<S> {
         self.set_flag(Flag::TrustedSchema, on);
     }
 
+    /// Whether ALTER TABLE is reading a view or trigger to edit it,
+    /// where any function may stand (`Notes::allow_any`).
+    pub(super) fn any_fn_allowed(&self) -> bool {
+        self.env.notes.any_allowed()
+    }
+
     /// Refuse a stored CHECK or DEFAULT whose `text` calls a function
     /// the schema is not trusted with.
     pub(super) fn trust_text(&self, arena: &Arena, text: &[u8]) -> Result<(), S::Error> {
@@ -111,8 +129,8 @@ impl<S: Storage> Connection<S> {
         let e = crate::sql::parser::parse_expr_text::<S::Error>(text, arena, self.lim())?;
         let mut r = Ok(());
         crate::rules::expr_any(&e, &mut |x| {
-            if let Expr::Func { name, .. } = x {
-                r = function(arena, handle_bytes(arena, *name));
+            if let Expr::Func { name, args, .. } = x {
+                r = function(arena, handle_bytes(arena, *name), args.len());
             }
             r.is_err()
         });

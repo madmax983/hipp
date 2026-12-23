@@ -34,6 +34,9 @@ sql,pragma_settings
 sql,vtab,attach,pragma_tables
 sql,triggers,attach
 sql,temp_triggers
+sql,functions
+sql,window,json,functions
+sql,functions,vm
 sql,indexes,expr_index,planner
 query,vm
 sql,vm

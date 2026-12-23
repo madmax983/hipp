@@ -33,7 +33,7 @@ default = ["std", "xl"]
 # `max`'s 1 MiB budget (ADR 0003 closed it to leaves that do not
 # fit). Std builds (the CLI, the differential tests) use it; CI
 # ratchets its size separately (budget 1.25 MiB).
-xl = ["max", "fts5_delete", "planner", "temp_triggers", "pragma_tables", "pragma_settings"]
+xl = ["max", "fts5_delete", "planner", "temp_triggers", "pragma_tables", "pragma_settings", "functions"]
 # Everything (ADR 0002): `full` plus the heavyweight leaves (window
 # functions, triggers, foreign keys, JSON, ...) that do not fit
 # `full`'s 512 KiB embedded budget. Std builds (the CLI, the
@@ -372,6 +372,21 @@ fts5_delete = ["fts5"]
 # CREATE TEMP TRIGGER is refused (`Unsupported`). Implies `triggers`
 # and `attach`.
 temp_triggers = ["triggers", "attach"]
+# Application-defined SQL functions (issue #67; ADR 0010: in `xl`), as
+# the pin's sqlite3_create_function_v2 / sqlite3_create_window_function
+# register them -- `Connection::create_scalar_function`,
+# `create_aggregate_function`, `create_window_function` and
+# `remove_function` over Rust closures and traits (`src/function.rs`):
+# lookup by name and argument count (-1: any) before the built-in
+# functions, so an application can replace one (LIKE and GLOB call its
+# `like()` / `glob()`), the DETERMINISTIC, DIRECTONLY and INNOCUOUS
+# flags with the rules they carry for indexes, generated columns and
+# the schema, JSON subtypes, errors with a result code and message, and
+# the REGEXP and MATCH operators as calls of `regexp()` / `match()`.
+# Without it only the built-in functions are known, and REGEXP is a
+# syntax error. Builds on the function library of `sql`, so it implies
+# `sql`.
+functions = ["sql"]
 
 # The pin's query planner past the single-table access paths (ADR
 # 0004 / 0006: past `max`'s budget, in `xl`):

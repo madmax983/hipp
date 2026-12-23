@@ -2534,7 +2534,9 @@ impl<S: Storage> Statement<'_, S> {
         // (`prepare` would forget them).
         let ext = core::mem::take(&mut *self.conn.ext.borrow_mut());
         let was = core::mem::replace(&mut self.conn.prag_nest, true);
+        let place = self.conn.env.notes.place();
         let r = self.conn.pragma_nested(text, need).await;
+        self.conn.env.notes.set_place(place);
         self.conn.prag_nest = was;
         *self.conn.ext.borrow_mut() = ext;
         let rows = r?;
@@ -3348,7 +3350,8 @@ impl<S: Storage> Statement<'_, S> {
         let indexes = if quick {
             AVec::new()
         } else {
-            self.conn.write_index_plans(&scratch(), tname)?
+            self.conn
+                .write_index_plans(&scratch().with_functions(&self.conn.env.notes), tname)?
         };
         #[cfg(feature = "indexes")]
         let inames: AVec<AVec<u8>> = {

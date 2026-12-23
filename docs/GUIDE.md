@@ -210,6 +210,65 @@ let all = db.total_changes();          // since open
 `INSERT ... RETURNING` / `UPDATE ... RETURNING` / `DELETE ... RETURNING`
 return rows through `step` like a SELECT.
 
+### Your own SQL functions (feature `functions`)
+
+Define a function in Rust and call it from SQL. The feature is in `xl`, the
+default profile:
+
+```rust
+use hipp::{Context, FunctionError, FunctionFlags};
+
+db.create_scalar_function("initials", 1, FunctionFlags::DETERMINISTIC, |c: &Context<'_>| {
+    Ok(c.text(0).map(|t| t.split_whitespace().filter_map(|w| w.chars().next()).collect::<String>()))
+})?;
+let mut q = db.prepare("SELECT name FROM author WHERE initials(name) = 'IB'").await?;
+```
+
+- The second argument is the number of SQL arguments; -1 takes any number.
+  A function for the exact number wins over one for -1, and yours win over
+  the built-in ones.
+- `Context` reads the arguments: `int(i)`, `real(i)` and `text(i)` convert as
+  SQLite's `sqlite3_value_*` do, and `args()` holds the values as they are.
+  Return anything that converts to `OwnedValue`: integers, `f64`, `bool`,
+  strings, bytes, or an `Option` of one (`None` is NULL).
+- Return `Err("message".into())`, or `FunctionError::new(code, message)` with
+  a result code of your choice, to end the statement.
+- Set `DETERMINISTIC` when equal arguments always give equal results. Indexes
+  and generated columns accept only such functions. Set `DIRECT_ONLY` on a
+  function with side effects, so that a database file's own views and
+  triggers cannot call it.
+- `x REGEXP p` calls `regexp(p, x)`, which you define (SQLite has none
+  built in either). Defining `like` or `glob` for two arguments changes
+  those operators.
+- A function belongs to the connection, not to the file. If the schema calls
+  one (in an index or a view), define it each time you open the file. A
+  table with a generated column whose function is missing cannot be read.
+
+An aggregate is a type with a `step` and a `finish`. Implement
+`WindowAggregate` as well, and register it with `create_window_function`,
+to allow an OVER clause:
+
+```rust
+#[derive(Default)]
+struct Product(Vec<i64>);
+
+impl Aggregate for Product {
+    fn step(&mut self, c: &Context<'_>) -> Result<(), FunctionError> { self.0.push(c.int(0)); Ok(()) }
+    fn finish(mut self, c: &Context<'_>) -> Result<OwnedValue, FunctionError> { self.value(c) }
+}
+impl WindowAggregate for Product {
+    fn inverse(&mut self, _: &Context<'_>) -> Result<(), FunctionError> { self.0.remove(0); Ok(()) }
+    fn value(&mut self, _: &Context<'_>) -> Result<OwnedValue, FunctionError> {
+        Ok(self.0.iter().product::<i64>().into())
+    }
+}
+db.create_window_function("product", 1, FunctionFlags::DETERMINISTIC, Product::default)?;
+// SELECT product(books) OVER (ORDER BY id ROWS 1 PRECEDING) FROM author
+```
+
+The [xl example](profiles/xl.md#application-defined-functions-functions)
+runs all of these.
+
 ## 5. Bound parameters
 
 Feature `params` (in `full` and up; it also works on top of tiny). Prepare
@@ -648,7 +707,9 @@ db.set_trusted_schema(false);          // or PRAGMA trusted_schema = OFF
 
 A schema object that then uses a function or virtual table SQLite does not
 mark innocuous fails with `SchemaKind::UnsafeFunction` ("unsafe use of
-median()") or `SchemaKind::UnsafeVirtualTable`. Your own statements and TEMP
+median()") or `SchemaKind::UnsafeVirtualTable`. A function you define
+counts as innocuous when it is registered with
+`FunctionFlags::INNOCUOUS`. Your own statements and TEMP
 objects are not affected. The default is on, as in SQLite's library. The CLI
 turns it off, as SQLite's does.
 

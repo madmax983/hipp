@@ -22,6 +22,10 @@ All notable changes to hipp. Versions follow the milestones in
   set_trusted_schema` sets it without a statement. **The CLI now starts with
   it off**, as `sqlite3` does, so it refuses such views; the library's
   default stays on, as SQLite's.
+  An application's function needs `FunctionFlags::INNOCUOUS` to be used
+  there.
+- Fixed: a TEMP view over main tables may call a `DIRECT_ONLY` function, and
+  ALTER TABLE works beside a view or trigger that names one.
 - New leaf feature `pragma_tables` (in `xl`): the `pragma_*` functions are
   ordinary table sources. Their argument may come from another table
   (`sqlite_schema m JOIN pragma_table_info(m.name)`) or from a term on the
@@ -35,6 +39,28 @@ All notable changes to hipp. Versions follow the milestones in
 - Fixed: `rtreenode()`, `rtreedepth()`, `highlight()`, `snippet()`, `bm25()`
   and `MATCH` are refused in generated columns and indexes, as in SQLite.
   They were accepted.
+
+### Application-defined SQL functions (issue #67, ADR 0010)
+
+- New leaf feature `functions` (in `xl`, the default profile). An application
+  defines its own SQL functions in Rust:
+  `Connection::create_scalar_function`, `create_aggregate_function`,
+  `create_window_function` and `remove_function`, with the traits
+  `Aggregate` and `WindowAggregate`, `Context`, `FunctionFlags` and
+  `FunctionError`. Lookup by argument count, replacing built-in functions,
+  the DETERMINISTIC / DIRECTONLY / INNOCUOUS rules, JSON subtypes, error
+  codes and messages, and `PRAGMA function_list` follow SQLite.
+- `x REGEXP p` and `x MATCH q` call `regexp(p, x)` and `match(q, x)`, and
+  LIKE and GLOB call an application's `like()` and `glob()`.
+- With `functions`: a quoted name may call a function (`"abs"(-1)`), and
+  BETWEEN computes its left operand once.
+- The messages for a non-deterministic function in an index now say "index
+  expressions" or "partial index WHERE clauses" (every profile with
+  `expr_index`); they said "generated columns".
+- With the `vm` feature, an ORDER BY term that is a result column is no
+  longer computed a second time, so `SELECT random() ... ORDER BY 1` is in
+  order.
+- New `ResultCode::from_raw`.
 
 ### Performance: table interior pages are written without a per-cell allocation
 

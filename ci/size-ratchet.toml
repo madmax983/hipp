@@ -223,7 +223,9 @@ justify_over = 4096
 # +356 B (v0.17, #55, ungated answers): a PRAGMA that sets a value has no
 # result column, `busy_timeout` names its column `timeout`, and MATCH
 # keeps its spelling in errors.
-ratchet = 522504
+# +104 B (v0.17, #67): layout (`query::resolve_agg` is its own function
+# so that `functions`, in xl, can share it).
+ratchet = 522608
 budget = 524288
 statics_budget = 8192
 justify_over = 16384
@@ -435,11 +437,12 @@ justify_over = 16384
 # +16 B (Bolt): table interior pages measure and write divider
 # varints without a per-cell allocation (bolt_overflow instructions
 # -9.8% at n=1000, dhat blocks -59.0%); codegen shift, tiny -160 B.
-# +532 B (v0.17, #55): `full`'s, REINDEX EXPRESSIONS, and generated
+# +484 B (v0.17, #55): `full`'s, REINDEX EXPRESSIONS, and generated
 # columns and indexes refusing the functions the pin registers
 # non-deterministic (rtreenode, highlight, ...). The pragmas themselves
 # are the `xl` leaves `pragma_tables` and `pragma_settings`.
-ratchet = 1042804
+# +4 B (v0.17, #67): layout (`query::resolve_agg` is its own function).
+ratchet = 1042760
 budget = 1048576
 statics_budget = 8192
 justify_over = 32768
@@ -630,11 +633,14 @@ justify_over = 32768
 # (+14,336 B over #9's figure).
 # -24 B (Bolt): table interior pages measure and write divider
 # varints without a per-cell allocation (bolt_overflow).
-# +15,664 B (v0.17, #55): the `pragma_tables` leaf (the pragma functions
+# +15,596 B (v0.17, #55): the `pragma_tables` leaf (the pragma functions
 # as virtual tables running nested PRAGMAs) and the `pragma_settings` leaf
 # (18 pragmas: the reversed access plans, legacy ALTER, column naming,
 # counted writes, trusted_schema). STATUS.md.
-ratchet = 1179940
+# +32,504 B (v0.17, #67): the `functions` leaf (application-defined
+# scalar, aggregate and window functions: registry, lookup, the REGEXP
+# and MATCH operators, flags, errors; ADR 0010). STATUS.md.
+ratchet = 1212376
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768

@@ -193,6 +193,9 @@ struct Expander<'c> {
     own_temp: bool,
     #[cfg(feature = "pragma_settings")]
     trusted: bool,
+    /// ALTER TABLE reads the body to edit it: any function may stand.
+    #[cfg(feature = "pragma_settings")]
+    any_fn: bool,
 }
 
 fn schema_err<E>(kind: SchemaKind) -> Error<E> {
@@ -241,6 +244,8 @@ impl<S: Storage> Connection<S> {
             own_temp: self.is_temp,
             #[cfg(feature = "pragma_settings")]
             trusted: self.setting(super::settings::Flag::TrustedSchema),
+            #[cfg(feature = "pragma_settings")]
+            any_fn: self.any_fn_allowed(),
         }
     }
 
@@ -446,7 +451,8 @@ impl<S: Storage> Connection<S> {
     /// a cycle, ...) — the pin's shell then prints no comment.
     pub fn view_columns(&self, name: &[u8]) -> Option<AVec<AVec<u8>>> {
         let v = self.catalog.find_view(&self.catalog_arena, name)?;
-        let arena = Arena::new(Scope::Statement, self.cfg.stmt_init, self.cfg.stmt_max);
+        let arena = Arena::new(Scope::Statement, self.cfg.stmt_init, self.cfg.stmt_max)
+            .with_functions(&self.env.notes);
         self.view_names(&arena, v).ok()
     }
 
@@ -1676,8 +1682,9 @@ impl Expander<'_> {
                 ..
             } => {
                 #[cfg(feature = "pragma_settings")]
-                if !self.trusted && self.stored_body() {
-                    super::trust::function::<E>(self.arena, handle_bytes(self.arena, *name))?;
+                if !self.trusted && !self.any_fn && self.stored_body() {
+                    let name = handle_bytes(self.arena, *name);
+                    super::trust::function::<E>(self.arena, name, args.len())?;
                 }
                 for x in args.as_mut_slice() {
                     self.expr::<E>(x)?;
@@ -1773,8 +1780,13 @@ fn omit_order(f: &mut FromSource, omit: bool) {
 fn order_reqd(s: &SelectStmt, arena: &Arena) -> bool {
     let f = |e: &Expr| {
         crate::rules::expr_any(e, &mut |x| match x {
-            Expr::Func { name, .. } => {
+            #[cfg_attr(not(feature = "functions"), allow(unused_variables))]
+            Expr::Func { name, args, .. } => {
                 let n = handle_bytes(arena, *name);
+                #[cfg(feature = "functions")]
+                if let Some(agg) = user_aggregate(arena, n, args.len()) {
+                    return agg;
+                }
                 !(eq_ci(n, b"count") || eq_ci(n, b"min") || eq_ci(n, b"max"))
                     && (crate::query::agg_kind(n).is_some() || json_agg_name(n))
             }
@@ -1811,6 +1823,14 @@ fn core_win(s: &SelectStmt) -> bool {
     }
 }
 
+/// Whether the function the application registered for a call of `name`
+/// with `n` arguments is an aggregate (`functions`; `None`: there is
+/// none).
+#[cfg(feature = "functions")]
+fn user_aggregate(arena: &Arena, name: &[u8], n: usize) -> Option<bool> {
+    arena.functions()?.functions.aggregate(name, n)
+}
+
 /// Whether `n` names a JSON aggregate (v0.16, `json`).
 fn json_agg_name(n: &[u8]) -> bool {
     #[cfg(feature = "json")]
@@ -1843,6 +1863,10 @@ fn core_is_agg(s: &SelectStmt, arena: &Arena) -> bool {
         crate::rules::expr_any(e, &mut |x| match x {
             Expr::Func { name, args, .. } => {
                 let n = handle_bytes(arena, *name);
+                #[cfg(feature = "functions")]
+                if let Some(agg) = user_aggregate(arena, n, args.len()) {
+                    return agg;
+                }
                 (AGGS.iter().any(|a| eq_ci(n, a)) || json_agg_name(n))
                     && !((eq_ci(n, b"min") || eq_ci(n, b"max")) && args.len() > 1)
             }

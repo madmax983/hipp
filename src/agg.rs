@@ -37,7 +37,7 @@
 use crate::arena::AVec;
 use crate::error::{Error, Result, SchemaKind};
 use crate::query::{
-    AggKind, AggParts, args_coll, parse_num_prefix, real_value, to_text, values_equal_coll,
+    AggKind, AggParts, Calls, args_coll, parse_num_prefix, real_value, to_text, values_equal_coll,
 };
 use crate::record::{OwnedValue, fabs, text_to_number};
 
@@ -51,13 +51,14 @@ pub fn fold<E>(
     p: &AggParts<'_>,
     rows: AVec<AVec<OwnedValue>>,
     enc: crate::record::TextEnc,
+    calls: Calls<'_>,
 ) -> Result<OwnedValue, E> {
     #[cfg(feature = "utf16")]
     let rows = match crate::utf16::byte_order(enc) {
-        Some(_) => return fold16(p, rows, enc).map_err(|kind| Error::Schema { kind }),
+        Some(_) => return fold16(p, rows, enc, calls).map_err(|kind| Error::Schema { kind }),
         None => rows,
     };
-    fold_rows(p, rows, enc).map_err(|kind| Error::Schema { kind })
+    fold_rows(p, rows, enc, calls).map_err(|kind| Error::Schema { kind })
 }
 
 /// `fold` in a UTF-16 database (v0.16, `utf16`): the arguments as
@@ -68,6 +69,7 @@ fn fold16(
     p: &AggParts<'_>,
     mut rows: AVec<AVec<OwnedValue>>,
     enc: crate::record::TextEnc,
+    calls: Calls<'_>,
 ) -> core::result::Result<OwnedValue, SchemaKind> {
     let n = p.args.len();
     if matches!(
@@ -80,7 +82,7 @@ fn fold16(
             }
         }
     }
-    Ok(result16(p.kind, fold_rows(p, rows, enc)?))
+    Ok(result16(p.kind, fold_rows(p, rows, enc, calls)?))
 }
 
 /// One argument of aggregate `kind` in a UTF-16 database (v0.16,
@@ -113,6 +115,8 @@ pub(crate) fn arg16(kind: AggKind, v: OwnedValue, enc: crate::record::TextEnc) -
 pub(crate) fn result16(kind: AggKind, r: OwnedValue) -> OwnedValue {
     #[cfg(feature = "json")]
     let text_result = matches!(kind, AggKind::GroupConcat | AggKind::Json(_));
+    #[cfg(feature = "functions")]
+    let text_result = text_result || matches!(kind, AggKind::User(_));
     #[cfg(not(feature = "json"))]
     let text_result = kind == AggKind::GroupConcat;
     if text_result
@@ -129,6 +133,7 @@ fn fold_rows(
     p: &AggParts<'_>,
     rows: AVec<AVec<OwnedValue>>,
     enc: crate::record::TextEnc,
+    calls: Calls<'_>,
 ) -> core::result::Result<OwnedValue, SchemaKind> {
     let coll = args_coll(p.args);
     let mut idx: AVec<usize> = AVec::with_capacity(rows.len());
@@ -144,6 +149,11 @@ fn fold_rows(
     let keep_null = matches!(p.kind, AggKind::Json(_));
     #[cfg(not(feature = "json"))]
     let keep_null = false;
+    // (So does an application's aggregate.)
+    #[cfg(feature = "functions")]
+    let keep_null = keep_null || matches!(p.kind, AggKind::User(_));
+    #[cfg(not(feature = "functions"))]
+    let _ = calls;
     if p.distinct && !p.unique {
         let mut kept: AVec<usize> = AVec::new();
         for &i in idx.iter() {
@@ -277,6 +287,17 @@ fn fold_rows(
         AggKind::Json(j) => {
             let at = p.args.len().saturating_sub(1);
             Ok(j.fold(sel.iter().filter_map(|r| r.get(at))))
+        }
+        #[cfg(feature = "functions")]
+        AggKind::User(f) => {
+            let Some(notes) = calls.notes else {
+                return Err(SchemaKind::MisusedAggregate);
+            };
+            let mut run = crate::function::Running::new(f, notes)?;
+            for r in sel {
+                run.step(r.get(..p.args.len()).unwrap_or(&[]))?;
+            }
+            run.finish()
         }
     }
 }

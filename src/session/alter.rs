@@ -1225,7 +1225,8 @@ impl<'c, S: Storage> Statement<'c, S> {
             Scope::Statement,
             self.conn.cfg.stmt_init,
             self.conn.cfg.stmt_max,
-        );
+        )
+        .with_functions(&self.conn.env.notes);
         // `PRAGMA legacy_alter_table`: a rename edits no other object's
         // body, and no view or trigger is resolved.
         #[cfg(feature = "pragma_settings")]
@@ -1267,6 +1268,10 @@ impl<'c, S: Storage> Statement<'c, S> {
                 layout.push((stored, d));
             }
         }
+        // (The pin resolves each view and trigger with any function
+        // allowed: `sqlite3ExprFunctionUnsafe` is not asked.)
+        #[cfg(any(feature = "functions", feature = "pragma_settings"))]
+        let any_fn = self.conn.env.notes.allow_any();
         // Phase 1: the new texts (and the pin's checks on them).
         let mut changed: AVec<Change> = AVec::new();
         for (i, row) in rows.iter().enumerate() {
@@ -1387,6 +1392,8 @@ impl<'c, S: Storage> Statement<'c, S> {
                 changed.push((i, name, tbl, Some(new_sql.unwrap_or_else(|| copy_vec(sql)))));
             }
         }
+        #[cfg(any(feature = "functions", feature = "pragma_settings"))]
+        drop(any_fn);
         // Phase 2: write the changed rows in place.
         for (i, name, tbl, sql) in changed.iter() {
             let row = &rows.as_slice()[*i];
@@ -1444,6 +1451,8 @@ impl<'c, S: Storage> Statement<'c, S> {
         self.conn.rebuild_catalog().await?;
         // Phase 3: every view must still plan ("error in view v
         // after rename").
+        #[cfg(any(feature = "functions", feature = "pragma_settings"))]
+        let any_fn = self.conn.env.notes.allow_any();
         let mut views = AVec::new();
         for v in self.conn.catalog.views.iter().filter(|_| !legacy) {
             views.push(copy_vec(handle_bytes(&self.conn.catalog_arena, v.name)));
@@ -1467,6 +1476,8 @@ impl<'c, S: Storage> Statement<'c, S> {
         if !legacy {
             self.conn.check_triggers(&arena)?;
         }
+        #[cfg(any(feature = "functions", feature = "pragma_settings"))]
+        drop(any_fn);
         // Phase 4: DROP COLUMN rewrites every row without it.
         if let AlterOp::Drop { col, .. } = &op
             && layout.as_slice().get(*col).is_some_and(|l| l.0)

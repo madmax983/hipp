@@ -164,6 +164,10 @@ impl<S: Storage> Connection<S> {
         self.env
             .flags
             .set(if on { v | f as u32 } else { v & !(f as u32) });
+        #[cfg(feature = "functions")]
+        if f == Flag::TrustedSchema {
+            self.env.notes.untrusted.set(!on);
+        }
     }
 
     /// `PRAGMA cache_spill`'s answer: 0 when off, else the larger of
