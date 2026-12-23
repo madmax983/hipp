@@ -225,10 +225,13 @@ justify_over = 4096
 # varints without a per-cell allocation (bolt_overflow).
 # +104 B (v0.17, #67): layout (`query::resolve_agg` is its own function
 # so that `functions`, in xl, can share it).
-# 522,252 -> 505,932 (v0.17 file layout): -16,320 B, one B-tree write path, ported from btree.c,
+# -264 B (v0.17, #67): `Storage::read_only` (a write to such a database
+# is refused before it starts) and no result columns for a PRAGMA that
+# sets a value. The step's write check, regrouped, is smaller. STATUS.md.
+# 521,988 -> 506,572 (v0.17 file layout): -15,416 B, one B-tree write path, ported from btree.c,
 # replaces the fitted ones (ADR 0011); it pays for sorted index builds
 # and the INSERT ... SELECT copy.
-ratchet = 505932
+ratchet = 506572
 budget = 524288
 statics_budget = 8192
 justify_over = 16384
@@ -441,7 +444,10 @@ justify_over = 16384
 # varints without a per-cell allocation (bolt_overflow instructions
 # -9.8% at n=1000, dhat blocks -59.0%); codegen shift, tiny -160 B.
 # +4 B (v0.17, #67): layout (`query::resolve_agg` is its own function).
-# 1,042,276 -> 1,020,556 (v0.17 file layout): -21,720 B, as full (of
+# +184 B (v0.17, #67): `Storage::read_only` (a write to such a database
+# is refused before it starts) and no result columns for a PRAGMA that
+# sets a value. STATUS.md.
+# 1,042,460 -> 1,020,556 (v0.17 file layout): -21,904 B, as full (of
 # which +592 B: a WITHOUT ROWID row is written in its key's turn among
 # the table's indexes, `btree::store_in_turn`).
 ratchet = 1020556
@@ -638,9 +644,12 @@ justify_over = 32768
 # +32,504 B (v0.17, #67): the `functions` leaf (application-defined
 # scalar, aggregate and window functions: registry, lookup, the REGEXP
 # and MATCH operators, flags, errors; ADR 0010). STATUS.md.
-# 1,196,780 -> 1,174,140 (v0.17 file layout): -22,640 B, as full (of
+# +128 B (v0.17, #67): `Storage::read_only` (a write to such a database
+# is refused before it starts) and no result columns for a PRAGMA that
+# sets a value. STATUS.md.
+# 1,196,908 -> 1,173,412 (v0.17 file layout): -23,496 B, as full (of
 # which +608 B: `btree::store_in_turn`, as max).
-ratchet = 1174140
+ratchet = 1173412
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768
