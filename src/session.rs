@@ -132,6 +132,8 @@ mod cte;
 mod eqp;
 #[cfg(feature = "sql")]
 mod errname;
+#[cfg(feature = "functions")]
+mod functions;
 
 /// A boxed `Connection::prepare` future (v0.16, `explain`: the
 /// EXPLAIN QUERY PLAN prepare recurses; v0.17, a TEMP trigger
@@ -1966,6 +1968,8 @@ impl<S: Storage> Connection<S> {
         // gets its offset (v0.17, #54; `Connection::error_offset`).
         #[cfg(feature = "sql")]
         notes.set_base(handle_bytes(&arena, sql_text));
+        #[cfg(feature = "functions")]
+        notes.set_temp(self.is_temp);
         // Every lexer reads that copy, so a name or string literal is a
         // handle into it, not a copy of its own (v0.17 review fix,
         // `Arena::handle_or_copy`).
@@ -3821,10 +3825,15 @@ impl<S: Storage> Connection<S> {
             checks.as_slice(),
             strict,
             t.has_rowid(),
-        )?;
+        )
+        .map_err(|e| crate::error::stored(arena, e))?;
         #[cfg(feature = "sql")]
         if let Some(g) = rules.gcols.as_mut() {
             g.case_like = self.env.case_like.get();
+            #[cfg(feature = "functions")]
+            {
+                g.calls = Some(self.env.notes.clone());
+            }
         }
         // What a failed CHECK's message names (v0.17, #54).
         #[cfg(feature = "sql")]
@@ -8621,6 +8630,14 @@ impl<'c, S: Storage> Statement<'c, S> {
         // the layout depth of an embassy task that steps a statement.)
         #[cfg(feature = "sql")]
         self.conn.env.notes.begin();
+        // (A first step may plan the statement again: its own calls are
+        // still the application's, `Notes::in_schema`.)
+        #[cfg(feature = "functions")]
+        {
+            let notes = &self.conn.env.notes;
+            notes.set_base(handle_bytes(&self.arena, self.sql_text));
+            notes.set_temp(self.conn.is_temp);
+        }
         #[cfg(feature = "sql")]
         macro_rules! kept {
             ($r:expr) => {{
@@ -14401,6 +14418,7 @@ impl<'c, S: Storage> Statement<'c, S> {
                     wins.as_slice(),
                     units.as_slice(),
                     self.conn.pager.text_enc(),
+                    self.conn.env.calls(),
                 )
                 .map_err(|kind| Error::Schema { kind })?;
                 let empty = AVec::new();
@@ -14573,7 +14591,12 @@ impl<'c, S: Storage> Statement<'c, S> {
                         arg_rows.push(vs);
                     }
                 }
-                crate::agg::fold::<S::Error>(&p, arg_rows, self.conn.pager.text_enc())
+                crate::agg::fold::<S::Error>(
+                    &p,
+                    arg_rows,
+                    self.conn.pager.text_enc(),
+                    self.conn.env.calls(),
+                )
             })?;
             return Box::pin(self.eval_group_sub(&e2, rows, rep)).await;
         }
@@ -14638,7 +14661,12 @@ impl<'c, S: Storage> Statement<'c, S> {
             }
             arg_rows.push(vs);
         }
-        crate::agg::fold::<S::Error>(&p, arg_rows, self.conn.pager.text_enc())
+        crate::agg::fold::<S::Error>(
+            &p,
+            arg_rows,
+            self.conn.pager.text_enc(),
+            self.conn.env.calls(),
+        )
     }
 
     /// The representative row for a top-level query's group
@@ -16240,6 +16268,7 @@ impl<'c, S: Storage> Statement<'c, S> {
             items,
             order_by,
             self.conn.pager.text_enc(),
+            self.conn.env.calls(),
         )?;
         let empty = RowData::empty();
         let mut out = AVec::with_capacity(order.len());
@@ -19078,6 +19107,7 @@ fn win_results<E>(
     items: &[RExpr],
     order_by: &[(RExpr, crate::sql::SortOrder)],
     enc: crate::record::TextEnc,
+    calls: crate::query::Calls<'_>,
 ) -> Result<
     (
         AVec<usize>,
@@ -19091,8 +19121,8 @@ fn win_results<E>(
     for u in units.as_mut_slice() {
         ins.push(core::mem::take(&mut u.ins));
     }
-    let (order, vals) =
-        crate::window::compute(wins, ins.as_slice(), enc).map_err(|kind| Error::Schema { kind })?;
+    let (order, vals) = crate::window::compute(wins, ins.as_slice(), enc, calls)
+        .map_err(|kind| Error::Schema { kind })?;
     let mut ti = AVec::new();
     for it in items {
         ti.push(crate::window::strip(it));

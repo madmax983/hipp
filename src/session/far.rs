@@ -122,6 +122,9 @@ async fn lend<T: Storage>(
     .await?;
     let mut f = Connection::open(MemStorage::new(), cfg).await?;
     f.pager = pager;
+    // Its errors are the statement's, and it knows the application's
+    // functions (an expression index may call one).
+    f.env.notes = c.env.notes.clone();
     #[cfg(feature = "utf16")]
     f.set_text_enc(c.pager.text_enc());
     f.catalog_arena = c.catalog_arena.duplicate()?;

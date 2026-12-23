@@ -455,7 +455,8 @@ fn placed<T: Storage>(
 /// order; defaults materialised, VIRTUAL columns computed, REAL
 /// columns forced).
 async fn table_rows<T: Storage>(c: &mut Connection<T>, name: &[u8]) -> Result<Rows, T::Error> {
-    let arena = Arena::new(Scope::Statement, c.cfg.stmt_init, c.cfg.stmt_max);
+    let arena =
+        Arena::new(Scope::Statement, c.cfg.stmt_init, c.cfg.stmt_max).with_functions(&c.env.notes);
     let ca = &c.catalog_arena;
     let Some(t) = c.catalog.find_readable(ca, name) else {
         return Err(Error::Schema {

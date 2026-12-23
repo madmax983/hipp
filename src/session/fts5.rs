@@ -1380,7 +1380,8 @@ impl<S: Storage> Statement<'_, S> {
 
     /// Run SQL text `sql` (a SELECT) and return its rows.
     async fn ft_sql(&mut self, sql: &[u8]) -> Result<AVec<AVec<OwnedValue>>, S::Error> {
-        let arena = Arena::new(crate::error::Scope::Statement, 0, 1 << 20);
+        let arena = Arena::new(crate::error::Scope::Statement, 0, 1 << 20)
+            .with_functions(&self.conn.env.notes);
         let ast = crate::sql::parse::<S::Error>(sql, &arena, self.conn.lim())?;
         let Ast::Select(sel) = ast else {
             return Err(Error::Unsupported);

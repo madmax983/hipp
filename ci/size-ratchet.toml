@@ -220,9 +220,11 @@ justify_over = 4096
 # main (#9, PR #94): measured 522,356.
 # -208 B (Bolt): table interior pages measure and write divider
 # varints without a per-cell allocation (bolt_overflow).
-# +464 B (v0.17): `x.*` tells a subquery or CTE from a table of its
+# +104 B (v0.17, #67): layout (`query::resolve_agg` is its own function
+# so that `functions`, in xl, can share it).
+# +456 B (v0.17): `x.*` tells a subquery or CTE from a table of its
 # name (a wrong answer), and `"temp".t` is recognised quoted.
-ratchet = 522612
+ratchet = 522708
 budget = 524288
 statics_budget = 8192
 justify_over = 16384
@@ -434,19 +436,19 @@ justify_over = 16384
 # +16 B (Bolt): table interior pages measure and write divider
 # varints without a per-cell allocation (bolt_overflow instructions
 # -9.8% at n=1000, dhat blocks -59.0%); codegen shift, tiny -160 B.
-# +1,920 B (v0.17, #99): `max` stays without the `xl` leaf
+# +2,040 B (v0.17, #99): `max` stays without the `xl` leaf
 # `attach_index`. What remains: a TEMP `INSERT ... SELECT` with
 # parameters (refused before) and EXPLAIN QUERY PLAN of a TEMP write
 # main feeds (it printed nothing), a stored view's names printed as
 # the pin prints them (`view_cte`), and routed statements running
 # through `far::Lent` / `apart` in both builds.
-# +2,096 B (v0.17): other databases' and TEMP views read by CREATE
+# +4 B (v0.17, #67): layout (`query::resolve_agg` is its own function).
+# +2,496 B (v0.17): other databases' and TEMP views read by CREATE
 # TABLE ... AS and beside CTEs of their name, CTE scopes in the name
-# walk (wrong answers), and `full`'s +464 B.
-# +304 B (v0.17): a scalar subquery's affinity in an index probe (a
-# wrong answer), UPDATE / DELETE targets sought by one, and EXPLAIN
+# walk (wrong answers), `full`'s +456 B, a scalar subquery's affinity
+# in an index probe (a wrong answer), UPDATE / DELETE targets sought by one, and EXPLAIN
 # QUERY PLAN's changes() and whole-table DELETE.
-ratchet = 1046592
+ratchet = 1046812
 budget = 1048576
 statics_budget = 8192
 justify_over = 32768
@@ -637,16 +639,19 @@ justify_over = 32768
 # (+14,336 B over #9's figure).
 # -24 B (Bolt): table interior pages measure and write divider
 # varints without a per-cell allocation (bolt_overflow).
-# +8,568 B (v0.17, #99): the `attach_index` leaf (writes of attached
+# +9,128 B (v0.17, #99): the `attach_index` leaf (writes of attached
 # and TEMP tables plan their reads of other databases with those
 # databases' indexes and statistics and read them page by page
 # through their own pagers: `session::far`, `FarLink`), FROM
 # subqueries, views and CTEs over other databases' tables flattened,
 # UPDATE ... FROM flattened (`flatten_update`, +496 B)
-# and `max`'s +1,920 B.
-# +2,160 B (v0.17): `max`'s views and CTEs across databases.
-# +392 B (v0.17): `max`'s scalar subquery probes.
-ratchet = 1175396
+# and `max`'s +2,040 B.
+# +32,504 B (v0.17, #67): the `functions` leaf (application-defined
+# scalar, aggregate and window functions: registry, lookup, the REGEXP
+# and MATCH operators, flags, errors; ADR 0010). STATUS.md.
+# +2,360 B (v0.17): `max`'s views and CTEs across databases and scalar
+# subquery probes.
+ratchet = 1208268
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768
