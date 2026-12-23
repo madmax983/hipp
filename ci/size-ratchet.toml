@@ -223,7 +223,10 @@ justify_over = 4096
 # +104 B (v0.17, #67): layout (`query::resolve_agg` is its own function
 # so that `functions`, in xl, can share it).
 # +8 B (v0.17, JSON parity): layout only.
-ratchet = 522260
+# -264 B (v0.17, #67): `Storage::read_only` (a write to such a database
+# is refused before it starts) and no result columns for a PRAGMA that
+# sets a value. The step's write check, regrouped, is smaller. STATUS.md.
+ratchet = 521996
 budget = 524288
 statics_budget = 8192
 justify_over = 16384
@@ -443,7 +446,11 @@ justify_over = 16384
 # +4 B (v0.17, #67): layout (`query::resolve_agg` is its own function).
 # Merged with main (#67, PR #119): measured 1,047,084 (+4,808 B over
 # its figure).
-ratchet = 1047084
+# +184 B (v0.17, #67): `Storage::read_only` (a write to such a database
+# is refused before it starts) and no result columns for a PRAGMA that
+# sets a value. STATUS.md.
+# Merged (PR #122): measured 1,047,252.
+ratchet = 1047252
 budget = 1048576
 statics_budget = 8192
 justify_over = 32768
@@ -641,7 +648,11 @@ justify_over = 32768
 # and MATCH operators, flags, errors; ADR 0010). STATUS.md.
 # Merged with main (#67, PR #119): measured 1,203,652 (+6,872 B over
 # its figure).
-ratchet = 1203652
+# +128 B (v0.17, #67): `Storage::read_only` (a write to such a database
+# is refused before it starts) and no result columns for a PRAGMA that
+# sets a value. STATUS.md.
+# Merged (PR #122): measured 1,203,796.
+ratchet = 1203796
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768
