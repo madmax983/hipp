@@ -6,7 +6,7 @@ hipp = { git = "https://github.com/madmax983/hipp" }   # default features: std +
 hipp = { git = "https://github.com/madmax983/hipp", default-features = false, features = ["xl"] }
 ```
 
-**Budget:** 1.25 MiB of code on thumbv7em (ratchet 1,171,492 B). `no_std`.
+**Budget:** 1.25 MiB of code on thumbv7em (ratchet 1,203,652 B). `no_std`.
 It is the default profile.
 **Example:** [`examples/xl.rs`](../../examples/xl.rs).
 
@@ -14,7 +14,7 @@ It is the default profile.
 cargo run --example xl --no-default-features --features xl
 ```
 
-xl is [max](max.md) plus the four leaves that do not fit max's 1 MiB
+xl is [max](max.md) plus the five leaves that do not fit max's 1 MiB
 (ADR 0004):
 
 | feature | adds |
@@ -23,6 +23,7 @@ xl is [max](max.md) plus the four leaves that do not fit max's 1 MiB
 | `fts5_delete` | FTS5 deletes on `contentless_delete=1` tables (tombstone pages) and `secure-delete` |
 | `temp_triggers` | TEMP triggers on main tables: bodies that write main, TEMP and attached tables, undone together, committed through one super-journal |
 | `json_constraints` | `FROM json_each WHERE json = X`: the JSON table-valued functions take their arguments from constraints on their hidden columns |
+| `functions` | SQL functions the application defines: scalar, aggregate and window ones, in place of a built-in one if it likes, and the REGEXP operator |
 
 **The planner changes speed, never results.** Without it (in full and max)
 joins run in FROM order, each table read by its own best access path. OR
@@ -362,7 +363,49 @@ FROM (SELECT json, value FROM json_each) WHERE json = X`), and a `root`
 constraint in the ON clause of a RIGHT or FULL join whose call has its JSON
 argument. Without `json_constraints` (in max) all of them are refused.
 
+## Application-defined functions (`functions`)
+
+The application defines `initials(name)`, a deterministic scalar function,
+`regexp(pattern, text)`, which the REGEXP operator calls, and `product(x)`, an
+aggregate that also runs over a window. The
+[usage guide](../GUIDE.md#your-own-sql-functions-feature-functions) shows
+the Rust side:
+
+```sql
+CREATE TABLE author (id INTEGER PRIMARY KEY, name TEXT, books INTEGER);
+INSERT INTO author (name, books) VALUES ('Ursula Le Guin', 3), ('Iain Banks', 5), ('Octavia Butler', 4);
+CREATE INDEX author_initials ON author(initials(name));
+```
+
+```text
+sqlite> SELECT initials(name) FROM author ORDER BY id
+ULG
+IB
+OB
+sqlite> EXPLAIN QUERY PLAN SELECT name FROM author WHERE initials(name) = 'IB'
+`--SEARCH author USING INDEX author_initials (<expr>=?)
+sqlite> SELECT name FROM author WHERE initials(name) = 'IB'
+Iain Banks
+sqlite> SELECT name FROM author WHERE name REGEXP '^O'
+Octavia Butler
+sqlite> SELECT product(books) FROM author
+60
+sqlite> SELECT product(books) OVER (ORDER BY id ROWS 1 PRECEDING) FROM author
+3
+15
+20
+```
+
+Lookup, argument counts, flags and error messages follow SQLite. Without
+`functions` (in max) only the built-in functions exist, and REGEXP is a
+syntax error.
+
 ## Known differences
+
+A deterministic function called with constants runs once per row, where
+SQLite runs it once per statement. A GROUP BY term, or the argument of a
+min() / max(), may be computed twice for a row. Only a function that counts
+its calls can tell.
 
 xl's plans follow SQLite 3.54.1's planner. Remaining differences are listed
 in [`STATUS.md`](../../STATUS.md) under each unit's "Still open".

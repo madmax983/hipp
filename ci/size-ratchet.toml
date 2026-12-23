@@ -220,7 +220,10 @@ justify_over = 4096
 # main (#9, PR #94): measured 522,356.
 # -208 B (Bolt): table interior pages measure and write divider
 # varints without a per-cell allocation (bolt_overflow).
-ratchet = 522148
+# +104 B (v0.17, #67): layout (`query::resolve_agg` is its own function
+# so that `functions`, in xl, can share it).
+# +8 B (v0.17, JSON parity): layout only.
+ratchet = 522260
 budget = 524288
 statics_budget = 8192
 justify_over = 16384
@@ -437,7 +440,10 @@ justify_over = 16384
 # (`jsub`), lost by a GROUP BY's sorter and windows; `subtype()`; the
 # refusal of hidden-column constraints, which are the `xl` leaf
 # `json_constraints`.
-ratchet = 1046960
+# +4 B (v0.17, #67): layout (`query::resolve_agg` is its own function).
+# Merged with main (#67, PR #119): measured 1,047,084 (+4,808 B over
+# its figure).
+ratchet = 1047084
 budget = 1048576
 statics_budget = 8192
 justify_over = 32768
@@ -630,7 +636,12 @@ justify_over = 32768
 # varints without a per-cell allocation (bolt_overflow).
 # +7,216 B (v0.17, JSON parity): most of max's +4,688 B, and the leaf
 # `json_constraints` (`json_tvf::plan_json_cons`, the IN calls).
-ratchet = 1171492
+# +32,504 B (v0.17, #67): the `functions` leaf (application-defined
+# scalar, aggregate and window functions: registry, lookup, the REGEXP
+# and MATCH operators, flags, errors; ADR 0010). STATUS.md.
+# Merged with main (#67, PR #119): measured 1,203,652 (+6,872 B over
+# its figure).
+ratchet = 1203652
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768

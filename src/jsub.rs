@@ -83,6 +83,11 @@ fn passed(e: &mut RExpr, f: &mut dyn FnMut(&mut RExpr)) {
 
 /// Whether `e`'s value may carry the subtype (once `carry` ran).
 fn may(e: &mut RExpr) -> bool {
+    // (An application's function gives its result any subtype.)
+    #[cfg(feature = "functions")]
+    if matches!(e, RExpr::Scalar(ScalarFn::User(_), _)) {
+        return true;
+    }
     if let RExpr::Scalar(ScalarFn::Json(f), _) = e {
         return !f.blob && matches!(f.op, Op::EachValue | Op::Unmark | Op::Subtyped) || makes(*f);
     }

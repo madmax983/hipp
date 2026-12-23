@@ -126,13 +126,18 @@ fn if_null_row(src: usize, x: RExpr) -> RExpr {
 /// then given up).
 fn fill_expr(e: &mut RExpr, xs: &[RExpr], nested: bool) -> bool {
     let f = |x: &mut RExpr| fill_expr(x, xs, nested);
+    #[cfg(all(feature = "json", feature = "functions"))]
+    let user = matches!(e, RExpr::Scalar(crate::query::ScalarFn::User(_), _));
+    #[cfg(all(feature = "json", not(feature = "functions")))]
+    let user = false;
     #[cfg(feature = "json")]
-    let json = matches!(e, RExpr::Scalar(crate::query::ScalarFn::Json(j), _)
-    if j.op.reads_subtype()
-        || matches!(
-            j.op,
-            crate::json::Op::Frag | crate::json::Op::ObjFrag | crate::json::Op::Mark
-        ));
+    let json = user
+        || matches!(e, RExpr::Scalar(crate::query::ScalarFn::Json(j), _)
+        if j.op.reads_subtype()
+            || matches!(
+                j.op,
+                crate::json::Op::Frag | crate::json::Op::ObjFrag | crate::json::Op::Mark
+            ));
     match e {
         RExpr::Column(slot, ..) => {
             if let Some(c) = slot.checked_sub(SENT) {
