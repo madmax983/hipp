@@ -514,5 +514,9 @@ name = "bolt_overflow"
 required-features = ["full"]
 
 [[example]]
+name = "bolt_tree"
+required-features = ["full"]
+
+[[example]]
 name = "crash_writer"
 required-features = ["std"]

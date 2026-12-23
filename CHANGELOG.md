@@ -5,6 +5,19 @@ All notable changes to hipp. Versions follow the milestones in
 
 ## Unreleased (0.17)
 
+### Performance: a recursive CTE's step joins in SQLite's order
+
+- With `planner` (in `xl`, the default profile), the join planner now
+  orders a recursive CTE's reference to itself with the other sources, as
+  SQLite does. A step written `FROM org o JOIN tree t ON o.boss = t.id`
+  used to read all of `org` for every row of the tree; it now looks each
+  row up in the index, so the cost grows with the tree and not with its
+  square. `examples/bolt_tree` (new) runs 95% to 99% fewer instructions at
+  250 to 1,000 rows. With no usable index the step uses an automatic one.
+- As a result, a recursive CTE without an ORDER BY gives its rows in
+  SQLite's order, and EXPLAIN QUERY PLAN shows SQLite's plan, where hipp
+  kept the FROM order before.
+
 ### Performance: table interior pages are written without a per-cell allocation
 
 - Rewriting a table B-tree interior page (on every leaf split) used to

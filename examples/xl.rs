@@ -119,6 +119,38 @@ async fn join_order(db: &mut Db) {
         &["80"],
     )
     .await;
+    // A recursive CTE's own reference is ordered too: the step starts
+    // from the row it is given and seeks the index, though FROM names
+    // the table first.
+    exec_all(
+        db,
+        &[
+            "CREATE TABLE staff(id INTEGER PRIMARY KEY, boss INTEGER)",
+            "CREATE INDEX staff_boss ON staff(boss)",
+            "INSERT INTO staff VALUES (1,NULL),(2,1),(3,1),(4,2),(5,4)",
+        ],
+    )
+    .await;
+    plan(
+        db,
+        "WITH RECURSIVE t(id) AS (SELECT 1 UNION ALL SELECT s.id FROM staff s JOIN t ON s.boss = t.id) SELECT count(*) FROM t",
+        &[
+            "CO-ROUTINE t",
+            "SETUP",
+            "SCAN CONSTANT ROW",
+            "RECURSIVE STEP",
+            "SCAN t",
+            "SEARCH s USING COVERING INDEX staff_boss (boss=?)",
+            "SCAN t",
+        ],
+    )
+    .await;
+    check(
+        db,
+        "WITH RECURSIVE t(id) AS (SELECT 1 UNION ALL SELECT s.id FROM staff s JOIN t ON s.boss = t.id) SELECT count(*) FROM t",
+        &["5"],
+    )
+    .await;
 }
 
 async fn automatic_index(db: &mut Db) {

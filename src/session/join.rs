@@ -714,10 +714,10 @@ fn term_mask(t: &Term, bands: &[RefRange]) -> u64 {
 }
 
 /// Whether FROM source `sp` is one the join planner orders: a table
-/// of the main database, a virtual table, or a JSON table-valued
-/// function (v0.17); no RIGHT / FULL join.
+/// of the main database, a virtual table, a JSON table-valued
+/// function (v0.17), or a recursive reference; no RIGHT / FULL join.
 pub(super) fn join_source_ok(sp: &SourcePlan) -> bool {
-    if sp.kind.pads_left() || sp.rec != 0 {
+    if sp.kind.pads_left() {
         return false;
     }
     // (A table of another database read in place, v0.17 `attach`:
@@ -745,18 +745,15 @@ pub(super) fn join_source_ok(sp: &SourcePlan) -> bool {
 /// #60): the subquery's `nSelectRow` (`sel_rows`), which the pin
 /// copies to the source's table before it plans the reader. A VALUES
 /// clause flattened into the reader keeps the pin's default 200, which
-/// `sqlite3ExpandSubquery` set. Not a recursive reference, a
-/// table-valued function, or a shared (CTE) materialization (the pin's
-/// reused CTE keeps its own estimate path).
+/// `sqlite3ExpandSubquery` set, and so does a recursive reference
+/// (`withExpand`). Not a table-valued function, or a shared (CTE)
+/// materialization (the pin's reused CTE keeps its own estimate path).
 pub(super) fn sub_rows(sp: &SourcePlan) -> Option<i32> {
-    if sp.vclause {
+    if sp.vclause || sp.rec != 0 {
         return Some(crate::xplan::ROWS);
     }
     #[cfg(any(feature = "json", feature = "vtab"))]
     if sp.tvf != 0 {
-        return None;
-    }
-    if sp.rec != 0 {
         return None;
     }
     let d = sp.derived.as_deref()?;
@@ -1745,8 +1742,10 @@ impl<S: Storage> Connection<S> {
                 cross: sp.kind == crate::sql::JoinKind::Cross,
                 after: 0,
                 semi: sp.exists,
-                // (Not over a correlated subquery: `isCorrelated`.)
+                // (Not over a correlated subquery or a recursive
+                // reference: `isCorrelated`, `isRecursive`.)
                 auto_ok: sp.hint == crate::query::Hint::Any
+                    && sp.rec == 0
                     && sp.derived.as_deref().is_none_or(|d| d.uncorrelated),
                 // (Each subquery is a table of its own to the star-query
                 // test.)

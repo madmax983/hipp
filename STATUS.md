@@ -15,6 +15,43 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### Performance: a recursive CTE's step joins in the pin's order (2026-12-23)
+
+**Built** (`planner`, so `xl`). `join_source_ok` no longer refuses a
+recursive reference (`SourcePlan::rec`): `sub_rows` gives it 200, the
+`nRowLogEst` `withExpand` sets, and `JSrc::auto_ok` is false for it
+(`!pSrc->fg.isRecursive`). The core is then planned like any join, so
+`FROM org o JOIN tree t ON o.boss = t.id` scans `t` and seeks `org`
+instead of reading all of `org` for each queue row. Row order without an
+ORDER BY and EXPLAIN QUERY PLAN move to the pin's.
+
+**Evidence.** `examples/bolt_tree` (callgrind): -94.9% / -97.8% / -99.0%
+instructions at n = 250 / 500 / 1000, quadratic to linear; dhat blocks
+-98.5% at n = 500 (`docs/perf-baselines.md`). New test
+`cli_v17_join_order.rs` `recursive_reference_is_ordered`. The official
+shell could not be downloaded here, so the checks ran on the 3.54.1
+amalgamation of `libsqlite3-sys` 0.40.0. 1,000 generated recursive
+queries (one or two steps, two to four sources, LEFT / CROSS JOIN,
+VALUES and FROM subqueries, ANALYZE):
+
+| equal to 3.54.1 | before | after |
+|---|---|---|
+| rows, in order | 952 | 995 |
+| rows, as a set | 984 | 997 |
+| EXPLAIN QUERY PLAN | 209 | 785 |
+
+No query that matched before stopped matching. The remaining plan
+differences all have a FROM subquery or two recursive SELECTs.
+
+**Size**: tiny, full, max unchanged; xl -8 B.
+
+**Still open.** The step's automatic indexes are rebuilt for every queue
+row (`auto_rows`), where the pin builds them once per statement, so a
+tree with no index on its parent column still costs O(n²). Three of the
+1,000 queries return a wrong set of rows, before and after: two compare
+an affinity-less column with a TEXT one (as in #89), one shows `1` where
+the pin shows `1.0` in a recursive column.
+
 ### Parity: TEMP triggers on main tables (2026-12-14, issue #57, first part)
 
 **Built** (new `xl` leaf `temp_triggers` = `triggers` + `attach`; ADR

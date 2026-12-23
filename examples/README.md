@@ -13,6 +13,7 @@
 | [`bolt_workload.rs`](bolt_workload.rs) | full | the profiling workload behind [`docs/perf-baselines.md`](../docs/perf-baselines.md) |
 | [`bolt_lookup.rs`](bolt_lookup.rs) | full | a second profiling workload: prepared primary-key reads and a rowid-probing join |
 | [`bolt_overflow.rs`](bolt_overflow.rs) | full | a profiling workload of rows larger than a page: bound inserts that spill to overflow pages, then whole-row reads |
+| [`bolt_tree.rs`](bolt_tree.rs) | full | a profiling workload of recursive CTEs over a manager tree: subtrees, management chains, headcount per depth |
 | [`crash_writer.rs`](crash_writer.rs) | `std` | the crash-injection harness `tests/crash.rs` drives |
 
 The async-runtime examples live in their own crate, [`../runtimes`](../runtimes),

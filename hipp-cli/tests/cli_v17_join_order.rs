@@ -176,3 +176,36 @@ SELECT count(*) FROM json_each(t.j) CROSS JOIN t;
 EXPLAIN QUERY PLAN SELECT * FROM json_each(t.j) CROSS JOIN t;",
     );
 }
+
+/// A recursive reference is a source the planner orders: scanned at
+/// the pin's default estimate, never through an automatic index of its
+/// own, wherever FROM names it.
+#[test]
+fn recursive_reference_is_ordered() {
+    same(
+        "rec",
+        "CREATE TABLE org(id INTEGER PRIMARY KEY, boss INT, name TEXT COLLATE NOCASE, pay);
+CREATE TABLE edge(a, b); CREATE TABLE tag(k TEXT, id INT);
+WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<60)
+INSERT INTO org SELECT i, NULLIF((i+1)/3, 0), 'P'||(i*7%20), i*37%90 FROM n;
+WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<40)
+INSERT INTO edge SELECT i*5%13, i*11%13 FROM n;
+INSERT INTO tag SELECT 'p'||(id%20), id FROM org WHERE id%4=0;",
+        "EXPLAIN QUERY PLAN WITH RECURSIVE t(id,d) AS (SELECT 1, 0 UNION ALL SELECT o.id, d+1 FROM org o JOIN t ON o.boss = t.id) SELECT * FROM t;
+WITH RECURSIVE t(id,d) AS (SELECT 1, 0 UNION ALL SELECT o.id, d+1 FROM org o JOIN t ON o.boss = t.id) SELECT * FROM t;
+CREATE INDEX org_boss ON org(boss);
+EXPLAIN QUERY PLAN WITH RECURSIVE t(id,d) AS (SELECT 1, 0 UNION ALL SELECT o.id, d+1 FROM org o JOIN t ON o.boss = t.id) SELECT * FROM t;
+WITH RECURSIVE t(id,d) AS (SELECT 1, 0 UNION ALL SELECT o.id, d+1 FROM org o JOIN t ON o.boss = t.id) SELECT * FROM t;
+EXPLAIN QUERY PLAN WITH RECURSIVE c(id,b) AS (SELECT id, boss FROM org WHERE id = 57 UNION ALL SELECT o.id, o.boss FROM org o, c WHERE o.id = c.b) SELECT * FROM c;
+WITH RECURSIVE c(id,b) AS (SELECT id, boss FROM org WHERE id = 57 UNION ALL SELECT o.id, o.boss FROM org o, c WHERE o.id = c.b) SELECT * FROM c;
+EXPLAIN QUERY PLAN WITH RECURSIVE r(x) AS (SELECT 1 UNION SELECT b FROM edge, r WHERE a = x) SELECT * FROM r;
+WITH RECURSIVE r(x) AS (SELECT 1 UNION SELECT b FROM edge, r WHERE a = x) SELECT * FROM r;
+EXPLAIN QUERY PLAN WITH RECURSIVE t(id,d,k) AS (SELECT 1, 0, '' UNION ALL SELECT o.id, d+1, g.k FROM tag g, org o, t WHERE o.boss = t.id AND g.k = o.name) SELECT * FROM t;
+WITH RECURSIVE t(id,d,k) AS (SELECT 1, 0, '' UNION ALL SELECT o.id, d+1, o.name FROM org o LEFT JOIN tag g ON g.id = o.id JOIN t ON o.boss = t.id WHERE d < 3 ORDER BY 2 DESC, 1) SELECT * FROM t;
+EXPLAIN QUERY PLAN WITH RECURSIVE t(id) AS (SELECT 1 UNION ALL SELECT o.id FROM org o CROSS JOIN t ON o.boss = t.id) SELECT * FROM t;
+WITH RECURSIVE t(id) AS (SELECT 1 UNION ALL SELECT o.id FROM org o CROSS JOIN t ON o.boss = t.id) SELECT * FROM t;
+ANALYZE;
+EXPLAIN QUERY PLAN WITH RECURSIVE t(id) AS (SELECT 1 UNION ALL SELECT o.id FROM org o JOIN t ON o.boss = t.id WHERE o.pay > 3) SELECT * FROM t;
+WITH RECURSIVE t(id) AS (SELECT 1 UNION ALL SELECT o.id FROM org o JOIN t ON o.boss = t.id WHERE o.pay > 3) SELECT * FROM t;",
+    );
+}

@@ -623,7 +623,9 @@ justify_over = 32768
 # (+14,336 B over #9's figure).
 # -24 B (Bolt): table interior pages measure and write divider
 # varints without a per-cell allocation (bolt_overflow).
-ratchet = 1164276
+# -8 B (Bolt): the join planner orders a recursive CTE's reference
+# with the other sources (bolt_tree instructions -99.0% at n=1000).
+ratchet = 1164268
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768
