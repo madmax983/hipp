@@ -94,7 +94,7 @@ impl<S: Storage> Connection<S> {
             srcs.push(src);
             ScopeGroup::new(srcs, offsets.clone(), 0)
         };
-        let check = |r: &RExpr| -> Result<(), S::Error> {
+        let check = |r: &RExpr, part: &str| -> Result<(), S::Error> {
             if crate::query::has_sub(r) {
                 return Err(Error::Schema {
                     kind: SchemaKind::SubqueryInIndex,
@@ -112,9 +112,14 @@ impl<S: Storage> Connection<S> {
                 });
             }
             if crate::query::any_scalar(r, &crate::query::ScalarFn::nondeterministic) {
-                return Err(Error::Schema {
-                    kind: SchemaKind::NonDeterministic,
-                });
+                return Err(crate::error::named(
+                    arena,
+                    SchemaKind::NonDeterministic,
+                    &[
+                        b"non-deterministic functions prohibited in ",
+                        part.as_bytes(),
+                    ],
+                ));
             }
             Ok(())
         };
@@ -136,7 +141,7 @@ impl<S: Storage> Connection<S> {
                     crate::sql::parser::parse_expr_text::<S::Error>(owned.as_slice(), arena, lim)?;
                 let cur = scope(handle_bytes(ca, t.name), t.has_rowid());
                 let r = resolve_scoped::<S::Error>(&e, arena, &cur, &[], &mut refuse)?;
-                check(&r)?;
+                check(&r, "partial index WHERE clauses")?;
                 Some(r)
             }
         };
@@ -155,7 +160,7 @@ impl<S: Storage> Connection<S> {
             }
             let cur = scope(b"", false);
             let mut r = resolve_scoped::<S::Error>(&e, arena, &cur, &[], &mut refuse)?;
-            check(&r)?;
+            check(&r, "index expressions")?;
             if let RExpr::Collate(inner, _) = r {
                 r = *inner;
             }
@@ -186,12 +191,10 @@ impl<S: Storage> Connection<S> {
             exprs.push(e.map(|h| handle_bytes(ca, h)));
         }
         let filter = x.filter.map(|h| handle_bytes(ca, h));
-        Ok(Some(alloc::rc::Rc::new(self.compile_ext(
-            arena,
-            t,
-            exprs.as_slice(),
-            filter,
-        )?)))
+        let x = self
+            .compile_ext(arena, t, exprs.as_slice(), filter)
+            .map_err(|e| crate::error::stored(arena, e))?;
+        Ok(Some(alloc::rc::Rc::new(x)))
     }
 }
 
@@ -1677,6 +1680,7 @@ impl<S: Storage> Connection<S> {
                 src: first_src + i,
                 rowid_alias: sp.rowid_alias,
             };
+            let null_truth = null_truth();
             let mut conj: AVec<&RExpr> = AVec::new();
             #[cfg_attr(not(feature = "planner"), allow(unused_mut))]
             let mut truth: AVec<i32> = AVec::new();
@@ -1718,7 +1722,7 @@ impl<S: Storage> Connection<S> {
             };
             // (A lone source's never-NULL columns: `never_null_terms`.)
             if n == 1 {
-                never_null_terms(&mut conj, o.not_null_cols(t).as_slice(), base, &NULL_TRUTH);
+                never_null_terms(&mut conj, o.not_null_cols(t).as_slice(), base, &null_truth);
             }
             let ts = terms(conj.as_slice(), truth.as_slice(), &s, &avail);
             // The ORDER BY (or GROUP BY / DISTINCT) the loop may
@@ -2197,13 +2201,14 @@ impl<S: Storage> Connection<S> {
             src: 0,
             rowid_alias: t.rowid_alias,
         };
+        let null_truth = null_truth();
         let mut conj: AVec<&RExpr> = AVec::new();
         conjuncts(f, &mut conj);
         // `x IS [NOT] NULL` on a column that is never NULL is the
         // constant 0 / 1 (the pin's resolver, `sqlite3ExprCanBeNull`;
         // v0.17 fix, as `plan_join` does: `k IS NULL ORDER BY k` read
         // a covering index, its ORDER BY taken as satisfied).
-        never_null_terms(&mut conj, self.not_null_cols(t).as_slice(), 0, &NULL_TRUTH);
+        never_null_terms(&mut conj, self.not_null_cols(t).as_slice(), 0, &null_truth);
         #[cfg_attr(not(feature = "planner"), allow(unused_mut))]
         let mut truth: AVec<i32> = AVec::new();
         #[cfg(feature = "planner")]
@@ -2431,10 +2436,12 @@ impl<S: Storage> Connection<S> {
 }
 
 /// The constants `x IS NULL` / `x IS NOT NULL` become.
-static NULL_TRUTH: [RExpr; 2] = [
-    RExpr::Literal(OwnedValue::Integer(0)),
-    RExpr::Literal(OwnedValue::Integer(1)),
-];
+const fn null_truth() -> [RExpr; 2] {
+    [
+        RExpr::Literal(OwnedValue::Integer(0)),
+        RExpr::Literal(OwnedValue::Integer(1)),
+    ]
+}
 
 /// `x IS [NOT] NULL` on a column that is never NULL (`nn`, columns
 /// from slot `base`; the rowid) is the constant 0 / 1 (the pin's

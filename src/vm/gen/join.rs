@@ -1117,9 +1117,6 @@ impl<'p> G<'p, '_> {
             }
             Out::Sort(s, distinct) => {
                 compute(self);
-                for (j, (e, _)) in order_e.iter().enumerate() {
-                    self.val(e, cx, items.saturating_add(n.saturating_add(j) as u32));
-                }
                 // (A window query's keys are its terms' values, as
                 // today's `win_project_async` computes them.)
                 let cols = if self.win.is_some() {
@@ -1130,16 +1127,16 @@ impl<'p> G<'p, '_> {
                         self.qp.items.as_slice(),
                     )
                 };
-                for (j, col) in cols.iter().enumerate() {
-                    if let Some(i) = col {
-                        self.b.emit(
-                            Code::Copy,
-                            items.saturating_add(*i as u32),
-                            items.saturating_add(n.saturating_add(j) as u32),
-                            0,
-                            0,
-                            0,
-                        );
+                // A key that is a result column copies its value: the
+                // term is not computed twice.
+                for (j, (e, _)) in order_e.iter().enumerate() {
+                    let key = items.saturating_add(n.saturating_add(j) as u32);
+                    match cols.as_slice().get(j).copied().flatten() {
+                        Some(i) => {
+                            let i = items.saturating_add(i as u32);
+                            self.b.emit(Code::Copy, i, key, 0, 0, 0);
+                        }
+                        None => self.val(e, cx, key),
                     }
                 }
                 if let Some(e) = distinct {

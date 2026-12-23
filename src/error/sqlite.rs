@@ -78,6 +78,12 @@ impl ResultCode {
     /// `SQLITE_CONSTRAINT_DATATYPE`: a STRICT column's type.
     pub const CONSTRAINT_DATATYPE: Self = Self(19 | (12 << 8));
 
+    /// The result code with SQLite's integer value `code`.
+    #[must_use]
+    pub const fn from_raw(code: i32) -> Self {
+        Self(code)
+    }
+
     /// The code as SQLite's integer (`sqlite3_extended_errcode()`).
     #[must_use]
     pub const fn get(self) -> i32 {
@@ -235,6 +241,12 @@ impl SchemaKind {
                 C::ERROR,
                 "second argument to likelihood() must be a constant between 0.0 and 1.0",
             ),
+            #[cfg(feature = "functions")]
+            Self::Function { code } => (code, code.description()),
+            #[cfg(feature = "functions")]
+            Self::UnsafeFunction => (C::ERROR, "unsafe use of"),
+            #[cfg(feature = "functions")]
+            Self::FunctionDefinition => (C::MISUSE, "bad parameter or other API misuse"),
             #[cfg(feature = "sql")]
             Self::NonDeterministic => (
                 C::ERROR,

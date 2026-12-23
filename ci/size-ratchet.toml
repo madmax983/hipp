@@ -220,12 +220,14 @@ justify_over = 4096
 # main (#9, PR #94): measured 522,356.
 # -208 B (Bolt): table interior pages measure and write divider
 # varints without a per-cell allocation (bolt_overflow).
+# +104 B (v0.17, #67): layout (`query::resolve_agg` is its own function
+# so that `functions`, in xl, can share it).
 # +256 B (v0.17, #60 last part): a compound's merge key per core with
 # the ORDER BY's COLLATE, and a window class's keys taken from the
 # ORDER BY's calls too (ungated: `merge_member`, `window::class_keys`).
 # +8 B (v0.17 fix): a WITHOUT ROWID table's INTEGER PRIMARY KEY is
 # numbered after its UNIQUE sets (`dedupe_sets`).
-ratchet = 522412
+ratchet = 522516
 budget = 524288
 statics_budget = 8192
 justify_over = 16384
@@ -437,12 +439,14 @@ justify_over = 16384
 # +16 B (Bolt): table interior pages measure and write divider
 # varints without a per-cell allocation (bolt_overflow instructions
 # -9.8% at n=1000, dhat blocks -59.0%); codegen shift, tiny -160 B.
+# +4 B (v0.17, #67): layout (`query::resolve_agg` is its own function).
 # +2,280 B (v0.17, #60 last part): the `full` growth, and EXPLAIN QUERY
 # PLAN's nested compounds, view copies' select numbers and one
 # co-routine per window class with its partial sort (`session::eqp`).
 # +56 B (v0.17 fix): a WITHOUT ROWID table's INTEGER PRIMARY KEY is
 # numbered after its UNIQUE sets (`dedupe_sets`).
-ratchet = 1044608
+# +144 B: merged with main (#67, PR #119), layout.
+ratchet = 1044756
 budget = 1048576
 statics_budget = 8192
 justify_over = 32768
@@ -633,6 +637,9 @@ justify_over = 32768
 # (+14,336 B over #9's figure).
 # -24 B (Bolt): table interior pages measure and write divider
 # varints without a per-cell allocation (bolt_overflow).
+# +32,504 B (v0.17, #67): the `functions` leaf (application-defined
+# scalar, aggregate and window functions: registry, lookup, the REGEXP
+# and MATCH operators, flags, errors; ADR 0010). STATUS.md.
 # +17,112 B (v0.17, #60 last part): UNION ALL subqueries flattened into
 # their reader (`session::unfold`), subqueries read backwards, the
 # estimate of enclosing loops (`QLoop`), push-down with propagated
@@ -640,7 +647,8 @@ justify_over = 32768
 # and the `max` growth. STATUS.md.
 # +64 B (v0.17 fix): a WITHOUT ROWID table's INTEGER PRIMARY KEY is
 # numbered after its UNIQUE sets (`dedupe_sets`).
-ratchet = 1181452
+# Merged with main (#67, PR #119): measured 1,213,932.
+ratchet = 1213932
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768
