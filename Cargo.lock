@@ -530,6 +530,14 @@ name = "hipp"
 version = "0.16.0"
 
 [[package]]
+name = "hipp-capi"
+version = "0.16.0"
+dependencies = [
+ "cc",
+ "hipp",
+]
+
+[[package]]
 name = "hipp-cli"
 version = "0.16.0"
 dependencies = [

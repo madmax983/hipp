@@ -222,7 +222,10 @@ justify_over = 4096
 # varints without a per-cell allocation (bolt_overflow).
 # +104 B (v0.17, #67): layout (`query::resolve_agg` is its own function
 # so that `functions`, in xl, can share it).
-ratchet = 522252
+# -264 B (v0.17, #67): `Storage::read_only` (a write to such a database
+# is refused before it starts) and no result columns for a PRAGMA that
+# sets a value. The step's write check, regrouped, is smaller. STATUS.md.
+ratchet = 521988
 budget = 524288
 statics_budget = 8192
 justify_over = 16384
@@ -435,11 +438,14 @@ justify_over = 16384
 # varints without a per-cell allocation (bolt_overflow instructions
 # -9.8% at n=1000, dhat blocks -59.0%); codegen shift, tiny -160 B.
 # +4 B (v0.17, #67): layout (`query::resolve_agg` is its own function).
+# +184 B (v0.17, #67): `Storage::read_only` (a write to such a database
+# is refused before it starts) and no result columns for a PRAGMA that
+# sets a value. STATUS.md.
 # +968 B (v0.17, #62): statements that change the schema flush an fts5
 # table's pending terms inside a transaction (the pin's xSavepoint),
 # EXPLAIN QUERY PLAN prints an OR of full-text searches as MULTI-INDEX
 # OR, and dbstat / fts5vocab tables can be renamed.
-ratchet = 1043220
+ratchet = 1043356
 budget = 1048576
 statics_budget = 8192
 justify_over = 32768
@@ -633,6 +639,9 @@ justify_over = 32768
 # +32,504 B (v0.17, #67): the `functions` leaf (application-defined
 # scalar, aggregate and window functions: registry, lookup, the REGEXP
 # and MATCH operators, flags, errors; ADR 0010). STATUS.md.
+# +128 B (v0.17, #67): `Storage::read_only` (a write to such a database
+# is refused before it starts) and no result columns for a PRAGMA that
+# sets a value. STATUS.md.
 # +110,808 B (v0.17, #62): the `fts4` leaf (FTS3 / FTS4: tokenizers,
 # options, query language and cursor, segment reader / writer /
 # incremental merge, snippet / offsets / matchinfo, integrity check,
@@ -640,7 +649,7 @@ justify_over = 32768
 # +2,300 B: the two leaves together (merge): a full-text query and
 # its auxiliary functions keep working beside an application's own
 # `match` or `snippet`, +472 B, and one more variant in each dispatch.
-ratchet = 1309888
+ratchet = 1309912
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768
