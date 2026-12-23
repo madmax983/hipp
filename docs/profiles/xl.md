@@ -78,6 +78,26 @@ LEFT JOINs that cannot produce NULL rows are simplified to inner joins.
 Virtual tables and JSON table-valued functions join by their `xBestIndex`
 costs.
 
+A recursive CTE's own reference is ordered too. The recursive step below
+names the table first, but starts from the row it is given and seeks the
+index, so walking a tree does not read the whole table once per row:
+
+```text
+sqlite> CREATE TABLE staff(id INTEGER PRIMARY KEY, boss INTEGER)
+sqlite> CREATE INDEX staff_boss ON staff(boss)
+sqlite> INSERT INTO staff VALUES (1,NULL),(2,1),(3,1),(4,2),(5,4)
+sqlite> EXPLAIN QUERY PLAN WITH RECURSIVE t(id) AS (SELECT 1 UNION ALL SELECT s.id FROM staff s JOIN t ON s.boss = t.id) SELECT count(*) FROM t
+`--CO-ROUTINE t
+`--SETUP
+`--SCAN CONSTANT ROW
+`--RECURSIVE STEP
+`--SCAN t
+`--SEARCH s USING COVERING INDEX staff_boss (boss=?)
+`--SCAN t
+sqlite> WITH RECURSIVE t(id) AS (SELECT 1 UNION ALL SELECT s.id FROM staff s JOIN t ON s.boss = t.id) SELECT count(*) FROM t
+5
+```
+
 ## Automatic indexes and Bloom filters
 
 `CROSS JOIN` pins `product` first. With no index on `orders.product`, the

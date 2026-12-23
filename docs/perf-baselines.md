@@ -1240,3 +1240,39 @@ the reference first and seeks `org_boss`.
 Twice the people cost four times the instructions. dhat, n=500:
 8,810,082 blocks / 7,850,030,616 B, peak 416,823 B. Checksums: 564078 /
 1606037 / 5031029.
+
+### After: the join planner orders the recursive reference
+
+`join_source_ok` accepts a recursive reference and `sub_rows` gives it
+the pin's estimate for one, 200 (`withExpand`); it takes no automatic
+index of its own (`isRecursive`). The step then scans the reference's one
+row and seeks `org_boss` (or the rowid, for the management chains), as
+SQLite does. Workload checksums are unchanged.
+
+| n    | Ir before      | Ir after      | Δ Ir        |
+|------|----------------|---------------|-------------|
+| 250  | 1,662,163,796  | 84,938,440    | **-94.89%** |
+| 500  | 6,417,879,061  | 142,973,602   | **-97.77%** |
+| 1000 | 26,355,850,722 | 267,924,696   | **-98.98%** |
+| 2000 | not run        | 533,077,559   |             |
+| 4000 | not run        | 1,122,601,506 |             |
+
+Twice the people now cost about twice the instructions. dhat, n=500:
+8,810,082 → 134,398 blocks (**-98.5%**), 7,850,030,616 → 81,831,807 B
+(**-99.0%**), peak 416,823 → 339,099 B.
+
+With no index on the parent column the step probes an automatic index
+and is still quadratic: hipp rebuilds that index for every queue row,
+where SQLite builds it once per statement (`OP_Once`). It costs less than
+the nested scan it replaces. The `hipp` shell, `FROM r JOIN org o` over a
+three-way tree with shuffled ids:
+
+| n   | Ir before     | Ir after      | Δ Ir   |
+|-----|---------------|---------------|--------|
+| 250 | 412,982,007   | 307,000,270   | -25.7% |
+| 500 | 1,582,584,820 | 1,164,146,977 | -26.4% |
+
+A step that already named the reference first and had an index is
+unchanged (within 0.8% at n = 250 to 1000).
+
+Size gates: tiny, full and max unchanged; xl -8 B.
