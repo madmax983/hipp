@@ -744,3 +744,13 @@ CREATE VIRTUAL TABLE t USING fts5(a) ;; INSERT INTO t VALUES('x') ;; SELECT * FR
 CREATE TABLE t(a) ;; CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT RAISE(FAIL, NEW.a || ' bad'); END ;; INSERT INTO t VALUES(7)	-	7 bad
 CREATE TABLE t(a) ;; CREATE TRIGGER r AFTER INSERT ON t BEGIN INSERT INTO gone VALUES(1); END ;; ALTER TABLE t RENAME TO z	-	error in trigger r: no such table: main.gone
 CREATE TABLE t(a) ;; CREATE TRIGGER r AFTER INSERT ON t BEGIN DELETE FROM gone; END ;; ALTER TABLE t RENAME COLUMN a TO b	-	error in trigger r: no such table: main.gone
+CREATE TABLE t(a) ;; CREATE TABLE u(a) ;; SELECT 1 FROM t JOIN u ON a=1	-	ambiguous column name: a
+CREATE TABLE t(a) ;; CREATE TABLE u(a) ;; SELECT * FROM t LEFT JOIN u ON abs(zz)	-	no such column: zz
+CREATE TABLE t(a) ;; CREATE TABLE u(a) ;; SELECT * FROM t JOIN u ON nofn(t.a)	-	no such function: nofn
+CREATE TABLE t(a) ;; CREATE TABLE u(a) ;; SELECT * FROM t JOIN u ON count(*)>1	-	misuse of aggregate function count()
+CREATE TABLE t(a) ;; CREATE TABLE u(a) ;; SELECT * FROM t JOIN u ON t.a IN (SELECT zz FROM t)	41	no such column: zz
+CREATE TABLE t(a CHECK("a"<>7)) ;; INSERT INTO t VALUES(7)	-	CHECK constraint failed: a
+CREATE TABLE t(a, CHECK([a]<>7)) ;; INSERT INTO t VALUES(7)	-	CHECK constraint failed: a
+CREATE TABLE t(a CHECK('it''s'=a)) ;; INSERT INTO t VALUES(7)	-	CHECK constraint failed: it's
+CREATE TABLE t(a, CONSTRAINT 'q r' CHECK(a<>7)) ;; INSERT INTO t VALUES(7)	-	CHECK constraint failed: q r
+CREATE TABLE t(a, b) ;; CREATE INDEX i ON t(a+1) ;; ALTER TABLE t DROP COLUMN a	-	error in index i after drop column: no such column: a

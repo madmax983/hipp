@@ -38,7 +38,7 @@ database) was stored (`attach`). `REINDEX nosuch.x` is
 **Evidence.** Of 896 probed statements (435 of them the main list, where
 277 differed on main), 70 still differ in message, offset or in whether
 they fail, most of them probes that lack a set-up statement in one of the
-two engines. `tests/fixtures/error_text_v17.tsv` holds the 742 statements
+two engines. `tests/fixtures/error_text_v17.tsv` holds the 752 statements
 that agree, with the 3.54.1 amalgamation's message and offset (through
 apsw 3.54.1.0); `tests/error_text_v17.rs` runs each on hipp, and each on
 the pin's shell. Also there: a note never outlives its error, routed
@@ -50,7 +50,7 @@ source with `xtask/src/oracle.rs`'s options): all green, after
 `tests/query.rs` took the duplicate view's error at prepare.
 
 **Size.** tiny -16 B, full +144 B, max +652 B (the
-trigger and REINDEX fixes, codegen), xl +49,128 B. Justification for xl: over
+trigger and REINDEX fixes, codegen), xl +49,296 B. Justification for xl: over
 200 messages, each a format string and its call; the leaf is past what
 `max` has left (6 KB), so it is xl's, which stays 95 KB inside its
 1.25 MiB budget. Two helpers
@@ -58,9 +58,13 @@ that parsed with an error type of `()` had added a second copy of the
 parser (24 KB); they use the caller's now.
 
 **Honest gaps.**
-- Offsets: an out-of-range ORDER BY term has none; a misuse or unknown
-  column in JOIN ON, and a cross-database name in a trigger body, have one
-  the pin lacks; statements with a TEMP keyword have none.
+- Offsets: an out-of-range ORDER BY term has none; a cross-database name
+  in a trigger body has one the pin lacks; statements with a TEMP keyword
+  have none. `full` and `max` also place a name in JOIN ON, which the pin
+  does not, and name a CHECK that starts with a quoted name by its whole
+  text (`"a"<>7`, the pin: `a`).
+- Another text: dropping the last ordinary column beside generated ones
+  (the pin: `must have at least one non-generated column`).
 - Another text: `CREATE INDEX i ON x.t(a)` and `main.x.*` (the token named
   in the syntax error), `a REGEXP b` (a syntax error, not `no such
   function: REGEXP`), `unknown function: f()` in a DEFAULT or an added

@@ -198,6 +198,16 @@ impl Notes {
         self.say(key, None, format_args!("{what}{}", super::Nm(text)));
     }
 
+    /// The error being raised has no place on the pin.
+    #[cfg(feature = "error_text")]
+    pub(crate) fn unplace(&self) {
+        if let Ok(mut i) = self.0.try_borrow_mut()
+            && let Some(n) = &mut i.note
+        {
+            n.2 = None;
+        }
+    }
+
     /// Whether `b` lies in the text being prepared.
     #[cfg(feature = "error_text")]
     pub(crate) fn text_before(&self, b: &[u8]) -> Option<usize> {

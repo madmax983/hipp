@@ -7169,9 +7169,29 @@ impl<S: Storage> Connection<S> {
             }
             let mut cond = using.next().cloned().flatten();
             if let Some(on) = &s.on {
+                // (The pin's ON nodes keep their join where others keep
+                // their offset, so only a subquery's error is placed.)
+                #[cfg(feature = "error_text")]
+                let r = {
+                    let mut inner = false;
+                    let mut sub = |s: &SelectStmt, c: &_, e: &[_]| {
+                        let p = planner(s, c, e);
+                        inner = p.is_err();
+                        p
+                    };
+                    let r = resolve_scoped::<S::Error>(on, arena, cur, enclosing, &mut sub);
+                    if r.is_err() && !inner {
+                        self.env.notes.unplace();
+                    }
+                    r?
+                };
+                #[cfg(not(feature = "error_text"))]
                 let r = resolve_scoped::<S::Error>(on, arena, cur, enclosing, &mut *planner)?;
                 if has_agg(&r) {
-                    return Err(agg_unsupported(arena, on, &[], false));
+                    let e = agg_unsupported(arena, on, &[], false);
+                    #[cfg(feature = "error_text")]
+                    self.env.notes.unplace();
+                    return Err(e);
                 }
                 let later = RefRange {
                     w: (

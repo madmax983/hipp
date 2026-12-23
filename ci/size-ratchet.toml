@@ -632,11 +632,11 @@ justify_over = 32768
 # (+14,336 B over #9's figure).
 # -24 B (Bolt): table interior pages measure and write divider
 # varints without a per-cell allocation (bolt_overflow).
-# +49,128 B (v0.17, rest of #54): the `error_text` leaf, the pin's text
+# +49,296 B (v0.17, rest of #54): the `error_text` leaf, the pin's text
 # and offset for every error (over 200 format strings and their calls,
 # the FTS5 and ALTER wordings, offsets in routed statements).
 # Justified in STATUS.md.
-ratchet = 1213404
+ratchet = 1213572
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768
