@@ -51,6 +51,7 @@
 use crate::agg::SumCtx;
 use crate::arena::AVec;
 use crate::error::SchemaKind;
+use crate::query::Calls;
 use crate::query::{AggKind, RExpr, truthy};
 use crate::record::{Affinity, OwnedValue, apply_affinity, compare_values};
 use crate::sql::ast::{FrameExclude, FrameUnit};
@@ -733,6 +734,7 @@ pub fn compute(
     calls: &[&RExpr],
     inputs: &[AVec<AVec<OwnedValue>>],
     enc: crate::record::TextEnc,
+    fns: Calls<'_>,
 ) -> Result<(AVec<usize>, AVec<AVec<OwnedValue>>), SchemaKind> {
     let n = inputs.len();
     let mut perm: AVec<usize> = AVec::with_capacity(n);
@@ -825,6 +827,7 @@ pub fn compute(
                 rows,
                 &mut res,
                 enc,
+                fns,
             )?;
             lo = hi;
         }
@@ -844,6 +847,7 @@ fn run_partition(
     rows: &[usize],
     res: &mut AVec<AVec<OwnedValue>>,
     enc: crate::record::TextEnc,
+    calls: Calls<'_>,
 ) -> Result<(), SchemaKind> {
     let mut okeys: AVec<&[OwnedValue]> = AVec::with_capacity(rows.len());
     for &u in rows {
@@ -889,6 +893,7 @@ fn run_partition(
         gno: gno.as_slice(),
         gbounds: gbounds.as_slice(),
         enc,
+        calls,
     };
     let full = rc.frame.exclude != FrameExclude::None;
     let mut sink = |ev: Ev| -> Result<(), SchemaKind> {
@@ -903,8 +908,8 @@ fn run_partition(
         order: rc.order.as_slice(),
         keys: okeys.as_slice(),
         offsets: (
-            eval_offset(rc.frame.start.offset())?,
-            eval_offset(rc.frame.end.offset())?,
+            eval_offset(rc.frame.start.offset(), calls)?,
+            eval_offset(rc.frame.end.offset(), calls)?,
         ),
         ins: 0,
         newest: None,
@@ -919,17 +924,30 @@ fn run_partition(
         re: Reg::None,
         out: &mut sink,
     };
-    sim.run(rows.len())
+    sim.run(rows.len())?;
+    // (The pin finalizes each window aggregate as its partition ends.)
+    #[cfg(feature = "functions")]
+    for m in ms.as_mut_slice() {
+        if let Some(run) = m.user.take() {
+            run.finish()?;
+        }
+    }
+    Ok(())
 }
 
 /// A frame offset's value (a constant expression, evaluated
 /// against no row).
-fn eval_offset(e: Option<&RExpr>) -> Result<Option<OwnedValue>, SchemaKind> {
+fn eval_offset(e: Option<&RExpr>, calls: Calls<'_>) -> Result<Option<OwnedValue>, SchemaKind> {
     let Some(e) = e else {
         return Ok(None);
     };
     let empty = crate::query::RowData::empty();
-    match crate::query::eval_body::<()>(e, &crate::query::Ctx::of(&empty)) {
+    let ctx = crate::query::Ctx::of(&empty);
+    #[cfg(feature = "functions")]
+    let ctx = ctx.with_calls(calls);
+    #[cfg(not(feature = "functions"))]
+    let _ = calls;
+    match crate::query::eval_body::<()>(e, &ctx) {
         Ok(v) => Ok(Some(v)),
         Err(crate::error::Error::Schema { kind }) => Err(kind),
         Err(_) => Err(SchemaKind::FrameStartOffset),
@@ -949,6 +967,8 @@ struct Part<'a> {
     gbounds: &'a [(usize, usize)],
     /// The database's text encoding (its BINARY order).
     enc: crate::record::TextEnc,
+    /// The connection's application-defined functions.
+    calls: Calls<'a>,
 }
 
 impl Part<'_> {
@@ -1499,6 +1519,10 @@ struct Member<'a> {
     /// inverted): the running extremum, the first of equal values
     /// kept (the pin's `minmaxStep`).
     best: Option<OwnedValue>,
+    /// An application's window function, once a row or a value has
+    /// started it.
+    #[cfg(feature = "functions")]
+    user: Option<crate::function::Running<'a>>,
 }
 
 impl<'a> Member<'a> {
@@ -1514,7 +1538,36 @@ impl<'a> Member<'a> {
             gc: Concat::default(),
             ntile: 0,
             best: None,
+            #[cfg(feature = "functions")]
+            user: None,
         }
+    }
+
+    /// Step (`Some(false)`), take back (`Some(true)`) the row at
+    /// `pos`, or read the value of (`None`) an application's window
+    /// function.
+    #[cfg(feature = "functions")]
+    fn user(
+        &mut self,
+        f: crate::function::UserFn,
+        part: &Part<'a>,
+        pos: usize,
+        inv: Option<bool>,
+    ) -> Result<OwnedValue, SchemaKind> {
+        let run = match &mut self.user {
+            Some(r) => r,
+            None => {
+                let notes = part.calls.notes.ok_or(SchemaKind::MisusedWindow)?;
+                self.user.insert(crate::function::Running::new(f, notes)?)
+            }
+        };
+        let args = part.kids(pos, self.i).get(..self.call.nargs).unwrap_or(&[]);
+        match inv {
+            Some(false) => run.step(args)?,
+            Some(true) => run.inverse(args)?,
+            None => return run.value(),
+        }
+        Ok(OwnedValue::Null)
     }
 
     /// Whether the row at `pos` passes the call's FILTER.
@@ -1537,7 +1590,7 @@ impl<'a> Member<'a> {
     fn event(
         &mut self,
         ev: Ev,
-        part: &Part<'_>,
+        part: &Part<'a>,
         full: bool,
         res: &mut AVec<AVec<OwnedValue>>,
     ) -> Result<(), SchemaKind> {
@@ -1583,7 +1636,7 @@ impl<'a> Member<'a> {
     }
 
     /// The aggregate step (`inv`: the inverse) of the row at `pos`.
-    fn step(&mut self, part: &Part<'_>, pos: usize, inv: bool) -> Result<(), SchemaKind> {
+    fn step(&mut self, part: &Part<'a>, pos: usize, inv: bool) -> Result<(), SchemaKind> {
         if self.call.func == WinFn::Ntile && !inv && self.steps == 1 {
             self.ntile = crate::query::int_value(&self.arg(part, pos, 0));
             if self.ntile <= 0 {
@@ -1595,6 +1648,10 @@ impl<'a> Member<'a> {
         };
         if !self.passes(part, pos) {
             return Ok(());
+        }
+        #[cfg(feature = "functions")]
+        if let AggKind::User(f) = kind {
+            return self.user(f, part, pos, Some(inv)).map(drop);
         }
         let x = self.arg(part, pos, 0);
         // A UTF-16 database's group_concat / sum read as the pin's
@@ -1630,6 +1687,9 @@ impl<'a> Member<'a> {
                     self.gc.step(&x, sep);
                 }
             }
+            // (Handled above.)
+            #[cfg(feature = "functions")]
+            AggKind::User(_) => {}
             // Folded over the frame when its value is read.
             #[cfg(feature = "json")]
             AggKind::Json(_) => {}
@@ -1704,7 +1764,7 @@ impl<'a> Member<'a> {
             }
             rows.push(r);
         }
-        crate::agg::fold::<()>(&p, rows, part.enc).map_err(|e| match e {
+        crate::agg::fold::<()>(&p, rows, part.enc, part.calls).map_err(|e| match e {
             crate::error::Error::Schema { kind } => kind,
             _ => SchemaKind::IntegerOverflow,
         })
@@ -1751,12 +1811,21 @@ impl<'a> Member<'a> {
 
     /// The call's value for the row at `pos`, `ins` rows buffered
     /// (the incremental engine).
-    fn value(&self, part: &Part<'_>, pos: usize, ins: usize) -> Result<OwnedValue, SchemaKind> {
+    fn value(&mut self, part: &Part<'a>, pos: usize, ins: usize) -> Result<OwnedValue, SchemaKind> {
         let n = part.rows.len();
         let (lo, hi) = (self.invs, self.steps);
         let unbounded = self.call.frame.start.kind() == 0;
         Ok(match self.call.func {
             WinFn::Agg(kind) => match kind {
+                #[cfg(feature = "functions")]
+                AggKind::User(f) => {
+                    let v = self.user(f, part, pos, None)?;
+                    #[cfg(feature = "utf16")]
+                    if part.enc != crate::record::TextEnc::Utf8 {
+                        return Ok(crate::agg::result16(kind, v));
+                    }
+                    v
+                }
                 AggKind::Count => OwnedValue::Integer(self.count),
                 AggKind::Sum | AggKind::Total | AggKind::Avg => self.sum.finish(kind)?,
                 #[cfg(feature = "utf16")]
@@ -1846,7 +1915,7 @@ impl<'a> Member<'a> {
     /// The pin's full scan (a frame with EXCLUDE): a fresh
     /// aggregate over the frame's rows, in order, minus the
     /// excluded ones.
-    fn full_scan(&self, part: &Part<'_>, pos: usize) -> Result<OwnedValue, SchemaKind> {
+    fn full_scan(&mut self, part: &Part<'a>, pos: usize) -> Result<OwnedValue, SchemaKind> {
         let ex = self.call.frame.exclude;
         let mut poss: AVec<usize> = AVec::new();
         for p in self.invs..self.steps {
@@ -2059,7 +2128,22 @@ pub fn resolve_call<E>(
     }
     // The function and its argument count.
     let n = args.len();
-    let (func, lo, hi) = match WinFn::builtin(name) {
+    #[cfg(feature = "functions")]
+    let user = match crate::query::user_fn::<E>(arena, name, n)? {
+        Some((f, crate::function::Shape::Window)) => Some((WinFn::Agg(AggKind::User(f)), n, n)),
+        Some(_) => {
+            return Err(crate::error::named_at(
+                arena,
+                SchemaKind::NotWindowFunction,
+                &[name, b"() may not be used as a window function"],
+                name,
+            ));
+        }
+        None => None,
+    };
+    #[cfg(not(feature = "functions"))]
+    let user: Option<(WinFn, usize, usize)> = None;
+    let (func, lo, hi) = match user.or_else(|| WinFn::builtin(name)) {
         Some(b) => b,
         None => match crate::query::agg_kind(name) {
             Some(AggKind::Min | AggKind::Max) if n > 1 => {

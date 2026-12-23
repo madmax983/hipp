@@ -70,6 +70,8 @@ pub mod error;
 pub mod fts5;
 #[cfg(feature = "sql")]
 pub mod func;
+#[cfg(feature = "functions")]
+pub mod function;
 #[cfg(feature = "json")]
 pub mod json;
 #[cfg(feature = "math")]
@@ -111,6 +113,8 @@ pub mod xmulti;
 pub mod xplan;
 
 pub use error::{Error, ParseKind, ResultCode, SchemaKind, Scope};
+#[cfg(feature = "functions")]
+pub use function::{Aggregate, Context, FunctionError, FunctionFlags, WindowAggregate};
 pub use record::{OwnedValue, Value};
 pub use session::{
     ArenaStats, Config, Connection, IndexMeta, Statement, Step, TableMeta, ViewMeta,

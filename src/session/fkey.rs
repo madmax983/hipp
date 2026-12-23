@@ -2434,7 +2434,8 @@ impl<'c, S: Storage> Statement<'c, S> {
                 Scope::Statement,
                 self.conn.cfg.stmt_init,
                 self.conn.cfg.stmt_max,
-            );
+            )
+            .with_functions(&self.conn.env.notes);
             let ast = Self::fk_action_ast(f, p, act, oldv.as_slice(), new, &arena)?;
             self.conn.fk.next = self.conn.fk.site(&Prog::Act(f.id, new.is_some()), 0);
             let r = self.conn.fk_program(arena, ast).await;
@@ -2771,7 +2772,8 @@ impl<'c, S: Storage> Statement<'c, S> {
             Scope::Statement,
             self.conn.cfg.stmt_init,
             self.conn.cfg.stmt_max,
-        );
+        )
+        .with_functions(&self.conn.env.notes);
         let ast = crate::sql::parse::<S::Error>(sql.as_slice(), &arena, self.conn.lim())?;
         self.conn.fk.ignore = true;
         let plan = self.conn.plan(&arena, &ast);

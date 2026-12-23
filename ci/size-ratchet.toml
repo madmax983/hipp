@@ -220,12 +220,14 @@ justify_over = 4096
 # main (#9, PR #94): measured 522,356.
 # -208 B (Bolt): table interior pages measure and write divider
 # varints without a per-cell allocation (bolt_overflow).
-# +572 B (v0.17 small SQL gaps, ungated wrong answers and refusals;
+# +104 B (v0.17, #67): layout (`query::resolve_agg` is its own function
+# so that `functions`, in xl, can share it).
+# +628 B (v0.17 small SQL gaps, ungated wrong answers and refusals;
 # STATUS.md): TRUE / FALSE as column names, `x IS TRUE`, INSERT ...
 # SELECT writing row by row, CREATE TABLE AS's placeholder row, NUL text
 # as a number, compound ORDER BY expressions, `IN ((SELECT ..) + 0, ..)`,
 # aggregates over a subquery owned further out, unread FROM subqueries.
-ratchet = 522720
+ratchet = 522880
 budget = 524288
 statics_budget = 8192
 justify_over = 16384
@@ -437,11 +439,12 @@ justify_over = 16384
 # +16 B (Bolt): table interior pages measure and write divider
 # varints without a per-cell allocation (bolt_overflow instructions
 # -9.8% at n=1000, dhat blocks -59.0%); codegen shift, tiny -160 B.
-# +1,460 B (v0.17 small SQL gaps; STATUS.md): full's +572 B, and UPDATE
+# +4 B (v0.17, #67): layout (`query::resolve_agg` is its own function).
+# +1,412 B (v0.17 small SQL gaps; STATUS.md): full's +628 B, and UPDATE
 # ... FROM / WITH on a view, NEW / OLD names out of a trigger's VALUES, a
 # subquery's aggregate beside a window call, and an alias's subquery
 # moving with its access paths (`remap_expr` for `shift_expr`).
-ratchet = 1043732
+ratchet = 1043688
 budget = 1048576
 statics_budget = 8192
 justify_over = 32768
@@ -632,10 +635,13 @@ justify_over = 32768
 # (+14,336 B over #9's figure).
 # -24 B (Bolt): table interior pages measure and write divider
 # varints without a per-cell allocation (bolt_overflow).
-# +5,288 B (v0.17 small SQL gaps; STATUS.md): max's +1,460 B and the
+# +32,504 B (v0.17, #67): the `functions` leaf (application-defined
+# scalar, aggregate and window functions: registry, lookup, the REGEXP
+# and MATCH operators, flags, errors; ADR 0010). STATUS.md.
+# +7,656 B (v0.17 small SQL gaps; STATUS.md): max's +1,412 B and the
 # `nested_from` leaf (parenthesised joins: the source list in
 # parentheses, the columns' origins, `*` and name lookup through them).
-ratchet = 1169564
+ratchet = 1204436
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768

@@ -178,7 +178,8 @@ fn tvf_cols(name: &[u8]) -> Option<AVec<Col>> {
 /// Name `table`'s (or view's) columns in database `c`, `None` when it
 /// has no such object. `view` names a view from its text (`Namer::view`).
 fn lookup<T: Storage>(c: &Connection<T>, name: &[u8]) -> Option<Found> {
-    let arena = Arena::new(Scope::Statement, c.cfg.stmt_init, c.cfg.stmt_max);
+    let arena =
+        Arena::new(Scope::Statement, c.cfg.stmt_init, c.cfg.stmt_max).with_functions(&c.env.notes);
     let rows = c.table_info_rows(&arena, name, true).ok()?;
     if rows.is_empty() {
         return None;
@@ -568,7 +569,8 @@ impl<'a, S: Storage> Namer<'a, S> {
             return None;
         }
         let cfg = &self.conn.cfg;
-        let arena = Arena::new(Scope::Statement, cfg.stmt_init, cfg.stmt_max);
+        let arena = Arena::new(Scope::Statement, cfg.stmt_init, cfg.stmt_max)
+            .with_functions(&self.conn.env.notes);
         let ast = crate::sql::parse::<()>(sql, &arena, self.conn.lim()).ok()?;
         let Ast::CreateView {
             columns, select, ..
@@ -803,7 +805,8 @@ impl<S: Storage> Statement<'_, S> {
     fn text_cols(&self) -> AVec<Col> {
         let text = handle_bytes(&self.arena, self.sql_text);
         let cfg = &self.conn.cfg;
-        let arena = Arena::new(Scope::Statement, cfg.stmt_init, cfg.stmt_max);
+        let arena = Arena::new(Scope::Statement, cfg.stmt_init, cfg.stmt_max)
+            .with_functions(&self.conn.env.notes);
         let lim = self.conn.lim();
         #[cfg(feature = "params")]
         let ast = crate::sql::parse_params::<()>(text, &arena, lim).map(|(a, _)| a);

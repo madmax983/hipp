@@ -481,6 +481,18 @@ fn lexical_may_abort<E>(sql: &[u8], arena: &Arena) -> bool {
             }
             continue;
         }
+        // (An application's function is a call unless every one of the
+        // name is an aggregate.)
+        #[cfg(feature = "functions")]
+        if let Some(Tok::Ident(h, _)) = t.get(i).map(|x| x.tok)
+            && let Some(f) = arena.functions()
+            && let Some(aggregates) = f.functions.only_aggregates(handle_bytes(arena, h))
+        {
+            if aggregates {
+                continue;
+            }
+            return true;
+        }
         if word(i).is_some_and(|w| NOT_CALLS.iter().any(|k| eq_ci(w, k))) {
             continue;
         }
