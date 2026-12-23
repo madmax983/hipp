@@ -28,6 +28,13 @@ const DEFINES: [&str; 8] = [
     "-DSQLITE_ENABLE_PERCENTILE",
 ];
 
+/// SQLite's library as an object file beside the oracle shell, for the
+/// C interface's comparison (`cargo xtask capi`).
+#[must_use]
+pub fn object(oracle: &Path) -> PathBuf {
+    oracle.with_file_name("sqlite3-library.o")
+}
+
 /// The amalgamation's download URL.
 #[must_use]
 pub fn url() -> String {
@@ -35,7 +42,8 @@ pub fn url() -> String {
 }
 
 /// Builds the oracle into `out` (default `../hipp-design/oracle`), unless
-/// a pinned build is already there. Needs `curl`, `openssl`, `unzip` and
+/// a pinned build is already there: the CLI shell, and the library alone
+/// as an object ([`object`]). Needs `curl`, `openssl`, `unzip` and
 /// a C compiler (`$CC`, else `cc`).
 ///
 /// # Errors
@@ -45,7 +53,8 @@ pub fn build(root: &Path, out: Option<&Path>) -> Result<PathBuf> {
     let out = out.map_or_else(|| util::default_oracle_dir(root), Path::to_path_buf);
     fs::create_dir_all(&out)?;
     let bin = out.join("sqlite3");
-    if util::oracle_is_pin(&bin) {
+    let library = object(&bin);
+    if util::oracle_is_pin(&bin) && library.exists() {
         println!(
             "oracle already built: {}",
             sh::cmd(&bin).arg("--version").output()?.trim()
@@ -82,6 +91,16 @@ pub fn build(root: &Path, out: Option<&Path>) -> Result<PathBuf> {
         .path()
         .join(format!("sqlite-amalgamation-{VERSION_NUM}"));
     let cc = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
+    // (Threadsafe, as SQLite's library is by default; the CLI's options
+    // otherwise.)
+    sh::cmd(&cc)
+        .args(["-O2", "-c", "-DSQLITE_THREADSAFE=1"])
+        .args(&DEFINES[1..])
+        .arg(src.join("sqlite3.c"))
+        .arg("-o")
+        .arg(&library)
+        .echo()
+        .run()?;
     sh::cmd(cc)
         .arg("-O2")
         .arg(format!("-I{}", src.display()))
@@ -127,6 +146,11 @@ mod tests {
             "https://www.sqlite.org/2026/sqlite-amalgamation-3540100.zip"
         );
         assert_eq!(SHA3_256.len(), 64);
+        assert_eq!(DEFINES[0], "-DSQLITE_THREADSAFE=0");
+        assert_eq!(
+            object(Path::new("/o/sqlite3")),
+            Path::new("/o/sqlite3-library.o")
+        );
         assert!(VERSION_NUM.starts_with("354"));
         assert!(util::ORACLE_VERSION.starts_with("3.54."));
     }
