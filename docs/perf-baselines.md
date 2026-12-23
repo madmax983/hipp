@@ -1208,3 +1208,35 @@ of them need a real SQLite oracle (pin version, parser-stack messages,
 documented differences, the pin's freeblock layout).
 
 Size gates: tiny -160 B, full -208 B, max +16 B (a codegen shift), xl -24 B.
+
+## A recursive CTE's step joins in FROM order (baseline at 0101587)
+
+Workload: `examples/bolt_tree.rs` (new). It loads an organisation of n
+people (`org(id, boss, name, pay)`, an index on `boss`) through one
+prepared INSERT, then runs 27 recursive CTEs over it: the whole tree
+with depths, five managers' teams, twenty management chains, and the
+headcount per depth. The recursive SELECTs are written the usual way,
+the table first: `FROM org o JOIN tree t ON o.boss = t.id`.
+`MemStorage`, release with debuginfo:
+
+```
+CARGO_PROFILE_RELEASE_DEBUG=true cargo build --release --example bolt_tree
+valgrind --tool=callgrind --callgrind-out-file=cg.out target/release/examples/bolt_tree 1000
+valgrind --tool=dhat target/release/examples/bolt_tree 500
+callgrind_annotate --inclusive=yes cg.out | grep exec_subplan_core_n
+```
+
+The join planner declines a core that reads a recursive reference
+(`join_source_ok`), so the step keeps its FROM order: for each row taken
+from the queue it reads all of `org` and tests every row. SQLite scans
+the reference first and seeks `org_boss`.
+
+| n    | total Ir       | `exec_subplan_core_n` incl. (the steps) |
+|------|----------------|-----------------------------------------|
+| 250  | 1,662,163,796  | 1,608,494,207 (96.77%)                  |
+| 500  | 6,417,879,061  | 6,343,231,902 (98.84%)                  |
+| 1000 | 26,355,850,722 | 26,230,099,298 (99.52%)                 |
+
+Twice the people cost four times the instructions. dhat, n=500:
+8,810,082 blocks / 7,850,030,616 B, peak 416,823 B. Checksums: 564078 /
+1606037 / 5031029.
