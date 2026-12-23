@@ -3733,7 +3733,9 @@ impl<'a> Parser<'a> {
                         || self.is_kw(n, b"BETWEEN")
                         || (cfg!(feature = "sql")
                             && (self.is_kw(n, b"GLOB") || self.is_kw(n, b"NULL")))
-                        || (cfg!(feature = "fts5") && self.is_kw(n, b"MATCH"))
+                        || (cfg!(any(feature = "fts5", feature = "functions"))
+                            && self.is_kw(n, b"MATCH"))
+                        || (cfg!(feature = "functions") && self.is_kw(n, b"REGEXP"))
                     {
                         BP_EQ
                     } else {
@@ -3750,7 +3752,8 @@ impl<'a> Parser<'a> {
                 .iter()
                 .any(|k| eq_ci(b, k))
                     || (cfg!(feature = "sql") && eq_ci(b, b"GLOB"))
-                    || (cfg!(feature = "fts5") && eq_ci(b, b"MATCH"))
+                    || (cfg!(any(feature = "fts5", feature = "functions")) && eq_ci(b, b"MATCH"))
+                    || (cfg!(feature = "functions") && eq_ci(b, b"REGEXP"))
                 {
                     BP_EQ
                 } else if cfg!(feature = "sql") && eq_ci(b, b"COLLATE") {
@@ -3947,6 +3950,14 @@ impl<'a> Parser<'a> {
         if self.eat_kw(b"IN") {
             return self.expr_in::<E>(l, neg);
         }
+        // The operator is a call of the function it names, as written
+        // (`functions`: the application may define its own, whose error
+        // is placed there).
+        #[cfg(feature = "sql")]
+        let op_name = match self.cur().tok {
+            Tok::Ident(h, false) => h,
+            _ => return Err(perr(self.cur().offset, ParseKind::UnexpectedToken)),
+        };
         if self.eat_kw(b"LIKE") {
             // `expr likeop expr [ESCAPE expr]`: the pin's
             // `like(pattern, x[, escape])` function node.
@@ -3959,10 +3970,14 @@ impl<'a> Parser<'a> {
                 let esc = self.operand::<E>(4, BP_REL)?;
                 self.node::<E>(lh.max(rh), lk & rk)?;
                 self.negated::<E>(neg)?;
-                return self.pattern_call::<E>(b"like", r, l, Some(esc), neg);
+                return self.pattern_call::<E>(op_name, r, l, Some(esc), neg);
             }
             self.node::<E>(lh, lk)?;
             self.negated::<E>(neg)?;
+            #[cfg(feature = "functions")]
+            if self.redefined(b"like", 2) {
+                return self.pattern_call::<E>(op_name, r, l, None, neg);
+            }
             return Ok(Expr::Like(Box::new(l), Box::new(r), neg));
         }
         // `x [NOT] GLOB p` (v0.16, `sql`): the pin's
@@ -3972,16 +3987,33 @@ impl<'a> Parser<'a> {
             let r = self.operand::<E>(2, BP_REL)?;
             self.node::<E>(lh, lk)?;
             self.negated::<E>(neg)?;
-            return self.pattern_call::<E>(b"glob", r, l, None, neg);
+            return self.pattern_call::<E>(op_name, r, l, None, neg);
         }
         // `x [NOT] MATCH q` (v0.16, `fts5`): the pin's `match(q, x)`
         // call, which only a full-text table's constraint consumes.
-        #[cfg(feature = "fts5")]
+        #[cfg(any(feature = "fts5", feature = "functions"))]
         if self.eat_kw(b"MATCH") {
             let r = self.operand::<E>(2, BP_REL)?;
             self.node::<E>(lh, lk)?;
             self.negated::<E>(neg)?;
-            return self.pattern_call::<E>(b"match", r, l, None, neg);
+            return self.pattern_call::<E>(op_name, r, l, None, neg);
+        }
+        // `x [NOT] REGEXP p` (`functions`): the pin's `regexp(p, x)`
+        // call, a function only the application defines. (Its grammar
+        // takes an ESCAPE too, as a third argument.)
+        #[cfg(feature = "functions")]
+        if self.eat_kw(b"REGEXP") {
+            let r = self.operand::<E>(2, BP_REL)?;
+            let (mut h, mut k) = (lh, lk);
+            let esc = if self.eat_kw(b"ESCAPE") {
+                (h, k) = (h.max(self.eh), k & self.ek);
+                Some(self.operand::<E>(4, BP_REL)?)
+            } else {
+                None
+            };
+            self.node::<E>(h, k)?;
+            self.negated::<E>(neg)?;
+            return self.pattern_call::<E>(op_name, r, l, esc, neg);
         }
         if self.eat_kw(b"BETWEEN") {
             // The lower bound runs to the BETWEEN's own AND; the
@@ -4144,13 +4176,22 @@ impl<'a> Parser<'a> {
         self.expr_unary::<E>()
     }
 
+    /// Whether the application defined its own function for a call of
+    /// `name` with `n` arguments (`functions`).
+    #[cfg(feature = "functions")]
+    fn redefined(&self, name: &[u8], n: usize) -> bool {
+        self.arena
+            .functions()
+            .is_some_and(|f| f.functions.find(name, n) != crate::function::Found::No)
+    }
+
     /// A LIKE ... ESCAPE / GLOB operator as the pin's function
     /// call (v0.16, `sql`): `name(pattern, subject[, escape])`,
     /// wrapped in NOT for the negated form.
     #[cfg(feature = "sql")]
     fn pattern_call<E>(
         &mut self,
-        name: &[u8],
+        name: ABytes,
         pattern: Expr,
         subject: Expr,
         escape: Option<Expr>,
@@ -4163,7 +4204,7 @@ impl<'a> Parser<'a> {
             args.push(e);
         }
         let call = Expr::Func {
-            name: self.arena.alloc_copy_handle(name)?,
+            name,
             distinct: false,
             star: false,
             args,
@@ -4371,18 +4412,20 @@ impl<'a> Parser<'a> {
                 {
                     return Err(perr(t.offset, ParseKind::UnexpectedToken));
                 }
-                // Function call: ident followed by '('.
-                if !quoted
+                // Function call: ident followed by '('. (A quoted name
+                // calls a function too, never CAST or RAISE: taken with
+                // `functions`, for the size of the profiles without it.)
+                if (cfg!(feature = "functions") || !quoted)
                     && matches!(
                         self.toks.as_slice().get(self.pos + 1).map(|t| t.tok),
                         Some(Tok::LParen)
                     )
                 {
-                    if eq_ci(handle_bytes(self.arena, h), b"CAST") {
+                    if !quoted && eq_ci(handle_bytes(self.arena, h), b"CAST") {
                         return self.expr_cast::<E>();
                     }
                     #[cfg(feature = "triggers")]
-                    if eq_ci(handle_bytes(self.arena, h), b"RAISE") {
+                    if !quoted && eq_ci(handle_bytes(self.arena, h), b"RAISE") {
                         return self.expr_raise::<E>();
                     }
                     return self.expr_call::<E>(h);
@@ -5246,8 +5289,17 @@ impl<'a> Parser<'a> {
         fn constant(r: &[Expr], arena: &Arena) -> bool {
             !r.iter().any(|e| {
                 crate::rules::expr_any(e, &mut |x| match x {
-                    Expr::Func { name, clause, .. } => {
+                    #[cfg_attr(not(feature = "functions"), allow(unused_variables))]
+                    Expr::Func {
+                        name, clause, args, ..
+                    } => {
                         let n = handle_bytes(arena, *name);
+                        #[cfg(feature = "functions")]
+                        if let Some(f) = arena.functions()
+                            && f.functions.varies(n, args.len())
+                        {
+                            return true;
+                        }
                         clause.is_some()
                             || [
                                 &b"random"[..],

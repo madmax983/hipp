@@ -11,7 +11,7 @@ tiny  ⊂  full  ⊂  max  ⊂  xl
 |---|---|---|---|---|
 | cargo | `default-features = false` | `features = ["full"]` | `features = ["max"]` | `features = ["xl"]` (default, with `std`) |
 | code budget (thumbv7em, `opt-level = "z"`, LTO) | 128 KiB | 512 KiB | 1 MiB | 1.25 MiB |
-| ratchet (CI fails above it) | 77,464 B | 522,292 B | 1,042,924 B | 1,213,572 B |
+| ratchet (CI fails above it) | 77,464 B | 522,420 B | 1,042,864 B | 1,245,432 B |
 | example | [`tiny.rs`](../../examples/tiny.rs) | [`full.rs`](../../examples/full.rs) | [`max.rs`](../../examples/max.rs) | [`xl.rs`](../../examples/xl.rs) |
 
 The ratchet figures are the ceilings in
@@ -61,6 +61,7 @@ identically.
 | Journal modes MEMORY / TRUNCATE / PERSIST, exclusive locking mode | `journal_modes` | | | ✓ | ✓ |
 | `function_list`, `module_list`, `pragma_list`, `compile_options` | `pragma_lists` | | | ✓ | ✓ |
 | Cost-based join order, automatic indexes, Bloom filters, MULTI-INDEX OR, skip-scan, flattener | `planner` | | | | ✓ |
+| Application-defined SQL functions (scalar, aggregate, window), the REGEXP operator | `functions` | | | | ✓ |
 | FTS5 contentless-delete tombstones, secure-delete | `fts5_delete` | | | | ✓ |
 | `FileStorage`, system clock and zone, VACUUM INTO a file | `std` | add to any profile | | | |
 

@@ -1472,7 +1472,7 @@ impl Vm {
                 #[cfg(feature = "sql")]
                 let v = crate::query::fold_named::<()>(&p, rows, enc, env)?;
                 #[cfg(not(feature = "sql"))]
-                let v = crate::agg::fold::<()>(&p, rows, enc)?;
+                let v = crate::agg::fold::<()>(&p, rows, enc, env.calls())?;
                 *reg_mut(&mut self.regs, op.p2)? = v;
                 Flow::Next
             }
@@ -1777,12 +1777,13 @@ impl Vm {
                 for u in w.units.as_mut_slice() {
                     ins.push(core::mem::take(&mut u.ins));
                 }
-                let (order, vals) = crate::window::compute(refs.as_slice(), ins.as_slice(), enc)
-                    .map_err(|kind| {
-                        #[cfg(feature = "error_text")]
-                        crate::window::note_fault(&env.notes, refs.as_slice(), kind);
-                        Error::Schema { kind }
-                    })?;
+                let (order, vals) =
+                    crate::window::compute(refs.as_slice(), ins.as_slice(), enc, env.calls())
+                        .map_err(|kind| {
+                            #[cfg(feature = "error_text")]
+                            crate::window::note_fault(&env.notes, refs.as_slice(), kind);
+                            Error::Schema { kind }
+                        })?;
                 w.order = order;
                 w.vals = vals;
                 w.next = 0;

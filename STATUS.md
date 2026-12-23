@@ -35,10 +35,16 @@ database) was stored (`attach`). `REINDEX nosuch.x` is
 `UnknownDatabase`, not `ReindexTarget` (same result code). An FTS5
 `NEAR(a b, "3")` was accepted.
 
+Beside `functions`: a misused application-defined aggregate is named, and
+an expression planned where it stands in a CREATE is still the schema's
+for DIRECTONLY (`Notes::set_rule`). `f(1) FILTER (...)` of an unknown `f`
+is an unknown function, and `sum(*)` a wrong argument count (in every
+profile).
+
 **Evidence.** Of 896 probed statements (435 of them the main list, where
 277 differed on main), 70 still differ in message, offset or in whether
 they fail, most of them probes that lack a set-up statement in one of the
-two engines. `tests/fixtures/error_text_v17.tsv` holds the 752 statements
+two engines. `tests/fixtures/error_text_v17.tsv` holds the 758 statements
 that agree, with the 3.54.1 amalgamation's message and offset (through
 apsw 3.54.1.0); `tests/error_text_v17.rs` runs each on hipp, and each on
 the pin's shell. Also there: a note never outlives its error, routed
@@ -49,10 +55,10 @@ shell's lines, context included, with the pin's byte for byte.
 source with `xtask/src/oracle.rs`'s options): all green, after
 `tests/query.rs` took the duplicate view's error at prepare.
 
-**Size.** tiny -16 B, full +144 B, max +652 B (the
-trigger and REINDEX fixes, codegen), xl +49,296 B. Justification for xl: over
+**Size.** tiny -16 B, full +168 B, max +588 B (the
+trigger and REINDEX fixes, codegen), xl +48,652 B. Justification for xl: over
 200 messages, each a format string and its call; the leaf is past what
-`max` has left (6 KB), so it is xl's, which stays 95 KB inside its
+`max` has left (6 KB), so it is xl's, which stays 65 KB inside its
 1.25 MiB budget. Two helpers
 that parsed with an error type of `()` had added a second copy of the
 parser (24 KB); they use the caller's now.
@@ -66,9 +72,9 @@ parser (24 KB); they use the caller's now.
 - Another text: dropping the last ordinary column beside generated ones
   (the pin: `must have at least one non-generated column`).
 - Another text: `CREATE INDEX i ON x.t(a)` and `main.x.*` (the token named
-  in the syntax error), `a REGEXP b` (a syntax error, not `no such
-  function: REGEXP`), `unknown function: f()` in a DEFAULT or an added
-  CHECK, an aggregate in VACUUM INTO / ATTACH / DEFAULT, the hint for a
+  in the syntax error), `unknown function: f()` in an added CHECK (a
+  generated column that calls it is refused, the pin adds it),
+  `highlight(1, 2) FILTER (...)`, an aggregate in VACUUM INTO / ATTACH / DEFAULT, the hint for a
   name holding a quote (`"it""s"`), `CREATE VIEW` reading a database that
   does not exist, `CREATE INDEX temp.i`, `CREATE TRIGGER ... ON temp.t`,
   writes to dbstat, `pragma_foreign_key_check()`, `PRAGMA
@@ -76,13 +82,56 @@ parser (24 KB); they use the caller's now.
   two errors in one CREATE TABLE.
 - Accepted where the pin refuses: `UNIQUE(a,(a))`, `ON CONFLICT DO UPDATE
   SET` of a generated column, ADD COLUMN `b AS (b)`. Refused where the pin
-  accepts: `INSERT` into a table whose VIRTUAL column calls `date('now')`
+  accepts: `VALUES(sum(1))` of one row, `INSERT` into a table whose VIRTUAL column calls `date('now')`
   (the pin fails when it is read).
 - Refused where the pin accepts: ALTER TABLE beside a trigger that calls
   an unknown function (the pin's rename does not resolve functions).
 - Phase: a module argument's error and ALTER's `after add column` errors
   come from `prepare` in hipp and from the first `step` on the pin; a
   foreign key mismatch from `PRAGMA foreign_key_check` the reverse.
+
+### Parity: application-defined SQL functions (2026-12-22, issue #67, one part)
+
+**Built** (new `xl` leaf `functions` = `sql`; ADR 0010). `src/function.rs`
+holds the registry and the public types; `session/functions` the
+`Connection` methods. The registry sits in the connection's `Notes`, which
+every statement arena points to, so the parser (LIKE / GLOB / REGEXP /
+MATCH as calls) and the resolver (`query::resolve_named`, ahead of the
+built-in lookup) see it. A call resolves to `ScalarFn::User` or
+`AggKind::User`; the executors reach its body through `Calls`, an empty type
+without the feature. Aggregates fold through `agg`, windows through
+`window` with the pin's step / inverse / value / final protocol. A name read
+from a database file's schema is told from the statement's own by its address
+(`Notes::in_schema`), which is what DIRECTONLY needs.
+
+**Evidence.** `tests/functions_user_v17.rs`:
+`fixtures/functions/cases.txt` holds 393 statements in 20 sections
+(lookup, replaced and removed built-ins, operators, every clause, call counts,
+aggregates, windows, failures and rollback, the schema under each flag, TEMP
+and attached databases, foreign keys, UTF-16, missing functions).
+`expected.txt` holds the 3.54.1 pin's answers, written by
+`fixtures/functions/pin.py` (apsw 3.54.1.0), and hipp must give the same
+rows, extended codes and messages, with the tree executor and with `vm`.
+Unit-style tests cover the limits, conversions, error codes, failures in each
+aggregate call, subtypes, the lifetime of a closure and `function_list`.
+`examples/xl.rs` checks the documented output.
+
+**Size.** tiny +0, full +104 B, max +4 B (layout: the aggregate half of the
+resolver is its own function), xl +32,504 B (the leaf: the registry, the
+resolver and window paths, one more variant wherever scalar and aggregate
+kinds are matched). About 2.7% of xl's code, inside its 1.25 MiB budget.
+
+**Honest gaps.**
+- A deterministic call with constant arguments runs once per row (the pin:
+  once per statement). A GROUP BY term is computed again for the group's
+  output, and a min() / max() argument again for the bare columns' row. A
+  function that counts its calls, or `random()`, shows it.
+- A table with a generated column whose function is missing cannot be read
+  at all; the pin reads its other columns.
+- No `sqlite3_get_auxdata`, and an aggregate's result carries no subtype.
+  When a statement fails, a running aggregate is dropped, not finished.
+- `INNOCUOUS` has no effect until `PRAGMA trusted_schema` exists.
+- The rest of #67 (custom collations next) is separate.
 
 ### Parity: TEMP triggers on main tables (2026-12-14, issue #57, first part)
 

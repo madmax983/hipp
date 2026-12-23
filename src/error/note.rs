@@ -93,7 +93,13 @@ impl core::fmt::Write for Sink {
 /// The notes one connection (and its TEMP and attached databases)
 /// share.
 #[derive(Default)]
-pub(crate) struct Notes(RefCell<Inner>);
+pub(crate) struct Notes {
+    inner: RefCell<Inner>,
+    /// The application-defined functions, which those databases share
+    /// the same way.
+    #[cfg(feature = "functions")]
+    pub(crate) functions: crate::function::Registry,
+}
 
 #[derive(Default)]
 struct Inner {
@@ -105,6 +111,14 @@ struct Inner {
     /// statement arena's copy), whose names are handles into it:
     /// `note_at` turns a name's address into its offset.
     base: (usize, usize),
+    /// That text runs on the TEMP database, whose objects the
+    /// application made itself (`Notes::in_schema`).
+    #[cfg(feature = "functions")]
+    temp: bool,
+    /// That text defines a schema object, whose expression is being
+    /// planned where it stands (`rules::parse_rule`).
+    #[cfg(all(feature = "functions", feature = "error_text"))]
+    rule: bool,
     /// What the last call failed with (`None`: it succeeded).
     last: Option<Error<()>>,
     /// That call's SQL text (a parse error's message quotes it).
@@ -148,7 +162,7 @@ fn joined(parts: &[&[u8]]) -> Option<AVec<u8>> {
 impl Notes {
     /// Record the full message of the `kind` error being raised.
     pub(crate) fn note(&self, kind: SchemaKind, parts: &[&[u8]]) {
-        if let Ok(mut i) = self.0.try_borrow_mut() {
+        if let Ok(mut i) = self.inner.try_borrow_mut() {
             i.note = joined(parts).map(|m| (schema_key(kind), m, None));
         }
     }
@@ -157,11 +171,10 @@ impl Notes {
     /// `sqlite3RecordErrorOffsetOfExpr`): when `name` lies in the text
     /// being prepared, its offset there is kept too.
     pub(crate) fn note_at(&self, kind: SchemaKind, parts: &[&[u8]], name: &[u8]) {
-        if let Ok(mut i) = self.0.try_borrow_mut() {
+        if let Ok(mut i) = self.inner.try_borrow_mut() {
             let (start, len) = i.base;
             let at = (name.as_ptr() as usize).wrapping_sub(start);
             let off = (len > 0 && at < len).then_some(at);
-
             i.note = joined(parts).map(|m| (schema_key(kind), m, off));
         }
     }
@@ -170,7 +183,7 @@ impl Notes {
     /// at `at` when it lies in the text being prepared.
     #[cfg(feature = "error_text")]
     pub(crate) fn say(&self, key: Key, at: Option<&[u8]>, text: core::fmt::Arguments<'_>) {
-        if let Ok(mut i) = self.0.try_borrow_mut() {
+        if let Ok(mut i) = self.inner.try_borrow_mut() {
             let (start, len) = i.base;
             let off = at
                 .map(|n| (n, (n.as_ptr() as usize).wrapping_sub(start)))
@@ -188,7 +201,7 @@ impl Notes {
         let Some(key) = Key::of(e) else {
             return;
         };
-        let inner = match self.0.try_borrow_mut() {
+        let inner = match self.inner.try_borrow_mut() {
             Ok(mut i) => i.note.take().filter(|n| n.0 == key).map(|n| n.1),
             Err(_) => return,
         };
@@ -201,7 +214,7 @@ impl Notes {
     /// The error being raised has no place on the pin.
     #[cfg(feature = "error_text")]
     pub(crate) fn unplace(&self) {
-        if let Ok(mut i) = self.0.try_borrow_mut()
+        if let Ok(mut i) = self.inner.try_borrow_mut()
             && let Some(n) = &mut i.note
         {
             n.2 = None;
@@ -211,7 +224,7 @@ impl Notes {
     /// Whether `b` lies in the text being prepared.
     #[cfg(feature = "error_text")]
     pub(crate) fn text_before(&self, b: &[u8]) -> Option<usize> {
-        let i = self.0.try_borrow().ok()?;
+        let i = self.inner.try_borrow().ok()?;
         let o = (b.as_ptr() as usize).wrapping_sub(i.base.0);
         (o < i.base.1).then_some(o)
     }
@@ -219,13 +232,36 @@ impl Notes {
     /// The length of the text being prepared.
     #[cfg(feature = "error_text")]
     pub(crate) fn text_len(&self) -> usize {
-        self.0.try_borrow().map_or(0, |i| i.base.1)
+        self.inner.try_borrow().map_or(0, |i| i.base.1)
+    }
+
+    /// Reword the note of a call that resolved to no function, or to
+    /// none for its argument count, as the pin's code generator does:
+    /// `unknown function: f()`, at no offset (`error::stored`).
+    #[cfg(feature = "functions")]
+    pub(crate) fn unknown_function(&self, kind: SchemaKind) {
+        let Ok(mut i) = self.inner.try_borrow_mut() else {
+            return;
+        };
+        let Some((k, m, _)) = &i.note else { return };
+        let name = match kind {
+            SchemaKind::UnknownFunction => m.as_slice().strip_prefix(b"no such function: "),
+            SchemaKind::WrongArgumentCount => m
+                .as_slice()
+                .strip_prefix(b"wrong number of arguments to function ")
+                .and_then(|m| m.strip_suffix(b"()")),
+            _ => None,
+        };
+        if let Some(name) = name.filter(|_| *k == schema_key(kind)) {
+            let m = joined(&[b"unknown function: ", name, b"()"]);
+            i.note = m.map(|m| (schema_key(kind), m, None));
+        }
     }
 
     /// `prepare` plans `sql` (the statement arena's copy): names in it
     /// get offsets (`note_at`).
     pub(crate) fn set_base(&self, sql: &[u8]) {
-        if let Ok(mut i) = self.0.try_borrow_mut() {
+        if let Ok(mut i) = self.inner.try_borrow_mut() {
             i.base = (sql.as_ptr() as usize, sql.len());
         }
     }
@@ -234,7 +270,7 @@ impl Notes {
     /// database's name cut (`None`: it is done).
     #[cfg(feature = "error_text")]
     pub(crate) fn set_outer(&self, sql: Option<&[u8]>) {
-        if let Ok(mut i) = self.0.try_borrow_mut() {
+        if let Ok(mut i) = self.inner.try_borrow_mut() {
             i.outer = sql.and_then(|s| joined(&[s]));
         }
     }
@@ -243,7 +279,7 @@ impl Notes {
     /// before byte `at` of `inner`, the text being prepared.
     #[cfg(feature = "error_text")]
     pub(crate) fn cut_before(&self, inner: &[u8], at: usize) -> Option<bool> {
-        let i = self.0.try_borrow().ok()?;
+        let i = self.inner.try_borrow().ok()?;
         let outer = i.outer.as_ref()?.as_slice();
         let t = outer.get(..outer_at(inner, outer, at)?)?.trim_ascii_end();
         let t = match t.split_last() {
@@ -253,10 +289,47 @@ impl Notes {
         Some(t.trim_ascii_end().ends_with(b"."))
     }
 
+    /// Whether the text being prepared runs on the TEMP database
+    /// (after `set_base`).
+    #[cfg(feature = "functions")]
+    pub(crate) fn set_temp(&self, temp: bool) {
+        if let Ok(mut i) = self.inner.try_borrow_mut() {
+            i.temp = temp;
+            #[cfg(feature = "error_text")]
+            {
+                i.rule = false;
+            }
+        }
+    }
+
+    /// The names resolved from here on are a schema object's, though
+    /// they lie in the text being prepared (`Notes::in_schema`).
+    #[cfg(all(feature = "functions", feature = "error_text"))]
+    pub(crate) fn set_rule(&self) {
+        if let Ok(mut i) = self.inner.try_borrow_mut() {
+            i.rule = true;
+        }
+    }
+
+    /// Whether `name`, a function name being resolved, was read from a
+    /// database file's schema (the pin's `EP_FromDDL`): it is not part
+    /// of the text being prepared, nor of a TEMP object's.
+    #[cfg(feature = "functions")]
+    pub(crate) fn in_schema(&self, name: &[u8]) -> bool {
+        self.inner.try_borrow().map_or(true, |i| {
+            let (start, len) = i.base;
+            #[cfg(feature = "error_text")]
+            if i.rule {
+                return !i.temp;
+            }
+            !i.temp && (name.as_ptr() as usize).wrapping_sub(start) >= len
+        })
+    }
+
     /// A call starts: forget the last one.
     #[inline]
     pub(crate) fn begin(&self) {
-        if let Ok(mut i) = self.0.try_borrow_mut()
+        if let Ok(mut i) = self.inner.try_borrow_mut()
             && (i.note.is_some() || i.last.is_some() || i.base.1 > 0)
         {
             i.note = None;
@@ -267,7 +340,7 @@ impl Notes {
 
     /// The call failed with `e`; `sql` is its statement text.
     pub(crate) fn fail<E>(&self, e: &Error<E>, sql: &[u8]) {
-        if let Ok(mut i) = self.0.try_borrow_mut() {
+        if let Ok(mut i) = self.inner.try_borrow_mut() {
             // (The other database's prepare failed with the note's place
             // in its own text: `set_outer`.)
             #[cfg(feature = "error_text")]
@@ -289,7 +362,7 @@ impl Notes {
     /// full message, or `not an error`.
     pub(crate) fn message(&self) -> String {
         let mut s = String::new();
-        let Ok(i) = self.0.try_borrow() else {
+        let Ok(i) = self.inner.try_borrow() else {
             return s;
         };
         let Some(e) = &i.last else {
@@ -323,7 +396,7 @@ impl Notes {
     /// knows it: the byte offset of a named error's name in the
     /// prepared SQL, or of a parse error's token.
     pub(crate) fn offset(&self) -> Option<usize> {
-        let i = self.0.try_borrow().ok()?;
+        let i = self.inner.try_borrow().ok()?;
         #[cfg(feature = "error_text")]
         if let (Some(e), Some(n)) = (&i.last, &i.note)
             && Key::of(e) == Some(n.0)

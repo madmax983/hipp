@@ -754,3 +754,9 @@ CREATE TABLE t(a, CHECK([a]<>7)) ;; INSERT INTO t VALUES(7)	-	CHECK constraint f
 CREATE TABLE t(a CHECK('it''s'=a)) ;; INSERT INTO t VALUES(7)	-	CHECK constraint failed: it's
 CREATE TABLE t(a, CONSTRAINT 'q r' CHECK(a<>7)) ;; INSERT INTO t VALUES(7)	-	CHECK constraint failed: q r
 CREATE TABLE t(a, b) ;; CREATE INDEX i ON t(a+1) ;; ALTER TABLE t DROP COLUMN a	-	error in index i after drop column: no such column: a
+SELECT 1 MATCH 2	-	unable to use function MATCH in the requested context
+SELECT nosuch(1) FILTER (WHERE 1)	7	no such function: nosuch
+SELECT nosuch(1 ORDER BY 2)	7	no such function: nosuch
+CREATE TABLE t(a) ;; SELECT sum(*) FROM t	7	wrong number of arguments to function sum()
+SELECT group_concat(*)	7	wrong number of arguments to function group_concat()
+VALUES(1),(sum(1))	11	misuse of aggregate: sum()

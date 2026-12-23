@@ -167,12 +167,25 @@ impl Arena {
 
     /// This arena, recording the names its errors carry in `notes`
     /// (v0.17, #54, `sql`).
-    #[cfg(all(
-        feature = "sql",
-        any(feature = "triggers", feature = "foreign_keys", feature = "error_text")
-    ))]
+    #[cfg(all(feature = "sql", any(feature = "triggers", feature = "foreign_keys")))]
     pub(crate) fn with_notes(mut self, notes: &alloc::rc::Rc<crate::error::Notes>) -> Arena {
         self.notes = Some(notes.clone());
+        self
+    }
+
+    /// This arena, whose statement may call the application-defined
+    /// functions kept with `notes` (`functions`; unchanged without it).
+    #[cfg(feature = "sql")]
+    #[inline(always)]
+    #[cfg_attr(
+        not(any(feature = "functions", feature = "error_text")),
+        allow(unused_mut, unused_variables)
+    )]
+    pub(crate) fn with_functions(mut self, notes: &alloc::rc::Rc<crate::error::Notes>) -> Arena {
+        #[cfg(any(feature = "functions", feature = "error_text"))]
+        {
+            self.notes = Some(notes.clone());
+        }
         self
     }
 
@@ -276,6 +289,13 @@ impl Arena {
         if let Some(n) = &self.notes {
             n.say(key, at, text);
         }
+    }
+
+    /// The application-defined functions this arena's statement may
+    /// call, with the notes their calls are checked against.
+    #[cfg(feature = "functions")]
+    pub(crate) fn functions(&self) -> Option<&crate::error::Notes> {
+        self.notes.as_deref()
     }
 
     /// `note`, placed at `name` (its offset in the SQL being prepared:

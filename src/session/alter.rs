@@ -1323,9 +1323,8 @@ impl<'c, S: Storage> Statement<'c, S> {
             Scope::Statement,
             self.conn.cfg.stmt_init,
             self.conn.cfg.stmt_max,
-        );
-        #[cfg(feature = "error_text")]
-        let arena = arena.with_notes(&self.conn.env.notes);
+        )
+        .with_functions(&self.conn.env.notes);
         // TEMP views reading this main table (`temp_views_read`).
         if self.conn.temp_views_read(tn, &arena) {
             return Err(Error::Unsupported);

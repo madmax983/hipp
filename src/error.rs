@@ -202,6 +202,22 @@ pub enum SchemaKind {
     /// take (v0.16; the pin's "wrong number of arguments to
     /// function"). Raised at prepare.
     WrongArgumentCount,
+    /// An application-defined function failed with this result code
+    /// (`functions`); `Connection::error_message` has its message.
+    #[cfg(feature = "functions")]
+    Function {
+        code: ResultCode,
+    },
+    /// The database file's schema (a view, trigger, CHECK, DEFAULT,
+    /// generated column or index) calls a function registered
+    /// `FunctionFlags::DIRECT_ONLY` (`functions`; the pin's "unsafe
+    /// use of f()"). Call it from the statement itself.
+    #[cfg(feature = "functions")]
+    UnsafeFunction,
+    /// A function name longer than 255 bytes, or an argument count
+    /// outside -1 ..= 1000 (`functions`; the pin's `SQLITE_MISUSE`).
+    #[cfg(feature = "functions")]
+    FunctionDefinition,
     /// `likelihood(X, P)` whose P is not a REAL literal between
     /// 0.0 and 1.0 (v0.16, `sql`; the pin's "second argument to
     /// likelihood() must be a constant between 0.0 and 1.0").
@@ -1238,6 +1254,22 @@ impl<E> Error<E> {
 pub(crate) fn named<E>(arena: &crate::arena::Arena, kind: SchemaKind, parts: &[&[u8]]) -> Error<E> {
     arena.note(kind, parts);
     Error::Schema { kind }
+}
+
+/// `e`, raised by an expression stored in the schema (a generated
+/// column, a CHECK, a DEFAULT, an index): the pin finds a function it
+/// calls missing only as it codes the call, and words that its own way
+/// (`Notes::unknown_function`).
+#[inline]
+#[cfg_attr(not(feature = "write"), allow(dead_code))]
+pub(crate) fn stored<E>(arena: &crate::arena::Arena, e: Error<E>) -> Error<E> {
+    #[cfg(feature = "functions")]
+    if let (Error::Schema { kind }, Some(n)) = (&e, arena.functions()) {
+        n.unknown_function(*kind);
+    }
+    #[cfg(not(feature = "functions"))]
+    let _ = arena;
+    e
 }
 
 /// `named`, for an error the pin places at `name` in the statement

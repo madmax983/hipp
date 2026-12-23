@@ -27,8 +27,32 @@ All notable changes to hipp. Versions follow the milestones in
   with REINDEX; the result code is unchanged), and the FTS5 query
   `NEAR(a b, "3")` is an error, as in SQLite: a quoted distance is no
   number.
+- `sum(*)` and every aggregate but `count(*)` given `*` report a wrong
+  argument count; hipp said "not supported" (every profile with aggregates).
 - Changed (`error_text`): CREATE TABLE / INDEX / VIEW of a name in use fails
   in `prepare`, as in SQLite, rather than in the first `step`.
+
+### Application-defined SQL functions (issue #67, ADR 0010)
+
+- New leaf feature `functions` (in `xl`, the default profile). An application
+  defines its own SQL functions in Rust:
+  `Connection::create_scalar_function`, `create_aggregate_function`,
+  `create_window_function` and `remove_function`, with the traits
+  `Aggregate` and `WindowAggregate`, `Context`, `FunctionFlags` and
+  `FunctionError`. Lookup by argument count, replacing built-in functions,
+  the DETERMINISTIC / DIRECTONLY / INNOCUOUS rules, JSON subtypes, error
+  codes and messages, and `PRAGMA function_list` follow SQLite.
+- `x REGEXP p` and `x MATCH q` call `regexp(p, x)` and `match(q, x)`, and
+  LIKE and GLOB call an application's `like()` and `glob()`.
+- With `functions`: a quoted name may call a function (`"abs"(-1)`), and
+  BETWEEN computes its left operand once.
+- The messages for a non-deterministic function in an index now say "index
+  expressions" or "partial index WHERE clauses" (every profile with
+  `expr_index`); they said "generated columns".
+- With the `vm` feature, an ORDER BY term that is a result column is no
+  longer computed a second time, so `SELECT random() ... ORDER BY 1` is in
+  order.
+- New `ResultCode::from_raw`.
 
 ### Performance: table interior pages are written without a per-cell allocation
 
