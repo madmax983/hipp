@@ -222,8 +222,11 @@ justify_over = 4096
 # varints without a per-cell allocation (bolt_overflow).
 # +104 B (v0.17, #67): layout (`query::resolve_agg` is its own function
 # so that `functions`, in xl, can share it).
-# +32 B (v0.17, #67 collations): layout.
-ratchet = 522284
+# -264 B (v0.17, #67): `Storage::read_only` (a write to such a database
+# is refused before it starts) and no result columns for a PRAGMA that
+# sets a value. The step's write check, regrouped, is smaller. STATUS.md.
+# +48 B (v0.17, #67 collations): layout.
+ratchet = 522036
 budget = 524288
 statics_budget = 8192
 justify_over = 16384
@@ -436,8 +439,11 @@ justify_over = 16384
 # varints without a per-cell allocation (bolt_overflow instructions
 # -9.8% at n=1000, dhat blocks -59.0%); codegen shift, tiny -160 B.
 # +4 B (v0.17, #67): layout (`query::resolve_agg` is its own function).
-# +88 B (v0.17, #67 collations): layout.
-ratchet = 1042364
+# +184 B (v0.17, #67): `Storage::read_only` (a write to such a database
+# is refused before it starts) and no result columns for a PRAGMA that
+# sets a value. STATUS.md.
+# +96 B (v0.17, #67 collations): layout.
+ratchet = 1042556
 budget = 1048576
 statics_budget = 8192
 justify_over = 32768
@@ -631,9 +637,12 @@ justify_over = 32768
 # +32,504 B (v0.17, #67): the `functions` leaf (application-defined
 # scalar, aggregate and window functions: registry, lookup, the REGEXP
 # and MATCH operators, flags, errors; ADR 0010). STATUS.md.
-# +6,696 B (v0.17, #67): application-defined collations (`Coll::User`,
+# +128 B (v0.17, #67): `Storage::read_only` (a write to such a database
+# is refused before it starts) and no result columns for a PRAGMA that
+# sets a value. STATUS.md.
+# +6,712 B (v0.17, #67): application-defined collations (`Coll::User`,
 # the closure slots, the schema read again after a change; ADR 0014).
-ratchet = 1203476
+ratchet = 1203620
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768
