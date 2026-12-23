@@ -1,7 +1,7 @@
 # ADR 0012: several connections per file, through SQLite's own locks
 
-- **Status:** accepted (2026-12-22), in v0.17; the `unsafe` exception in
-  point 3 awaits Mark's word
+- **Status:** accepted (2026-12-22), in v0.17; Mark approved the `unsafe`
+  exception in point 3 (2026-12-23)
 - **Context:** hipp assumed one connection owned a database file
   (RISKS.md R4). A second one, hipp or SQLite, was refused in WAL mode and
   not even noticed in rollback mode, where two writers would corrupt the

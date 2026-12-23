@@ -83,7 +83,8 @@ as a quick sanity check when the pin is unavailable, but it is not the pin.
   commit. Growth needs a ratchet comment, and `STATUS.md` justification past
   `justify_over`. Tiny does not grow for dialect work.
 - **No panics** on caller input or exhausted memory: return an `Error`. No new
-  `unsafe` outside `arena`.
+  `unsafe` outside `arena`, except the OS file-lock declarations in `oslock`
+  (ADR 0012).
 - **Docs move with code:** a new or changed capability updates its profile
   page and, for SQL, a `check` in that profile's example (CI runs the
   examples, so the documented output stays true). API changes update
