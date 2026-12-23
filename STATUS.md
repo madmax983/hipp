@@ -15,6 +15,47 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### SQLite's C interface (2026-12-22, issue #67, first part)
+
+**Built** (ADR 0013, superseding decision D3). `hipp-capi`: a shared and a
+static `libsqlite3` over the engine, 277 of the pin's 281 exported names.
+The four hooks that cannot report an error are left out. At most one
+statement of a connection holds the engine: the others keep their text,
+values and row, a query part-way through is read to its end into memory,
+and an idle one is prepared again. The one C file (`csrc/variadic.c`)
+reads variadic arguments, which stable Rust cannot. `cargo xtask capi`
+compares C programs with the pin and `--install` lays the library out.
+In the core: `Storage::read_only()`, `FileStorage::open_read_only()`,
+`Statement::connection()`, `Connection::set_last_insert_rowid()`, and
+zero result columns for a PRAGMA that sets a value
+(`PragFlg_NoColumns1`; `case_sensitive_like` never has any, and no
+table-valued form).
+
+**Evidence.** Five C programs (`hipp-capi/probes/`: values and binding,
+errors, statements, text and formatting, files and connections) print
+the same on the pin and on hipp, against both libraries; the exported
+names are compared too. `hipp-capi/tests/api.rs` covers what a comparison
+cannot (threads, limits, refusals). `tests/capi_support_v17.rs` covers the
+core's additions. By hand: valgrind finds no memory error in the five
+programs, and of the 466 tests of Python 3.12's `sqlite3` module run on
+the library, 330 pass, 3 are skipped and 133 fail: 131 on features
+listed in ADR 0013, one on `PRAGMA count_changes`, one on FTS4, which
+the compared SQLite build lacks as well.
+
+**Size.** tiny +0, full -264 B, max +184 B, xl +128 B.
+
+**Honest gaps.** ADR 0013 has the list: functions and collations (the
+engine has functions now, not connected here yet), hooks, backup, blob I/O, C virtual tables, authorizers,
+a second connection to a file being written (and no locks against other
+processes), `interrupt` inside a computation that reads no page,
+RETURNING writes committed at the first step, and a statement prepared
+again whenever two alternate. `ABORT_ROLLBACK`
+is not raised for a query pending at a ROLLBACK, `sqlite3_open16()`
+makes a UTF-8 database, `sqlite3_db_status()` counters read 0,
+`sqlite3_stmt_status()` counts runs only, and `sqlite3_value_frombind()`
+is always 0. `hipp-capi` is outside the coverage gate (its probes run in
+other processes). The install layout is made for Linux only.
+
 ### Parity: application-defined SQL functions (2026-12-22, issue #67, one part)
 
 **Built** (new `xl` leaf `functions` = `sql`; ADR 0010). `src/function.rs`
@@ -80,7 +121,7 @@ lock on which database, schema refresh before each statement, busy
 settings. ATTACH of one file twice, and of main itself. A new file stays
 empty until its first commit.
 
-**Evidence** (`tests/locking_v17.rs`, 27 tests, against live 3.54.1
+**Evidence** (`tests/locking_v17.rs`, 28 tests, against live 3.54.1
 shells):
 
 - 14 scripts of two or three connections in every mode are played with
@@ -102,9 +143,9 @@ shells):
   retried as the pin's `winRetryIoerr` does).
 - `wal_v16`'s two refusal tests now run on storage without locks.
 
-**Size** (thumbv7em): tiny and full +0, max +104 B (1,042,380), xl
-+43,660 B (1,240,440, on top of `functions`). Past `justify_over`: it is the shared wal-index and
-the transaction protocol, which has to exist beside the one-owner paths,
+**Size** (thumbv7em): tiny and full +0, max +96 B (1,042,556), xl
++42,700 B (1,239,608, on top of `functions`). Past `justify_over`: it is the
+shared wal-index and the transaction protocol, which has to exist beside the one-owner paths,
 because storage without locks still takes them. Nothing smaller interoperates with SQLite, and it is in no profile but xl.
 
 **Speed** (hipp shell on files, best of 5, before / after / pin): 1,500
@@ -123,6 +164,8 @@ join 735 / 700 / 31 ms. `FileStorage` now uses `pread` / `pwrite` on Unix.
 - An attached database's schema changed between `prepare` and the first
   `step` gives `SchemaChanged` (17). Main's is handled at `prepare`, and a
   statement stepped again after `reset` follows it.
+- `hipp-capi` still keeps its own rule, one connection per file in a
+  process: its storage does not pass the engine's locks on yet.
 - Windows is not in CI, and there it was run without the pin beside it.
   macOS is compiled from the same calls and has not been run.
 - Shared-cache mode, `sqlite3_unlock_notify` and `sqlite3_snapshot_*` are

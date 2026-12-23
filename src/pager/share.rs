@@ -193,6 +193,13 @@ impl<S: Storage> Pager<S> {
         let Some(lk) = self.share.lk.clone() else {
             return Ok(());
         };
+        // (A read-only file is only read: BEGIN IMMEDIATE begins a read
+        // transaction, and a write is refused for itself.)
+        let want = if self.storage.read_only() {
+            Access::Read
+        } else {
+            want
+        };
         let fresh = !lk.reading();
         let mut n = 0;
         loop {
@@ -421,6 +428,12 @@ impl<S: Storage> Pager<S> {
         }
         if first[0] == 0 {
             return Ok(());
+        }
+        if self.storage.read_only() {
+            // (The pin's SQLITE_READONLY_ROLLBACK.)
+            return Err(Error::Schema {
+                kind: crate::error::SchemaKind::ReadOnlyDatabase,
+            });
         }
         if !lk.exclusive() {
             return Err(Error::DatabaseBusy);

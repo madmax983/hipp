@@ -100,7 +100,8 @@ crate has no dependencies, not even dev-dependencies.
 - **SQLite parity is checked differentially** against a pinned 3.54.1
   oracle (decision D1). A silent wrong answer is fixed in every profile,
   ungated (ADR 0001).
-- **No C ABI** (decision D3).
+- **The C interface is a crate of its own** (`hipp-capi`, ADR 0013, which
+  supersedes decision D3): the core has no C and no `unsafe` for it.
 
 ## Tests
 

@@ -705,6 +705,45 @@ fn a_new_file_spills() {
     assert_eq!(cli(&db, "PRAGMA integrity_check"), "ok\n");
 }
 
+/// A read-only connection beside a writer: it reads, its BEGIN
+/// IMMEDIATE takes no write lock, its writes are refused, and it leaves
+/// a dead writer's journal alone.
+#[test]
+fn read_only_beside_a_writer() {
+    for mode in ["DELETE", "WAL"] {
+        let db = temp_db(&format!("locking-ro-{mode}"));
+        let mut a = Hipp::open(&db);
+        a.run(&format!(
+            "PRAGMA journal_mode = {mode}; CREATE TABLE t(a); INSERT INTO t VALUES(1)"
+        ));
+        let ro = FileStorage::open_read_only(&db).expect("read-only");
+        let mut r = Hipp(block_on(Connection::open(ro, Config::default())).expect("open"));
+        assert_eq!(r.run("BEGIN IMMEDIATE; SELECT a FROM t"), "1", "{mode}");
+        assert_eq!(a.run("BEGIN IMMEDIATE; INSERT INTO t VALUES(2)"), "");
+        assert_eq!(r.run("COMMIT"), "", "{mode}");
+        assert_eq!(a.run("COMMIT"), "", "{mode}");
+        assert_eq!(r.run("SELECT count(*) FROM t"), "2", "{mode}");
+        let refused = "ERR: attempt to write a readonly database";
+        assert_eq!(r.run("INSERT INTO t VALUES(3)"), refused, "{mode}");
+        assert_eq!(r.run("PRAGMA journal_mode"), mode.to_lowercase());
+        assert_eq!(a.run("INSERT INTO t VALUES(4)"), "", "{mode}");
+        assert_eq!(r.run("SELECT count(*) FROM t"), "3", "{mode}");
+        if mode == "DELETE" {
+            assert_eq!(r.run("PRAGMA journal_mode = WAL"), refused);
+            let mut p = Pin::open(&db);
+            p.run("PRAGMA cache_size = 2; BEGIN; INSERT INTO t SELECT hex(zeroblob(2000)) FROM generate_series(1, 200);");
+            drop(p);
+            assert!(exists(&db, "-journal"), "hot");
+            assert_eq!(r.run("SELECT count(*) FROM t"), refused);
+            assert!(exists(&db, "-journal"), "left");
+            assert_eq!(a.run("SELECT count(*) FROM t"), "3");
+            assert_eq!(r.run("SELECT count(*) FROM t"), "3");
+        }
+        r.close();
+        a.close();
+    }
+}
+
 /// A writer killed in the middle of a commit leaves a hot journal: the
 /// next connection, of either engine, rolls it back, and a live
 /// writer's journal is left alone.

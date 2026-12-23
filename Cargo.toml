@@ -1,5 +1,5 @@
 [workspace]
-members = ["hipp-cli", "runtimes", "xtask"]
+members = ["hipp-cli", "hipp-capi", "runtimes", "xtask"]
 # `bench/` is its own workspace: it builds SQLite from C (rusqlite
 # bundled), which the main build and test runs never need.
 exclude = ["bench"]

@@ -333,6 +333,11 @@ decision, not deferred." Dialect growth remains gated by
 differential-corpus-first; axes (a) and (b) are pursued in phases, axis
 (c) is not an axis of the product at all.
 
+**Superseded (2026-12-22).** Mark put the C interface in scope (issue #67,
+[ADR 0013](adr/0013-a-sqlite3-c-interface.md)). The risk named here is met by
+keeping it a crate of its own that refuses what the engine lacks, and by
+comparing C programs against the pin in CI.
+
 ## R12 — Version drift cuts both ways
 
 **Risk.** The *format* has been stable since 2004 [SQFMT preamble], which
