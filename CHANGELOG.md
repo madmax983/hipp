@@ -27,7 +27,7 @@ All notable changes to hipp. Versions follow the milestones in
   order.
 - New `ResultCode::from_raw`.
 
-### Application-defined collations (issue #67, ADR 0011)
+### Application-defined collations (issue #67, ADR 0014)
 
 - With `functions`: `Connection::create_collation` defines a collating
   sequence as a Rust closure over two UTF-8 strings, and

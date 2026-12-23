@@ -632,7 +632,7 @@ justify_over = 32768
 # scalar, aggregate and window functions: registry, lookup, the REGEXP
 # and MATCH operators, flags, errors; ADR 0010). STATUS.md.
 # +6,696 B (v0.17, #67): application-defined collations (`Coll::User`,
-# the closure slots, the schema read again after a change; ADR 0011).
+# the closure slots, the schema read again after a change; ADR 0014).
 ratchet = 1203476
 budget = 1310720
 statics_budget = 8192

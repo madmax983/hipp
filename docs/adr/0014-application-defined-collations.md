@@ -1,4 +1,4 @@
-# ADR 0011 — Application-defined collations
+# ADR 0014 — Application-defined collations
 
 - **Status:** accepted (2026-12-22), in v0.17
 - **Context:** SQLite lets an application define collating sequences

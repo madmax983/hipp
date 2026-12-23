@@ -17,7 +17,7 @@ below.
 
 ### Parity: application-defined collations (2026-12-22, issue #67, one part)
 
-**Built** (in the `functions` leaf; ADR 0011). `src/collation.rs`:
+**Built** (in the `functions` leaf; ADR 0014). `src/collation.rs`:
 `Coll::User` refers to a leaked slot that holds the application's closure,
 so every comparison site works unchanged. `Coll::lookup` finds the
 application's collations before the built-in ones, in the parser (and so in

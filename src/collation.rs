@@ -1,5 +1,5 @@
 //! Application-defined collating sequences (issue #67, `functions`;
-//! ADR 0011): what `Connection::create_collation` registers.
+//! ADR 0014): what `Connection::create_collation` registers.
 //!
 //! A [`Coll`](crate::record::Coll) is a small `Copy` value that every
 //! key, comparison and sort in the engine carries, down to the B-tree.
