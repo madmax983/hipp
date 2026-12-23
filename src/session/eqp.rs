@@ -372,6 +372,9 @@ fn agg_name(kind: crate::query::AggKind, ext: Option<&crate::query::AggExt>) -> 
             (true, false) => b"json_group_object",
             (true, true) => b"jsonb_group_object",
         },
+        // (Named by the caller, from the registry.)
+        #[cfg(feature = "functions")]
+        K::User(_) => b"",
     }
 }
 
@@ -499,6 +502,9 @@ fn in_binary(x: &RExpr, p: &SubPlan) -> bool {
 pub(super) struct Walk<'a> {
     cat: &'a Catalog,
     ca: &'a Arena,
+    /// The application-defined functions, for their names.
+    #[cfg_attr(not(feature = "functions"), allow(dead_code))]
+    calls: crate::query::Calls<'a>,
     rows: EqpRows,
     /// The largest select number of the statement's own selects, and
     /// of all of them (view copies included): the pass that renders
@@ -534,10 +540,11 @@ pub(super) struct Walk<'a> {
 pub(super) const VIEW_SEL: u32 = 0x4000_0000;
 
 impl<'a> Walk<'a> {
-    pub(super) fn new(cat: &'a Catalog, ca: &'a Arena) -> Walk<'a> {
+    pub(super) fn new(cat: &'a Catalog, ca: &'a Arena, calls: crate::query::Calls<'a>) -> Walk<'a> {
         Walk {
             cat,
             ca,
+            calls,
             rows: AVec::new(),
             parsed: 0,
             all: 0,
@@ -1064,6 +1071,17 @@ impl<'a> Walk<'a> {
                 continue;
             };
             let name = agg_name(*kind, ext.as_deref());
+            #[cfg(feature = "functions")]
+            let user = match (kind, self.calls.notes) {
+                (crate::query::AggKind::User(f), Some(n)) => n.functions.name(*f),
+                _ => AVec::new(),
+            };
+            #[cfg(feature = "functions")]
+            let name = if user.is_empty() {
+                name
+            } else {
+                user.as_slice()
+            };
             let (order, unique) = ext
                 .as_ref()
                 .map_or((false, false), |x| (!x.order.is_empty(), x.unique));
@@ -2696,7 +2714,7 @@ impl<S: Storage> Statement<'_, S> {
         }
         let conn = &*self.conn;
         #[cfg_attr(not(feature = "attach"), allow(unused_mut))]
-        let mut walk = Walk::new(&conn.catalog, &conn.catalog_arena);
+        let mut walk = Walk::new(&conn.catalog, &conn.catalog_arena, conn.env.calls());
         #[cfg(feature = "attach")]
         if conn.alias.is_none() && !conn.is_temp {
             walk.dbs.push(None);

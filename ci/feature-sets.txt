@@ -32,6 +32,9 @@ sql,journal_modes
 sql,pragma_lists
 sql,triggers,attach
 sql,temp_triggers
+sql,functions
+sql,window,json,functions
+sql,functions,vm
 sql,indexes,expr_index,planner
 query,vm
 sql,vm

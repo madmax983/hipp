@@ -120,6 +120,10 @@ pub struct GenCols {
     /// a generated column's LIKE ignored it). Set by the planner.
     #[cfg(feature = "sql")]
     pub case_like: bool,
+    /// The connection's application-defined functions (`functions`),
+    /// for the expressions that call one. Set by the planner.
+    #[cfg(feature = "functions")]
+    pub(crate) calls: Option<alloc::rc::Rc<crate::error::Notes>>,
 }
 
 impl GenCols {
@@ -141,6 +145,11 @@ impl GenCols {
             let ctx = Ctx::of(&rd);
             #[cfg(feature = "sql")]
             let ctx = ctx.case_like(self.case_like);
+            #[cfg(feature = "functions")]
+            let ctx = match &self.calls {
+                Some(n) => ctx.with_calls(crate::query::Calls::of(n)),
+                None => ctx,
+            };
             let v = eval::<E>(e, &ctx)?;
             let aff = self
                 .affs
@@ -645,6 +654,8 @@ pub fn plan_rules<E>(
             rowid_alias,
             #[cfg(feature = "sql")]
             case_like: false,
+            #[cfg(feature = "functions")]
+            calls: None,
         });
     }
     if !checks.is_empty() {
@@ -988,7 +999,7 @@ pub fn prepare_default<E>(
                 kind: SchemaKind::NotConstantDefault,
             });
         }
-        other => other?,
+        other => other.map_err(|e| crate::error::stored(arena, e))?,
     };
     if has_agg(&r) {
         return Err(Error::Unsupported);
