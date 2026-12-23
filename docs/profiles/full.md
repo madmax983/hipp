@@ -4,7 +4,7 @@
 hipp = { git = "https://github.com/madmax983/hipp", default-features = false, features = ["full"] }
 ```
 
-**Budget:** 512 KiB of code on thumbv7em (ratchet 522,880 B). `no_std`.
+**Budget:** 512 KiB of code on thumbv7em (ratchet 523,040 B). `no_std`.
 **Example:** [`examples/full.rs`](../../examples/full.rs).
 
 ```bash

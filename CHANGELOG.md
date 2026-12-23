@@ -46,6 +46,29 @@ Statements that were refused and now run:
 - `new.k` by name out of a trigger's `(VALUES (new.k), ...)`.
 - `SELECT 1 offset` (an alias), and a FROM subquery that would fail but is
   never read (`... WHERE 0`, `LIMIT 0`).
+
+### SQLite's C interface (issue #67, ADR 0013)
+
+- New crate `hipp-capi`: a shared and a static `libsqlite3` whose
+  `sqlite3_*` functions run on hipp, with SQLite 3.54.1's own header.
+  Connections, statements, bound values, columns in UTF-8 and UTF-16,
+  `sqlite3_exec()`, `sqlite3_get_table()`, URIs, read-only files, tracing,
+  progress and interrupts, busy handlers, `sqlite3_serialize()` /
+  `sqlite3_deserialize()`, checkpoints, `sqlite3_mprintf()` and the rest of
+  the interface that the engine can serve. This supersedes decision D3
+  ("no C ABI, ever").
+- What the engine lacks returns an error: custom functions and collations,
+  online backup, incremental blob I/O, virtual tables in C, extensions and
+  authorizers. The four commit, rollback, update and WAL hooks cannot return
+  one, so they are not exported.
+- `cargo xtask capi` compiles C programs against the pinned SQLite and
+  against hipp and requires the same output (a new CI job);
+  `cargo xtask capi --install PREFIX` installs the library.
+- For Rust callers: `FileStorage::open_read_only()`, `Storage::read_only()`,
+  `Statement::connection()` and `Connection::set_last_insert_rowid()`.
+- A `PRAGMA` that sets a value has no result columns, as in SQLite
+  (`column_count()` was 1).
+
 ### Application-defined SQL functions (issue #67, ADR 0010)
 
 - New leaf feature `functions` (in `xl`, the default profile). An application
