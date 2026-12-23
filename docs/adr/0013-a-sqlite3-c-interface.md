@@ -1,4 +1,4 @@
-# ADR 0010: a `sqlite3_*` C interface, in its own crate
+# ADR 0013: a `sqlite3_*` C interface, in its own crate
 
 - **Status:** accepted (2026-12-22), in v0.17. Supersedes decision D3
   ("no C ABI, ever", 2026-10-16; `docs/SPEC.md` §11, RISKS R11).
@@ -75,7 +75,7 @@ flowchart LR
 
 | Missing | What a program sees |
 |---|---|
-| Application-defined functions, collations | `sqlite3_create_function*()`, `sqlite3_create_collation*()` fail (to be connected when the engine has them) |
+| Application-defined functions, collations | `sqlite3_create_function*()`, `sqlite3_create_collation*()` fail (the engine has functions since ADR 0010: connecting them is the next step) |
 | Update, commit, rollback and WAL hooks | not exported |
 | Online backup, incremental blob I/O | `sqlite3_backup_init()` returns null, `sqlite3_blob_open()` fails |
 | Virtual tables in C, extensions, authorizers, VFSes, custom allocators | registering one fails |

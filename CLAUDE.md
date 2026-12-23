@@ -13,7 +13,7 @@ reference is [`docs/profiles/`](docs/profiles/README.md).
   executor) is the centre, and `src/session/*` holds its feature-gated parts.
 - `hipp-cli/`: the `sqlite3`-compatible shell (`hipp` binary), used for
   differential tests.
-- `hipp-capi/`: SQLite's C interface over hipp (ADR 0010), a `libsqlite3`.
+- `hipp-capi/`: SQLite's C interface over hipp (ADR 0013), a `libsqlite3`.
   `probes/*.c` run against the pin and against hipp (`cargo xtask capi`); an
   entry point whose feature the engine lacks is in `src/unsupported.rs`.
 - `runtimes/`: `hipp-runtimes`, the tokio / smol / embassy examples. It is a

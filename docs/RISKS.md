@@ -329,7 +329,7 @@ differential-corpus-first; axes (a) and (b) are pursued in phases, axis
 (c) is not an axis of the product at all.
 
 **Superseded (2026-12-22).** Mark put the C interface in scope (issue #67,
-[ADR 0010](adr/0010-a-sqlite3-c-interface.md)). The risk named here is met by
+[ADR 0013](adr/0013-a-sqlite3-c-interface.md)). The risk named here is met by
 keeping it a crate of its own that refuses what the engine lacks, and by
 comparing C programs against the pin in CI.
 

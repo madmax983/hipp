@@ -108,7 +108,7 @@ jobs:
       - run: cargo xtask test --vm
 
   capi:
-    # ADR 0010: C programs linked to hipp's sqlite3_* interface print what
+    # ADR 0013: C programs linked to hipp's sqlite3_* interface print what
     # they print linked to SQLite's own library.
     name: C interface (vs pinned SQLite 3.54.1)
     needs: fmt

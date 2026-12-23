@@ -17,7 +17,7 @@ below.
 
 ### SQLite's C interface (2026-12-22, issue #67, first part)
 
-**Built** (ADR 0010, superseding decision D3). `hipp-capi`: a shared and a
+**Built** (ADR 0013, superseding decision D3). `hipp-capi`: a shared and a
 static `libsqlite3` over the engine, 277 of the pin's 281 exported names.
 The four hooks that cannot report an error are left out. At most one
 statement of a connection holds the engine: the others keep their text,
@@ -39,13 +39,13 @@ cannot (threads, limits, refusals). `tests/capi_support_v17.rs` covers the
 core's additions. By hand: valgrind finds no memory error in the five
 programs, and of the 466 tests of Python 3.12's `sqlite3` module run on
 the library, 330 pass, 3 are skipped and 133 fail: 131 on features
-listed in ADR 0010, one on `PRAGMA count_changes`, one on FTS4, which
+listed in ADR 0013, one on `PRAGMA count_changes`, one on FTS4, which
 the compared SQLite build lacks as well.
 
-**Size.** tiny +0, full -272 B, max +168 B, xl +176 B.
+**Size.** tiny +0, full -264 B, max +184 B, xl +128 B.
 
-**Honest gaps.** ADR 0010 has the list: functions and collations (waiting
-for the engine's), hooks, backup, blob I/O, C virtual tables, authorizers,
+**Honest gaps.** ADR 0013 has the list: functions and collations (the
+engine has functions now, not connected here yet), hooks, backup, blob I/O, C virtual tables, authorizers,
 a second connection to a file being written (and no locks against other
 processes), `interrupt` inside a computation that reads no page,
 RETURNING writes committed at the first step, and a statement prepared
@@ -55,6 +55,52 @@ makes a UTF-8 database, `sqlite3_db_status()` counters read 0,
 `sqlite3_stmt_status()` counts runs only, and `sqlite3_value_frombind()`
 is always 0. `hipp-capi` is outside the coverage gate (its probes run in
 other processes). The install layout is made for Linux only.
+
+### Parity: application-defined SQL functions (2026-12-22, issue #67, one part)
+
+**Built** (new `xl` leaf `functions` = `sql`; ADR 0010). `src/function.rs`
+holds the registry and the public types; `session/functions` the
+`Connection` methods. The registry sits in the connection's `Notes`, which
+every statement arena points to, so the parser (LIKE / GLOB / REGEXP /
+MATCH as calls) and the resolver (`query::resolve_named`, ahead of the
+built-in lookup) see it. A call resolves to `ScalarFn::User` or
+`AggKind::User`; the executors reach its body through `Calls`, an empty type
+without the feature. Aggregates fold through `agg`, windows through
+`window` with the pin's step / inverse / value / final protocol. A name read
+from a database file's schema is told from the statement's own by its address
+(`Notes::in_schema`), which is what DIRECTONLY needs.
+
+**Evidence.** `tests/functions_user_v17.rs`:
+`fixtures/functions/cases.txt` holds 393 statements in 20 sections
+(lookup, replaced and removed built-ins, operators, every clause, call counts,
+aggregates, windows, failures and rollback, the schema under each flag, TEMP
+and attached databases, foreign keys, UTF-16, missing functions).
+`expected.txt` holds the 3.54.1 pin's answers, written by
+`fixtures/functions/pin.py` (apsw 3.54.1.0), and hipp must give the same
+rows, extended codes and messages, with the tree executor and with `vm`.
+Unit-style tests cover the limits, conversions, error codes, failures in each
+aggregate call, subtypes, the lifetime of a closure and `function_list`.
+`examples/xl.rs` checks the documented output.
+
+**Size.** tiny +0, full +104 B, max +4 B (layout: the aggregate half of the
+resolver is its own function), xl +32,504 B (the leaf: the registry, the
+resolver and window paths, one more variant wherever scalar and aggregate
+kinds are matched). About 2.7% of xl's code, inside its 1.25 MiB budget.
+
+**Honest gaps.**
+- A deterministic call with constant arguments runs once per row (the pin:
+  once per statement). A GROUP BY term is computed again for the group's
+  output, and a min() / max() argument again for the bare columns' row. A
+  function that counts its calls, or `random()`, shows it.
+- A table with a generated column whose function is missing cannot be read
+  at all; the pin reads its other columns.
+- "misuse of aggregate function" and "unable to use function in the
+  requested context" leave out the name, as for built-in functions. An
+  aggregate in VALUES is `Unsupported` where the pin says misuse.
+- No `sqlite3_get_auxdata`, and an aggregate's result carries no subtype.
+  When a statement fails, a running aggregate is dropped, not finished.
+- `INNOCUOUS` has no effect until `PRAGMA trusted_schema` exists.
+- The rest of #67 (custom collations next) is separate.
 
 ### Parity: TEMP triggers on main tables (2026-12-14, issue #57, first part)
 

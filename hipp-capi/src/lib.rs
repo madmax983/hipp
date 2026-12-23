@@ -1,6 +1,6 @@
 //! SQLite's C interface (`sqlite3_open()`, `sqlite3_prepare_v2()`, ...)
 //! over hipp, so that programs written against `libsqlite3` run on it
-//! unchanged (ADR 0010). Build and install it with `cargo xtask capi`.
+//! unchanged (ADR 0013). Build and install it with `cargo xtask capi`.
 //!
 //! Each function behaves as SQLite 3.54.1's documentation says it does;
 //! C programs run against both in CI. What the engine cannot do returns

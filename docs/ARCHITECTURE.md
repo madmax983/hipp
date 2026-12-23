@@ -48,6 +48,7 @@ and writes pages through the caller's `Storage`.
 | `session/stream` | streamed top-level queries, which hold no source rows | `sql` |
 | `session/pragma` | the PRAGMA statements and the integrity check | `sql` |
 | `session/pragma_lists` | `function_list`, `module_list`, `pragma_list`, `compile_options` | `pragma_lists` |
+| `function`, `session/functions` | application-defined SQL functions: the registry, the `Aggregate` / `WindowAggregate` traits, `Connection::create_*_function` (ADR 0010) | `functions` |
 | `session/colnames` | result column names and declared types (`Statement::column_name` / `column_decltype`) | `sql` |
 | `session/errname` | constraint-failure messages that name the object (`UNIQUE constraint failed: t.a`), CHECK labels (ADR 0008) | `sql` |
 | `session/cte` | view and CTE expansion, the recursive-CTE queue | `sql` |
@@ -98,7 +99,7 @@ crate has no dependencies, not even dev-dependencies.
 - **SQLite parity is checked differentially** against a pinned 3.54.1
   oracle (decision D1). A silent wrong answer is fixed in every profile,
   ungated (ADR 0001).
-- **The C interface is a crate of its own** (`hipp-capi`, ADR 0010, which
+- **The C interface is a crate of its own** (`hipp-capi`, ADR 0013, which
   supersedes decision D3): the core has no C and no `unsafe` for it.
 
 ## Tests

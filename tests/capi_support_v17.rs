@@ -1,4 +1,4 @@
-//! What the C interface (`hipp-capi`, ADR 0010) asked of the core, for
+//! What the C interface (`hipp-capi`, ADR 0013) asked of the core, for
 //! any Rust caller: read-only files, the connection behind a statement,
 //! a settable last rowid, and the columns of a PRAGMA that sets a value.
 #![cfg(all(feature = "std", feature = "sql"))]

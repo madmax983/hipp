@@ -4,7 +4,7 @@ version = "0.16.0"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
-description = "The sqlite3_* C interface over hipp: a libsqlite3 that C programs can link instead of SQLite's (ADR 0010)."
+description = "The sqlite3_* C interface over hipp: a libsqlite3 that C programs can link instead of SQLite's (ADR 0013)."
 
 # Not named `sqlite3`: cargo puts target/*/deps on the library path of
 # everything it runs, where a libsqlite3 would shadow the system's.

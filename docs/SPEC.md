@@ -7,7 +7,7 @@
 > [`profiles/`](profiles/README.md), [`ARCHITECTURE.md`](ARCHITECTURE.md),
 > the [ADRs](adr) (which refine and supersede parts of it) and
 > [`STATUS.md`](../STATUS.md). Decision D3 below ("no C ABI, ever") was
-> reversed on 2026-12-22: see [ADR 0010](adr/0010-a-sqlite3-c-interface.md).
+> reversed on 2026-12-22: see [ADR 0013](adr/0013-a-sqlite3-c-interface.md).
 
 > **Status:** design only, local, pre-code. Repo: <https://github.com/madmax983/hipp>
 > (public, created 2026-10-16, seed only: `.gitignore` + Apache-2.0 `LICENSE`,

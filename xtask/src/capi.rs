@@ -1,10 +1,10 @@
-//! The C interface (`hipp-capi`, ADR 0010): laying it out as a
+//! The C interface (`hipp-capi`, ADR 0013): laying it out as a
 //! libsqlite3, and comparing it with SQLite's own.
 //!
 //! The comparison compiles each C program of `hipp-capi/probes/` twice,
 //! against the pinned SQLite 3.54.1 and against hipp, runs both in empty
 //! directories and requires the same output. It also requires hipp to
-//! export every function SQLite does, but for the hooks ADR 0010 leaves
+//! export every function SQLite does, but for the hooks ADR 0013 leaves
 //! out.
 
 use std::collections::BTreeSet;
