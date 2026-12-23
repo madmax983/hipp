@@ -173,6 +173,19 @@ impl Arena {
         self
     }
 
+    /// This arena, whose statement may call the application-defined
+    /// functions kept with `notes` (`functions`; unchanged without it).
+    #[cfg(feature = "sql")]
+    #[inline(always)]
+    #[cfg_attr(not(feature = "functions"), allow(unused_mut, unused_variables))]
+    pub(crate) fn with_functions(mut self, notes: &alloc::rc::Rc<crate::error::Notes>) -> Arena {
+        #[cfg(feature = "functions")]
+        {
+            self.notes = Some(notes.clone());
+        }
+        self
+    }
+
     /// Record that the error of `kind` about to be returned reads, in
     /// full, as the concatenation of `parts` (v0.17, #54, `sql`;
     /// `crate::error::named`). Nothing when the arena has no notes.
@@ -181,6 +194,13 @@ impl Arena {
         if let Some(n) = &self.notes {
             n.note(kind, parts);
         }
+    }
+
+    /// The application-defined functions this arena's statement may
+    /// call, with the notes their calls are checked against.
+    #[cfg(feature = "functions")]
+    pub(crate) fn functions(&self) -> Option<&crate::error::Notes> {
+        self.notes.as_deref()
     }
 
     /// `note`, placed at `name` (its offset in the SQL being prepared:

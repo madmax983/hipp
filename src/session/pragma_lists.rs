@@ -4,7 +4,7 @@
 //!
 //! `function_list` keeps the pin's own rows, in its order (its
 //! built-in function hash, then its connection's function hash), for
-//! the functions this build defines (`query::function_known`):
+//! the functions this build defines (`query::builtin_known`):
 //! hipp's functions answer as the pin's do, so their rows are the
 //! pin's. `module_list` is this build's virtual-table modules in the
 //! pin's order (the eponymous `json_each` / `json_tree` and `pragma_*`
@@ -60,13 +60,48 @@ const FUNC_CODES: [u16; 196] = [
 const FUNC_FLAGS: [i64; 6] = [2099200, 0, 2097152, 3147776, 524288, 3145728];
 
 impl<S: Storage> Connection<S> {
+    /// The application-defined functions' rows, after the built-in ones.
+    #[cfg(feature = "functions")]
+    fn user_functions(&self, rows: &mut Rows) {
+        use crate::function::{FunctionFlags as F, Shape};
+        self.env.notes.functions.each(&mut |name, nargs, shape, f| {
+            let ty: &[u8] = match shape {
+                Shape::Scalar => b"s",
+                Shape::Aggregate => b"a",
+                Shape::Window => b"w",
+            };
+            // The pin's SQLITE_DETERMINISTIC, _DIRECTONLY, _INNOCUOUS.
+            let mut flags = 0;
+            for (bit, v) in [
+                (F::DETERMINISTIC, 0x800),
+                (F::DIRECT_ONLY, 0x8_0000),
+                (F::INNOCUOUS, 0x20_0000),
+            ] {
+                if f.contains(bit) {
+                    flags |= v;
+                }
+            }
+            push_row(
+                rows,
+                &[
+                    text(name),
+                    int(0),
+                    text(ty),
+                    text(b"utf8"),
+                    int(i64::from(nargs)),
+                    int(flags),
+                ],
+            );
+        });
+    }
+
     /// The rows of one of the lists.
     pub(super) fn list_rows(&self, prag: Prag) -> Rows {
         let mut rows: Rows = AVec::new();
         match prag {
             Prag::FunctionList => {
                 for (name, code) in FUNC_NAMES.split(' ').zip(FUNC_CODES.iter()) {
-                    if !crate::query::function_known(name.as_bytes()) {
+                    if !crate::query::builtin_known(name.as_bytes()) {
                         continue;
                     }
                     let c = *code;
@@ -88,6 +123,8 @@ impl<S: Storage> Connection<S> {
                         ],
                     );
                 }
+                #[cfg(feature = "functions")]
+                self.user_functions(&mut rows);
             }
             Prag::ModuleList => {
                 // The pin's module hash order, of the modules built.

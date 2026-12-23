@@ -806,7 +806,7 @@ impl<S: Storage> Connection<S> {
                         // `x MATCH q` (leaf `fts5`): the pin's
                         // SQLITE_INDEX_CONSTRAINT_MATCH on column x.
                         #[cfg(feature = "fts5")]
-                        RExpr::Scalar(crate::query::ScalarFn::Match, a) => {
+                        RExpr::Scalar(f, a) if a.len() == 2 && self.env.is_match(*f) => {
                             if let (Some(q), Some(x)) = (a.as_slice().first(), a.as_slice().get(1))
                                 && let Some(c) = col_of(x)
                                 && col_of(q).is_none()

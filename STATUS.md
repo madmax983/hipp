@@ -48,8 +48,16 @@ as the module hipp lacks; it now renames the module in the file.
 xl +110,808 B. Justification for xl: the issue's feature, a second
 full-text engine whose formats and merge policy share nothing with
 fts5's beyond the Unicode tables (the pin's is about 13,000 lines of C).
-It stays inside the 1.25 MiB budget, 35.6 KB left, and a build that does
-not want it can list max's features plus `planner`.
+Beside the `functions` leaf (#119) xl is 1,309,888 B, 832 B under its
+1.25 MiB budget. A build that does not want it can list max's features
+plus `planner`.
+
+**Beside `functions`.** An application's `match` or `snippet` does not take
+a full-text table's queries or auxiliary functions (`query::aux_call`,
+`Env::is_match`), and one for any number of arguments does not hide what the
+pin registers for an exact count (`function::overloaded`). 63 statements in
+`tests/fixtures/functions/cases.txt` check it, `compress=` / `uncompress=`
+with the application's functions among them.
 
 **Honest gaps.**
 - On an fts3 (not fts4) table, `merge=` / `automerge=` creating `%_stat`
@@ -66,6 +74,52 @@ not want it can list max's features plus `planner`.
   requested context" without naming the function (fts5's too).
 - `RETURNING` on UPDATE / DELETE and UPSERT are refused, as in the pin,
   but as `Unsupported`, without the pin's message.
+
+### Parity: application-defined SQL functions (2026-12-22, issue #67, one part)
+
+**Built** (new `xl` leaf `functions` = `sql`; ADR 0010). `src/function.rs`
+holds the registry and the public types; `session/functions` the
+`Connection` methods. The registry sits in the connection's `Notes`, which
+every statement arena points to, so the parser (LIKE / GLOB / REGEXP /
+MATCH as calls) and the resolver (`query::resolve_named`, ahead of the
+built-in lookup) see it. A call resolves to `ScalarFn::User` or
+`AggKind::User`; the executors reach its body through `Calls`, an empty type
+without the feature. Aggregates fold through `agg`, windows through
+`window` with the pin's step / inverse / value / final protocol. A name read
+from a database file's schema is told from the statement's own by its address
+(`Notes::in_schema`), which is what DIRECTONLY needs.
+
+**Evidence.** `tests/functions_user_v17.rs`:
+`fixtures/functions/cases.txt` holds 393 statements in 20 sections
+(lookup, replaced and removed built-ins, operators, every clause, call counts,
+aggregates, windows, failures and rollback, the schema under each flag, TEMP
+and attached databases, foreign keys, UTF-16, missing functions).
+`expected.txt` holds the 3.54.1 pin's answers, written by
+`fixtures/functions/pin.py` (apsw 3.54.1.0), and hipp must give the same
+rows, extended codes and messages, with the tree executor and with `vm`.
+Unit-style tests cover the limits, conversions, error codes, failures in each
+aggregate call, subtypes, the lifetime of a closure and `function_list`.
+`examples/xl.rs` checks the documented output.
+
+**Size.** tiny +0, full +104 B, max +4 B (layout: the aggregate half of the
+resolver is its own function), xl +32,504 B (the leaf: the registry, the
+resolver and window paths, one more variant wherever scalar and aggregate
+kinds are matched). About 2.7% of xl's code, inside its 1.25 MiB budget.
+
+**Honest gaps.**
+- A deterministic call with constant arguments runs once per row (the pin:
+  once per statement). A GROUP BY term is computed again for the group's
+  output, and a min() / max() argument again for the bare columns' row. A
+  function that counts its calls, or `random()`, shows it.
+- A table with a generated column whose function is missing cannot be read
+  at all; the pin reads its other columns.
+- "misuse of aggregate function" and "unable to use function in the
+  requested context" leave out the name, as for built-in functions. An
+  aggregate in VALUES is `Unsupported` where the pin says misuse.
+- No `sqlite3_get_auxdata`, and an aggregate's result carries no subtype.
+  When a statement fails, a running aggregate is dropped, not finished.
+- `INNOCUOUS` has no effect until `PRAGMA trusted_schema` exists.
+- The rest of #67 (custom collations next) is separate.
 
 ### Parity: TEMP triggers on main tables (2026-12-14, issue #57, first part)
 

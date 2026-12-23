@@ -18,6 +18,8 @@ All notable changes to hipp. Versions follow the milestones in
   tables are byte-compatible with SQLite's, so a file SQLite wrote with such
   a table can now be read and written. New `SchemaKind`s:
   `Fts4Definition`, `Fts4Query`, `Fts4Function` and `Fts4Constraint`.
+  With `functions`, `compress=` and `uncompress=` may name the application's
+  own functions.
 - FTS5 (with `fts5`): inside a transaction, `CREATE TABLE` / `INDEX` /
   `VIEW`, `DROP TABLE` / `INDEX`, `ALTER TABLE`, `REINDEX` and `ANALYZE` now
   flush the terms gathered so far, as in SQLite, so the segments are the
@@ -26,6 +28,28 @@ All notable changes to hipp. Versions follow the milestones in
 - `ALTER TABLE ... RENAME TO` works on `dbstat` and `fts5vocab` tables,
   and dropping a table that does not exist but has a shadow table's name
   is "no such table" rather than "may not be dropped".
+
+### Application-defined SQL functions (issue #67, ADR 0010)
+
+- New leaf feature `functions` (in `xl`, the default profile). An application
+  defines its own SQL functions in Rust:
+  `Connection::create_scalar_function`, `create_aggregate_function`,
+  `create_window_function` and `remove_function`, with the traits
+  `Aggregate` and `WindowAggregate`, `Context`, `FunctionFlags` and
+  `FunctionError`. Lookup by argument count, replacing built-in functions,
+  the DETERMINISTIC / DIRECTONLY / INNOCUOUS rules, JSON subtypes, error
+  codes and messages, and `PRAGMA function_list` follow SQLite.
+- `x REGEXP p` and `x MATCH q` call `regexp(p, x)` and `match(q, x)`, and
+  LIKE and GLOB call an application's `like()` and `glob()`.
+- With `functions`: a quoted name may call a function (`"abs"(-1)`), and
+  BETWEEN computes its left operand once.
+- The messages for a non-deterministic function in an index now say "index
+  expressions" or "partial index WHERE clauses" (every profile with
+  `expr_index`); they said "generated columns".
+- With the `vm` feature, an ORDER BY term that is a result column is no
+  longer computed a second time, so `SELECT random() ... ORDER BY 1` is in
+  order.
+- New `ResultCode::from_raw`.
 
 ### Performance: table interior pages are written without a per-cell allocation
 

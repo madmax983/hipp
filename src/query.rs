@@ -91,6 +91,9 @@ pub enum AggKind {
     /// joins.
     #[cfg(feature = "json")]
     Json(crate::json::JsonAgg),
+    /// An application-defined aggregate (`functions`).
+    #[cfg(feature = "functions")]
+    User(crate::function::UserFn),
 }
 
 /// How an aggregate's `args` divide when it was written with an
@@ -355,6 +358,9 @@ pub enum ScalarFn {
     /// trigger engine acts on.
     #[cfg(feature = "triggers")]
     Raise(crate::sql::ast::RaiseKind),
+    /// An application-defined function (`functions`).
+    #[cfg(feature = "functions")]
+    User(crate::function::UserFn),
 }
 
 impl ScalarFn {
@@ -376,6 +382,10 @@ impl ScalarFn {
     /// (v0.16): refused in generated columns.
     #[cfg(feature = "sql")]
     pub fn nondeterministic(self) -> bool {
+        #[cfg(feature = "functions")]
+        if let ScalarFn::User(f) = self {
+            return !f.deterministic();
+        }
         matches!(
             self,
             ScalarFn::Random
@@ -2497,7 +2507,7 @@ fn resolve_other<E>(
             args,
             #[cfg(feature = "sql")]
             clause,
-        } => resolve_func::<E>(
+        } => resolve_named::<E>(
             handle_bytes(arena, *name),
             *distinct,
             *star,
@@ -3158,8 +3168,8 @@ fn resolve_args<E>(
 /// those only): a scalar, aggregate or window function, or (with
 /// `json`) the `->` / `->>` operators, which the pin lists as
 /// functions.
-#[cfg(feature = "pragma_lists")]
-pub(crate) fn function_known(name: &[u8]) -> bool {
+#[cfg(any(feature = "pragma_lists", feature = "functions"))]
+pub(crate) fn builtin_known(name: &[u8]) -> bool {
     #[cfg(feature = "window")]
     if crate::window::WinFn::builtin(name).is_some() {
         return true;
@@ -3350,6 +3360,163 @@ fn arity(f: ScalarFn) -> (usize, usize) {
 /// Without `window` a call resolves as `resolve_call_body` does.
 #[cfg(not(feature = "window"))]
 use resolve_call_body as resolve_func;
+
+/// Without `functions` every call is a built-in function's.
+#[cfg(not(feature = "functions"))]
+use resolve_func as resolve_named;
+
+/// The registered function a call of `name` with `n` arguments runs
+/// (`functions`), or the pin's refusal: "wrong number of arguments"
+/// when functions of the name take other counts (a removed one still
+/// hides the built-in function it took the place of), and "unsafe use
+/// of" when the file's schema calls a `DIRECT_ONLY` one.
+#[cfg(feature = "functions")]
+pub(crate) fn user_fn<E>(
+    arena: &Arena,
+    name: &[u8],
+    n: usize,
+) -> Result<Option<(crate::function::UserFn, crate::function::Shape)>, E> {
+    use crate::function::{Found, FunctionFlags};
+    let Some(notes) = arena.functions() else {
+        return Ok(None);
+    };
+    let known = || builtin_known(name);
+    let kind = match notes.functions.find(name, n) {
+        Found::Fn(f, shape) => {
+            if f.flags().contains(FunctionFlags::DIRECT_ONLY) && notes.in_schema(name) {
+                return Err(crate::error::named(
+                    arena,
+                    SchemaKind::UnsafeFunction,
+                    &[b"unsafe use of ", name, b"()"],
+                ));
+            }
+            return Ok(Some((f, shape)));
+        }
+        Found::No if known() || !notes.functions.named(name) => return Ok(None),
+        Found::Removed
+            if (!known() || crate::function::overloaded(name, n))
+                && !notes.functions.named(name) =>
+        {
+            SchemaKind::UnknownFunction
+        }
+        Found::No | Found::Removed => SchemaKind::WrongArgumentCount,
+    };
+    Err(if kind == SchemaKind::UnknownFunction {
+        crate::error::named_at(arena, kind, &[b"no such function: ", name], name)
+    } else {
+        crate::error::named_at(
+            arena,
+            kind,
+            &[b"wrong number of arguments to function ", name, b"()"],
+            name,
+        )
+    })
+}
+
+/// Whether a call of `name` is a full-text table's auxiliary function,
+/// whatever the application registered (the pin's xFindFunction): its
+/// first argument is a column of such a table.
+#[cfg(all(feature = "functions", feature = "fts5"))]
+fn aux_call<E>(
+    name: &[u8],
+    args: &[Expr],
+    arena: &Arena,
+    cur: &ScopeGroup,
+    enclosing: &[ScopeGroup],
+    planner: SubPlanner<'_, E>,
+) -> bool {
+    let five = crate::fts5::aux::AuxFn::lookup(name).is_some();
+    #[cfg(feature = "fts4")]
+    let three = crate::fts3::aux::AuxFn::lookup(name).is_some();
+    #[cfg(not(feature = "fts4"))]
+    let three = false;
+    if !(five || three) || !arena.functions().is_some_and(|n| n.functions.named(name)) {
+        return false;
+    }
+    let Some(Ok(RExpr::Column(slot, ..))) = args
+        .first()
+        .map(|a| resolve_node::<E>(a, arena, cur, enclosing, planner))
+    else {
+        return false;
+    };
+    core::iter::once(cur).chain(enclosing.iter()).any(|g| {
+        g.sources.iter().zip(g.offsets.iter()).any(|(s, off)| {
+            #[cfg(feature = "fts4")]
+            let has = if s.fts3 { three } else { five };
+            #[cfg(not(feature = "fts4"))]
+            let has = five;
+            has && s.fts_col.is_some()
+                && slot.checked_sub(*off).is_some_and(|c| c < s.columns.len())
+        })
+    })
+}
+
+/// A function call (`functions`): the application's function of the
+/// name and argument count, else the built-in one.
+#[cfg(feature = "functions")]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn resolve_named<E>(
+    name: &[u8],
+    distinct: bool,
+    star: bool,
+    args: &[Expr],
+    clause: Option<&crate::sql::ast::FuncClause>,
+    arena: &Arena,
+    cur: &ScopeGroup,
+    enclosing: &[ScopeGroup],
+    planner: SubPlanner<'_, E>,
+) -> Result<RExpr, E> {
+    use crate::function::Shape;
+    #[cfg(feature = "window")]
+    let over = clause.is_some_and(|c| c.over.is_some());
+    #[cfg(not(feature = "window"))]
+    let over = false;
+    #[cfg(feature = "fts5")]
+    let over = over || aux_call::<E>(name, args, arena, cur, enclosing, planner);
+    if !over && let Some((f, shape)) = user_fn::<E>(arena, name, args.len())? {
+        if shape == Shape::Scalar {
+            if let Some(c) = clause {
+                let (kind, what): (_, &[u8]) = if c.order_by.is_empty() {
+                    (SchemaKind::FilterNonAggregate, b"FILTER")
+                } else {
+                    (SchemaKind::OrderByNonAggregate, b"ORDER BY")
+                };
+                return Err(crate::error::named_at(
+                    arena,
+                    kind,
+                    &[what, b" may not be used with non-aggregate ", name, b"()"],
+                    name,
+                ));
+            }
+            // (`f(*)` is `f()`, and DISTINCT is ignored.)
+            return Ok(RExpr::Scalar(
+                ScalarFn::User(f),
+                resolve_args::<E>(args, arena, cur, enclosing, planner)?,
+            ));
+        }
+        #[cfg(feature = "window")]
+        let was = cur.win.ok.replace(false);
+        let r = resolve_agg::<E>(
+            AggKind::User(f),
+            name,
+            distinct,
+            star,
+            args,
+            clause,
+            arena,
+            cur,
+            enclosing,
+            planner,
+        );
+        #[cfg(feature = "window")]
+        cur.win.ok.set(was);
+        return r;
+    }
+    resolve_func::<E>(
+        name, distinct, star, args, clause, arena, cur, enclosing, planner,
+    )
+}
 
 /// A function call (v0.16, `window`: a call with OVER is a window
 /// call, a built-in window function without one the pin's misuse,
@@ -3610,156 +3777,19 @@ fn resolve_call_body<E>(
         });
     }
     if let Some(kind) = agg {
-        // min/max with several arguments are the scalar forms.
-        if matches!(kind, AggKind::Min | AggKind::Max) && args.len() > 1 {
-            let f = if kind == AggKind::Min {
-                ScalarFn::MinN
-            } else {
-                ScalarFn::MaxN
-            };
-            return Ok(RExpr::Scalar(
-                f,
-                resolve_args::<E>(args, arena, cur, enclosing, &mut *planner)?,
-            ));
-        }
-        let want = match kind {
-            AggKind::GroupConcat => {
-                #[cfg(feature = "sql")]
-                if eq_ci(name, b"string_agg") {
-                    (2, 2)
-                } else {
-                    (1, 2)
-                }
-                #[cfg(not(feature = "sql"))]
-                (1, 2)
-            }
-            // `count()` is `count(*)` on the pin (v0.16, `sql`).
-            #[cfg(feature = "sql")]
-            AggKind::Count => (0, 1),
-            #[cfg(feature = "sql")]
-            AggKind::Percentile | AggKind::PercentileCont | AggKind::PercentileDisc => (2, 2),
-            #[cfg(feature = "json")]
-            AggKind::Json(j) => (j.nargs(), j.nargs()),
-            _ => (1, 1),
-        };
-        if star && kind != AggKind::Count {
-            return Err(Error::Unsupported);
-        }
-        if !star && (args.len() < want.0 || args.len() > want.1) {
-            return Err(crate::error::named_err!(
-                @at name;
-                arena,
-                WrongArgumentCount,
-                b"wrong number of arguments to function ",
-                name,
-                b"()"
-            ));
-        }
-        // The pin's "DISTINCT aggregates must have exactly one
-        // argument" (v0.16, ungated: `group_concat(DISTINCT x,
-        // ',')` used to run), checked after the argument count.
-        if distinct && args.len() != 1 {
-            return Err(Error::Schema {
-                kind: SchemaKind::DistinctAggregateArgs,
-            });
-        }
-        let star = star || args.is_empty();
-        let all = resolve_args::<E>(args, arena, cur, enclosing, &mut *planner)?;
-        #[cfg(feature = "sql")]
-        let mut all = all;
-        // min / max take no ORDER BY on the pin, but only its code
-        // generator ignores it: the keys are resolved (so their
-        // errors stand) and every resolver walk — ownership and
-        // the nested-aggregate misuse check — still reads them
-        // (review fix: `(SELECT max(o.x ORDER BY i.y) FROM i)`
-        // became the outer query's aggregate, and `max(x ORDER BY
-        // count(*))` ran). They are held here, outside the node.
-        #[cfg(feature = "sql")]
-        let mut ignored: AVec<RExpr> = AVec::new();
-        #[cfg(feature = "sql")]
-        let ext = match clause {
-            None => None,
-            Some(c) => {
-                let nargs = all.len();
-                let minmax = matches!(kind, AggKind::Min | AggKind::Max);
-                let mut order = AVec::new();
-                for (k, o) in c.order_by.iter() {
-                    let r = resolve_node::<E>(k, arena, cur, enclosing, &mut *planner)?;
-                    if minmax {
-                        ignored.push(r);
-                        continue;
-                    }
-                    let mut o = *o;
-                    o.coll = expr_coll(&r).unwrap_or_default();
-                    order.push(o);
-                    all.push(r);
-                }
-                let unique = distinct
-                    && nargs == 1
-                    && order.len() == 1
-                    && matches!((all.as_slice().first(), all.as_slice().get(1)), (Some(a), Some(b)) if same_expr(a, b));
-                let filter = match &c.filter {
-                    Some(f) => {
-                        all.push(resolve_node::<E>(f, arena, cur, enclosing, &mut *planner)?);
-                        true
-                    }
-                    None => false,
-                };
-                if order.is_empty() && !filter {
-                    None
-                } else {
-                    Some(Box::new(AggExt {
-                        nargs,
-                        order,
-                        filter,
-                        unique,
-                        #[cfg(feature = "explain")]
-                        string_agg: eq_ci(name, b"string_agg"),
-                    }))
-                }
-            }
-        };
-        // An aggregate directly inside another's arguments (and,
-        // v0.16, its ORDER BY or FILTER) is the pin's "misuse of
-        // aggregate function" whichever query owns either (its
-        // resolver clears NC_AllowAgg while it walks an
-        // aggregate's arguments): `sum(max(a))`, and `(SELECT
-        // sum(c + max(t.a)) FROM u)`, where sum belongs to u and
-        // max to t (review fix: the latter returned a value).
-        #[cfg(feature = "sql")]
-        let ignored = ignored.as_slice();
-        #[cfg(not(feature = "sql"))]
-        let ignored: &[RExpr] = &[];
-        if all.iter().chain(ignored.iter()).any(has_direct_agg) {
-            return Err(Error::Schema {
-                kind: SchemaKind::MisusedAggregate,
-            });
-        }
-        // The owner reads every part: an aggregate whose FILTER or
-        // ORDER BY (min / max's ignored one included) names an
-        // inner source belongs to the inner query, as on the pin.
-        let lvl = agg_level(all.as_slice(), ignored, cur, enclosing);
-        #[cfg(feature = "json")]
-        let mut ext = ext;
-        #[cfg(feature = "json")]
-        if let AggKind::Json(j) = kind {
-            let nargs = ext.as_ref().map_or(all.len(), |x| x.nargs);
-            let k = json_agg_args(j, distinct, nargs, &mut all);
-            if let Some(x) = ext.as_mut() {
-                x.nargs = k;
-            }
-        }
-        return Ok(RExpr::Agg {
+        return resolve_agg::<E>(
             kind,
+            name,
             distinct,
             star,
-            args: all,
-            lvl,
-            inert: false,
-            alias: false,
+            args,
             #[cfg(feature = "sql")]
-            ext,
-        });
+            clause,
+            arena,
+            cur,
+            enclosing,
+            planner,
+        );
     }
     let Some(f) = scalar_fn(name) else {
         return Err(crate::error::named_err!(
@@ -3833,6 +3863,182 @@ fn resolve_call_body<E>(
         rargs.push(RExpr::Literal(OwnedValue::Real(p)));
     }
     Ok(RExpr::Scalar(f, rargs))
+}
+
+/// A call of the aggregate `kind`, spelled `name`.
+#[cfg_attr(feature = "functions", inline(never))]
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(feature = "sql"), allow(unused_variables))]
+fn resolve_agg<E>(
+    kind: AggKind,
+    name: &[u8],
+    distinct: bool,
+    star: bool,
+    args: &[Expr],
+    #[cfg(feature = "sql")] clause: Option<&crate::sql::ast::FuncClause>,
+    arena: &Arena,
+    cur: &ScopeGroup,
+    enclosing: &[ScopeGroup],
+    planner: SubPlanner<'_, E>,
+) -> Result<RExpr, E> {
+    // min/max with several arguments are the scalar forms.
+    if matches!(kind, AggKind::Min | AggKind::Max) && args.len() > 1 {
+        let f = if kind == AggKind::Min {
+            ScalarFn::MinN
+        } else {
+            ScalarFn::MaxN
+        };
+        return Ok(RExpr::Scalar(
+            f,
+            resolve_args::<E>(args, arena, cur, enclosing, &mut *planner)?,
+        ));
+    }
+    let want = match kind {
+        AggKind::GroupConcat => {
+            #[cfg(feature = "sql")]
+            if eq_ci(name, b"string_agg") {
+                (2, 2)
+            } else {
+                (1, 2)
+            }
+            #[cfg(not(feature = "sql"))]
+            (1, 2)
+        }
+        // `count()` is `count(*)` on the pin (v0.16, `sql`).
+        #[cfg(feature = "sql")]
+        AggKind::Count => (0, 1),
+        #[cfg(feature = "sql")]
+        AggKind::Percentile | AggKind::PercentileCont | AggKind::PercentileDisc => (2, 2),
+        #[cfg(feature = "json")]
+        AggKind::Json(j) => (j.nargs(), j.nargs()),
+        // (The registry matched the count; `f(*)` is `f()`.)
+        #[cfg(feature = "functions")]
+        AggKind::User(_) => (0, usize::MAX),
+        _ => (1, 1),
+    };
+    #[cfg(feature = "functions")]
+    let star = star && !matches!(kind, AggKind::User(_));
+    if star && kind != AggKind::Count {
+        return Err(Error::Unsupported);
+    }
+    if !star && (args.len() < want.0 || args.len() > want.1) {
+        return Err(crate::error::named_err!(
+            @at name;
+            arena,
+            WrongArgumentCount,
+            b"wrong number of arguments to function ",
+            name,
+            b"()"
+        ));
+    }
+    // The pin's "DISTINCT aggregates must have exactly one
+    // argument" (v0.16, ungated: `group_concat(DISTINCT x,
+    // ',')` used to run), checked after the argument count.
+    if distinct && args.len() != 1 {
+        return Err(Error::Schema {
+            kind: SchemaKind::DistinctAggregateArgs,
+        });
+    }
+    #[cfg(feature = "functions")]
+    let star = star || (args.is_empty() && !matches!(kind, AggKind::User(_)));
+    #[cfg(not(feature = "functions"))]
+    let star = star || args.is_empty();
+    let all = resolve_args::<E>(args, arena, cur, enclosing, &mut *planner)?;
+    #[cfg(feature = "sql")]
+    let mut all = all;
+    // min / max take no ORDER BY on the pin, but only its code
+    // generator ignores it: the keys are resolved (so their
+    // errors stand) and every resolver walk — ownership and
+    // the nested-aggregate misuse check — still reads them
+    // (review fix: `(SELECT max(o.x ORDER BY i.y) FROM i)`
+    // became the outer query's aggregate, and `max(x ORDER BY
+    // count(*))` ran). They are held here, outside the node.
+    #[cfg(feature = "sql")]
+    let mut ignored: AVec<RExpr> = AVec::new();
+    #[cfg(feature = "sql")]
+    let ext = match clause {
+        None => None,
+        Some(c) => {
+            let nargs = all.len();
+            let minmax = matches!(kind, AggKind::Min | AggKind::Max);
+            let mut order = AVec::new();
+            for (k, o) in c.order_by.iter() {
+                let r = resolve_node::<E>(k, arena, cur, enclosing, &mut *planner)?;
+                if minmax {
+                    ignored.push(r);
+                    continue;
+                }
+                let mut o = *o;
+                o.coll = expr_coll(&r).unwrap_or_default();
+                order.push(o);
+                all.push(r);
+            }
+            let unique = distinct
+                && nargs == 1
+                && order.len() == 1
+                && matches!((all.as_slice().first(), all.as_slice().get(1)), (Some(a), Some(b)) if same_expr(a, b));
+            let filter = match &c.filter {
+                Some(f) => {
+                    all.push(resolve_node::<E>(f, arena, cur, enclosing, &mut *planner)?);
+                    true
+                }
+                None => false,
+            };
+            if order.is_empty() && !filter {
+                None
+            } else {
+                Some(Box::new(AggExt {
+                    nargs,
+                    order,
+                    filter,
+                    unique,
+                    #[cfg(feature = "explain")]
+                    string_agg: eq_ci(name, b"string_agg"),
+                }))
+            }
+        }
+    };
+    // An aggregate directly inside another's arguments (and,
+    // v0.16, its ORDER BY or FILTER) is the pin's "misuse of
+    // aggregate function" whichever query owns either (its
+    // resolver clears NC_AllowAgg while it walks an
+    // aggregate's arguments): `sum(max(a))`, and `(SELECT
+    // sum(c + max(t.a)) FROM u)`, where sum belongs to u and
+    // max to t (review fix: the latter returned a value).
+    #[cfg(feature = "sql")]
+    let ignored = ignored.as_slice();
+    #[cfg(not(feature = "sql"))]
+    let ignored: &[RExpr] = &[];
+    if all.iter().chain(ignored.iter()).any(has_direct_agg) {
+        return Err(Error::Schema {
+            kind: SchemaKind::MisusedAggregate,
+        });
+    }
+    // The owner reads every part: an aggregate whose FILTER or
+    // ORDER BY (min / max's ignored one included) names an
+    // inner source belongs to the inner query, as on the pin.
+    let lvl = agg_level(all.as_slice(), ignored, cur, enclosing);
+    #[cfg(feature = "json")]
+    let mut ext = ext;
+    #[cfg(feature = "json")]
+    if let AggKind::Json(j) = kind {
+        let nargs = ext.as_ref().map_or(all.len(), |x| x.nargs);
+        let k = json_agg_args(j, distinct, nargs, &mut all);
+        if let Some(x) = ext.as_mut() {
+            x.nargs = k;
+        }
+    }
+    Ok(RExpr::Agg {
+        kind,
+        distinct,
+        star,
+        args: all,
+        lvl,
+        inert: false,
+        alias: false,
+        #[cfg(feature = "sql")]
+        ext,
+    })
 }
 
 /// Whether two resolved expressions are the same expression in
@@ -5749,7 +5955,60 @@ pub struct Env {
     pub tz: Option<crate::datetime::TzOffset>,
 }
 
+/// Where an evaluation finds the application-defined functions it
+/// calls (`functions`): the connection's registry. Nothing without the
+/// feature.
+#[derive(Clone, Copy, Default)]
+pub struct Calls<'x> {
+    #[cfg(feature = "functions")]
+    pub(crate) notes: Option<&'x crate::error::Notes>,
+    _life: core::marker::PhantomData<&'x ()>,
+}
+
+impl Calls<'_> {
+    /// No connection's: any such call is refused.
+    pub const NONE: Calls<'static> = Calls {
+        #[cfg(feature = "functions")]
+        notes: None,
+        _life: core::marker::PhantomData,
+    };
+}
+
+#[cfg(feature = "functions")]
+impl<'x> Calls<'x> {
+    pub(crate) fn of(notes: &'x crate::error::Notes) -> Calls<'x> {
+        Calls {
+            notes: Some(notes),
+            ..Calls::NONE
+        }
+    }
+}
+
 impl Env {
+    /// The connection's application-defined functions.
+    #[inline]
+    #[cfg_attr(not(feature = "functions"), allow(clippy::unused_self))]
+    pub fn calls(&self) -> Calls<'_> {
+        #[cfg(feature = "functions")]
+        return Calls::of(&self.notes);
+        #[cfg(not(feature = "functions"))]
+        Calls::NONE
+    }
+
+    /// Whether a call of `f` with two arguments is `x MATCH q`, which a
+    /// full-text table's xBestIndex takes: the built-in placeholder,
+    /// or a function the application named `match`.
+    #[cfg(feature = "fts5")]
+    #[inline]
+    #[cfg_attr(not(feature = "functions"), allow(clippy::unused_self))]
+    pub fn is_match(&self, f: ScalarFn) -> bool {
+        #[cfg(feature = "functions")]
+        if let ScalarFn::User(u) = f {
+            return eq_ci(self.notes.functions.name(u).as_slice(), b"match");
+        }
+        f == ScalarFn::Match
+    }
+
     /// A fresh connection's state: no rows inserted or changed,
     /// the random stream seeded from `seed` (`Config::nonce_seed`).
     pub fn new(seed: u64) -> Env {
@@ -5889,6 +6148,8 @@ pub struct Ctx<'x> {
     rows: Option<&'x [RowData]>,
     rep: &'x RowData,
     env: Option<&'x Env>,
+    /// Where an application-defined function's call finds it.
+    calls: Calls<'x>,
     /// LIKE compares case-sensitively without the connection
     /// state at hand (v0.16: a generated column's computation).
     #[cfg(feature = "sql")]
@@ -5907,6 +6168,7 @@ impl<'x> Ctx<'x> {
             rows: None,
             rep: r,
             env: None,
+            calls: Calls::NONE,
             #[cfg(feature = "sql")]
             like_cs: false,
             #[cfg(feature = "datetime")]
@@ -5942,6 +6204,7 @@ impl<'x> Ctx<'x> {
             rows: Some(rows),
             rep,
             env: None,
+            calls: Calls::NONE,
             #[cfg(feature = "sql")]
             like_cs: false,
             #[cfg(feature = "datetime")]
@@ -5951,6 +6214,14 @@ impl<'x> Ctx<'x> {
     /// The same context reading the connection state `env`.
     pub fn with(mut self, env: &'x Env) -> Ctx<'x> {
         self.env = Some(env);
+        self.calls = env.calls();
+        self
+    }
+    /// The same context calling the application's functions through
+    /// `calls` (a generated column's, computed without the `Env`).
+    #[cfg(feature = "functions")]
+    pub(crate) fn with_calls(mut self, calls: Calls<'x>) -> Ctx<'x> {
+        self.calls = calls;
         self
     }
     fn row(&self) -> &'x RowData {
@@ -5973,6 +6244,7 @@ impl<'x> Ctx<'x> {
             rows: None,
             rep: r,
             env: self.env,
+            calls: self.calls,
             #[cfg(feature = "sql")]
             like_cs: self.like_cs,
             #[cfg(feature = "datetime")]
@@ -7254,6 +7526,10 @@ fn eval_scalar<E>(f: ScalarFn, args: &[RExpr], ctx: &Ctx<'_>) -> Result<OwnedVal
     if let ScalarFn::Json(j) = f {
         return eval_json_call::<E>(j, args, ctx).map(|r| r.0);
     }
+    #[cfg(feature = "functions")]
+    if let ScalarFn::User(u) = f {
+        return eval_user::<E>(u, args, ctx).map(|r| r.0);
+    }
     if let Some(r) = eval_lazy::<E>(f, args, ctx) {
         return r;
     }
@@ -7267,6 +7543,62 @@ fn eval_scalar<E>(f: ScalarFn, args: &[RExpr], ctx: &Ctx<'_>) -> Result<OwnedVal
     }
     scalar_values::<E>(f, args, vs.as_slice(), ctx)
 }
+
+/// Call an application-defined function: its result, with the
+/// result's subtype.
+#[cfg(feature = "functions")]
+#[inline(never)]
+fn eval_user<E>(
+    f: crate::function::UserFn,
+    args: &[RExpr],
+    ctx: &Ctx<'_>,
+) -> Result<(OwnedValue, u8), E> {
+    let Some(notes) = ctx.calls.notes else {
+        return Err(Error::Unsupported);
+    };
+    let mut vs: AVec<OwnedValue> = AVec::with_capacity(args.len());
+    let mut subs: AVec<u8> = AVec::with_capacity(args.len());
+    for a in args {
+        let (v, sub) = match a {
+            RExpr::Scalar(ScalarFn::User(g), inner) => eval_user::<E>(*g, inner.as_slice(), ctx)?,
+            #[cfg(feature = "json")]
+            _ => {
+                let (v, json) = eval_json_arg::<E>(a, ctx)?;
+                (v, if json { JSON_SUBTYPE } else { 0 })
+            }
+            #[cfg(not(feature = "json"))]
+            _ => (eval_body::<E>(a, ctx)?, 0),
+        };
+        vs.push(v);
+        subs.push(sub);
+    }
+    #[cfg(feature = "utf16")]
+    let wide = ctx.enc() != crate::record::TextEnc::Utf8;
+    #[cfg(feature = "utf16")]
+    if wide {
+        for v in vs.as_mut_slice() {
+            if let OwnedValue::Text(t) = &*v
+                && let Some(n) = crate::utf16::view(t.as_slice())
+            {
+                *v = OwnedValue::Text(n);
+            }
+        }
+    }
+    let r = crate::function::call(f, vs.as_slice(), subs.as_slice(), notes)
+        .map_err(|kind| Error::Schema { kind })?;
+    #[cfg(feature = "utf16")]
+    if wide
+        && let OwnedValue::Text(t) = &r.0
+        && let Some(n) = crate::utf16::normalize(t.as_slice())
+    {
+        return Ok((OwnedValue::Text(n), r.1));
+    }
+    Ok(r)
+}
+
+/// The pin's `JSON_SUBTYPE`.
+#[cfg(all(feature = "functions", feature = "json"))]
+const JSON_SUBTYPE: u8 = b'J';
 
 /// `eval_scalar` in a UTF-16 database (v0.16, `utf16`): what the
 /// pin's functions see of the stored encoding. `hex()` and
@@ -7936,6 +8268,12 @@ pub(crate) fn eval_json_arg<E>(e: &RExpr, ctx: &Ctx<'_>) -> Result<(OwnedValue, 
         |x: &RExpr| -> Result<(OwnedValue, bool), E> { Ok((eval_body::<E>(x, ctx)?, false)) };
     match e {
         RExpr::Scalar(ScalarFn::Json(f), args) => eval_json_call::<E>(*f, args.as_slice(), ctx),
+        #[cfg(feature = "functions")]
+        RExpr::Scalar(ScalarFn::User(f), args) => {
+            let (v, sub) = eval_user::<E>(*f, args.as_slice(), ctx)?;
+            let json = sub == JSON_SUBTYPE && matches!(v, OwnedValue::Text(_));
+            Ok((v, json))
+        }
         RExpr::Pos(x) | RExpr::Collate(x, _) => eval_json_arg::<E>(x, ctx),
         RExpr::Cast(x, Affinity::Text) => {
             let (v, sub) = eval_json_arg::<E>(x, ctx)?;
@@ -8096,7 +8434,7 @@ fn eval_agg<E>(e: &RExpr, rows: &[RowData], ctx: &Ctx<'_>) -> Result<OwnedValue,
             arg_rows.push(vs);
         }
     }
-    crate::agg::fold::<E>(&p, arg_rows, ctx.enc())
+    crate::agg::fold::<E>(&p, arg_rows, ctx.enc(), ctx.calls)
 }
 
 /// Evaluate a resolved expression.
@@ -8788,6 +9126,23 @@ pub(crate) fn factorable(e: &RExpr) -> bool {
     is_constant(e)
 }
 
+/// `x >= lo` and `x <= hi` for a BETWEEN, which computes `x` once: it
+/// may call an application's function.
+#[cfg(feature = "functions")]
+fn between_ends<E>(
+    x: &RExpr,
+    lo: &RExpr,
+    hi: &RExpr,
+    ctx: &Ctx<'_>,
+) -> Result<(OwnedValue, OwnedValue), E> {
+    let xv = eval_body::<E>(x, ctx)?;
+    let v = eval_body::<E>(lo, ctx)?;
+    let ge = cmp_values::<E>(BinOp::Ge, x, lo, xv.clone(), v, ctx.enc())?;
+    let v = eval_body::<E>(hi, ctx)?;
+    let le = cmp_values::<E>(BinOp::Le, x, hi, xv, v, ctx.enc())?;
+    Ok((ge, le))
+}
+
 /// The nodes `eval` leaves out of its own frame.
 #[inline(never)]
 fn eval_other<E>(e: &RExpr, ctx: &Ctx<'_>) -> Result<OwnedValue, E> {
@@ -8816,8 +9171,15 @@ fn eval_other<E>(e: &RExpr, ctx: &Ctx<'_>) -> Result<OwnedValue, E> {
         }
         RExpr::Case { .. } => eval_case::<E>(e, ctx)?,
         RExpr::Between(x, lo, hi, neg) => {
+            // (Without `functions`, `x` is computed twice, which only a
+            // non-deterministic built-in shows: once costs `full` 168 B
+            // of the 2 KB it has left.)
+            #[cfg(not(feature = "functions"))]
             let ge = cmp_op::<E>(BinOp::Ge, x, lo, ctx)?;
+            #[cfg(not(feature = "functions"))]
             let le = cmp_op::<E>(BinOp::Le, x, hi, ctx)?;
+            #[cfg(feature = "functions")]
+            let (ge, le) = between_ends::<E>(x, lo, hi, ctx)?;
             let r = match (truthy(&ge), truthy(&le)) {
                 (Some(false), _) | (_, Some(false)) => bool_val(false),
                 (Some(true), Some(true)) => bool_val(true),

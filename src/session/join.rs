@@ -1007,7 +1007,7 @@ impl<S: Storage> Connection<S> {
                         }
                     }
                     #[cfg(feature = "fts5")]
-                    RExpr::Scalar(crate::query::ScalarFn::Match, a) => {
+                    RExpr::Scalar(f, a) if a.len() == 2 && self.env.is_match(*f) => {
                         if let (Some(q), Some(x)) = (a.as_slice().first(), a.as_slice().get(1))
                             && let Some(k) = col_of(x)
                             && col_of(q).is_none()
@@ -1082,7 +1082,7 @@ impl<S: Storage> Connection<S> {
                     for a in alts.iter() {
                         let mut bc: AVec<(Cons, u64)> = AVec::new();
                         match a {
-                            RExpr::Scalar(crate::query::ScalarFn::Match, x) => {
+                            RExpr::Scalar(f, x) if x.len() == 2 && self.env.is_match(*f) => {
                                 if let (Some(q), Some(col)) =
                                     (x.as_slice().first(), x.as_slice().get(1))
                                     && let Some(k) = col_of(col)

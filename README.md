@@ -101,7 +101,7 @@ grows a profile past its ratchet (`ci/size-ratchet.toml`; ADR 0003 / 0004).
 | [`tiny`](docs/profiles/tiny.md) | `default-features = false` | ≤ 77,508 B | 128 KiB | rowid tables, INSERT, full scans and rowid lookups, transactions, rollback journal and crash recovery |
 | [`full`](docs/profiles/full.md) | `features = ["full"]` | ≤ 498,188 B | 512 KiB | + the core SQL dialect: indexes, expressions, joins, aggregates, UPDATE / DELETE, subqueries, upsert, views, CTEs, PRAGMA, savepoints, bound parameters, math functions |
 | [`max`](docs/profiles/max.md) | `features = ["max"]` | ≤ 1,002,324 B | 1 MiB | + window functions, triggers, foreign keys, JSON / JSONB, expression and partial indexes, WITHOUT ROWID, UTF-16, WAL, date / time, ATTACH, auto-vacuum, virtual tables, R*Tree, FTS5, EXPLAIN QUERY PLAN |
-| [`xl`](docs/profiles/xl.md) | `features = ["xl"]` (the default, with `std`) | ≤ 1,106,664 B | 1.25 MiB | + SQLite's cost-based join planner, automatic indexes, Bloom filters, MULTI-INDEX OR, skip-scans, the subquery flattener; FTS5 tombstones and secure-delete |
+| [`xl`](docs/profiles/xl.md) | `features = ["xl"]` (the default, with `std`) | ≤ 1,309,888 B | 1.25 MiB | + SQLite's cost-based join planner, automatic indexes, Bloom filters, MULTI-INDEX OR, skip-scans, the subquery flattener; FTS3 and FTS4; FTS5 tombstones and secure-delete; application-defined SQL functions |
 
 Every profile is `no_std`. Add `std` to any of them for `FileStorage`, the
 system clock and time zone, and `VACUUM INTO` a file. Engine statics
@@ -167,7 +167,8 @@ These are left out of every profile on purpose:
   connection.
 - **No `sqlite3_*` C ABI, ever** (decision D3). hipp is not a drop-in
   replacement for libsqlite3.
-- **No loadable extensions and no application-defined SQL functions.**
+- **No loadable extensions.** An application defines its own SQL functions in
+  Rust instead ([usage guide](docs/GUIDE.md#your-own-sql-functions-feature-functions)).
 - **No plain `EXPLAIN` bytecode listing.** hipp executes a tree, not
   bytecode. `EXPLAIN QUERY PLAN` works (`max` and up) and prints SQLite's
   plan text. Its `id` / `parent` numbers are hipp's own.
