@@ -1,0 +1,25 @@
+[package]
+name = "hipp-capi"
+version = "0.16.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "The sqlite3_* C interface over hipp: a libsqlite3 that C programs can link instead of SQLite's (ADR 0013)."
+
+# Not named `sqlite3`: cargo puts target/*/deps on the library path of
+# everything it runs, where a libsqlite3 would shadow the system's.
+# `cargo xtask capi` installs it under SQLite's file names.
+[lib]
+name = "hipp_sqlite3"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+hipp = { path = ".." }
+
+[features]
+# hipp's hidden bytecode VM (ADR 0005), for `cargo test --workspace
+# --features vm`: the one build whose engine runs a plain EXPLAIN.
+vm = ["hipp/vm"]
+
+[build-dependencies]
+cc = "1"

@@ -222,9 +222,12 @@ justify_over = 4096
 # varints without a per-cell allocation (bolt_overflow).
 # +104 B (v0.17, #67): layout (`query::resolve_agg` is its own function
 # so that `functions`, in xl, can share it).
-# -8 B (v0.17, ungated correctness): a constant ON beside a RIGHT /
+# -264 B (v0.17, #67): `Storage::read_only` (a write to such a database
+# is refused before it starts) and no result columns for a PRAGMA that
+# sets a value. The step's write check, regrouped, is smaller. STATUS.md.
+# +8 B (v0.17, ungated correctness; layout): a constant ON beside a RIGHT /
 # FULL JOIN is tested per row (`join_constants_hold`). STATUS.md.
-ratchet = 522244
+ratchet = 521996
 budget = 524288
 statics_budget = 8192
 justify_over = 16384
@@ -437,9 +440,12 @@ justify_over = 16384
 # varints without a per-cell allocation (bolt_overflow instructions
 # -9.8% at n=1000, dhat blocks -59.0%); codegen shift, tiny -160 B.
 # +4 B (v0.17, #67): layout (`query::resolve_agg` is its own function).
+# +184 B (v0.17, #67): `Storage::read_only` (a write to such a database
+# is refused before it starts) and no result columns for a PRAGMA that
+# sets a value. STATUS.md.
 # -24 B (v0.17, ungated correctness): a constant ON beside a RIGHT /
 # FULL JOIN is tested per row (`join_constants_hold`). STATUS.md.
-ratchet = 1042252
+ratchet = 1042436
 budget = 1048576
 statics_budget = 8192
 justify_over = 32768
@@ -633,9 +639,12 @@ justify_over = 32768
 # +32,504 B (v0.17, #67): the `functions` leaf (application-defined
 # scalar, aggregate and window functions: registry, lookup, the REGEXP
 # and MATCH operators, flags, errors; ADR 0010). STATUS.md.
+# +128 B (v0.17, #67): `Storage::read_only` (a write to such a database
+# is refused before it starts) and no result columns for a PRAGMA that
+# sets a value. STATUS.md.
 # -24 B (v0.17, ungated correctness): a constant ON beside a RIGHT /
 # FULL JOIN is tested per row (`join_constants_hold`). STATUS.md.
-ratchet = 1196756
+ratchet = 1196884
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768
