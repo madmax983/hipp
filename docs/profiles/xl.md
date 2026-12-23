@@ -6,7 +6,7 @@ hipp = { git = "https://github.com/madmax983/hipp" }   # default features: std +
 hipp = { git = "https://github.com/madmax983/hipp", default-features = false, features = ["xl"] }
 ```
 
-**Budget:** 1.25 MiB of code on thumbv7em (ratchet 1,206,064 B). `no_std`.
+**Budget:** 1.25 MiB of code on thumbv7em (ratchet 1,240,440 B). `no_std`.
 It is the default profile.
 **Example:** [`examples/xl.rs`](../../examples/xl.rs).
 
@@ -14,7 +14,7 @@ It is the default profile.
 cargo run --example xl --no-default-features --features xl
 ```
 
-xl is [max](max.md) plus the four leaves that do not fit max's 1 MiB
+xl is [max](max.md) plus the five leaves that do not fit max's 1 MiB
 (ADR 0004):
 
 | feature | adds |
@@ -22,6 +22,7 @@ xl is [max](max.md) plus the four leaves that do not fit max's 1 MiB
 | `planner` | SQLite's query planner past single-table access paths: cost-based join order (`wherePathSolver`), automatic indexes and Bloom filters, `sqlite_stat1` estimates, MULTI-INDEX OR, the min() / max() lookup, skip-scans, the IN operator's statistics rules, the subquery flattener, WHERE push-down, unused-column removal, EXISTS-to-join |
 | `fts5_delete` | FTS5 deletes on `contentless_delete=1` tables (tombstone pages) and `secure-delete` |
 | `temp_triggers` | TEMP triggers on main tables: bodies that write main, TEMP and attached tables, undone together, committed through one super-journal |
+| `functions` | SQL functions the application defines: scalar, aggregate and window ones, in place of a built-in one if it likes, and the REGEXP operator |
 | `locking` | several connections on one database file at once, in one process or many, SQLite's included: its file locks, its shared `-shm` wal-index, busy timeout and handler |
 
 **The planner changes speed, never results.** Without it (in full and max)
@@ -334,6 +335,43 @@ COLUMN or DROP COLUMN of a main table that has TEMP triggers (ADD COLUMN
 works). Without `temp_triggers` (in max) any TEMP trigger on a main table
 is refused.
 
+## Application-defined functions (`functions`)
+
+The application defines `initials(name)`, a deterministic scalar function,
+`regexp(pattern, text)`, which the REGEXP operator calls, and `product(x)`, an
+aggregate that also runs over a window. The
+[usage guide](../GUIDE.md#your-own-sql-functions-feature-functions) shows
+the Rust side:
+
+```sql
+CREATE TABLE author (id INTEGER PRIMARY KEY, name TEXT, books INTEGER);
+INSERT INTO author (name, books) VALUES ('Ursula Le Guin', 3), ('Iain Banks', 5), ('Octavia Butler', 4);
+CREATE INDEX author_initials ON author(initials(name));
+```
+
+```text
+sqlite> SELECT initials(name) FROM author ORDER BY id
+ULG
+IB
+OB
+sqlite> EXPLAIN QUERY PLAN SELECT name FROM author WHERE initials(name) = 'IB'
+`--SEARCH author USING INDEX author_initials (<expr>=?)
+sqlite> SELECT name FROM author WHERE initials(name) = 'IB'
+Iain Banks
+sqlite> SELECT name FROM author WHERE name REGEXP '^O'
+Octavia Butler
+sqlite> SELECT product(books) FROM author
+60
+sqlite> SELECT product(books) OVER (ORDER BY id ROWS 1 PRECEDING) FROM author
+3
+15
+20
+```
+
+Lookup, argument counts, flags and error messages follow SQLite. Without
+`functions` (in max) only the built-in functions exist, and REGEXP is a
+syntax error.
+
 ## Several connections on one database (`locking`)
 
 Any number of connections may have one database open: in this process, in
@@ -403,6 +441,11 @@ fails with plain `DatabaseBusy` (`SQLITE_BUSY`, not the extended
 database's schema between `prepare` and the first `step`, the step fails with
 `Schema { kind: SchemaChanged }` and the statement must be prepared again.
 SQLite prepares it again by itself, as hipp does for main.
+
+A deterministic function called with constants runs once per row, where
+SQLite runs it once per statement. A GROUP BY term, or the argument of a
+min() / max(), may be computed twice for a row. Only a function that counts
+its calls can tell.
 
 xl's plans follow SQLite 3.54.1's planner. Remaining differences are listed
 in [`STATUS.md`](../../STATUS.md) under each unit's "Still open".

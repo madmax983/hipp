@@ -61,6 +61,7 @@ identically.
 | Several connections and processes on one file, with SQLite's locks | `locking` | | | | ✓ |
 | `function_list`, `module_list`, `pragma_list`, `compile_options` | `pragma_lists` | | | ✓ | ✓ |
 | Cost-based join order, automatic indexes, Bloom filters, MULTI-INDEX OR, skip-scan, flattener | `planner` | | | | ✓ |
+| Application-defined SQL functions (scalar, aggregate, window), the REGEXP operator | `functions` | | | | ✓ |
 | FTS5 contentless-delete tombstones, secure-delete | `fts5_delete` | | | | ✓ |
 | `FileStorage`, system clock and zone, VACUUM INTO a file | `std` | add to any profile | | | |
 
