@@ -26,6 +26,11 @@ Found by connecting the C interface to `locking`.
 - `Error::BusySnapshot` (`SQLITE_BUSY_SNAPSHOT`, 517) for a write from an
   outdated WAL snapshot. It used to be plain `DatabaseBusy`.
 - The shell's `.timeout` sets the busy timeout.
+- On Unix a closed connection unlocks its file itself (`OsLocks` and
+  `FileStorage` on drop). A process being started holds copies of every
+  handle until its `exec`, which kept the locks for that moment: with 16 test
+  threads `tests/wal_v16.rs` failed in 3 of 32 runs, now in 0 of 96, its
+  retry loop removed.
 
 **Evidence:** `tests/locking_v17.rs` `a_file_locked_since_the_open` (the pin
 in every seat, then hipp mixes) and `an_outdated_snapshot_is_told_apart`;

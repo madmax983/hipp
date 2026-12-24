@@ -363,6 +363,9 @@ Statements that were refused and now run:
 - A connection opened while another has the file to itself can run
   `PRAGMA busy_timeout`, the other settings that need no schema, and `BEGIN`.
 - The shell's `.timeout MS` waits for locks. It used to do nothing.
+- On Unix, a connection's locks go the moment it closes. They could outlive
+  it briefly while the program was starting another process, so the next
+  open or close saw the file as busy.
 - `ATTACH` of a file that is already attached, or of the main file, works.
 - `PRAGMA data_version` counts other connections' commits.
   `PRAGMA wal_checkpoint` reports busy, and without a schema name covers
