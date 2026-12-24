@@ -2656,7 +2656,17 @@ pub(super) fn describe<S: Storage>(
         } => {
             // With no WHERE, trigger (RETURNING is one) or foreign key the
             // pin clears the B-trees whole: no loop.
+            #[cfg(feature = "expr_index")]
             let programs = table(*root).is_some_and(|t| conn.delete_programs(arena, t));
+            #[cfg(all(feature = "triggers", not(feature = "expr_index")))]
+            let programs = table(*root).is_some_and(|t| {
+                let n = handle_bytes(ca, t.name);
+                conn.catalog
+                    .triggers_on(ca, n)
+                    .any(|tr| tr.event == crate::sql::ast::TrigEvent::Delete)
+            });
+            #[cfg(not(any(feature = "triggers", feature = "expr_index")))]
+            let programs = false;
             if filter.is_none() && returning.is_empty() && !programs {
                 return;
             }
