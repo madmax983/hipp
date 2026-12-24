@@ -5,6 +5,23 @@ All notable changes to hipp. Versions follow the milestones in
 
 ## Unreleased (0.17)
 
+### Pragma functions and TEMP triggers in cross-database writes
+
+- `xl`: a write of an attached or TEMP table may read a `pragma_*`
+  function, `pragma_integrity_check` or `dbstat`, with any arguments, also
+  through a view or in a trigger's program (it was refused). They answer
+  from the connection's databases, as in SQLite.
+- **Fixed a wrong answer:** a TEMP view over a pragma function, read by a
+  write of a TEMP table, gave the TEMP database's answer or no rows.
+- A write of an attached or TEMP table refuses a stored view that uses a
+  function or virtual table the schema is not trusted with
+  (`PRAGMA trusted_schema`), as a query of the view does.
+- `xl`: a write whose TEMP triggers reach another database reads the other
+  databases' tables by their indexes, so its unordered rows come in
+  SQLite's order. It read each table whole again after each trigger run.
+- `EXPLAIN QUERY PLAN` shows `UPDATE main.t` as `main.t`, and names the
+  right table in a `count(*)` of another database's.
+
 ### Index lookups with a scalar subquery
 
 - **Fixed a wrong answer** (`max`, `xl`): `WHERE a = (SELECT i FROM m ...)`

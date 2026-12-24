@@ -24,6 +24,11 @@
 //!   waits (`host_temp`); main puts the connection back in its place,
 //!   runs the statement, and returns both.
 //!
+//! A statement of another database that reads a table-valued function
+//! which answers for the whole connection (`pragma_*`, `dbstat`:
+//! `MainFn`) runs in the same two ways, and asks main for its rows
+//! (`from_main`).
+//!
 //! All databases a top-level statement writes end together: each one
 //! joins the statement's frame (`Joined`, `xdb_enter`) and is
 //! released, committed or rolled back with it (`xdb_end`,
