@@ -291,6 +291,73 @@ fn right_and_full_join_chains() {
     }
 }
 
+/// A constant ON clause beside a RIGHT / FULL JOIN is a term of its
+/// own join only: false, it leaves that join's unmatched rows to the
+/// RIGHT / FULL one (hipp ended the whole query on it, returning no
+/// row). Without one, and in the WHERE clause, it still ends it.
+#[test]
+fn constant_on_beside_a_right_join_keeps_its_rows() {
+    let tw = twins("onconst", JOIN3);
+    for on in ["0", "NULL", "1=2", "abs(0)", "0 AND x", "1", "(SELECT 0)"] {
+        for rest in [
+            "RIGHT JOIN c ON 1",
+            "RIGHT JOIN c ON y=z",
+            "FULL JOIN c ON 1",
+            "FULL JOIN c ON 0",
+            "RIGHT JOIN c ON 1 WHERE x IS NULL",
+            "RIGHT JOIN c ON 1 WHERE 0",
+            "RIGHT JOIN c ON 1 JOIN a AS d ON d.x=1",
+            "RIGHT JOIN c ON 1 JOIN a AS d ON 0",
+            "RIGHT JOIN c ON 1 LEFT JOIN a AS d ON 0",
+            "JOIN c ON 1",
+            "LEFT JOIN c ON 1",
+        ] {
+            tw.all(&[
+                &format!("SELECT * FROM a JOIN b ON {on} {rest}"),
+                &format!("SELECT count(*), max(z) FROM a JOIN b ON {on} {rest}"),
+            ]);
+        }
+    }
+    // Known rows, whatever the oracle.
+    assert_eq!(
+        tw.hipp_rows("SELECT * FROM a JOIN b ON 0 RIGHT JOIN c ON 1"),
+        ["||3", "||5", "||6", "||4"]
+    );
+    tw.all(&[
+        // In a derived table, a correlated subquery and a compound.
+        "SELECT * FROM (SELECT x, z FROM a JOIN b ON 0 RIGHT JOIN c ON 1) WHERE z > 3",
+        "SELECT x, (SELECT count(*) FROM b JOIN b AS d ON 0 RIGHT JOIN c ON c.z > a.x) FROM a",
+        "SELECT x FROM a UNION ALL SELECT z FROM a JOIN b ON 0 FULL JOIN c ON 1",
+        "SELECT z, count(*) FROM a JOIN b ON 0 RIGHT JOIN c ON 1 GROUP BY z ORDER BY z",
+        // A false ON alone never binds a column for the WHERE clause.
+        "SELECT * FROM a JOIN b ON x=1 AND x=2 RIGHT JOIN c ON 1",
+        "SELECT * FROM a JOIN b ON x=1 RIGHT JOIN c ON 1 WHERE x IS NULL OR x=2",
+    ]);
+}
+
+/// The WHERE clause's own constants still stand in for its columns
+/// beside a RIGHT / FULL JOIN (the pin's `propagateConstants` leaves
+/// out only the ON clauses there).
+#[cfg(feature = "json")]
+#[test]
+fn where_constants_propagate_beside_a_right_join() {
+    let tw = twins("onprop", "CREATE TABLE a(x INTEGER); CREATE TABLE b(y)");
+    // `json('[')` once x is 1: computed up front, over no rows.
+    let bad = "json(substr('[]',1,x)) IS NULL";
+    for (sql, fails) in [
+        (
+            format!("SELECT * FROM a RIGHT JOIN b ON 1 WHERE x=1 AND {bad}"),
+            true,
+        ),
+        (
+            format!("SELECT * FROM a RIGHT JOIN b ON x=1 WHERE {bad}"),
+            false,
+        ),
+    ] {
+        assert_eq!(tw.same(&sql).is_some(), fails, "statement: {sql}");
+    }
+}
+
 #[test]
 fn outer_joins_inside_subqueries_and_derived_tables() {
     let tw = twins(

@@ -235,7 +235,9 @@ justify_over = 4096
 # replaces the fitted ones (ADR 0011); it pays for sorted index builds
 # and the INSERT ... SELECT copy.
 # Merged with #89: measured 522,008.
-ratchet = 506640
+# +8 B (v0.17, ungated correctness; layout): a constant ON beside a RIGHT /
+# FULL JOIN is tested per row (`join_constants_hold`). STATUS.md.
+ratchet = 506648
 budget = 524288
 statics_budget = 8192
 justify_over = 16384
@@ -463,7 +465,9 @@ justify_over = 16384
 # EXPLAIN QUERY PLAN prints an OR of full-text searches as MULTI-INDEX
 # OR, and dbstat / fts5vocab tables can be renamed.
 # Merged with #89: measured 1,042,684.
-ratchet = 1021788
+# -24 B (v0.17, ungated correctness): a constant ON beside a RIGHT /
+# FULL JOIN is tested per row (`join_constants_hold`). STATUS.md.
+ratchet = 1021764
 budget = 1048576
 statics_budget = 8192
 justify_over = 32768
@@ -678,7 +682,9 @@ justify_over = 32768
 # its auxiliary functions keep working beside an application's own
 # `match` or `snippet`, +472 B, and one more variant in each dispatch.
 # Merged with #89: measured 1,196,772.
-ratchet = 1293368
+# -24 B (v0.17, ungated correctness): a constant ON beside a RIGHT /
+# FULL JOIN is tested per row (`join_constants_hold`). STATUS.md.
+ratchet = 1293344
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768

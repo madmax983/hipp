@@ -146,6 +146,14 @@ All notable changes to hipp. Versions follow the milestones in
   12.8% fewer instructions at 500 to 2,000 rows and makes 59% fewer
   allocations. File bytes are unchanged.
 
+### Joins: a constant-false ON before a RIGHT / FULL JOIN keeps its rows
+
+- `SELECT * FROM a JOIN b ON 0 RIGHT JOIN c ON 1` returned no rows; it now
+  returns every row of `c` padded with NULLs, as SQLite does. The same held
+  for any inner join whose ON clause was false without reading a column
+  (`ON NULL`, `ON 1=2`), before or after a RIGHT or FULL JOIN. Every profile
+  had it.
+
 ### TEMP triggers on main tables (issue #57, first part)
 
 - New leaf feature `temp_triggers` (in `xl`, the default profile; it does
