@@ -1208,3 +1208,34 @@ of them need a real SQLite oracle (pin version, parser-stack messages,
 documented differences, the pin's freeblock layout).
 
 Size gates: tiny -160 B, full -208 B, max +16 B (a codegen shift), xl -24 B.
+
+## RIGHT and FULL JOINs compare every pair of rows (baseline at cb653d9)
+
+Workload: `examples/bolt_reconcile.rs` (new). It matches a payments
+ledger of n rows against a bank statement of n lines by reference: about
+3% of each side is missing on the other and some amounts differ. Four
+reports follow the load: the differences (FULL JOIN ... ON), both totals
+(FULL JOIN ... USING), the lines nobody booked (RIGHT JOIN) and payments
+per customer, those without one included (RIGHT JOIN, GROUP BY). Every
+joined column has an index. `MemStorage`, release with debuginfo:
+
+```
+CARGO_PROFILE_RELEASE_DEBUG=true cargo build --release --example bolt_reconcile
+valgrind --tool=callgrind --callgrind-out-file=cg.out target/release/examples/bolt_reconcile 400
+valgrind --tool=dhat --dhat-out-file=dh.json target/release/examples/bolt_reconcile 400
+callgrind_annotate --inclusive=yes cg.out | grep -E 'join_sources|PROGRAM'
+```
+
+A RIGHT or FULL JOIN anywhere in the FROM clause leaves every source
+without an access path, so `join_step` copies the joined row and
+evaluates the ON clause for each pair of rows: O(n²).
+
+| n   | total Ir      | `join_sources` incl.   |
+|-----|---------------|------------------------|
+| 200 | 481,559,785   | 437,846,456 (90.92%)   |
+| 400 | 1,821,294,242 | 1,737,105,943 (95.38%) |
+| 800 | 7,094,555,877 | 6,911,897,890 (97.43%) |
+
+dhat, n=400: 4,407,417 blocks / 483,241,231 B, peak 524,352 B.
+Checksums: 746646 / 1585799 / 3507206, the same as SQLite 3.54.1's
+(apsw) over the same data.
