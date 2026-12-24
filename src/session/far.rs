@@ -21,9 +21,14 @@
 //! current until it ends. Dropping the future part-way leaves nothing
 //! to undo in the lending databases.
 //!
-//! A statement whose triggers write other databases (`temp_triggers`)
-//! is lent only the tables' names (`lend_names`) and reads each one's
-//! rows whole.
+//! A statement whose triggers write other databases (`temp_triggers`,
+//! `trigger::xdb`) can reach main. One of an attached database, which
+//! has main's place meanwhile, is lent only the tables' names
+//! (`lend_names`) and reads the databases themselves (`reach`). One of
+//! the TEMP database is lent them as above, but afresh after each
+//! statement of a trigger's program (`lend_again`), which may have
+//! changed them; `trigger::xdb::on_temp` answers its page requests
+//! (`Link`).
 //!
 //! Without the leaf the tables' rows are read whole before the
 //! statement runs and handed over (`ExtTab::rows`).
@@ -33,10 +38,14 @@ use super::attach::Attached;
 use super::attach::{ExtReq, ExtTab, TEMP_DB};
 #[cfg(feature = "attach_index")]
 use super::temp::mem_err;
-use super::*;
-use crate::storage::MemStorage;
 #[cfg(feature = "attach_index")]
-use crate::storage::{FarLink, MemError};
+use super::xindex::{Own, Pg};
+use super::*;
+#[cfg(feature = "attach_index")]
+use crate::storage::FarLink;
+#[cfg(any(feature = "attach_index", feature = "temp_triggers"))]
+use crate::storage::MemError;
+use crate::storage::MemStorage;
 #[cfg(feature = "attach_index")]
 use alloc::rc::Rc;
 #[cfg(feature = "attach_index")]
@@ -263,12 +272,125 @@ impl<S: Storage> Host<'_, S> {
 /// A boxed future (the databases are `Connection`s too).
 type Boxed<'x, T> = core::pin::Pin<Box<dyn Future<Output = T> + 'x>>;
 
+/// Where a statement on the TEMP database run beside main
+/// (`trigger::xdb::on_temp`) asks for the pages of what it was lent.
+#[cfg(feature = "temp_triggers")]
+#[derive(Clone, Default)]
+pub(super) struct Link(#[cfg(feature = "attach_index")] Rc<FarLink>);
+
+#[cfg(feature = "temp_triggers")]
+impl Link {
+    /// Someone answers from now on, or (`false`) no more.
+    pub(super) fn serve(&self, on: bool) {
+        #[cfg(feature = "attach_index")]
+        self.0.served.set(on);
+        #[cfg(not(feature = "attach_index"))]
+        let _ = on;
+    }
+
+    /// The pending request: database (main's numbering) and page.
+    pub(super) fn wanted(&self) -> Option<(u8, u32)> {
+        #[cfg(feature = "attach_index")]
+        return self.0.wanted();
+        #[cfg(not(feature = "attach_index"))]
+        None
+    }
+}
+
+#[cfg(feature = "temp_triggers")]
+impl Lent {
+    pub(super) fn link(&self) -> Link {
+        Link(
+            #[cfg(feature = "attach_index")]
+            Rc::clone(&self.link),
+        )
+    }
+}
+
 #[cfg(feature = "temp_triggers")]
 impl<S: Storage> Connection<S> {
+    /// What a statement of the TEMP database run beside main gets of
+    /// the tables `reqs` (see the module docs).
+    pub(super) async fn lend_beside(&mut self, reqs: &[ExtReq]) -> Result<Lent, S::Error> {
+        #[cfg(feature = "attach_index")]
+        return self.lend_tabs(reqs, false).await;
+        #[cfg(not(feature = "attach_index"))]
+        self.lend_names(reqs)
+    }
+
+    /// Answer the request `want` of `link` (on main, the TEMP
+    /// database's connection being away).
+    pub(super) async fn lend_page(&mut self, link: &Link, want: (u8, u32)) -> Result<(), S::Error> {
+        #[cfg(feature = "attach_index")]
+        {
+            let page = Host {
+                main: &mut self.pager,
+                temp: None,
+                low: self.attached.as_mut_slice(),
+                high: &mut [],
+                link: Rc::clone(&link.0),
+            }
+            .page(want.0, want.1)
+            .await;
+            link.serve(true);
+            let (page, r) = match page {
+                Ok(p) => (Some(p), Ok(())),
+                Err(e) => (None, Err(e)),
+            };
+            link.0.answer(page);
+            r
+        }
+        #[cfg(not(feature = "attach_index"))]
+        {
+            let _ = (link, want);
+            Ok(())
+        }
+    }
+
+    /// Lend the TEMP database's running statement what it was lent
+    /// through `link` as it is now.
+    pub(super) async fn lend_again(&mut self, link: &Link) -> Result<(), MemError> {
+        #[cfg(not(feature = "attach_index"))]
+        let _ = link;
+        #[cfg(feature = "attach_index")]
+        if let Some(mut t) = self.temp.take() {
+            let r = self.lend_all_again(&mut t, link).await;
+            self.temp = Some(t);
+            return r;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "attach_index")]
+    async fn lend_all_again(
+        &self,
+        t: &mut Connection<MemStorage>,
+        link: &Link,
+    ) -> Result<(), MemError> {
+        let mut reqs = AVec::new();
+        for e in t.ext.borrow().iter() {
+            reqs.push(ExtReq {
+                schema: e.schema.clone(),
+                name: e.name.clone(),
+                db: e.db,
+            });
+        }
+        for f in t.far.as_mut_slice().iter_mut() {
+            let reqs = reqs.as_slice();
+            *f = match usize::from(f.db).checked_sub(2) {
+                None => lend(self, f.db, reqs, &link.0).await?,
+                Some(i) => match self.attached.as_slice().get(i) {
+                    Some(a) => lend(&a.conn, f.db, reqs, &link.0).await?,
+                    None => continue,
+                },
+            };
+        }
+        Ok(())
+    }
+
     /// What a routed statement whose triggers reach other databases
-    /// gets: the names of the tables `reqs`, whose rows it reads whole
-    /// when it scans them (`read_ext`), since its triggers' programs
-    /// may write them meanwhile.
+    /// gets when it can read them itself: the names of the tables
+    /// `reqs`.
     pub(super) fn lend_names(&self, reqs: &[ExtReq]) -> Result<Lent, S::Error> {
         Ok(Lent {
             tabs: self.ext_tabs(reqs)?,
@@ -383,14 +505,56 @@ impl<S: Storage> Connection<S> {
     pub(super) fn lent_tables(&self) -> AVec<LentTable<'_>> {
         let mut out = AVec::new();
         for e in self.ext.borrow().iter() {
-            if let Some(t) = self
-                .lent(e.db)
-                .and_then(|c| c.catalog.find(&c.catalog_arena, e.name.as_slice()))
-            {
+            let n = e.name.as_slice();
+            let t = match self.reach(e.db) {
+                Some(Own::Db(c)) => c.catalog.find(&c.catalog_arena, n),
+                Some(Own::Temp(c)) => c.catalog.find(&c.catalog_arena, n),
+                None => None,
+            };
+            if let Some(t) = t {
                 out.push((e.schema.clone(), e.name.clone(), t));
             }
         }
         out
+    }
+
+    /// The database `db` (main's numbering) as this one's statement
+    /// reads it: lent, or main's own while this one has main's place
+    /// (`trigger::xdb`).
+    pub(super) fn reach(&self, db: u8) -> Option<Own<'_, S>> {
+        if let Some(c) = self.lent(db) {
+            return Some(Own::Temp(c));
+        }
+        #[cfg(feature = "temp_triggers")]
+        if let Some(r) = &self.rot {
+            let main = &*r.att.as_slice().get(r.db)?.conn;
+            return match usize::from(db).checked_sub(2) {
+                Some(i) => r.att.as_slice().get(i).map(|a| Own::Db(&*a.conn)),
+                None if db == 1 => main.temp.as_deref().map(Own::Temp),
+                None => Some(Own::Db(main)),
+            };
+        }
+        None
+    }
+
+    /// The pager of `reach`.
+    pub(super) fn reach_pager(&mut self, db: u8) -> Option<Pg<'_, S>> {
+        if self.lent(db).is_some() {
+            return self.lent_mut(db).map(|c| Pg::Temp(&mut c.pager));
+        }
+        #[cfg(feature = "temp_triggers")]
+        if let Some(r) = &mut self.rot {
+            let at = match usize::from(db).checked_sub(2) {
+                Some(i) => i,
+                None => r.db,
+            };
+            let c = &mut *r.att.as_mut_slice().get_mut(at)?.conn;
+            if db == 1 {
+                return c.temp.as_deref_mut().map(|c| Pg::Temp(&mut c.pager));
+            }
+            return Some(Pg::Db(&mut c.pager));
+        }
+        None
     }
 
     /// The database `db` (main's numbering) lent to this one.

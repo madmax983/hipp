@@ -1907,6 +1907,7 @@ impl<'c, S: Storage> Statement<'c, S> {
                 let f: Boxed<'_, _> = Box::pin(super::trigger::xdb::temp_run(
                     self.conn,
                     word.as_slice(),
+                    super::far::Link::default(),
                     move |c| Box::pin(run_fed(c, t, (last, changes, total))),
                 ));
                 f.await?
