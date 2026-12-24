@@ -32,7 +32,11 @@ impl Pin {
             .spawn()
             .expect("oracle");
         let out = BufReader::new(child.stdout.take().expect("stdout"));
-        Pin { child, out }
+        let mut pin = Pin { child, out };
+        // The shell reads the schema as it starts, under a lock that a
+        // commit of the test could meet: wait until it is done.
+        pin.run("");
+        pin
     }
 
     /// Run `sql`; its rows joined by ` / `, an error as `ERR: message`.
@@ -731,7 +735,7 @@ fn a_dropped_statement_unlocks() {
 fn a_prepared_statement_follows_the_schema() {
     let db = temp_db("locking-reprepare");
     let (mut a, mut b) = (Hipp::open(&db), Pin::open(&db));
-    a.run("CREATE TABLE t(a); INSERT INTO t VALUES(1)");
+    assert_eq!(a.run("CREATE TABLE t(a); INSERT INTO t VALUES(1)"), "");
     block_on(async {
         let mut st = a.0.prepare("SELECT * FROM t").await.expect("prepare");
         b.run("ALTER TABLE t ADD COLUMN b DEFAULT 7;");
