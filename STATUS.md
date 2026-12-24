@@ -15,6 +15,47 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### SQLite's C interface (2026-12-22, issue #67, first part)
+
+**Built** (ADR 0013, superseding decision D3). `hipp-capi`: a shared and a
+static `libsqlite3` over the engine, 277 of the pin's 281 exported names.
+The four hooks that cannot report an error are left out. At most one
+statement of a connection holds the engine: the others keep their text,
+values and row, a query part-way through is read to its end into memory,
+and an idle one is prepared again. The one C file (`csrc/variadic.c`)
+reads variadic arguments, which stable Rust cannot. `cargo xtask capi`
+compares C programs with the pin and `--install` lays the library out.
+In the core: `Storage::read_only()`, `FileStorage::open_read_only()`,
+`Statement::connection()`, `Connection::set_last_insert_rowid()`, and
+zero result columns for a PRAGMA that sets a value
+(`PragFlg_NoColumns1`; `case_sensitive_like` never has any, and no
+table-valued form).
+
+**Evidence.** Five C programs (`hipp-capi/probes/`: values and binding,
+errors, statements, text and formatting, files and connections) print
+the same on the pin and on hipp, against both libraries; the exported
+names are compared too. `hipp-capi/tests/api.rs` covers what a comparison
+cannot (threads, limits, refusals). `tests/capi_support_v17.rs` covers the
+core's additions. By hand: valgrind finds no memory error in the five
+programs, and of the 466 tests of Python 3.12's `sqlite3` module run on
+the library, 330 pass, 3 are skipped and 133 fail: 131 on features
+listed in ADR 0013, one on `PRAGMA count_changes`, one on FTS4, which
+the compared SQLite build lacks as well.
+
+**Size.** tiny +0, full -264 B, max +184 B, xl +128 B.
+
+**Honest gaps.** ADR 0013 has the list: functions and collations (the
+engine has functions now, not connected here yet), hooks, backup, blob I/O, C virtual tables, authorizers,
+a second connection to a file being written (and no locks against other
+processes), `interrupt` inside a computation that reads no page,
+RETURNING writes committed at the first step, and a statement prepared
+again whenever two alternate. `ABORT_ROLLBACK`
+is not raised for a query pending at a ROLLBACK, `sqlite3_open16()`
+makes a UTF-8 database, `sqlite3_db_status()` counters read 0,
+`sqlite3_stmt_status()` counts runs only, and `sqlite3_value_frombind()`
+is always 0. `hipp-capi` is outside the coverage gate (its probes run in
+other processes). The install layout is made for Linux only.
+
 ### Parity: TEMP triggers across every database (2026-12-22, issues #96, #97, #98)
 
 **Built** (leaf `temp_triggers`, `xl`). What the first part (below)
@@ -69,7 +110,7 @@ passes `justify_over` (32 KiB). It is two capabilities of one leaf:
 running programs on three kinds of connection and ending them together,
 and ALTER's edits of the TEMP schema (the functions named for them are
 9,922 B and 7,542 B; the rest is inlined in the statements that use
-them). Neither reaches `max`, whose 1 MiB budget has 4,040 B left; xl keeps 107,504 B
+them). Neither reaches `max`, whose 1 MiB budget has 3,836 B left; xl keeps 71,396 B
 of its 1.25 MiB. The full and max growth is wrong answers fixed (ADR
 0001).
 
