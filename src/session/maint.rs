@@ -226,7 +226,7 @@ impl<S: Storage> Connection<S> {
             Some(s) if !eq_ci(handle_bytes(arena, s), b"main") => return Err(fail),
             Some(_) => {}
             None => {
-                if let Some(c) = Coll::named(n) {
+                if let Some(c) = Coll::lookup(n, arena) {
                     return Ok(Reindex::Coll(c));
                 }
             }

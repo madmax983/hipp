@@ -382,7 +382,8 @@ temp_triggers = ["triggers", "attach"]
 # `like()` / `glob()`), the DETERMINISTIC, DIRECTONLY and INNOCUOUS
 # flags with the rules they carry for indexes, generated columns and
 # the schema, JSON subtypes, errors with a result code and message, and
-# the REGEXP and MATCH operators as calls of `regexp()` / `match()`.
+# the REGEXP and MATCH operators as calls of `regexp()` / `match()`; and
+# collating sequences, `Connection::create_collation` (ADR 0014).
 # Without it only the built-in functions are known, and REGEXP is a
 # syntax error. Builds on the function library of `sql`, so it implies
 # `sql`.

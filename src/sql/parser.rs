@@ -1050,10 +1050,17 @@ impl<'a> Parser<'a> {
             .get(i.min(self.limit - 1))
             .map(|t| t.tok);
         match t {
-            Some(Tok::Ident(h, _)) | Some(Tok::Text(h)) => Coll::named(handle_bytes(self.arena, h))
-                .ok_or(Error::Schema {
-                    kind: crate::error::SchemaKind::UnknownCollation,
-                }),
+            Some(Tok::Ident(h, _)) | Some(Tok::Text(h)) => {
+                let name = handle_bytes(self.arena, h);
+                let c = Coll::lookup(name, self.arena);
+                let kind = crate::error::SchemaKind::UnknownCollation;
+                #[cfg(feature = "functions")]
+                if c.is_none() {
+                    self.arena
+                        .note(kind, &[b"no such collation sequence: ", name]);
+                }
+                c.ok_or(Error::Schema { kind })
+            }
             _ => Err(perr(self.cur().offset, ParseKind::UnexpectedToken)),
         }
     }

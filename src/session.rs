@@ -1642,6 +1642,10 @@ pub struct Connection<S: Storage> {
     /// (v0.16, `foreign_keys`).
     #[cfg(feature = "foreign_keys")]
     fk: fkey::FkState,
+    /// `Collations::changes` when the catalog was built: the columns in
+    /// it name the application's collations (`functions`).
+    #[cfg(feature = "functions")]
+    colls_seen: u32,
     /// The attached databases, in attach order (v0.16, `attach`;
     /// `session::attach`).
     #[cfg(feature = "attach")]
@@ -1758,6 +1762,8 @@ impl<S: Storage> Connection<S> {
             trig: trigger::TrigState::default(),
             #[cfg(feature = "foreign_keys")]
             fk: fkey::FkState::default(),
+            #[cfg(feature = "functions")]
+            colls_seen: 0,
             #[cfg(feature = "attach")]
             attached: AVec::new(),
             #[cfg(feature = "attach")]
@@ -1807,7 +1813,20 @@ impl<S: Storage> Connection<S> {
             self.catalog = Catalog::empty(self.pager.schema_cookie().wrapping_add(1));
         }
         let lim = self.lim();
-        self.catalog = build_catalog(&mut self.pager, &self.catalog_arena, lim).await?;
+        #[cfg(feature = "functions")]
+        let changes = self.env.notes.collations.changes();
+        self.catalog = build_catalog(
+            &mut self.pager,
+            &self.catalog_arena,
+            lim,
+            #[cfg(feature = "functions")]
+            &self.env.notes,
+        )
+        .await?;
+        #[cfg(feature = "functions")]
+        {
+            self.colls_seen = changes;
+        }
         // The TEMP database's triggers on main tables (v0.17, #57).
         #[cfg(feature = "temp_triggers")]
         if self.is_temp {
@@ -1927,6 +1946,10 @@ impl<S: Storage> Connection<S> {
         };
         if self.pager.schema_cookie() != self.catalog.cookie {
             kept!(self.rebuild_catalog().await)?;
+        }
+        #[cfg(feature = "functions")]
+        if self.env.notes.collations.changes() != 0 {
+            kept!(self.refresh_collations().await)?;
         }
         // A new statement's rows take new handles (v0.16).
         #[cfg(feature = "without_rowid")]

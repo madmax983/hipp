@@ -1633,9 +1633,23 @@ impl<S: Storage> Connection<S> {
                     rep.extend_from_slice(b" AS INTEGER)");
                 }
                 Ref::Col(v, coll) => {
+                    #[cfg(feature = "functions")]
+                    let mut quoted: AVec<u8> = AVec::new();
                     let name: &[u8] = match coll {
                         Some(Coll::NoCase) => b"NOCASE",
                         Some(Coll::Rtrim) => b"RTRIM",
+                        #[cfg(feature = "functions")]
+                        Some(Coll::User(c)) => {
+                            quoted.push(b'"');
+                            for b in c.name() {
+                                quoted.push(*b);
+                                if *b == b'"' {
+                                    quoted.push(b'"');
+                                }
+                            }
+                            quoted.push(b'"');
+                            quoted.as_slice()
+                        }
                         _ => b"",
                     };
                     if name.is_empty() {

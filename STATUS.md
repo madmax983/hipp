@@ -15,6 +15,36 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### Parity: application-defined collations (2026-12-22, issue #67, one part)
+
+**Built** (in the `functions` leaf; ADR 0014). `src/collation.rs`:
+`Coll::User` refers to a leaked slot that holds the application's closure,
+so every comparison site works unchanged. `Coll::lookup` finds the
+application's collations before the built-in ones, in the parser (and so in
+the catalog builder), REINDEX and the routers. A change makes the next
+`prepare` read the schemas again (`refresh_collations`).
+
+**Evidence.** `tests/collations_user_v17.rs` replays the statements of
+`fixtures/collations/cases.txt` against the 3.54.1 pin's recorded answers:
+operators, columns, indexes (expression, partial, UNIQUE, WITHOUT ROWID),
+constraints, a file opened without its collation, replaced collations,
+attached and TEMP databases, triggers, views, foreign keys, the pragmas and
+ALTER statements that parse stored text again, and UTF-16. Other tests cover
+the closure's lifetime over reused slots and a comparison that is no order
+at all.
+
+**Size.** tiny +0, full +48 B, max +112 B (layout), xl +7,064 B.
+
+**Honest gaps.**
+- A table whose collation is not defined cannot be used at all, and its
+  error leaves out the name; the pin still scans it, and fails only where it
+  compares.
+- `PRAGMA collation_list` lists the application's collations first (the
+  pin's order is its hash table's).
+- BINARY cannot be replaced.
+- Of #67, update and commit hooks, the backup API, incremental blob I/O and
+  sessions remain.
+
 ### SQLite's C interface: functions (2026-12-24, issue #67, second part)
 
 **Built** (ADR 0013; the engine's half is ADR 0010).
@@ -131,7 +161,7 @@ kinds are matched). About 2.7% of xl's code, inside its 1.25 MiB budget.
 - No `sqlite3_get_auxdata`, and an aggregate's result carries no subtype.
   When a statement fails, a running aggregate is dropped, not finished.
 - `INNOCUOUS` has no effect until `PRAGMA trusted_schema` exists.
-- The rest of #67 (custom collations next) is separate.
+- The rest of #67 is separate (custom collations: the next unit up).
 
 ### Parity: TEMP triggers on main tables (2026-12-14, issue #57, first part)
 
