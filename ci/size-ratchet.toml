@@ -804,14 +804,14 @@ justify_over = 32768
 # are bound (they read as NULL); a failed ATTACH names the file.
 # Merged (13 parity PRs, #109 to #125): measured 1,473,944,
 # +270,036 B on main. Justified in STATUS.md.
-# +3,000 B (v0.17, #112, #108, #111): wrong answers fixed. #112: a constant
+# +3,080 B (v0.17, #112, #108, #111): wrong answers fixed. #112: a constant
 # a WHERE term gives a computed subquery column stands in for it
 # (`query::fix_constants`, and `query::Merge` for what the pin merges).
 # #108: a substituted subquery column's collation is implicit
 # (`record::Implicit`). #111: the terms of an EXISTS made a join are
 # pushed down (`flatten::exists_bodies`), and UNION ALL arms of
 # different collations merge.
-ratchet = 1476944
+ratchet = 1477024
 # (1.5 MiB since 2026-12-23, 1.25 MiB before: ADR 0004.)
 budget = 1572864
 statics_budget = 8192

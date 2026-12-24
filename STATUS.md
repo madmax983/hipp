@@ -892,7 +892,7 @@ two builds, 2 mismatches on the first of them, both fixed, none in the
 14,400 on the second. The plans of 12 queries over UNION ALL arms of different
 collations are the pin's.
 
-**Size.** tiny +0, full +1,296 B, max +1,240 B, xl +3,000 B.
+**Size.** tiny +0, full +1,296 B, max +1,240 B, xl +3,080 B.
 
 **Honest gaps.**
 - Without `planner` there is no flattener model: a subquery that is no
@@ -904,6 +904,11 @@ collations are the pin's.
 - The pin turns a RIGHT or FULL JOIN into an inner one where the WHERE
   clause rejects its NULL rows; hipp does so for a LEFT JOIN only. The
   plans differ, and with them the order of rows without an ORDER BY.
+- A chain of 1,000 views of `a + 1` takes 19 s to plan in a release
+  build (15 s before, 0.6 s in the pin): each merge adds the implicit
+  COLLATE node. Most of the time, before and after, goes to the column
+  names, which plan every view of the chain again; 120 views take 5%
+  longer.
 
 ### Parity: affinity of computed subquery columns (2026-12-22, issue #89)
 

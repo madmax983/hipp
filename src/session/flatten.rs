@@ -405,9 +405,9 @@ fn splice(p: &mut Parts<'_>, i: usize, base: (usize, usize)) -> Option<usize> {
     let mut dp = dp.clone();
     // The column expressions, in the merged layout.
     let mut xs: AVec<RExpr> = AVec::new();
-    for e in dp.items.as_mut_slice() {
-        remap_expr(e, &ms);
-        let mut x = e.clone();
+    for mut x in core::mem::take(&mut dp.items) {
+        remap_expr(&mut x, &ms);
+        let coll = crate::query::expr_coll(&x).unwrap_or_default();
         if left {
             let is_col = |x: &RExpr| match x {
                 RExpr::Column(s, ..) => (o_k..o_k.saturating_add(w1)).contains(s),
@@ -425,8 +425,7 @@ fn splice(p: &mut Parts<'_>, i: usize, base: (usize, usize)) -> Option<usize> {
         // the reader's other operand takes over only an expression that
         // has none (#108).
         if !matches!(x, RExpr::Column(..) | RExpr::Rowid(_)) {
-            let c = crate::query::expr_coll(e).unwrap_or_default();
-            x = RExpr::Collate(Box::new(x), c, crate::record::Implicit::YES);
+            x = RExpr::Collate(Box::new(x), coll, crate::record::Implicit::YES);
         }
         xs.push(x);
     }
