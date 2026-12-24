@@ -2959,9 +2959,23 @@ pub enum Op {
     /// A `json_each` / `json_tree` hidden `json` column: the call's
     /// first argument.
     EachJson,
+    /// `EachValue` once the pin has stored the row (a GROUP BY sorter,
+    /// a window's table), which keeps no subtype.
+    EachPlain,
     /// A value that carries the JSON subtype (a JSON aggregate's
-    /// window result).
+    /// result).
     Subtyped,
+    /// Argument 0 for `Unmark` to read back (`jsub`): a text with one
+    /// more byte, even when the value carries the JSON subtype, odd
+    /// when it does not (`blob`: never does). Argument 1 is added to
+    /// the byte twice over: the compound arm the value comes from, so
+    /// that equal texts of a UNION keep the arms' order.
+    Mark,
+    /// A `Mark` value read back, with its subtype (`blob`: without).
+    Unmark,
+    /// `subtype(X)`: 74 (`J`) for a value with the JSON subtype, else
+    /// 0.
+    Subtype,
     /// One `json_group_array` row's element text.
     Frag,
     /// One `json_group_object` row's `"label":value` text (NULL
@@ -3005,7 +3019,44 @@ impl Op {
 
     /// A `json_each` / `json_tree` column read (`each_column`).
     pub fn is_each_column(self) -> bool {
-        matches!(self, Op::EachValue | Op::EachKey | Op::EachJson)
+        matches!(
+            self,
+            Op::EachValue | Op::EachPlain | Op::EachKey | Op::EachJson
+        )
+    }
+
+    /// A subtype wrapper (`jsub`) around its first argument, which the
+    /// pin has as that column or subquery itself: affinity and
+    /// collation are the argument's.
+    pub fn is_wrapper(self) -> bool {
+        matches!(self, Op::Mark | Op::Unmark | Op::Subtyped)
+    }
+
+    /// Whether the function reads its arguments' subtype (the pin's
+    /// `SQLITE_SUBTYPE`).
+    pub fn reads_subtype(self) -> bool {
+        matches!(
+            self,
+            Op::Array
+                | Op::Object
+                | Op::Insert
+                | Op::Replace
+                | Op::Set
+                | Op::ArrayInsert
+                | Op::Quote
+                | Op::Subtype
+        )
+    }
+
+    /// The affinity of the table column such a read stands for (#89):
+    /// typeless, so BLOB, but the hidden `json`'s is NUMERIC, as its
+    /// declared type is `HIDDEN`. `None` for any other call.
+    pub fn each_affinity(self) -> Option<crate::record::Affinity> {
+        match self {
+            Op::EachValue | Op::EachPlain | Op::EachKey => Some(crate::record::Affinity::Blob),
+            Op::EachJson => Some(crate::record::Affinity::Numeric),
+            _ => None,
+        }
     }
 }
 
@@ -3041,6 +3092,7 @@ impl JsonFn {
             (b"json_array_length", Op::ArrayLength, false),
             (b"json_error_position", Op::ErrorPosition, false),
             (b"json_pretty", Op::Pretty, false),
+            (b"subtype", Op::Subtype, false),
         ];
         NAMES
             .iter()
@@ -3081,8 +3133,16 @@ impl JsonFn {
             | Op::Subtyped
             | Op::Frag
             | Op::EachKey
-            | Op::EachJson => (1, 1),
-            Op::Arrow | Op::Arrow2 | Op::Patch | Op::EachValue | Op::ObjFrag => (2, 2),
+            | Op::EachJson
+            | Op::Unmark
+            | Op::Subtype => (1, 1),
+            Op::Arrow
+            | Op::Arrow2
+            | Op::Patch
+            | Op::EachValue
+            | Op::EachPlain
+            | Op::Mark
+            | Op::ObjFrag => (2, 2),
             Op::Type | Op::Valid | Op::ArrayLength | Op::Pretty => (1, 2),
             _ => (0, usize::MAX),
         }
@@ -3331,8 +3391,36 @@ pub fn eval(f: JsonFn, args: &[(OwnedValue, bool)]) -> R<(OwnedValue, bool)> {
             )
         }
         // Read through `each_column`, with the call's document.
-        Op::EachValue | Op::EachKey | Op::EachJson => return Err(SchemaKind::JsonMalformed),
-        Op::Subtyped => (arg(0).clone(), matches!(arg(0), OwnedValue::Text(_))),
+        Op::EachValue | Op::EachPlain | Op::EachKey | Op::EachJson => {
+            return Err(SchemaKind::JsonMalformed);
+        }
+        Op::Mark => {
+            let (mut v, s) = args.first().cloned().unwrap_or(null);
+            if let OwnedValue::Text(t) = &mut v {
+                let arm = match arg(1) {
+                    OwnedValue::Integer(k) => u8::try_from(*k).unwrap_or(0).min(127),
+                    _ => 0,
+                };
+                t.push(arm * 2 + u8::from(f.blob || !s));
+            }
+            (v, false)
+        }
+        Op::Unmark => {
+            let mut v = arg(0).clone();
+            let mut sub = false;
+            if let OwnedValue::Text(t) = &mut v {
+                sub = t.pop().is_some_and(|b| b & 1 == 0) && !f.blob;
+            }
+            (v, sub)
+        }
+        Op::Subtype => {
+            let sub = args.first().is_some_and(|a| a.1);
+            (OwnedValue::Integer(if sub { 74 } else { 0 }), false)
+        }
+        Op::Subtyped => (
+            arg(0).clone(),
+            !f.blob && matches!(arg(0), OwnedValue::Text(_)),
+        ),
         Op::Frag => {
             let (v, s) = args.first().cloned().unwrap_or((OwnedValue::Null, false));
             let mut out = AVec::new();
@@ -3643,17 +3731,20 @@ pub fn each_column(
     let elem = slice(b, off, n + sz);
     let container =
         matches!(arg(1), OwnedValue::Text(t) if matches!(t.as_slice(), b"array" | b"object"));
-    Ok(if f.op == Op::EachValue && container {
-        if f.blob {
-            let mut t = AVec::new();
-            t.extend_from_slice(elem);
-            (OwnedValue::Blob(t), false)
+    Ok(
+        if matches!(f.op, Op::EachValue | Op::EachPlain) && container {
+            if f.blob {
+                let mut t = AVec::new();
+                t.extend_from_slice(elem);
+                (OwnedValue::Blob(t), false)
+            } else {
+                let (v, s) = text_result(render_doc(elem, 0)?);
+                (v, s && f.op == Op::EachValue)
+            }
         } else {
-            text_result(render_doc(elem, 0)?)
-        }
-    } else {
-        (sql_value(elem, 0, false)?, false)
-    })
+            (sql_value(elem, 0, false)?, false)
+        },
+    )
 }
 
 #[derive(Clone, Copy)]

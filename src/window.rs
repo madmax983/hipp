@@ -326,16 +326,18 @@ fn visit<'x>(e: &'x RExpr, f: &mut dyn FnMut(&'x RExpr)) {
 }
 
 /// The sort keys of window class `class` (`None`: the last class)
-/// among `items` (v0.16): its PARTITION BY terms, ascending, then its
+/// among `items` and the ORDER BY `order` (v0.16): its PARTITION BY terms, ascending, then its
 /// ORDER BY terms — what the pin's window subquery for that class
 /// orders by. `None` when no call has that class.
-pub fn class_keys(items: &[RExpr], class: Option<usize>) -> Option<AVec<(RExpr, SortOrder)>> {
+pub fn class_keys(
+    items: &[RExpr],
+    order: &[(RExpr, SortOrder)],
+    class: Option<usize>,
+) -> Option<AVec<(RExpr, SortOrder)>> {
     let mut best: Option<&RExpr> = None;
-    for e in items.iter() {
+    for e in items.iter().chain(order.iter().map(|(e, _)| e)) {
         visit(e, &mut |w| {
-            if let (RExpr::Win(c, _), b) = (w, &mut best)
-                && !c.copy
-            {
+            if let (RExpr::Win(c, _), b) = (w, &mut best) {
                 let better = match (class, b.as_ref()) {
                     (Some(k), _) => c.class == k && b.is_none(),
                     (None, None) => true,
@@ -370,11 +372,44 @@ pub fn class_keys(items: &[RExpr], class: Option<usize>) -> Option<AVec<(RExpr, 
     Some(out)
 }
 
+/// The PARTITION BY terms every window call among `items` and ORDER BY
+/// terms `order` has; empty when they differ or one has none (the pin's
+/// `SF_MultiPart` and `pushDownWindowCheck`).
+#[cfg(feature = "planner")]
+pub fn partition<'x>(items: &'x [RExpr], order: &'x [(RExpr, SortOrder)]) -> &'x [RExpr] {
+    let mut part: Option<&[RExpr]> = None;
+    let mut same = true;
+    for e in items.iter().chain(order.iter().map(|(e, _)| e)) {
+        visit(e, &mut |w| {
+            if let RExpr::Win(c, kids) = w {
+                let p = kids
+                    .as_slice()
+                    .get(c.part_at()..c.order_at())
+                    .unwrap_or(&[]);
+                let q = *part.get_or_insert(p);
+                same &= p.len() == q.len()
+                    && p.iter()
+                        .zip(q.iter())
+                        .all(|(a, b)| crate::query::same_expr(a, b));
+            }
+        });
+    }
+    part.filter(|_| same).unwrap_or(&[])
+}
+
 /// Whether `e` holds a window call outside its subqueries.
 pub fn has_win(e: &RExpr) -> bool {
     let mut any = false;
     visit(e, &mut |_| any = true);
     any
+}
+
+/// Whether a subquery of `e` outside its window calls holds an
+/// aggregate of `e`'s own query.
+pub fn strands_agg(e: &RExpr) -> bool {
+    let mut n = crate::query::owned_sub_aggs(e);
+    visit(e, &mut |w| n -= crate::query::owned_sub_aggs(w).min(n));
+    n > 0
 }
 
 /// The distinct window calls of a core's result columns and ORDER
@@ -689,21 +724,39 @@ pub fn fill(e: &mut RExpr, vals: &[OwnedValue]) {
         if let WinFn::Agg(AggKind::Json(j)) = c.func
             && !j.blob
         {
-            let mut a = AVec::new();
-            a.push(RExpr::Literal(v));
-            *e = RExpr::Scalar(
-                crate::query::ScalarFn::Json(crate::json::JsonFn {
-                    op: crate::json::Op::Subtyped,
-                    blob: false,
-                }),
-                a,
-            );
+            *e = crate::jsub::wrap(crate::json::Op::Subtyped, false, RExpr::Literal(v));
             return;
         }
         *e = RExpr::Literal(v);
         return;
     }
     each_child_mut(e, &mut |x| fill(x, vals));
+}
+
+/// Note the pin's message for `kind`, which computing `calls` raised: a
+/// RANGE frame's offset is a `number`, and the percentile functions
+/// name themselves.
+#[cfg(feature = "error_text")]
+pub(crate) fn note_fault(notes: &crate::error::Notes, calls: &[&RExpr], kind: SchemaKind) {
+    let side = match kind {
+        SchemaKind::FrameStartOffset => Some("starting"),
+        SchemaKind::FrameEndOffset => Some("ending"),
+        _ => None,
+    };
+    for c in calls {
+        let RExpr::Win(c, _) = c else { continue };
+        match (side, c.func) {
+            (Some(s), _) if c.frame.unit == FrameUnit::Range => {
+                return notes.say(
+                    crate::error::Key::Schema(kind),
+                    None,
+                    format_args!("frame {s} offset must be a non-negative number"),
+                );
+            }
+            (None, WinFn::Agg(k)) => crate::query::note_fold(notes, k, kind),
+            _ => {}
+        }
+    }
 }
 
 /// The children of a window call node (empty for any other node).
@@ -1741,6 +1794,7 @@ impl<'a> Member<'a> {
             inert: false,
             alias: false,
             ext: None,
+            end: (0, 0),
         };
         let Some(p) = crate::query::agg_parts(&node) else {
             return Ok(OwnedValue::Null);
@@ -2108,7 +2162,7 @@ pub fn resolve_call<E>(
     enclosing: &[crate::query::ScopeGroup],
     planner: crate::query::SubPlanner<'_, E>,
 ) -> crate::error::Result<RExpr, E> {
-    use crate::error::Error;
+    use crate::error::{Error, Nm, says};
     use crate::sql::ast::{FrameBound, Over};
     let err = |kind| Err(Error::Schema { kind });
     // Parse-time refusals on the pin.
@@ -2139,7 +2193,8 @@ pub fn resolve_call<E>(
         Some(b) => b,
         None => match crate::query::agg_kind(name) {
             Some(AggKind::Min | AggKind::Max) if n > 1 => {
-                return err(SchemaKind::NotWindowFunction);
+                return Err(says!(@at name; arena, NotWindowFunction,
+                    "{}() may not be used as a window function", Nm(name)));
             }
             Some(k) => {
                 let (lo, hi) = match k {
@@ -2156,23 +2211,26 @@ pub fn resolve_call<E>(
                 (WinFn::Agg(k), lo, hi)
             }
             None => {
-                return err(if crate::query::is_scalar_name(name) {
-                    SchemaKind::NotWindowFunction
+                return Err(if crate::query::is_scalar_name(name) {
+                    says!(@at name; arena, NotWindowFunction,
+                        "{}() may not be used as a window function", Nm(name))
                 } else {
-                    SchemaKind::UnknownFunction
+                    says!(@at name; arena, UnknownFunction, "no such function: {}", Nm(name))
                 });
             }
         },
     };
     if !cur.win.ok.get() {
-        return err(SchemaKind::MisusedWindow);
+        return Err(says!(@at name; arena, MisusedWindow,
+            "misuse of window function {}()", Nm(name)));
     }
     // `f(*)` is `f()` on the pin (its parser drops the star), so
     // the zero-argument built-ins and count accept it and every
     // other function has the wrong argument count.
     let n = if star { 0 } else { n };
     if n < lo || n > hi {
-        return err(SchemaKind::WrongArgumentCount);
+        return Err(says!(@at name; arena, WrongArgumentCount,
+            "wrong number of arguments to function {}()", Nm(name)));
     }
     if clause.filter.is_some() && !matches!(func, WinFn::Agg(_)) {
         return err(SchemaKind::WindowClauseMisused);
@@ -2189,7 +2247,7 @@ pub fn resolve_call<E>(
                 .find(|(d, _)| crate::sql::eq_ci(crate::sql::handle_bytes(arena, *d), wn))
             {
                 Some((_, d)) => d.clone(),
-                None => return err(SchemaKind::NoSuchWindow),
+                None => return Err(says!(arena, NoSuchWindow, "no such window: {}", Nm(wn))),
             }
         }
         Over::Spec(w) => {

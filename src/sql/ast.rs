@@ -18,6 +18,20 @@ pub enum Literal {
     Real(f64),
     Text(ABytes),
     Blob(ABytes),
+    /// The bare word TRUE / FALSE: a column of that name where one is
+    /// in scope, else the integer 1 / 0 (the pin's `lookupName`).
+    #[cfg(feature = "query")]
+    Bool(bool),
+}
+
+impl Literal {
+    /// The literal of the word TRUE / FALSE.
+    pub fn truth(b: bool) -> Self {
+        #[cfg(feature = "query")]
+        return Self::Bool(b);
+        #[cfg(not(feature = "query"))]
+        Self::Integer(i64::from(b))
+    }
 }
 
 /// One column definition inside `CREATE TABLE`.
@@ -301,9 +315,18 @@ pub enum Expr {
     /// collating sequence (the column's; none for the rowid). Never
     /// produced by the parser.
     /// Also the `OLD.` / `NEW.` values of a foreign-key action
-    /// program (`foreign_keys`).
-    #[cfg(any(feature = "triggers", feature = "foreign_keys"))]
-    TrigValue(Literal, Option<crate::record::Affinity>, Option<Coll>),
+    /// program (`foreign_keys`), and a column constant propagation
+    /// fixed in a term pushed into a FROM subquery (`planner`). The last field
+    /// is the column's name as
+    /// written, which names a FROM subquery's or VALUES column that is
+    /// the reference alone (v0.17 fix; boxed, to keep `Expr` small).
+    #[cfg(any(feature = "triggers", feature = "foreign_keys", feature = "planner"))]
+    TrigValue(
+        Literal,
+        Option<crate::record::Affinity>,
+        Option<Coll>,
+        Option<Box<ABytes>>,
+    ),
 }
 
 /// What `RAISE(...)` does (v0.16, `triggers`), as on the pin:
@@ -377,6 +400,10 @@ pub struct CreateTrigger {
 #[derive(Debug, Clone)]
 pub enum SelectItem {
     Star,
+    /// A parenthesised join's `*` (v0.17, `nested_from`): the one item
+    /// of the subquery `FROM (a JOIN b)` stands for (`crate::nested`).
+    #[cfg(feature = "nested_from")]
+    Nested,
     TableStar(ABytes),
     /// (expression, alias, source text of the expression) — the
     /// text is how SQLite names an unaliased expression column,
@@ -474,7 +501,7 @@ pub fn chain_window(
     list: &[(ABytes, WindowDef)],
     arena: &crate::arena::Arena,
 ) -> Result<(), crate::error::SchemaKind> {
-    use crate::error::SchemaKind;
+    use crate::error::{Nm, SchemaKind, says};
     let Some(base) = w.base else {
         return Ok(());
     };
@@ -484,12 +511,26 @@ pub fn chain_window(
         .rev()
         .find(|(n, _)| crate::sql::eq_ci(crate::sql::handle_bytes(arena, *n), name))
     else {
+        let _: crate::error::Error<()> = says!(arena, NoSuchWindow, "no such window: {}", Nm(name));
         return Err(SchemaKind::NoSuchWindow);
     };
     if !w.partition.is_empty()
         || (!b.order_by.is_empty() && !w.order_by.is_empty())
         || b.frame.is_some()
     {
+        let what = if !w.partition.is_empty() {
+            "PARTITION clause"
+        } else if !b.order_by.is_empty() && !w.order_by.is_empty() {
+            "ORDER BY clause"
+        } else {
+            "frame specification"
+        };
+        let _: crate::error::Error<()> = says!(
+            arena,
+            WindowOverride,
+            "cannot override {what} of window: {}",
+            Nm(name)
+        );
         return Err(SchemaKind::WindowOverride);
     }
     w.partition = b.partition.clone();
@@ -672,6 +713,19 @@ pub struct FromSource {
     /// false from the parser.
     #[cfg(feature = "planner")]
     pub vflat: bool,
+    /// The pin's flattener copies this source's reader over the arms
+    /// of this UNION ALL subquery (`planner`; restriction 17):
+    /// `session::unfold` does before planning. Settled by the view /
+    /// CTE expansion; false from the parser.
+    #[cfg(feature = "planner")]
+    pub uflat: bool,
+    /// The pin's query flattener merges this FROM subquery into its
+    /// reader (v0.17, `json`; `session::cte`'s `flattens`, whether or
+    /// not hipp's own flattener follows): a column that is a
+    /// `json_each` value keeps its JSON subtype there
+    /// (`jsub::mark_derived`). False from the parser.
+    #[cfg(feature = "json")]
+    pub merged: bool,
 }
 
 /// A FROM source's (or an UPDATE / DELETE target's) index clause
@@ -694,6 +748,9 @@ pub enum IndexHint {
 #[cfg(feature = "sql")]
 #[derive(Debug, Clone)]
 pub struct CteUse {
+    /// The view's or CTE's own name, for the width error's message.
+    #[cfg(feature = "error_text")]
+    pub name: ABytes,
     /// The view's or CTE's column-name list, empty when none was
     /// written. The planner checks its length against the SELECT's
     /// width when the source is used (the pin's "expected N
@@ -886,6 +943,21 @@ pub struct SelectStmt {
     /// (`rules::compound_affinity`).
     #[cfg(feature = "sql")]
     pub vchain: bool,
+    /// The ranges `(first, last)` of its cores that one reader became
+    /// when a UNION ALL subquery was flattened into it (`planner`,
+    /// `session::unfold`; empty from the parser): the pin codes each
+    /// as a compound of its own, as EXPLAIN QUERY PLAN shows.
+    #[cfg(feature = "planner")]
+    pub nest: AVec<(usize, usize)>,
+    /// A UNION of this compound is read as UNION ALL for its LIMIT 1
+    /// (`parser::union_limit_one`; `planner`): the pin does that after
+    /// flattening, which a UNION prevents.
+    #[cfg(feature = "planner")]
+    pub was_union: bool,
+    /// The result columns of this core of a FROM subquery its reader
+    /// never reads, once that is known (`session::flatten`'s `prune`).
+    #[cfg(feature = "planner")]
+    pub unread: AVec<usize>,
 }
 
 /// A statement conflict-resolution clause (v0.7): the `OR ...`
@@ -1210,7 +1282,12 @@ pub enum Ast {
     /// a BEGIN that, like the pin's write lock taken at once, fixes
     /// an empty database's page size (`Pager::fix_layout`).
     #[cfg(feature = "sql")]
-    BeginImmediate,
+    BeginImmediate {
+        /// `EXCLUSIVE`: in rollback mode other connections may not
+        /// even read.
+        #[cfg(feature = "locking")]
+        exclusive: bool,
+    },
     /// `COMMIT [TRANSACTION]` / `END [TRANSACTION]` (v0.2).
     Commit,
     /// `ROLLBACK [TRANSACTION]` (v0.2).

@@ -58,8 +58,16 @@ pub struct AuxRow {
     pub nosize: bool,
 }
 
+/// A full-text row's data, by its table's kind.
+#[derive(Debug, Clone)]
+pub enum Slot {
+    Five(AuxRow),
+    #[cfg(feature = "fts4")]
+    Three(crate::fts3::aux::AuxRow),
+}
+
 /// The statement's rows (`Env::fts_rows`).
-pub type AuxRows = core::cell::RefCell<AVec<AuxRow>>;
+pub type AuxRows = core::cell::RefCell<AVec<Slot>>;
 
 /// `sqlite3_value_text`: a value's text (`None` for NULL).
 pub fn text_of(v: &OwnedValue) -> Option<AVec<u8>> {

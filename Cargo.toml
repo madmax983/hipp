@@ -32,8 +32,8 @@ default = ["std", "xl"]
 # Past `max` (ADR 0004): `max` plus the leaves that no longer fit
 # `max`'s 1 MiB budget (ADR 0003 closed it to leaves that do not
 # fit). Std builds (the CLI, the differential tests) use it; CI
-# ratchets its size separately (budget 1.25 MiB).
-xl = ["max", "fts5_delete", "planner", "temp_triggers", "functions"]
+# ratchets its size separately (budget 1.5 MiB).
+xl = ["max", "fts5_delete", "fts4", "planner", "temp_triggers", "pragma_tables", "pragma_settings", "functions", "json_constraints", "nested_from", "attach_index", "locking", "error_text"]
 # Everything (ADR 0002): `full` plus the heavyweight leaves (window
 # functions, triggers, foreign keys, JSON, ...) that do not fit
 # `full`'s 512 KiB embedded budget. Std builds (the CLI, the
@@ -359,19 +359,60 @@ fts5 = ["vtab", "without_rowid", "math"]
 # no-op (`src/fts5/sdel.rs`, `session::fts5`). Without it those
 # writes are refused. Implies `fts5`.
 fts5_delete = ["fts5"]
-# TEMP triggers on main tables, as the pin runs them (issue #57; ADR
-# 0004: past `max`, in `xl`) -- `CREATE TEMP TRIGGER ... ON t` (or
-# `ON main.t`) binds to main's `t`, fires before main's own triggers in
-# creation order, and its body may write main, TEMP and attached tables
-# (schema-qualified targets, which only TEMP triggers may name). The
-# firing statement joins each database the body writes: a statement
+# FTS3 and FTS4 full-text search as the pin's fts3 extension (issue
+# #62; ADR 0004: past `max`, in `xl`) -- CREATE VIRTUAL TABLE ... USING
+# fts3 / fts4(cols, tokenize=simple | porter | unicode61, prefix=,
+# content=, languageid=, notindexed=, order=, matchinfo=, compress=,
+# uncompress=) with the pin's shadow tables (%_content, %_segments,
+# %_segdir, %_docsize, %_stat) byte for byte, its pending-terms
+# flushes, segment merges and incremental merges; the enhanced query
+# syntax through MATCH, snippet(), offsets(), matchinfo(), optimize(),
+# the special INSERT commands and integrity-check, the fts4aux and
+# fts3tokenize modules (`src/fts3/`, `session::fts3`). Without it those
+# modules are "no such module". Shares the Unicode tables and the
+# session's full-text hooks with fts5, so it implies `fts5`.
+fts4 = ["fts5"]
+# TEMP triggers across databases, as the pin runs them (issues #57,
+# #96, #97, #98; ADR 0004: past `max`, in `xl`) -- a TEMP trigger may be
+# on a table or view of any database, fires before that table's own
+# triggers, and its body may read and write main, TEMP and attached
+# tables (schema-qualified targets, which only TEMP triggers may name).
+# The firing statement joins each database the body writes: a statement
 # savepoint on each inside a transaction, released or rolled back
 # together (RAISE(ABORT), a constraint error; OR FAIL keeps), and an
 # autocommit statement commits every file through one super-journal
-# (`session::trigger`'s cross-database frame). Without it such a
-# CREATE TEMP TRIGGER is refused (`Unsupported`). Implies `triggers`
-# and `attach`.
+# (`session::trigger::xdb`). ALTER TABLE rewrites the TEMP triggers and
+# views that name the table (`session::alter::texts`). Without it a TEMP
+# trigger that is on, or writes, another database's table is refused
+# (`Unsupported`), and so is an ALTER TABLE of a main table that a TEMP
+# view reads. Implies `triggers` and `attach`.
 temp_triggers = ["triggers", "attach"]
+# Constraints on the hidden columns of the JSON table-valued functions
+# (v0.17, in `xl` only: `max` has no room for it): `FROM json_each WHERE
+# json = X`, `root = X`, `json IN (...)`, and the same in ON and USING,
+# give the call the arguments it left out, as the pin's
+# `jsonEachBestIndex` does. Without it a WHERE or ON clause that reads a
+# hidden column whose argument was left out is refused (`Unsupported`).
+# Implies `json`.
+json_constraints = ["json"]
+# Parenthesised joins in a FROM clause (v0.17): `a LEFT JOIN (b JOIN c
+# USING (id)) ON ...`, `(a, b)`, `(t) AS x`, nested to any depth. The
+# list inside is joined first; its tables stay reachable by their own
+# names, and `*` shows their columns as it would without the
+# parentheses (`crate::nested`). Without it a parenthesis in a FROM
+# clause may hold only a SELECT, VALUES or WITH, and anything else is a
+# parse error. Builds on FROM subqueries, so it implies `sql`.
+nested_from = ["sql"]
+# The rest of the pin's error messages (issue #54, ADR 0008; past
+# `max`'s budget, in `xl`): `Connection::error_message` /
+# `error_offset` name the object, count or clause everywhere the pin's
+# do (`table t has 2 columns but 1 values were supplied`, `cannot
+# store TEXT value in INT column t.a`, `no such table: main.x`,
+# `1st ORDER BY term out of range - should be between 1 and 2`).
+# Without it those errors have the same kind and result code and read
+# as `Error::message`'s text, which names no object. Implies `sql`.
+error_text = ["sql"]
+
 # Application-defined SQL functions (issue #67; ADR 0010: in `xl`), as
 # the pin's sqlite3_create_function_v2 / sqlite3_create_window_function
 # register them -- `Connection::create_scalar_function`,
@@ -388,6 +429,30 @@ temp_triggers = ["triggers", "attach"]
 # syntax error. Builds on the function library of `sql`, so it implies
 # `sql`.
 functions = ["sql"]
+
+# Index and rowid access into other databases from a write of an
+# attached or TEMP table (issue #99; ADR 0004: past `max`, in `xl`) --
+# `UPDATE aux.t SET y = (SELECT a FROM m WHERE m.id = t.x)` plans its
+# read of `m` with main's indexes, join order and statistics, as the
+# pin does, and reads only the pages the plan visits
+# (`session::far`). Without it each table such a write reads in
+# another database is read whole, in rowid / key order, before the
+# write runs: the values are the same, but the rows of a SELECT
+# without ORDER BY can come (and be given rowids) in another order
+# than the pin's. Implies `attach` and `expr_index`.
+attach_index = ["attach", "expr_index"]
+# Several connections on one database file, in one process or many,
+# SQLite's included (issue #67; ADR 0012; past `max`, in `xl`) -- the
+# pin's SHARED / RESERVED / PENDING / EXCLUSIVE byte-range locks on
+# rollback-journal files, its shared wal-index (`-shm`) with readers
+# beside one writer in WAL mode, hot journals recovered by whoever
+# finds them, pages and schema reread once another connection commits,
+# PRAGMA busy_timeout (`src/lock.rs`, `src/wal/shm.rs`). It needs storage
+# that has locks (`Storage::locks`: `FileStorage` on Linux, macOS and
+# Windows); on any other, and without the leaf, one connection owns
+# the file, as before. Implies the journal machinery it coordinates
+# and ATTACH, whose files it locks too.
+locking = ["attach", "params", "wal", "journal_modes"]
 
 # The pin's query planner past the single-table access paths (ADR
 # 0004 / 0006: past `max`'s budget, in `xl`):
@@ -482,6 +547,27 @@ journal_modes = ["sql"]
 # implies `sql`. Without it they are refused (Error::Unsupported).
 # The tiny profile excludes it per Sec. 2.
 pragma_lists = ["sql"]
+# The `pragma_*` table-valued functions as virtual tables (v0.17,
+# the pin's own form): their arguments may read other tables of the
+# query (`FROM sqlite_schema m JOIN pragma_table_info(m.name)`), or be
+# given as `=` / IN terms on the hidden `arg` and `schema` columns, and
+# pragma_foreign_key_check, pragma_optimize and temp.pragma_* work.
+# Implies `vtab` (the framework) and `attach` (the `schema` argument).
+# Without it a pragma function takes constant arguments only, and the
+# rest is refused. The tiny profile excludes it per Sec. 2.
+pragma_tables = ["vtab", "attach"]
+# The last settings pragmas (v0.17): full_column_names /
+# short_column_names, count_changes, reverse_unordered_selects,
+# automatic_index, legacy_alter_table and trusted_schema with their
+# effects; cache_spill, default_cache_size, empty_result_callbacks,
+# fullfsync, checkpoint_fullfsync, read_uncommitted, threads and the
+# heap limits read and written as the pin's (hipp has nothing for them
+# to change); shrink_memory; temp_store_directory. Implies `sql` (the
+# PRAGMA statement), `planner` (whose loops the settings turn round or
+# do without), `attach` and `vtab` (what trusted_schema covers).
+# Without it they are refused (Error::Unsupported). The tiny profile
+# excludes it per Sec. 2.
+pragma_settings = ["sql", "attach", "vtab", "planner"]
 
 [dependencies]
 

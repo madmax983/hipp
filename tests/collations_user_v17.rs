@@ -25,6 +25,11 @@ const DIFFERS: &[(&str, &str)] = &[
     ("not defined", "SELECT max(a) FROM t"),
     ("not defined", "CREATE INDEX q ON t(a)"),
     ("not defined", "INSERT INTO t VALUES('e', 1)"),
+    // The message does not name the trigger.
+    (
+        "TEMP triggers across databases",
+        "ALTER TABLE w RENAME COLUMN b TO d",
+    ),
 ];
 
 #[test]

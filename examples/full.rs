@@ -281,6 +281,13 @@ async fn queries(db: &mut Db) {
     )
     .await;
 
+    check(
+        db,
+        "SELECT 2 IS TRUE, 2 = TRUE, 0 IS NOT FALSE, 3 IN ((SELECT 1) + 2, 9)",
+        &["1|0|0|1"],
+    )
+    .await;
+
     section("Compound SELECTs");
     check(
         db,
@@ -298,6 +305,12 @@ async fn queries(db: &mut Db) {
         db,
         "SELECT id FROM dept INTERSECT SELECT dept FROM emp",
         &["1", "2", "3"],
+    )
+    .await;
+    check(
+        db,
+        "SELECT id * 10 FROM dept UNION SELECT dept FROM emp WHERE dept = 3 ORDER BY id * 10 DESC LIMIT 2",
+        &["40", "30"],
     )
     .await;
 }
@@ -326,6 +339,12 @@ async fn joins(db: &mut Db) {
         db,
         "SELECT count(*) FROM emp e FULL OUTER JOIN dept d ON d.id = e.dept",
         &["7"],
+    )
+    .await;
+    check(
+        db,
+        "SELECT count(*), count(e.id) FROM emp e JOIN emp f ON 0 RIGHT JOIN dept d ON 1",
+        &["4|0"],
     )
     .await;
     check(db, "SELECT count(*) FROM dept a CROSS JOIN dept b", &["16"]).await;
@@ -415,6 +434,13 @@ async fn subqueries(db: &mut Db) {
         db,
         "SELECT dname, n FROM (SELECT d.name AS dname, count(e.id) AS n FROM dept d LEFT JOIN emp e ON e.dept = d.id GROUP BY d.id) WHERE n < 2",
         &["sales|1", "legal|0"],
+    )
+    .await;
+    // The aggregate belongs to the query whose column it reads: one row.
+    check(
+        db,
+        "SELECT (SELECT sum((SELECT d.id * 10)) FROM (SELECT 1)) FROM dept d",
+        &["100"],
     )
     .await;
 }
@@ -868,6 +894,26 @@ async fn alter(db: &mut Db) {
     .await;
     check(db, "SELECT id, what FROM ticket", &["1|a", "3|c"]).await;
     check(db, "SELECT name, seq FROM sqlite_sequence", &["ticket|3"]).await;
+    // A whole-table copy into an empty indexed table keeps the rowids.
+    exec_all(
+        db,
+        &[
+            "CREATE TABLE src (a, b)",
+            "CREATE INDEX src_b ON src(b)",
+            "INSERT INTO src VALUES ('x', 1), ('y', 2), ('z', 3)",
+            "DELETE FROM src WHERE a = 'x'",
+            "CREATE TABLE dst (a, b)",
+            "CREATE INDEX dst_b ON dst(b)",
+            "INSERT INTO dst SELECT * FROM src",
+        ],
+    )
+    .await;
+    check(
+        db,
+        "SELECT rowid, a FROM dst ORDER BY rowid",
+        &["2|y", "3|z"],
+    )
+    .await;
 }
 
 async fn temp(db: &mut Db) {

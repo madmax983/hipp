@@ -78,6 +78,23 @@ impl DateFn {
         NAMES.iter().find(|(n, _)| eq_ci(n, name)).map(|(_, f)| *f)
     }
 
+    /// The function's name.
+    #[cfg(feature = "error_text")]
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            DateFn::Date => "date",
+            DateFn::Time => "time",
+            DateFn::DateTime => "datetime",
+            DateFn::JulianDay => "julianday",
+            DateFn::UnixEpoch => "unixepoch",
+            DateFn::Strftime => "strftime",
+            DateFn::TimeDiff => "timediff",
+            DateFn::CurrentTime => "current_time",
+            DateFn::CurrentDate => "current_date",
+            DateFn::CurrentTimestamp => "current_timestamp",
+        }
+    }
+
     /// The argument counts the pin registers.
     pub fn arity(self) -> (usize, usize) {
         match self {

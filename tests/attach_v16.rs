@@ -974,10 +974,12 @@ fn storage_hook() {
 
 /// Without the hook's help, each attached connection is the main
 /// one's storage type: a file attached to a file-backed connection
-/// is a `FileStorage`, and the same file twice is refused (hipp has
-/// no shared page cache), as is a file that is main itself.
+/// is a `FileStorage`. The same file twice, or a file that is main
+/// itself, needs the file locks that keep two connections on it apart
+/// (`locking`); without them it is refused.
 #[test]
-fn same_file_twice_is_refused() {
+fn same_file_twice() {
+    let locks = cfg!(feature = "locking");
     let d = fresh_dir("twice");
     block_on(async {
         let fs = FileStorage::open(d.join("main.db")).expect("fs");
@@ -985,10 +987,10 @@ fn same_file_twice_is_refused() {
         let a = d.join("a.db");
         for (sql, ok) in [
             (format!("ATTACH '{}' AS a", a.display()), true),
-            (format!("ATTACH '{}' AS b", a.display()), false),
+            (format!("ATTACH '{}' AS b", a.display()), locks),
             (
                 format!("ATTACH '{}' AS c", d.join("main.db").display()),
-                false,
+                locks,
             ),
         ] {
             let r = db.prepare(&sql).await.expect("prep").step().await;
@@ -1389,13 +1391,12 @@ fn bound_attach_operands() {
     );
 }
 
-/// What hipp refuses cleanly where the pin answers (STATUS.md's
-/// honest gaps): a TEMP trigger on an attached table or writing a
-/// schema-qualified table. (v0.17: a TEMP write reading an attached
-/// table and an attached view read together with another database's
-/// table now run; `tests/attach_v17.rs` compares them with the pin.)
+/// A trigger that is not TEMP names its write targets unqualified, as
+/// on the pin. (TEMP triggers on and into any database run since
+/// v0.17: `tests/temp_triggers_v17.rs`; a build without
+/// `temp_triggers` refuses them.)
 #[test]
-fn documented_refusals() {
+fn cross_database_trigger_refusals() {
     let d = fresh_dir("refusals");
     block_on(async {
         let fs = FileStorage::open(d.join("main.db")).expect("fs");
@@ -1407,7 +1408,6 @@ fn documented_refusals() {
             &lines(
                 "ATTACH '{d}/a.db' AS a
                  CREATE TABLE a.t(x)
-                 CREATE VIEW a.v AS SELECT x FROM t
                  CREATE TABLE m(y)
                  CREATE TEMP TABLE tt(z)",
             ),
@@ -1415,11 +1415,14 @@ fn documented_refusals() {
         .await;
         assert!(errs.is_empty(), "{errs:?}");
         for sql in [
+            "CREATE TRIGGER a.tg AFTER INSERT ON t BEGIN INSERT INTO main.m VALUES (1); END",
+            "CREATE TRIGGER tq AFTER INSERT ON m BEGIN DELETE FROM a.t; END",
+        ] {
+            assert!(db.prepare(sql).await.is_err(), "{sql}");
+        }
+        #[cfg(not(feature = "temp_triggers"))]
+        for sql in [
             "CREATE TEMP TRIGGER tg AFTER INSERT ON a.t BEGIN SELECT 1; END",
-            // A TEMP trigger writing a schema-qualified table (review
-            // fix: it was reported as the pin's "qualified table names
-            // are not allowed", which the pin applies to the other
-            // databases' triggers only).
             "CREATE TEMP TRIGGER tq AFTER INSERT ON tt BEGIN INSERT INTO main.m VALUES (1); END",
             "CREATE TEMP TRIGGER tq AFTER INSERT ON tt BEGIN DELETE FROM a.t; END",
         ] {

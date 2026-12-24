@@ -471,3 +471,226 @@ SELECT CAST(a(x) AS BLOB) FROM t
 SELECT a(NULL, x'01', 1.0, 'é') FROM t
 SELECT count(*) FROM t WHERE u(x) LIKE 'u1(%'
 SELECT total_changes(), changes(), u(changes())
+# full-text tables
++ i zip 1 -
++ i unzip 1 -
+CREATE VIRTUAL TABLE z USING fts4(a, compress=zip, uncompress=unzip)
+INSERT INTO z VALUES('one two'), ('two three')
+SELECT docid, a FROM z WHERE z MATCH 'two'
+UPDATE z SET a = 'four two' WHERE docid = 1
+SELECT a, snippet(z) FROM z WHERE z MATCH 'four'
+- unzip 1
+SELECT a FROM z WHERE docid = 2
+SELECT docid FROM z WHERE z MATCH 'three'
+INSERT INTO z VALUES('five')
++ s unzip 1 -
+SELECT a FROM z WHERE docid = 2
+- zip 1
+INSERT INTO z VALUES('six')
+CREATE VIRTUAL TABLE f3 USING fts3(a)
+CREATE VIRTUAL TABLE f5 USING fts5(a)
+INSERT INTO f3 VALUES('one two')
+INSERT INTO f5 VALUES('one two')
++ s snippet -1 -
++ s match -1 -
++ s bm25 -1 -
++ s offsets -1 -
+SELECT snippet(f3) FROM f3 WHERE f3 MATCH 'one'
+SELECT snippet(f3) FROM f3
+SELECT offsets(f3), offsets(1) FROM f3 WHERE f3 MATCH 'one'
+SELECT snippet('x', 1) FROM f3 WHERE f3 MATCH 'one'
+SELECT snippet(f5, 0, '<', '>', '', 5) FROM f5 WHERE f5 MATCH 'one'
+SELECT bm25(f5) < 0 FROM f5 WHERE f5 MATCH 'one'
+SELECT bm25(1), snippet(2)
+SELECT a FROM f3 WHERE a MATCH 'two'
+SELECT a FROM f3 WHERE 'two' MATCH a
+SELECT a, a MATCH 'two' FROM f3
+SELECT a MATCH 'two' FROM f3 WHERE f3 MATCH 'one'
+SELECT 'two' MATCH a FROM f3
+SELECT a, f5 MATCH 'two' FROM f5
+SELECT a FROM f3 WHERE match('two', a)
+SELECT a FROM f5 WHERE match('two', f5)
+SELECT a FROM f3 WHERE f3 MATCH 'one' OR f3 MATCH 'zz'
+SELECT a FROM f3 WHERE +a MATCH 'two'
+- match -1
+SELECT a, a MATCH 'two' FROM f3
+SELECT a FROM f3 WHERE +a MATCH 'two'
+SELECT a FROM f5 WHERE match('two', f5)
+# full-text tables under a function named match
+CREATE VIRTUAL TABLE f3 USING fts4(a, b)
+CREATE VIRTUAL TABLE f5 USING fts5(a, b)
+CREATE TABLE t(q, r)
+INSERT INTO f3 VALUES('one two', 'x'), ('two three', 'y')
+INSERT INTO f5 VALUES('one two', 'x'), ('two three', 'y')
+INSERT INTO t VALUES('one', 1), ('three', 2)
++ s match 2 D
++ s matchinfo -1 -
++ s highlight -1 -
+SELECT 'a' MATCH 'b', match('a', 'b')
+SELECT a FROM f3 WHERE f3 MATCH 'one'
+SELECT a FROM f5 WHERE f5 MATCH 'one'
+SELECT a FROM f3 WHERE a MATCH 'two' AND b MATCH 'y'
+SELECT a FROM f5 WHERE a MATCH 'two' AND b MATCH 'y'
+SELECT a, a MATCH 'two' FROM f3
+SELECT a FROM f3 WHERE f3 MATCH 'one' OR f3 MATCH 'three'
+SELECT a FROM f5 WHERE f5 MATCH 'one' OR f5 MATCH 'three'
+SELECT q, a FROM t, f3 WHERE f3 MATCH q
+SELECT q, a FROM t JOIN f5 ON f5 MATCH q
+SELECT q, a FROM t LEFT JOIN f5 ON f5 MATCH q AND r = 1
+SELECT a FROM f3 WHERE docid IN (SELECT docid FROM f3 WHERE f3 MATCH 'three')
+SELECT q FROM t WHERE EXISTS (SELECT 1 FROM f3 WHERE f3 MATCH q)
+SELECT q FROM t WHERE q MATCH 'one'
+SELECT hex(matchinfo(f3, 'n')) FROM f3 WHERE f3 MATCH 'one'
+SELECT matchinfo(1), 1
+SELECT matchinfo(1, 2, 3)
+SELECT highlight(f5, 0, '<', '>') FROM f5 WHERE f5 MATCH 'one'
+SELECT (SELECT highlight(f5, 0, '<', '>') FROM t LIMIT 1) FROM f5 WHERE f5 MATCH 'one'
+SELECT highlight(q) FROM t
+EXPLAIN QUERY PLAN SELECT q, a FROM t, f3 WHERE f3 MATCH q
+EXPLAIN QUERY PLAN SELECT a FROM f5 WHERE f5 MATCH 'one' OR f5 MATCH 'three'
+- match 2
+SELECT a FROM f3 WHERE f3 MATCH 'one'
+# the schema, not trusted
++ i f 1 D
++ i ok 1 DI
++ i dir 1 DOI
++ i free 1 -
++ a ag 1 D
++ a agi 1 DI
++ w wi 1 D
+CREATE TABLE t(a)
+INSERT INTO t VALUES(1), (2)
+CREATE VIEW vf AS SELECT f(a) x FROM t
+CREATE VIEW vok AS SELECT ok(a) x FROM t
+CREATE VIEW vdir AS SELECT dir(a) x FROM t
+CREATE VIEW vag AS SELECT ag(a) x FROM t
+CREATE VIEW vagi AS SELECT agi(a) x FROM t
+CREATE VIEW vwi AS SELECT wi(a) OVER (ORDER BY a) x FROM t
+CREATE VIEW vsub AS SELECT (SELECT f(a)) x FROM t
+CREATE TEMP VIEW tvf AS SELECT f(a) x FROM t
+CREATE TABLE c(a CHECK (f(a)))
+CREATE TABLE cok(a CHECK (ok(a)))
+CREATE TABLE d(a, b DEFAULT (f(7)))
+CREATE TABLE dfree(a, b DEFAULT (free(7)))
+CREATE TABLE g(a, b AS (f(a)))
+CREATE TABLE gok(a, b AS (ok(a)))
+CREATE TABLE i(a)
+CREATE INDEX i1 ON i(f(a))
+CREATE TABLE p(a)
+CREATE INDEX p1 ON p(a) WHERE f(a)
+CREATE TABLE r(a)
+CREATE TRIGGER rt AFTER INSERT ON r BEGIN INSERT INTO t VALUES(f(new.a)); END
+CREATE TABLE rw(a)
+CREATE TRIGGER rwt AFTER INSERT ON rw WHEN f(new.a) BEGIN SELECT 1; END
+CREATE TABLE rk(a)
+CREATE TRIGGER rkt AFTER INSERT ON rk BEGIN INSERT INTO t VALUES(ok(new.a)); END
+CREATE TABLE rtmp(a)
+CREATE TEMP TRIGGER rtt AFTER INSERT ON main.rtmp BEGIN INSERT INTO t VALUES(f(new.a)); END
+PRAGMA trusted_schema = OFF
+SELECT f(1), ok(1), dir(1), free(1)
+SELECT f(x) FROM vok
+SELECT * FROM vf
+SELECT * FROM vok
+SELECT * FROM vdir
+SELECT * FROM vag
+SELECT * FROM vagi
+SELECT * FROM vwi
+SELECT * FROM vsub
+SELECT * FROM tvf
+SELECT ag(x), wi(x) FROM vok
+INSERT INTO c VALUES(1)
+INSERT INTO cok VALUES(1)
+INSERT INTO d(a) VALUES(1)
+INSERT INTO d VALUES(1, f(2))
+INSERT INTO dfree(a) VALUES(1)
+INSERT INTO g VALUES(1)
+SELECT * FROM g
+INSERT INTO gok VALUES(1)
+SELECT * FROM gok
+INSERT INTO i VALUES(1)
+SELECT * FROM i
+SELECT * FROM i WHERE f(a) = 1
+INSERT INTO p VALUES(1)
+SELECT * FROM p WHERE f(a)
+INSERT INTO r VALUES(5)
+INSERT INTO rw VALUES(5)
+INSERT INTO rk VALUES(6)
+INSERT INTO rtmp VALUES(7)
+SELECT * FROM t
+CREATE VIEW w AS SELECT f(1)
+SELECT * FROM w
+CREATE TABLE c2(a CHECK (f(a)))
+CREATE TABLE d2(a, b DEFAULT (f(7)))
+CREATE TABLE g2(a, b AS (f(a)))
+CREATE INDEX t1 ON t(f(a))
+CREATE INDEX t2 ON t(ok(a))
+CREATE INDEX t3 ON t(a) WHERE f(a)
+CREATE TEMP TABLE tg(a CHECK (f(a)), b AS (f(a)), c DEFAULT (f(8)))
+INSERT INTO tg(a) VALUES(1)
+SELECT * FROM tg
+WITH q AS (SELECT f(1) x) SELECT x, (SELECT f(2)) FROM q
+SELECT (SELECT f(t.a) FROM pragma_user_version) FROM t WHERE f(a)
+PRAGMA trusted_schema = ON
+SELECT * FROM vf
+SELECT * FROM g
+INSERT INTO c VALUES(1)
+SELECT * FROM i WHERE f(a) = 1
+# built-in functions replaced, not trusted
+CREATE TABLE t(a)
+INSERT INTO t VALUES(1), (2)
+CREATE VIEW vm AS SELECT median(a) FROM t
+CREATE VIEW vu AS SELECT upper(a) FROM t
+CREATE VIEW vl AS SELECT a LIKE '1' FROM t
+CREATE VIEW vg AS SELECT a glob '1' FROM t
+PRAGMA trusted_schema = OFF
+SELECT * FROM vm
+SELECT * FROM vu
+SELECT * FROM vl
+SELECT * FROM vg
++ a median 1 DI
+SELECT * FROM vm
+- median 1
+SELECT * FROM vm
++ a median 2 DI
+SELECT * FROM vm
++ s upper 1 D
+SELECT * FROM vu
+SELECT upper('a')
++ s upper 1 DI
+SELECT * FROM vu
++ s like 2 D
++ s glob 2 D
+SELECT * FROM vl
+SELECT * FROM vg
+SELECT 1 LIKE 2, 3 GLOB 4
+# the schema, not trusted, in ALTER TABLE
++ i f 1 D
++ i dir 1 DO
+CREATE TABLE t(a)
+CREATE TABLE q(a)
+CREATE TABLE r(a)
+CREATE VIEW v AS SELECT f(a), dir(a) FROM t
+ALTER TABLE q RENAME TO q9
+ALTER TABLE t RENAME TO t9
+ALTER TABLE t9 RENAME COLUMN a TO b
+SELECT sql FROM sqlite_schema
+CREATE TRIGGER rt AFTER INSERT ON r BEGIN INSERT INTO t9 VALUES(f(new.a) + dir(new.a)); SELECT f(b) FROM t9; END
+ALTER TABLE t9 RENAME TO t
+ALTER TABLE r RENAME COLUMN a TO c
+PRAGMA trusted_schema = OFF
+ALTER TABLE t RENAME TO t9
+ALTER TABLE r RENAME COLUMN c TO d
+ALTER TABLE q9 ADD COLUMN z
+ALTER TABLE q9 DROP COLUMN z
+ALTER TABLE t9 RENAME COLUMN b TO bb
+SELECT sql FROM sqlite_schema
+# a DEFAULT, not trusted, in ALTER TABLE
++ i f 1 D
+CREATE TABLE q(a, k)
+CREATE TABLE c(a, z, d DEFAULT (f(1)))
+PRAGMA trusted_schema = OFF
+ALTER TABLE q DROP COLUMN k
+ALTER TABLE q RENAME COLUMN a TO b
+ALTER TABLE c RENAME TO cc
+ALTER TABLE cc RENAME COLUMN a TO aa
+SELECT sql FROM sqlite_schema

@@ -58,6 +58,14 @@ pub trait SidecarFile {
     /// Delete the sidecar. Deleting an already-deleted sidecar is Ok
     /// (commit stages are idempotent, SPEC §5.3).
     async fn delete(&mut self) -> Result<(), Self::Error>;
+    /// The byte-range locks of this file (`locking`), for the `-shm`
+    /// file of a database whose `Storage::locks` gives some. They
+    /// must be locks on this opening of the file, creating it if
+    /// needed. The default has none.
+    #[cfg(feature = "locking")]
+    fn locks(&mut self) -> Option<Rc<dyn FileLocks>> {
+        None
+    }
 }
 
 /// Byte-addressed async storage for one database file plus its
@@ -115,6 +123,27 @@ pub trait Storage {
     /// WAL mode or closed. The default does nothing.
     #[cfg(feature = "wal")]
     fn release_wal(&mut self) {}
+    /// The byte-range locks of the database file (`locking`), which
+    /// let other connections, in this process or another, use the
+    /// same file at the same time. A storage that returns some must
+    /// also open a fresh view of a sidecar on every `sidecar` call,
+    /// since another connection may have deleted and recreated it,
+    /// and give `Sidecar::Shm` its own `SidecarFile::locks`. The
+    /// default, `None`, is a file only this connection opens.
+    #[cfg(feature = "locking")]
+    fn locks(&self) -> Option<Rc<dyn FileLocks>> {
+        None
+    }
+    /// Wait about `ms` milliseconds for another connection to release
+    /// a lock (`locking`; `Connection::set_busy_timeout`), returning
+    /// whether it did wait. `FileStorage` blocks the thread, as SQLite
+    /// does; an async storage should await its runtime's timer. The
+    /// default cannot wait, so a held lock fails at once.
+    #[cfg(feature = "locking")]
+    async fn busy_wait(&self, ms: u32) -> bool {
+        let _ = ms;
+        false
+    }
     /// This storage is an in-memory database (v0.16, the pin's
     /// `:memory:`): `PRAGMA journal_mode` reports and keeps `memory`,
     /// so it never enters WAL mode. The default is `false`, a file;
@@ -182,9 +211,42 @@ pub enum AttachTarget<'a> {
     Temporary,
 }
 
+/// How `FileLocks::set` changes a range.
+#[cfg(feature = "locking")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockKind {
+    /// Any number of holders at once.
+    Shared,
+    /// One holder, no shared ones.
+    Exclusive,
+    /// Give up what this holder has.
+    Unlock,
+}
+
+/// The byte-range locks of one opened file (`locking`): what SQLite's
+/// lock protocol is built from (`crate::lock`). Calls never wait. The
+/// bytes need not exist in the file.
+///
+/// The holder is the opened file, not the process: another opening of
+/// the file in this process conflicts like one in another process.
+/// Setting a range this holder already has converts it, and a refused
+/// conversion leaves the old lock. Everything is released once the
+/// storage and every `Rc` it gave out are dropped.
+#[cfg(feature = "locking")]
+pub trait FileLocks {
+    /// Lock, convert or unlock `len` bytes at `start`. `false`: another
+    /// holder is in the way (or the lock could not be taken at all).
+    fn set(&self, start: u64, len: u64, kind: LockKind) -> bool;
+    /// Whether another holder has any of the range exclusively.
+    /// Asking must not make another holder's `set` fail where the
+    /// system can avoid it.
+    fn held(&self, start: u64, len: u64) -> bool;
+}
+
 /// Optional advisory locking surface (SPEC §5.1): defined now so the
 /// pager's shape never needs retrofitting; v0.1 implementations may
-/// be no-ops on single-device targets.
+/// be no-ops on single-device targets. The `locking` leaf uses
+/// [`Storage::locks`] instead, whose ranges SQLite's protocol needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LockLevel {
     Shared,
@@ -207,8 +269,63 @@ pub trait AdvisoryLock {
 #[derive(Debug)]
 pub struct MemError;
 
+/// Where a connection reads another database's pages (v0.17,
+/// `attach_index`; `session::far`). The reader (a `MemStorage` made by
+/// `MemStorage::far`) asks for a page and waits; the connection that
+/// drives the reader's future sees the request, reads the page through
+/// that database's own pager and drives on.
+#[cfg(feature = "attach_index")]
+#[derive(Default)]
+pub(crate) struct FarLink {
+    /// The database (its connection's numbering) and page asked for.
+    want: core::cell::Cell<Option<(u8, u32)>>,
+    /// The answer: the page's bytes, or `None` when reading it failed.
+    got: RefCell<Option<Option<Vec<u8>>>>,
+    /// Someone is answering (`session::far`): a read outside such a
+    /// run fails instead of waiting for ever.
+    pub(crate) served: core::cell::Cell<bool>,
+}
+
+#[cfg(feature = "attach_index")]
+impl FarLink {
+    /// Take the pending request.
+    pub(crate) fn wanted(&self) -> Option<(u8, u32)> {
+        self.want.take()
+    }
+
+    /// Answer it.
+    pub(crate) fn answer(&self, page: Option<Vec<u8>>) {
+        *self.got.borrow_mut() = Some(page);
+    }
+
+    async fn page(&self, db: u8, page: u32, buf: &mut [u8]) -> Result<(), MemError> {
+        *self.got.borrow_mut() = None;
+        self.want.set(Some((db, page)));
+        core::future::poll_fn(|_| {
+            use core::task::Poll;
+            if !self.served.get() {
+                return Poll::Ready(Err(MemError));
+            }
+            match self.got.borrow_mut().take() {
+                None => Poll::Pending,
+                Some(Some(p)) if p.len() == buf.len() => {
+                    buf.copy_from_slice(&p);
+                    Poll::Ready(Ok(()))
+                }
+                Some(_) => Poll::Ready(Err(MemError)),
+            }
+        })
+        .await
+    }
+}
+
 struct MemInner {
     data: Vec<u8>,
+    /// This is database `.1` of another connection, `.2` bytes long,
+    /// read through its link; `data` holds its header (v0.17,
+    /// `attach_index`).
+    #[cfg(feature = "attach_index")]
+    far: Option<(Rc<FarLink>, u8, u64)>,
     journal: Option<Vec<u8>>,
     /// The `-wal` sidecar (v0.16, `wal`).
     #[cfg(feature = "wal")]
@@ -216,6 +333,97 @@ struct MemInner {
     /// The `-shm` sidecar (v0.16, `wal`): only tests create one.
     #[cfg(feature = "wal")]
     shm: Option<Vec<u8>>,
+    /// The locks of `MemStorage::connect` handles (`locking`).
+    #[cfg(feature = "locking")]
+    held: Vec<MemRange>,
+    #[cfg(feature = "locking")]
+    next_holder: u32,
+}
+
+/// One locked range of a `MemStorage` file (`locking`).
+#[cfg(feature = "locking")]
+struct MemRange {
+    shm: bool,
+    holder: u32,
+    start: u64,
+    end: u64,
+    exclusive: bool,
+}
+
+/// One connection's locks on a `MemStorage` file (`locking`).
+#[cfg(feature = "locking")]
+struct MemLocks {
+    inner: Rc<RefCell<MemInner>>,
+    holder: u32,
+    shm: bool,
+}
+
+#[cfg(feature = "locking")]
+impl MemLocks {
+    fn blocked(&self, start: u64, end: u64, exclusive: bool) -> bool {
+        self.inner.borrow().held.iter().any(|r| {
+            r.shm == self.shm
+                && r.holder != self.holder
+                && r.start < end
+                && start < r.end
+                && (exclusive || r.exclusive)
+        })
+    }
+}
+
+#[cfg(feature = "locking")]
+impl FileLocks for MemLocks {
+    fn set(&self, start: u64, len: u64, kind: LockKind) -> bool {
+        let end = start + len;
+        if kind != LockKind::Unlock && self.blocked(start, end, kind == LockKind::Exclusive) {
+            return false;
+        }
+        let mut inner = self.inner.borrow_mut();
+        // What this holder had there is replaced, the parts outside
+        // the range kept, as POSIX locks split.
+        let (shm, holder) = (self.shm, self.holder);
+        let mut out = Vec::new();
+        for r in inner.held.drain(..) {
+            if r.shm != shm || r.holder != holder || r.end <= start || end <= r.start {
+                out.push(r);
+                continue;
+            }
+            for (a, b) in [(r.start, start), (end, r.end)] {
+                if a < b {
+                    out.push(MemRange {
+                        start: a,
+                        end: b,
+                        ..r
+                    });
+                }
+            }
+        }
+        if kind != LockKind::Unlock {
+            out.push(MemRange {
+                shm,
+                holder,
+                start,
+                end,
+                exclusive: kind == LockKind::Exclusive,
+            });
+        }
+        inner.held = out;
+        true
+    }
+    fn held(&self, start: u64, len: u64) -> bool {
+        self.blocked(start, start + len, false)
+    }
+}
+
+#[cfg(feature = "locking")]
+impl Drop for MemLocks {
+    fn drop(&mut self) {
+        let (shm, holder) = (self.shm, self.holder);
+        self.inner
+            .borrow_mut()
+            .held
+            .retain(|r| r.shm != shm || r.holder != holder);
+    }
 }
 
 /// In-memory `Storage`. Cloning shares the same underlying bytes —
@@ -228,21 +436,55 @@ pub struct MemStorage {
     /// `Storage::is_memory`).
     #[cfg(feature = "sql")]
     memory: bool,
+    /// This handle's locks (`locking`; `MemStorage::connect`).
+    #[cfg(feature = "locking")]
+    locks: Option<Rc<MemLocks>>,
 }
 
 impl MemStorage {
+    /// Another opening of the same file, with its own locks
+    /// (`locking`): several connections, each on a handle from here,
+    /// may use the file at once, as on a real one. A plain clone
+    /// takes no locks and is for looking at the bytes.
+    #[cfg(feature = "locking")]
+    #[must_use]
+    pub fn connect(&self) -> MemStorage {
+        let holder = {
+            let mut m = self.inner.borrow_mut();
+            m.next_holder += 1;
+            m.next_holder
+        };
+        MemStorage {
+            inner: Rc::clone(&self.inner),
+            locks: Some(Rc::new(MemLocks {
+                inner: Rc::clone(&self.inner),
+                holder,
+                shm: false,
+            })),
+            ..*self
+        }
+    }
+
     pub fn new() -> MemStorage {
         MemStorage {
             inner: Rc::new(RefCell::new(MemInner {
                 data: Vec::new(),
+                #[cfg(feature = "attach_index")]
+                far: None,
                 journal: None,
                 #[cfg(feature = "wal")]
                 wal: None,
                 #[cfg(feature = "wal")]
                 shm: None,
+                #[cfg(feature = "locking")]
+                held: Vec::new(),
+                #[cfg(feature = "locking")]
+                next_holder: 0,
             })),
             #[cfg(feature = "sql")]
             memory: false,
+            #[cfg(feature = "locking")]
+            locks: None,
         }
     }
 
@@ -251,14 +493,22 @@ impl MemStorage {
         MemStorage {
             inner: Rc::new(RefCell::new(MemInner {
                 data,
+                #[cfg(feature = "attach_index")]
+                far: None,
                 journal: None,
                 #[cfg(feature = "wal")]
                 wal: None,
                 #[cfg(feature = "wal")]
                 shm: None,
+                #[cfg(feature = "locking")]
+                held: Vec::new(),
+                #[cfg(feature = "locking")]
+                next_holder: 0,
             })),
             #[cfg(feature = "sql")]
             memory: false,
+            #[cfg(feature = "locking")]
+            locks: None,
         }
     }
 
@@ -270,6 +520,15 @@ impl MemStorage {
             memory: true,
             ..MemStorage::new()
         }
+    }
+
+    /// Database `db` of the connection answering `link`: `len` bytes
+    /// long, with file header `header` (v0.17, `attach_index`). Read only.
+    #[cfg(feature = "attach_index")]
+    pub(crate) fn far(link: Rc<FarLink>, db: u8, len: u64, header: Vec<u8>) -> MemStorage {
+        let s = MemStorage::from_bytes(header);
+        s.inner.borrow_mut().far = Some((link, db, len));
+        s
     }
 
     /// Snapshot the main file's current persisted bytes.
@@ -428,6 +687,17 @@ impl SidecarFile for MemSidecar {
         *self.get_mut(&mut self.inner.borrow_mut()) = None;
         Ok(())
     }
+    #[cfg(feature = "locking")]
+    fn locks(&mut self) -> Option<Rc<dyn FileLocks>> {
+        let mut inner = self.inner.borrow_mut();
+        self.get_mut(&mut inner).get_or_insert_with(Vec::new);
+        inner.next_holder += 1;
+        Some(Rc::new(MemLocks {
+            inner: Rc::clone(&self.inner),
+            holder: inner.next_holder,
+            shm: true,
+        }))
+    }
 }
 
 impl Storage for MemStorage {
@@ -435,9 +705,28 @@ impl Storage for MemStorage {
     type Sidecar = MemSidecar;
 
     async fn len(&self) -> Result<u64, MemError> {
+        #[cfg(feature = "attach_index")]
+        if let Some((_, _, len)) = &self.inner.borrow().far {
+            return Ok(*len);
+        }
         Ok(self.inner.borrow().data.len() as u64)
     }
     async fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), MemError> {
+        // (The pager reads whole pages; anything shorter is the
+        // header's, which `data` holds.)
+        #[cfg(feature = "attach_index")]
+        {
+            let far = match &self.inner.borrow().far {
+                Some((link, db, _)) if buf.len() >= 512 => {
+                    let page = offset / buf.len() as u64 + 1;
+                    Some((Rc::clone(link), *db, page as u32))
+                }
+                _ => None,
+            };
+            if let Some((link, db, page)) = far {
+                return link.page(db, page, buf).await;
+            }
+        }
         read_exact(&self.inner.borrow().data, offset, buf)
     }
     async fn write_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), MemError> {
@@ -453,6 +742,11 @@ impl Storage for MemStorage {
     #[cfg(feature = "sql")]
     fn is_memory(&self) -> bool {
         self.memory
+    }
+    #[cfg(feature = "locking")]
+    fn locks(&self) -> Option<Rc<dyn FileLocks>> {
+        let l = self.locks.as_ref()?;
+        Some(Rc::clone(l) as Rc<dyn FileLocks>)
     }
     /// `:memory:` and temporary databases live in RAM (a temporary
     /// one models a file, as `MemStorage::new` does); a file name
@@ -487,7 +781,6 @@ impl Storage for MemStorage {
 mod file_storage {
     use super::{Sidecar, SidecarFile, Storage};
     use std::fs::{File, OpenOptions};
-    use std::io::{Read, Seek, SeekFrom, Write};
     use std::path::PathBuf;
 
     #[derive(Debug)]
@@ -499,16 +792,44 @@ mod file_storage {
         }
     }
 
+    #[cfg(unix)]
     fn read_exact(f: &File, offset: u64, buf: &mut [u8]) -> Result<(), FileError> {
-        let mut f = f;
+        Ok(std::os::unix::fs::FileExt::read_exact_at(f, buf, offset)?)
+    }
+    #[cfg(unix)]
+    fn write_exact(f: &File, offset: u64, buf: &[u8]) -> Result<(), FileError> {
+        Ok(std::os::unix::fs::FileExt::write_all_at(f, buf, offset)?)
+    }
+    #[cfg(not(unix))]
+    fn read_exact(mut f: &File, offset: u64, buf: &mut [u8]) -> Result<(), FileError> {
+        use std::io::{Read, Seek, SeekFrom};
         f.seek(SeekFrom::Start(offset))?;
         f.read_exact(buf)?;
         Ok(())
     }
-    fn write_exact(f: &mut File, offset: u64, buf: &[u8]) -> Result<(), FileError> {
+    #[cfg(not(unix))]
+    fn write_exact(mut f: &File, offset: u64, buf: &[u8]) -> Result<(), FileError> {
+        use std::io::{Seek, SeekFrom, Write};
         f.seek(SeekFrom::Start(offset))?;
         f.write_all(buf)?;
         Ok(())
+    }
+
+    /// Windows refuses for a moment a file another connection is just
+    /// deleting (or a virus scanner reads): try again a little later,
+    /// as the pin's `winRetryIoerr` does (10 times, 25 ms longer each).
+    fn retrying<T>(op: impl Fn() -> std::io::Result<T>) -> std::io::Result<T> {
+        #[cfg(windows)]
+        for n in 1..=10 {
+            // ACCESS_DENIED, SHARING_VIOLATION, LOCK_VIOLATION.
+            match op() {
+                Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
+                    std::thread::sleep(std::time::Duration::from_millis(25 * n));
+                }
+                r => return r,
+            }
+        }
+        op()
     }
 
     pub struct FileSidecar {
@@ -555,7 +876,7 @@ mod file_storage {
                 } else {
                     o.create(true).truncate(false);
                 }
-                self.file = Some(o.open(&self.path)?);
+                self.file = Some(retrying(|| o.open(&self.path))?);
                 self.dir_pending = created;
             }
             Ok(self.file.as_mut().expect("just set"))
@@ -607,9 +928,16 @@ mod file_storage {
             Ok(())
         }
         async fn delete(&mut self) -> Result<(), FileError> {
+            // Windows may keep the name until every handle on the file
+            // is closed, another connection's too: emptied first, a
+            // journal left that way is no hot one.
+            #[cfg(windows)]
+            if let (false, Some(f)) = (self.named, &self.file) {
+                f.set_len(0)?;
+            }
             self.file = None;
             self.dir_pending = false;
-            match std::fs::remove_file(&self.path) {
+            match retrying(|| std::fs::remove_file(&self.path)) {
                 Ok(()) => {
                     if self.named {
                         sync_dir(&self.path);
@@ -619,6 +947,11 @@ mod file_storage {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
                 Err(e) => Err(e.into()),
             }
+        }
+        #[cfg(feature = "locking")]
+        fn locks(&mut self) -> Option<std::rc::Rc<dyn super::FileLocks>> {
+            let f = self.ensure().ok()?.try_clone().ok()?;
+            Some(std::rc::Rc::new(crate::oslock::OsLocks(f)))
         }
     }
 
@@ -630,6 +963,7 @@ mod file_storage {
     /// one; so is a name that is not UTF-8 or a failed write.
     #[cfg(feature = "sql")]
     pub fn write_new_file(name: &[u8], image: &[u8]) -> bool {
+        use std::io::Write;
         let Ok(path) = core::str::from_utf8(name) else {
             return false;
         };
@@ -696,7 +1030,8 @@ mod file_storage {
 
         /// Open an existing file for reading only (v0.17, #67): it is
         /// never created, and a statement that writes to it fails with
-        /// `SQLITE_READONLY` before it starts.
+        /// `SQLITE_READONLY` before it starts. So do the files it attaches; its
+        /// TEMP tables can be written.
         ///
         /// # Errors
         ///
@@ -805,10 +1140,12 @@ mod file_storage {
         text.lines().any(|line| {
             let f: std::vec::Vec<&str> = line.split_whitespace().collect();
             // "1: POSIX  ADVISORY  READ 966 fe:00:3287306 128 128"
+            // (`OFDLCK`, pid -1: a hipp connection of the `locking`
+            // leaf.)
             let (Some(kind), Some(pid), Some(id)) = (f.get(1), f.get(4), f.get(5)) else {
                 return false;
             };
-            if *kind != "POSIX" || pid.parse::<u64>().ok() == Some(me) {
+            if !matches!(*kind, "POSIX" | "OFDLCK") || pid.parse::<u64>().ok() == Some(me) {
                 return false;
             }
             let mut parts = id.split(':');
@@ -837,7 +1174,7 @@ mod file_storage {
             read_exact(&self.file, offset, buf)
         }
         async fn write_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), FileError> {
-            write_exact(&mut self.file, offset, buf)
+            write_exact(&self.file, offset, buf)
         }
         async fn set_len(&mut self, len: u64) -> Result<(), FileError> {
             self.file.set_len(len)?;
@@ -874,7 +1211,12 @@ mod file_storage {
                     };
                     #[cfg(not(unix))]
                     let path = PathBuf::from(core::str::from_utf8(name).ok()?);
-                    FileStorage::open(path).ok()
+                    // (The files a read-only one attaches are read-only.)
+                    if self.read_only {
+                        FileStorage::open_read_only(path).ok()
+                    } else {
+                        FileStorage::open(path).ok()
+                    }
                 }
             }
         }
@@ -909,6 +1251,21 @@ mod file_storage {
                 named: true,
             }))
         }
+        /// SQLite's locks, on the systems `crate::oslock` knows. A
+        /// private temporary file needs none.
+        #[cfg(feature = "locking")]
+        fn locks(&self) -> Option<std::rc::Rc<dyn super::FileLocks>> {
+            if self.anon.is_some() || !crate::oslock::SUPPORTED {
+                return None;
+            }
+            let f = self.file.try_clone().ok()?;
+            Some(std::rc::Rc::new(crate::oslock::OsLocks(f)))
+        }
+        #[cfg(feature = "locking")]
+        async fn busy_wait(&self, ms: u32) -> bool {
+            std::thread::sleep(std::time::Duration::from_millis(u64::from(ms)));
+            true
+        }
         fn log_beside(&self) -> bool {
             std::fs::metadata(self.sibling("-wal")).is_ok_and(|m| m.len() > 0)
         }
@@ -941,18 +1298,16 @@ mod file_storage {
                 #[cfg(feature = "wal")]
                 Sidecar::Shm => self.sibling("-shm"),
             };
-            let existed = path.exists();
-            let file = if existed {
-                Some(
-                    OpenOptions::new()
-                        .read(true)
-                        .write(true)
-                        .create(false)
-                        .open(&path)?,
-                )
-            } else {
-                None
+            // (Not `exists` first: another connection may delete it in
+            // between.)
+            let mut how = OpenOptions::new();
+            how.read(true).write(true).create(false);
+            let file = match retrying(|| how.open(&path)) {
+                Ok(f) => Some(f),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e.into()),
             };
+            let existed = file.is_some();
             Ok(FileSidecar {
                 path,
                 file,

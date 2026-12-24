@@ -301,10 +301,18 @@ pub struct TriggerDef {
     pub of_cols: AVec<ABytes>,
     pub when: Option<(usize, usize)>,
     pub steps: AVec<(usize, usize)>,
-    /// A TEMP trigger on a main table (v0.17, #57): kept in the TEMP
-    /// database's schema, fired by main's writes of `table`, never
-    /// by the TEMP database's own (`Catalog::foreign_on`).
+    /// A TEMP trigger on another database's table (v0.17, #57): kept
+    /// in the TEMP database's schema, fired by that database's writes
+    /// of `table`, never by the TEMP database's own
+    /// (`Catalog::foreign_on`).
     pub foreign: bool,
+    /// Which database (`Connection::db_id`) a `foreign` one is on.
+    #[cfg(feature = "temp_triggers")]
+    pub on: u32,
+    /// A TEMP trigger on a TEMP table whose program reaches another
+    /// database (v0.17, #96): main's router runs its statements.
+    #[cfg(feature = "temp_triggers")]
+    pub cross: bool,
 }
 
 /// A virtual table of the file (v0.16, `vtab`): its `sqlite_schema`
@@ -413,17 +421,18 @@ impl Catalog {
             .filter(move |t| !t.opaque && !t.foreign && eq_ci(handle_bytes(arena, t.table), table))
     }
 
-    /// The TEMP database's triggers on main's `table` (v0.17, #57),
-    /// in creation order.
+    /// The TEMP database's triggers on `table` of database `on`
+    /// (v0.17, #57), in creation order.
     #[cfg(feature = "temp_triggers")]
     pub fn foreign_on<'x>(
         &'x self,
         arena: &'x Arena,
         table: &'x [u8],
+        on: u32,
     ) -> impl Iterator<Item = &'x TriggerDef> + 'x {
-        self.triggers
-            .iter()
-            .filter(move |t| !t.opaque && t.foreign && eq_ci(handle_bytes(arena, t.table), table))
+        self.triggers.iter().filter(move |t| {
+            !t.opaque && t.foreign && t.on == on && eq_ci(handle_bytes(arena, t.table), table)
+        })
     }
 
     /// The trigger named `name` (v0.16, `triggers`).
@@ -1312,6 +1321,10 @@ fn catalog_from_rows<E>(
                 when: parsed.as_ref().and_then(|t| t.when),
                 steps: parsed.map(|t| t.steps).unwrap_or_default(),
                 foreign: false,
+                #[cfg(feature = "temp_triggers")]
+                on: 0,
+                #[cfg(feature = "temp_triggers")]
+                cross: false,
             });
         }
     }
@@ -1417,6 +1430,8 @@ fn derive_view_columns(
     }
     for item in select.items.iter() {
         match item {
+            #[cfg(feature = "nested_from")]
+            crate::sql::SelectItem::Nested => return AVec::new(),
             crate::sql::SelectItem::Star => {
                 #[cfg(feature = "query")]
                 let mut joined_it = joined.iter();

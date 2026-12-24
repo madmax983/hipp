@@ -5,6 +5,231 @@ All notable changes to hipp. Versions follow the milestones in
 
 ## Unreleased (0.17)
 
+### hipp writes the same file as SQLite, byte for byte (ADR 0011)
+
+- The same statements now give the same database file: every row on the
+  same page at the same offset, the same page numbers and freelist, and the
+  same bytes in the parts of a page nothing uses. Before, files held the
+  same rows, but multi-page files differed in bytes and sometimes in page
+  count. This covers tables, indexes, WITHOUT ROWID tables, `CREATE INDEX`,
+  `REINDEX`, `VACUUM`, `ALTER TABLE`, `ANALYZE`, auto-vacuum files, R*Tree
+  and FTS5 shadow tables.
+- One difference is left: pages on the freelist may hold other old bytes,
+  because hipp's default page cache is much smaller than SQLite's. Nothing
+  reads them. A larger `Config::cache_pages` removes it.
+- **Fixed, wrong rowids:** `INSERT INTO d SELECT * FROM s` between tables of
+  the same shape keeps the rowids of `s` when `d` is empty, has an index and
+  has no INTEGER PRIMARY KEY, as SQLite does. hipp numbered the rows from 1.
+- `ANALYZE` also clears stale rows from the `sqlite_stat3` and
+  `sqlite_stat4` tables another build left in the file, as SQLite does.
+- `CREATE INDEX`, `REINDEX` and `VACUUM` sort an index's entries and pack
+  its pages, so a new index is smaller.
+- Bulk writes are faster: 1.8 to 2.2 times for appends and index builds, 4
+  times for random inserts, 5 to 7 times for bulk deletes and updates.
+- Every profile is smaller: `full` by 15 KB, `max` by 21 KB and `xl` by
+  23 KB.
+
+### FTS3 and FTS4 full-text search (issue #62)
+
+- New leaf feature `fts4` (in `xl`, the default profile; at about 110 KB it
+  does not fit `max`): `CREATE VIRTUAL TABLE ... USING fts3(...)` /
+  `fts4(...)` with every table option of SQLite's (`tokenize=simple |
+  porter | unicode61`, `prefix=`, `order=`, `content=`, `languageid=`,
+  `notindexed=`, `matchinfo=`, `compress=` / `uncompress=`), the enhanced
+  query syntax through MATCH, `snippet()`, `offsets()`, `matchinfo()`,
+  `optimize()`, the special INSERT commands, `PRAGMA integrity_check`,
+  RENAME and DROP, and the `fts4aux` and `fts3tokenize` modules. The shadow
+  tables are byte-compatible with SQLite's, so a file SQLite wrote with such
+  a table can now be read and written. New `SchemaKind`s:
+  `Fts4Definition`, `Fts4Query`, `Fts4Function` and `Fts4Constraint`.
+  With `functions`, `compress=` and `uncompress=` may name the application's
+  own functions.
+- FTS5 (with `fts5`): inside a transaction, `CREATE TABLE` / `INDEX` /
+  `VIEW`, `DROP TABLE` / `INDEX`, `ALTER TABLE`, `REINDEX` and `ANALYZE` now
+  flush the terms gathered so far, as in SQLite, so the segments are the
+  ones SQLite writes. `EXPLAIN QUERY PLAN` shows an OR of full-text
+  searches as `MULTI-INDEX OR`.
+- `ALTER TABLE ... RENAME TO` works on `dbstat` and `fts5vocab` tables,
+  and dropping a table that does not exist but has a shadow table's name
+  is "no such table" rather than "may not be dropped".
+
+### JSON parity: nested values, hidden columns, `subtype()`
+
+- Fixed wrong answers (every profile with `json`): a nested JSON value stays
+  JSON, not a quoted string, where SQLite keeps it: a `json_each` value read
+  through a FROM subquery, view or CTE that SQLite flattens, `min()` /
+  `max()` of any JSON value, and scalar subqueries, compound ones included
+  (`json_array((SELECT json('[1]') UNION ALL SELECT 'x'))` is `[[1]]`). It
+  becomes a string where SQLite loses it: after a GROUP BY that sorts, and
+  in a query with window functions.
+- NATURAL JOIN no longer matches the hidden columns of a table-valued
+  function or virtual table.
+- New function `subtype(X)`.
+- `t RIGHT JOIN json_each(t.a)` and `FULL JOIN` run (they were refused).
+- New leaf feature `json_constraints` (in `xl`, the default profile; `max`
+  has no room for it): `FROM json_each WHERE json = X`, `root = X`,
+  `json IN (...)`, and the same in ON, USING and `UPDATE ... FROM`. Without
+  it such a clause is refused. `FROM json_each` without one has no rows.
+
+### Small SQL gaps: wrong answers and refusals from the parity audit
+
+Wrong answers fixed, in every profile that has the feature involved:
+
+- `TRUE` and `FALSE` name a column when there is one (`CREATE TABLE t("true"
+  INT); SELECT true FROM t` read 1), and a view, subquery or CREATE TABLE AS
+  column of that name becomes `columnN`, as in SQLite. `x IS TRUE` tests
+  truth, so `2 IS TRUE` is 1 through COLLATE and parentheses too.
+- `INSERT INTO t SELECT last_insert_rowid() FROM s` writes each row before it
+  reads the next, so the function (and `changes()`, `total_changes()`) moves
+  with the rows. It read one value for all of them.
+- A window call beside an aggregate inside a subquery (`SELECT sum(a) OVER (),
+  (SELECT max(t.a)) FROM t`) runs over the grouped row, not over every row.
+- `CREATE TABLE x AS SELECT ... FROM sqlite_schema` sees the new table's
+  placeholder row.
+- Text or a blob with a NUL byte is a real number in arithmetic:
+  `typeof(x'3500' + 0)` is `real`.
+- A subquery in FROM whose join partner is a FULL JOIN subquery no longer
+  loses every row when it has an ON clause (`planner` builds), and `SELECT
+  a.* FROM a NATURAL LEFT JOIN a` shows SQLite's columns.
+- An alias of a subquery that joins tables, read from another subquery
+  (`SELECT (SELECT z.e FROM w y JOIN w z ON z.e = y.e) AS s FROM u WHERE
+  (SELECT s + x.c FROM u x)`), no longer loses rows (`expr_index` builds).
+- `SELECT (SELECT count(t.a)) AS s ... HAVING (SELECT s)` is "misuse of
+  aggregate", as in SQLite. It returned rows.
+
+Statements that were refused and now run:
+
+- Parenthesised joins: `a LEFT JOIN (b JOIN c USING (id)) ON ...`, `(a, b)`,
+  `(t) AS x`, nested to any depth (new leaf feature `nested_from`, in `xl`).
+- `x IN ((SELECT 1) + 0, 9)`: a list whose first item starts with a
+  parenthesised SELECT.
+- `SELECT a + 0 FROM t UNION SELECT ... ORDER BY a + 0`: a compound's ORDER BY
+  takes an expression one of its SELECTs has as a result column.
+- `SELECT (SELECT sum((SELECT t.a))) FROM t`: an enclosing query's aggregate
+  whose arguments hold subqueries.
+- `UPDATE view SET ... FROM ...` through an INSTEAD OF trigger, and a WITH
+  clause before any write to a view (`triggers`).
+- `new.k` by name out of a trigger's `(VALUES (new.k), ...)`.
+- `SELECT 1 offset` (an alias), and a FROM subquery that would fail but is
+  never read (`... WHERE 0`, `LIMIT 0`).
+
+### The last pragmas (issue #55)
+
+- New leaf feature `pragma_settings` (in `xl`, the default profile): the 18
+  pragmas hipp still refused. `trusted_schema`, `count_changes`,
+  `reverse_unordered_selects`, `automatic_index`, `legacy_alter_table`,
+  `full_column_names`, `short_column_names` and `default_cache_size` work as
+  SQLite's; `shrink_memory` runs. `cache_spill`, `checkpoint_fullfsync`,
+  `empty_result_callbacks`, `fullfsync`, `hard_heap_limit`,
+  `read_uncommitted`, `soft_heap_limit`, `temp_store_directory` and `threads`
+  are stored and reported as SQLite does, but change nothing in hipp.
+- `trusted_schema` off refuses a view, trigger, CHECK or DEFAULT that uses a
+  function or virtual table SQLite does not mark innocuous
+  (`SchemaKind::UnsafeFunction`, `SchemaKind::UnsafeVirtualTable`), and
+  `dbstat` there is refused whatever the setting. `Connection::
+  set_trusted_schema` sets it without a statement. **The CLI now starts with
+  it off**, as `sqlite3` does, so it refuses such views; the library's
+  default stays on, as SQLite's.
+  An application's function needs `FunctionFlags::INNOCUOUS` to be used
+  there.
+- Fixed: a TEMP view over main tables may call a `DIRECT_ONLY` function, and
+  ALTER TABLE works beside a view or trigger that names one.
+- New leaf feature `pragma_tables` (in `xl`): the `pragma_*` functions are
+  ordinary table sources. Their argument may come from another table
+  (`sqlite_schema m JOIN pragma_table_info(m.name)`) or from a term on the
+  hidden `arg` / `schema` columns; `pragma_foreign_key_check`,
+  `pragma_optimize` and `temp.pragma_*` work. `PRAGMA table_info` describes a
+  TEMP view over main tables, and `PRAGMA index_xinfo` spells a collation as
+  the schema does (`COLLATE nocase` was printed as `NOCASE`).
+- The C interface's `sqlite3_db_config()` turns `SQLITE_DBCONFIG_TRUSTED_SCHEMA`
+  and `SQLITE_DBCONFIG_LEGACY_ALTER_TABLE` on and off.
+- `REINDEX EXPRESSIONS` rebuilds every expression index (with `expr_index`).
+- Fixed: `PRAGMA busy_timeout` names its column `timeout`, as SQLite's.
+- Fixed: `rtreenode()`, `rtreedepth()`, `highlight()`, `snippet()`, `bm25()`
+  and `MATCH` are refused in generated columns and indexes, as in SQLite.
+  They were accepted.
+
+### Writes to attached and TEMP tables use main's indexes (issue #99)
+
+- New leaf feature `attach_index` (in `xl`, the default profile): a write
+  of an attached or TEMP table that reads another database now plans that
+  read as SQLite does, with that database's indexes, rowid lookups,
+  statistics and join order, and reads only the pages the plan visits.
+  `UPDATE aux.t SET y = (SELECT a FROM m WHERE m.id = t.x)` used to copy
+  all of `m` first and scan the copy for every row. `EXPLAIN QUERY PLAN`
+  shows the same plans as SQLite, `INDEXED BY` works there, and an
+  `INSERT ... SELECT` without ORDER BY gives its rows the rowids SQLite
+  gives them when SQLite walks an index. `max` keeps the whole-table reads.
+- With `planner` too, FROM subqueries, views and CTEs over another
+  database's tables are flattened into the query that reads them.
+- `UPDATE ... FROM` a subquery, view or CTE is flattened as SQLite does it
+  (with `planner`, in one database too). When several source rows match one
+  target row, the row that wins is now SQLite's in the shapes this covers.
+- `INSERT INTO temp.t SELECT ...` reading main accepts bound parameters
+  (it was refused), in every profile with `attach`.
+- `EXPLAIN QUERY PLAN` of a TEMP `INSERT ... SELECT` or `CREATE TEMP TABLE
+  ... AS SELECT` that reads main shows the SELECT's plan (it was empty).
+
+### Error messages are SQLite's (rest of issue #54)
+
+- New leaf feature `error_text` (in `xl`, the default profile):
+  `Connection::error_message()` and `error_offset()` now give
+  `sqlite3_errmsg()`'s and `sqlite3_error_offset()`'s answers for nearly
+  every error SQL can raise, not only for missing and duplicate names:
+  `table t has 2 columns but 1 values were supplied`, `cannot store TEXT
+  value in INT column t.a`, `no such table: main.x`, `1st ORDER BY term out
+  of range - should be between 1 and 2`, `error in view v after rename: no
+  such column: a`, `misuse of aggregate: sum()`, `bad JSON path: 'x'`,
+  `fts5: syntax error near "AND"`, and so on. A name in a statement run on
+  the TEMP or an attached database is placed in the text you gave. A
+  trigger's `RAISE()` message is the connection's message too. `tiny`,
+  `full` and `max` keep the shorter text; error kinds and result codes are
+  the same in every profile.
+- The shell prints these messages, with SQLite's `^--- error here` lines.
+- Fixed: `CREATE TRIGGER ... ON nosuch.t`, naming a database that does not
+  exist, was stored; it is refused, as in SQLite (`attach`: max, xl).
+- Fixed: `REINDEX nosuch.x` reports the unknown database (every profile
+  with REINDEX; the result code is unchanged), and the FTS5 query
+  `NEAR(a b, "3")` is an error, as in SQLite: a quoted distance is no
+  number.
+- `sum(*)` and every aggregate but `count(*)` given `*` report a wrong
+  argument count; hipp said "not supported" (every profile with aggregates).
+- Changed (`error_text`): CREATE TABLE / INDEX / VIEW of a name in use fails
+  in `prepare`, as in SQLite, rather than in the first `step`.
+
+### The shell: the rest of the pin's commands, options and modes (issue #65)
+
+- **Fixed: a parameter in a table-valued function's arguments was never
+  bound** (`json_each(?1)`, `pragma_table_info(?1)`, `generate_series(1, ?1)`)
+  and read as NULL, a silent wrong answer in the library.
+- New `hipp` commands: `.import`, `.backup`, `.save`, `.restore`, `.clone`,
+  `.connection`, `.sha3sum`, `.selftest`, `.dbtotxt`, `.testcase`, `.check`,
+  `.trace`, `.prompt`, `.excel`, `.www`, `.shell`, `.system`, `.cd`,
+  `.explain`, `.crlf`, `.timeout`. `.limit` can change the depth limits.
+- `.open` takes `--new`, `--readonly`, `--ifexists`, `--nofollow`,
+  `--deserialize`, `--hexdb` and `--maxsize`, and URIs. `.output` and `.once`
+  take commands, `-e`, `-x`, `-w`, `--bom`, `--show`, `--keep` and
+  `--error-prefix`.
+- `.mode` has every mode and option of the pin (`-v`, `--reset`, `--quote`,
+  `--align`, `--wrap`, `--limits`, ...), and commands may be shortened as in
+  the pin.
+- The command line takes `-readonly`, `-ifexists`, `-nofollow`,
+  `-deserialize`, `-init`, `-interactive`, `-escape`, `-screenwidth`, `-eqp`
+  and the pin's other options, and the start-up file is read. The prompts and
+  `.help` text are the pin's.
+- A database in memory can `ATTACH` a file, and `ATTACH` takes URIs, in the
+  shell. Script input that is not UTF-8 is kept in string literals.
+- Fixed: `.tables` left out virtual tables, and `.schema`, `.fullschema`,
+  `.tables`, `.indexes` and `.dump` ignored the mode's escapes, limits,
+  headers, row count and `--multiinsert`.
+- What stays refused, by name, is listed in `hipp-cli/README.md`.
+- New library API: `Connection::backup_image` / `restore_image` (whole
+  database images) and `Connection::set_depth_limits`.
+- The files that a `FileStorage::open_read_only` database attaches are
+  read-only too.
+- A failed ATTACH names the file (`unable to open database: x.db`), and
+  "Expression tree is too large" names the limit in force.
+
 ### Custom SQL functions from C (issue #67, ADR 0013)
 
 - `hipp-capi`: `sqlite3_create_function()`, `_v2()` and `16()`,
@@ -15,6 +240,36 @@ All notable changes to hipp. Versions follow the milestones in
 - Fixed: an error from a window aggregate's `finish` after an OVER clause
   failed the statement. SQLite does not look at it there, and neither does
   hipp now.
+
+### Fixed: files SQLite called malformed
+
+- A WITHOUT ROWID table with a single INTEGER PRIMARY KEY column and
+  UNIQUE constraints got other index names in `sqlite_schema` than SQLite
+  gives them when the key was written before a constraint, and SQLite then
+  refused the file ("database disk image is malformed"). New tables get
+  SQLite's names. hipp still reads the files written before; to make one
+  readable by SQLite, `.dump` it with hipp and load the dump into a new
+  file. In every build with `without_rowid`.
+
+### Subqueries are planned as SQLite plans them (issue #60, last part)
+
+- A UNION ALL subquery, view or CTE in FROM is flattened into the query
+  that reads it: the reader runs once per arm, each arm with its own index
+  and join order, and rows without an ORDER BY come in SQLite's order.
+- A compound whose ORDER BY names its columns, or carries a COLLATE, is
+  merged as SQLite merges it, and returns rows of equal keys in SQLite's
+  order.
+- A materialized subquery is read backwards when that serves the reader's
+  ORDER BY or GROUP BY, and an automatic index can be built on it.
+- A join inside a correlated subquery is planned for the number of times
+  the enclosing query runs it.
+- A WHERE term on a column another term fixes to a constant, and an inner
+  join's ON terms, are pushed into the subquery; into a window query, on
+  its PARTITION BY columns.
+- A sort after an ordered prefix sorts only the remaining terms in joins
+  and window queries.
+- EXPLAIN QUERY PLAN matches SQLite in each case, nested compounds and
+  several windows included. In `xl` (`planner`).
 
 ### SQLite's C interface (issue #67, ADR 0013)
 
@@ -73,6 +328,49 @@ All notable changes to hipp. Versions follow the milestones in
 - With `functions`, "no such collation sequence" names the collation where
   the statement does.
 
+### Fixed: wrong rows comparing a computed subquery column (issue #89)
+
+- A computed column of a FROM subquery, view or CTE (`count(*)`, `a + 0`,
+  a literal) compared with a TEXT column is now a TEXT comparison, as in
+  SQLite: `SELECT * FROM (SELECT count(*) n FROM t) s, w WHERE s.n = w.f`
+  with `f TEXT` returned no rows. It covers every comparison operator,
+  BETWEEN, IN, CASE, `IN (SELECT ...)`, EXISTS and correlated terms, and
+  index lookups, in every profile with subqueries in FROM.
+- A CAST (or unary plus) column of a subquery on the right of a LEFT JOIN
+  keeps its type affinity and collation when the subquery is merged into
+  the join: `... LEFT JOIN (SELECT CAST(x AS INTEGER) n FROM t) s ON s.n =
+  w.g` missed matches.
+- `json_each` / `json_tree` columns compare as the BINARY table columns
+  they are, typeless but for the hidden `json` and `root` (NUMERIC): the number 2 no longer
+  equals a TEXT column's `'2'`, nor `'a'` a NOCASE column's `'A'` in
+  `j.value = t.c`.
+
+### Several connections and processes on one database (issue #67)
+
+- New leaf feature `locking` (in `xl`, the default profile): any number of
+  connections may use one database file at once, in one process or many,
+  SQLite's own among them. hipp takes SQLite's locks at SQLite's bytes:
+  readers beside one writer in rollback mode, snapshots beside a writer in
+  WAL mode through the shared `-shm` file, and hot journals and logs recovered
+  by whoever comes next. A second connection used to be refused in WAL mode
+  and went unnoticed in rollback mode, where two writers could corrupt the
+  file.
+- `Connection::set_busy_timeout` and `Connection::set_busy_handler`.
+  `PRAGMA busy_timeout` now waits. A lock held elsewhere fails with
+  `Error::DatabaseBusy`.
+- `ATTACH` of a file that is already attached, or of the main file, works.
+- `PRAGMA data_version` counts other connections' commits.
+  `PRAGMA wal_checkpoint` reports busy, and without a schema name covers
+  the attached databases too. `locking_mode = EXCLUSIVE` keeps
+  others out.
+- For your own storage: `Storage::locks`, `Storage::busy_wait`,
+  `SidecarFile::locks`, `FileLocks`. The defaults keep one connection per
+  file. `MemStorage::connect` gives one in-memory file several connections.
+- With `locking`, a new `FileStorage` database stays an empty file until its
+  first commit, as with SQLite. It used to get its first page when opened.
+- **On Windows**, a rollback journal deleted while another connection had it
+  open could stay and undo the commit. It is now emptied first.
+
 ### Performance: table interior pages are written without a per-cell allocation
 
 - Rewriting a table B-tree interior page (on every leaf split) used to
@@ -82,6 +380,41 @@ All notable changes to hipp. Versions follow the milestones in
   leaves split every few rows, `examples/bolt_overflow` (new) runs 6.4% to
   12.8% fewer instructions at 500 to 2,000 rows and makes 59% fewer
   allocations. File bytes are unchanged.
+
+### Joins: a constant-false ON before a RIGHT / FULL JOIN keeps its rows
+
+- `SELECT * FROM a JOIN b ON 0 RIGHT JOIN c ON 1` returned no rows; it now
+  returns every row of `c` padded with NULLs, as SQLite does. The same held
+  for any inner join whose ON clause was false without reading a column
+  (`ON NULL`, `ON 1=2`), before or after a RIGHT or FULL JOIN. Every profile
+  had it.
+
+### TEMP triggers across databases (issues #96, #97, #98)
+
+- TEMP triggers (leaf `temp_triggers`, in `xl`) now work wherever SQLite
+  allows them: on attached tables, on views of any database (`INSTEAD
+  OF`), and on TEMP tables whose bodies read or write main and attached
+  tables. A failing statement is undone in every database it wrote.
+- `ALTER TABLE` RENAME TO, RENAME COLUMN, DROP COLUMN and ADD COLUMN now
+  run on a table that TEMP triggers or TEMP views name, in any database,
+  and rewrite their text and `tbl_name` as SQLite does. They fail where
+  SQLite fails. ALTER of a main table that a TEMP view reads was refused.
+- `NEW.x` / `OLD.x` values are bound as values, so text that holds a NUL
+  byte or invalid UTF-8 works, and an explicit `COLLATE` on them behaves as
+  in SQLite. Several TEMP triggers fire in SQLite's order, and errors in
+  their bodies are found when the statement is prepared, at any depth and
+  through foreign key actions.
+- A `RETURNING` clause is computed after the TEMP triggers of the table, and
+  a subquery in the firing statement sees what a trigger just wrote to
+  another database.
+- Fixes in every build with triggers: `changes()` is 0 after a statement
+  that failed at the trigger depth limit inside a transaction, and such a
+  statement keeps or undoes its rows as SQLite does when it names the
+  table as `main.t`, calls `max(x)` or sets an INTEGER PRIMARY KEY.
+- Fixes with ATTACH and TEMP: a TEMP view that reads `aux.t` works when TEMP
+  has a table `t` too, a main query may read attached tables beside such a
+  view, and a TEMP write that fails on a deferred foreign key returns its
+  `RETURNING` rows first.
 
 ### TEMP triggers on main tables (issue #57, first part)
 
@@ -97,11 +430,6 @@ All notable changes to hipp. Versions follow the milestones in
   through one super-journal. `DROP TABLE main.t` drops its TEMP triggers.
 - `CREATE TEMP TRIGGER ... ON aux.t` is no longer taken for a TEMP table
   named `t` (every profile).
-- Still refused (`Error::Unsupported`), where SQLite answers: TEMP triggers
-  on attached tables or main views, TEMP triggers on TEMP tables writing
-  another database, `ALTER TABLE` RENAME / RENAME COLUMN / DROP COLUMN of a
-  main table that has TEMP triggers, and NEW / OLD text values holding a NUL
-  byte or invalid UTF-8 in such a trigger.
 
 ### Performance: index entries go into their leaf in place (issue #9)
 
@@ -452,7 +780,6 @@ All notable changes to hipp. Versions follow the milestones in
 - `docs/GUIDE.md` §9 now has a per-runtime table, `runtimes/README.md` is
   new, and the README and `examples/README.md` link to them.
 
-
 ### Documentation: a real README, a usage guide, and tested per-profile examples
 
 - `README.md` rewritten as a front page: what hipp is, a quick start, the
@@ -480,7 +807,6 @@ All notable changes to hipp. Versions follow the milestones in
   `WHERE col = literal`. Tiny filters only on the rowid (or its INTEGER
   PRIMARY KEY alias), and other columns need `full` (or `indexes` for an
   indexed column).
-
 
 ### Review fixes: ORDER BY / LIMIT answers and plan lines (wave 21, unit `order_eqp`)
 

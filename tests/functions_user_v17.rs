@@ -13,7 +13,7 @@ mod cases;
 
 use std::rc::Rc;
 
-use cases::{Rows, one, open, run};
+use cases::{Rows, define, one, open, run};
 use hipp::storage::block_on;
 use hipp::{
     Aggregate, Connection, Context, FunctionError, FunctionFlags, MemStorage, OwnedValue,
@@ -23,18 +23,6 @@ use hipp::{
 /// Where hipp is known to answer otherwise: these need only the pin's
 /// result code and number of rows.
 const DIFFERS: &[(&str, &str)] = &[
-    // The messages leave out the built-in function's name, or any
-    // aggregate's.
-    ("operators", "SELECT 'a' MATCH 'b'"),
-    ("aggregates", "SELECT x FROM t WHERE a(x)"),
-    ("aggregates", "SELECT a(a(x)) FROM t"),
-    ("aggregates", "SELECT a(sum(x)) FROM t"),
-    ("window functions", "SELECT a(w(x) OVER ()) FROM t"),
-    ("more of the above", "SELECT x FROM t ORDER BY a(x)"),
-    ("more of the above", "VALUES(1, 2), (a(1), 2)"),
-    ("more of the above", "VALUES(1, 2), (sum(1), 2)"),
-    ("more of the above", "INSERT INTO t VALUES(a(3))"),
-    ("more of the above", "INSERT INTO t VALUES(sum(3))"),
     // A table's generated columns resolve before the query that reads
     // it does.
     ("the schema: a deterministic function", "SELECT * FROM v"),
@@ -219,6 +207,16 @@ fn a_subtype_travels_with_a_value() {
         ),
         "'[[1],\"[1]\"]'|74|0|74|0"
     );
+    // Through a subquery and an aggregate, but not out of FROM (as the
+    // pin's own `subtype()`: `tests/json_parity_v17.rs`).
+    assert_eq!(
+        one(
+            &mut db,
+            "SELECT sub((SELECT json('1') UNION ALL SELECT 'x')), sub(max(json('1'))), \
+             sub(max(v)), json_array(max(as_json('[1]'))) FROM (SELECT json('1') v)"
+        ),
+        "74|74|0|'[[1]]'"
+    );
 }
 
 #[test]
@@ -300,4 +298,43 @@ fn a_statement_with_parameters_plans_again_with_them() {
             assert_eq!(st.step().await.expect("steps"), Step::Done);
         }
     });
+}
+
+/// A TEMP trigger of any database calls the application's functions, and
+/// ALTER TABLE rewrites a TEMP text that does.
+#[test]
+fn temp_triggers_across_databases_call_functions() {
+    let mut db = open();
+    db.set_attach_hook(|_| Some(MemStorage::new()));
+    define(&mut db, "s f 1 D");
+    define(&mut db, "s regexp 2 D");
+    for sql in [
+        "ATTACH 'x' AS aux",
+        "CREATE TABLE t(a)",
+        "CREATE TABLE log(m)",
+        "CREATE TABLE aux.u(a)",
+        "CREATE TEMP TABLE w(a)",
+        "CREATE TEMP TRIGGER r1 AFTER INSERT ON aux.u BEGIN INSERT INTO main.log VALUES (f(new.a)); END",
+        "CREATE TEMP TRIGGER r2 AFTER INSERT ON t WHEN f(new.a) <> 1 AND (new.a REGEXP 'p') IS NOT NULL
+         BEGIN INSERT INTO aux.u SELECT f(a) FROM main.t; END",
+        "CREATE TEMP TRIGGER r3 AFTER INSERT ON w BEGIN INSERT INTO main.log VALUES (f(new.a)); END",
+        "CREATE TEMP VIEW v AS SELECT f(a) AS x, a REGEXP 'q' AS y FROM main.t",
+        "ALTER TABLE t RENAME COLUMN a TO b",
+        "ALTER TABLE t RENAME TO t2",
+        "ALTER TABLE aux.u RENAME COLUMN a TO c",
+        "INSERT INTO t2 VALUES (7)",
+        "INSERT INTO w VALUES (8)",
+    ] {
+        assert_eq!(run(&mut db, sql), [""; 0], "{sql}");
+    }
+    let one = |db: &mut Connection<MemStorage>, x: &str| run(db, &format!("SELECT {x}"));
+    let f7 = one(&mut db, "f(f(7))");
+    let f8 = one(&mut db, "f(8)");
+    assert_eq!(run(&mut db, "SELECT m FROM log"), [f7, f8].concat());
+    let sql = run(
+        &mut db,
+        "SELECT sql FROM sqlite_temp_schema WHERE name = 'v'",
+    );
+    assert!(sql[0].contains("f(b) AS x, b REGEXP"), "{sql:?}");
+    assert_eq!(run(&mut db, "SELECT count(*) FROM v"), ["= 1"]);
 }

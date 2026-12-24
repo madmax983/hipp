@@ -36,8 +36,10 @@
 //!   files it cannot handle, and never misreads them.
 //!
 //! The usage guide is `docs/GUIDE.md` and the per-profile reference is
-//! `docs/profiles/` in the repository. hipp is one-process, one-connection
-//! per database: there is no multi-process locking (SPEC §5.3, RISKS R4).
+//! `docs/profiles/` in the repository. With the `locking` feature (in `xl`)
+//! several connections and processes, SQLite's included, may use one
+//! database file at a time (ADR 0012); without it one connection owns
+//! the file.
 
 #![no_std]
 #![deny(unsafe_code)]
@@ -68,6 +70,8 @@ pub mod collation;
 #[cfg(feature = "datetime")]
 pub mod datetime;
 pub mod error;
+#[cfg(feature = "fts4")]
+pub mod fts3;
 #[cfg(feature = "fts5")]
 pub mod fts5;
 #[cfg(feature = "sql")]
@@ -76,8 +80,16 @@ pub mod func;
 pub mod function;
 #[cfg(feature = "json")]
 pub mod json;
+#[cfg(feature = "json")]
+mod jsub;
+#[cfg(feature = "locking")]
+pub(crate) mod lock;
 #[cfg(feature = "math")]
 pub mod math;
+#[cfg(feature = "nested_from")]
+pub mod nested;
+#[cfg(all(feature = "std", feature = "locking"))]
+mod oslock;
 pub mod pager;
 #[cfg(feature = "query")]
 pub mod query;

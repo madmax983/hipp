@@ -167,7 +167,7 @@ fn dump_of_virtual_tables() {
     let dump = run_stdin(&hipp_bin(), &base, ".dump\n");
     let pin_dump = run_stdin(&oracle(), &base, ".dump\n");
     let check = "select id, a, b, hex(x) from r; select rtreecheck('r'); select * from f; \
-                 select * from g_content; select hex(a) from t; pragma integrity_check;\n";
+                 select * from g_content; select docid, snippet(g) from g where g match 'two'; select hex(a) from t; pragma integrity_check;\n";
     for (i, script) in [&dump, &pin_dump].iter().enumerate() {
         let o = temp_db(&format!("dump-into-pin{i}"));
         run_stdin(&oracle(), &o, script);

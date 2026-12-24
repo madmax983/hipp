@@ -659,69 +659,21 @@ fn dot_commands_match_pin() {
     }
 }
 
-/// `.help PATTERN` prints the pin's text for every command hipp has;
-/// `.help` alone lists those commands' first lines, in the pin's order
-/// (the pin lists its others too).
+/// `.help` and `.help PATTERN` print the pin's text for every command
+/// its build has, the ones hipp refuses included.
 #[test]
 fn help_text_is_the_pins() {
-    let cmds = [
-        "bail",
-        "changes",
-        "databases",
-        "dump",
-        "echo",
-        "eqp",
-        "exit",
-        "fullschema",
-        "headers",
-        "help",
-        "indexes",
-        "limit",
-        "mode",
-        "nullvalue",
-        "once",
-        "open",
-        "output",
-        "parameter",
-        "print",
-        "quit",
-        "read",
-        "schema",
-        "tables",
-        "timer",
-        "version",
-    ];
-    for c in cmds {
-        let arg = format!(".help {c}");
-        same("help", &[":memory:", &arg]);
-    }
-    let h = run_in(
-        &hipp_bin(),
-        &temp_dir("helpall-h"),
-        &[":memory:", ".help"],
-        "",
-    );
-    let o = run_in(
-        &oracle(),
-        &temp_dir("helpall-o"),
-        &[":memory:", ".help"],
-        "",
-    );
-    let (h, o) = (
-        String::from_utf8_lossy(&h.stdout).into_owned(),
-        String::from_utf8_lossy(&o.stdout).into_owned(),
-    );
-    let pin: Vec<&str> = o.lines().collect();
-    let ours: Vec<&str> = h.lines().collect();
-    assert_eq!(ours.len(), cmds.len());
-    let mut at = 0;
-    for l in &ours {
-        let i = pin[at..]
-            .iter()
-            .position(|p| p == l)
-            .unwrap_or_else(|| panic!("{l:?} not the pin's, in its order"));
-        at += i + 1;
-    }
+    let cmds = "auth backup bail cd changes check clone connection crlf databases dbconfig dbinfo \
+         dbtotxt diskused dump echo eqp excel exit expert explain filectrl fullschema headers help \
+         import imposter indexes intck limit lint load log mode nonce nullvalue once open output \
+         parameter print progress prompt quit read recover restore save scanstats schema selftest \
+         separator sha3sum shell show stats system tables testcase testctrl timeout timer trace \
+         version vfsinfo vfslist vfsname width www -a --all 0 . .m .nosuch sqlite color";
+    let script: String = cmds
+        .split_whitespace()
+        .map(|c| format!(".help {c}\n"))
+        .collect();
+    same_stdin("help", &[":memory:"], &format!(".help\n{script}"));
 }
 
 /// `.dump`'s options and patterns, byte for byte.

@@ -611,19 +611,17 @@ fn parameters_compile_per_execution() {
 
 // ---------------- fallback ----------------
 
-/// The shapes that still fall back after unit `vm_rest`: each only to
-/// reproduce today's executor's refusal of it. Strict mode refuses
-/// them (`VmFallback`); without it they run on today's executor and
-/// fail as it does. (Every other shape moved to the suites of the
+/// The shapes that still fall back after unit `vm_rest`. Strict mode
+/// refuses them (`VmFallback`); without it they run on today's executor
+/// and answer as the pin does. (Every other shape moved to the suites of the
 /// units that claimed it: `tests/vm_joins_v17.rs`,
 /// `tests/vm_subqueries_v17.rs`, `tests/vm_rest_v17.rs`.)
 const UNCLAIMED: &[&str] = &[
-    // An enclosing query's aggregate over a subquery argument: today's
-    // `Unsupported` (the pin answers).
+    // An enclosing query's aggregate over a subquery argument (today's
+    // executor refused it until the small SQL gaps unit).
     "SELECT a, (SELECT group_concat((SELECT k FROM u WHERE t.a > 0 LIMIT 1)) FROM t AS t2) FROM t;",
-    // An enclosing query's aggregate inside an inner aggregate: the
-    // pin's misuse error, refused by today's executor.
-    "SELECT (SELECT sum((SELECT max(t.a))) FROM u) FROM t;",
+    // (An enclosing query's aggregate inside an inner aggregate, the
+    // pin's misuse error, fails at prepare: tests/small_sql_v17.rs.)
     // (A nested query's index bound reading an enclosing query's
     // aggregate, `u.k <= count(t.a)` over an index on u.k, was today's
     // `MisusedAggregate`; since the `vm_flip` review fixes both engines
@@ -673,7 +671,7 @@ fn unclaimed_shapes_fall_back_whole() {
             matches!(first, Some(Error::VmFallback)),
             "{q}: hook first: {first:?}"
         );
-        // Default: today's executor and its refusal, whatever the
+        // Default: today's executor and the pin's answer, whatever the
         // VM's build (`vm_off` is today's executor alone).
         let run = |cfg: Config, tag: &str| {
             let h = copy_of(&base, &format!("vm17-uc{i}-{tag}"));
@@ -694,8 +692,9 @@ fn unclaimed_shapes_fall_back_whole() {
         let (hl, he, on_vm) = run(Config::default().vm_strict(false), "h");
         assert!(!on_vm, "on the VM: {q}");
         let (tl, te, _) = run(Config::default().vm_off(true), "t");
-        assert_eq!((hl, he.clone()), (tl, te), "{q}");
-        assert!(he.is_some(), "today's executor answers: {q}");
+        assert_eq!((&hl, &he), (&tl, &te), "{q}");
+        let o = copy_of(&base, &format!("vm17-uc{i}-o"));
+        assert_eq!((he.is_none(), hl), oracle_script(&o, q), "{q}");
     }
 }
 

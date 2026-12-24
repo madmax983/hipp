@@ -447,7 +447,11 @@ impl<S: Storage> Statement<'_, S> {
                             });
                         }
                     }
-                    vt_next_sync::<S::Error>(vt, sp.ncols, &mut row)?
+                    match vt_next_sync::<S::Error>(vt, sp.ncols, &mut row) {
+                        // (The filter's error, met after its rows.)
+                        Err(e) => return Err(self.deferred.take().unwrap_or(e)),
+                        Ok(r) => r,
+                    }
                 }
                 #[cfg(not(feature = "vtab"))]
                 {
@@ -498,8 +502,7 @@ fn vt_next_sync<E>(
         }
         super::vtab::VtCur::Rows(rows, pos, err) => {
             let Some((vals, rowid)) = rows.as_slice().get(*pos) else {
-                // (The frozen VM has no statement to hold the check's
-                // error: it fails the statement as unsupported.)
+                // (The error itself is the statement's `deferred`.)
                 if *err {
                     return Err(Error::Unsupported);
                 }

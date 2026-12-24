@@ -275,6 +275,70 @@ pub fn decode_record_each<'a, E>(
     decode_fields(payload, max_cols, each)
 }
 
+/// The value of serial type `s` whose body is `bytes`, of the length
+/// `serial_body_len` gives.
+#[inline(always)]
+fn field_value(s: u64, bytes: &[u8]) -> Value<'_> {
+    match s {
+        0 => Value::Null,
+        8 => Value::Integer(0),
+        9 => Value::Integer(1),
+        1..=6 => {
+            let mut x: i64 = if bytes[0] & 0x80 != 0 { -1 } else { 0 };
+            for b in bytes {
+                x = (x << 8) | i64::from(*b);
+            }
+            Value::Integer(x)
+        }
+        7 => {
+            let mut b = [0u8; 8];
+            b.copy_from_slice(bytes);
+            Value::Real(f64::from_be_bytes(b))
+        }
+        n if n >= 12 && n % 2 == 0 => Value::Blob(bytes),
+        _ => Value::Text(bytes),
+    }
+}
+
+/// The fields of a record, one at a time. Ends early at a field that is
+/// not well formed.
+#[cfg(feature = "indexes")]
+pub(crate) struct Fields<'a> {
+    rec: &'a [u8],
+    /// The next serial type, the end of the header, the next body.
+    at: usize,
+    header: usize,
+    body: usize,
+}
+
+#[cfg(feature = "indexes")]
+impl<'a> Fields<'a> {
+    pub fn new(rec: &'a [u8]) -> Fields<'a> {
+        let (len, at) = decode_varint::<()>(rec).unwrap_or((0, 0));
+        let header = usize::try_from(len).unwrap_or(0).min(rec.len());
+        Fields {
+            rec,
+            at,
+            header,
+            body: header,
+        }
+    }
+}
+
+#[cfg(feature = "indexes")]
+impl<'a> Iterator for Fields<'a> {
+    type Item = Value<'a>;
+
+    fn next(&mut self) -> Option<Value<'a>> {
+        let (s, used) = decode_varint::<()>(self.rec.get(self.at..self.header)?).ok()?;
+        let end = self.body.checked_add(serial_body_len::<()>(s).ok()?)?;
+        let bytes = self.rec.get(self.body..end)?;
+        self.at += used;
+        self.body = end;
+        Some(field_value(s, bytes))
+    }
+}
+
 fn decode_fields<'a, E>(
     payload: &'a [u8],
     max_cols: usize,
@@ -320,26 +384,7 @@ fn decode_fields<'a, E>(
             return Err(Error::CorruptRecord);
         }
         let bytes = &payload[body..end];
-        let v = match s {
-            0 => Value::Null,
-            8 => Value::Integer(0),
-            9 => Value::Integer(1),
-            1..=6 => {
-                let mut x: i64 = if bytes[0] & 0x80 != 0 { -1 } else { 0 };
-                for b in bytes {
-                    x = (x << 8) | i64::from(*b);
-                }
-                Value::Integer(x)
-            }
-            7 => {
-                let mut b = [0u8; 8];
-                b.copy_from_slice(bytes);
-                Value::Real(f64::from_be_bytes(b))
-            }
-            n if n >= 12 && n % 2 == 0 => Value::Blob(bytes),
-            _ => Value::Text(bytes),
-        };
-        each(v);
+        each(field_value(s, bytes));
         body = end;
     }
     Ok(())
@@ -579,6 +624,25 @@ pub enum Affinity {
     Blob,
     Real,
     Numeric,
+    /// None at all: a FROM subquery's computed column (the pin's
+    /// `SQLITE_AFF_NONE`, #89). It converts and stores like `Blob`,
+    /// but a comparison with a TEXT column is a TEXT one, as a bare
+    /// expression's is. No declared type gives it.
+    #[cfg(feature = "sql")]
+    None,
+}
+
+impl Affinity {
+    /// Whether it converts no stored value: BLOB or none (the pin's
+    /// `<=SQLITE_AFF_BLOB`).
+    #[cfg(feature = "query")]
+    pub(crate) fn untyped(self) -> bool {
+        #[cfg(feature = "sql")]
+        if self == Affinity::None {
+            return true;
+        }
+        self == Affinity::Blob
+    }
 }
 
 /// A column's declared type token span with the pin's
@@ -1099,6 +1163,8 @@ pub fn text_to_number(t: &[u8]) -> Option<OwnedValue> {
 pub fn apply_affinity(v: OwnedValue, aff: Affinity) -> OwnedValue {
     match aff {
         Affinity::Blob => v,
+        #[cfg(feature = "sql")]
+        Affinity::None => v,
         Affinity::Text => match v {
             OwnedValue::Integer(i) => {
                 let mut t = AVec::new();
@@ -1153,6 +1219,29 @@ pub fn apply_affinity(v: OwnedValue, aff: Affinity) -> OwnedValue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `Fields` yields what `decode_record` does, and stops at damage.
+    #[cfg(feature = "indexes")]
+    #[test]
+    fn fields_match_decode_record() {
+        let vals = [
+            Value::Null,
+            Value::Integer(-7),
+            Value::Real(1.5),
+            Value::Text(b"text"),
+            Value::Blob(&[1, 2, 3]),
+            Value::Integer(1 << 40),
+        ];
+        let mut rec = AVec::new();
+        encode_record(&vals, &mut rec);
+        let rec = rec.as_slice();
+        let got: alloc::vec::Vec<_> = Fields::new(rec).collect();
+        assert_eq!(got, vals);
+        for n in 0..rec.len() {
+            let cut: alloc::vec::Vec<_> = Fields::new(&rec[..n]).collect();
+            assert!(cut.len() < vals.len());
+        }
+    }
 
     /// The pin's REAL -> TEXT strings (CI's 3.54.1 run and the
     /// fitted corpus; `tests/real_text_v16.rs` checks millions

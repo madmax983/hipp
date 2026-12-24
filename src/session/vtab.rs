@@ -29,6 +29,7 @@
 //!   pin shell's defensive mode.
 
 use super::*;
+use crate::error::{Nm, says};
 use crate::query::{
     RefRange, SourceDesc, SubPlan, TVF_LATERAL, TVF_VTAB, and_terms, expr_refs_range,
 };
@@ -51,6 +52,10 @@ pub(super) enum VtPlan {
     RawRow { name: AVec<u8>, sql: AVec<u8> },
     /// DROP TABLE of a virtual table.
     Drop { name: AVec<u8>, tab: Option<VTab> },
+    /// CREATE VIRTUAL TABLE of an fts3-family module that refuses its
+    /// arguments: the pin's message.
+    #[cfg(feature = "fts4")]
+    Refused(AVec<u8>),
     /// ALTER TABLE ... RENAME TO of an R*Tree or fts5 table (with
     /// its shadow tables, the pin's xRename).
     #[cfg(any(feature = "rtree", feature = "fts5"))]
@@ -61,6 +66,21 @@ pub(super) enum VtPlan {
     /// INSERT / UPDATE / DELETE of an fts5 table (leaf `fts5`).
     #[cfg(feature = "fts5")]
     Fts5Write(Box<super::fts5::FtWrite>),
+}
+
+impl VtPlan {
+    /// The column `PRAGMA count_changes` gives this write
+    /// (`Statement::count_label`).
+    #[cfg(all(feature = "pragma_settings", any(feature = "rtree", feature = "fts5")))]
+    pub(super) fn count_label(&self) -> Option<&'static str> {
+        match self {
+            #[cfg(feature = "rtree")]
+            VtPlan::Write(w) => w.count_label(),
+            #[cfg(feature = "fts5")]
+            VtPlan::Fts5Write(w) if w.returning.is_empty() => w.count_label(),
+            _ => None,
+        }
+    }
 }
 
 /// `(column values, rowid)` rows a module produced.
@@ -129,7 +149,16 @@ fn fts_or(
     tab: &VTab,
 ) -> Option<(usize, AVec<crate::vtab::OrBranch>)> {
     let ncol = tab.visible() as i32;
+    #[cfg(feature = "fts4")]
+    let three = tab.fts3.is_some();
+    #[cfg(not(feature = "fts4"))]
+    let three = false;
     let fts_con = |c: &Cons| {
+        if three {
+            return (c.op == Op::Match && c.col <= ncol)
+                || ((c.col < 0 || c.col == ncol + 1)
+                    && matches!(c.op, Op::Eq | Op::Lt | Op::Le | Op::Gt | Op::Ge));
+        }
         c.op == Op::Match
             || (c.op == Op::Eq && c.col >= ncol)
             || (c.col < 0 && matches!(c.op, Op::Eq | Op::Lt | Op::Le | Op::Gt | Op::Ge))
@@ -142,7 +171,7 @@ fn fts_or(
             push(0, k, t, &mut cands, &mut virt);
             if cands
                 .iter()
-                .any(|c| c.0.op == Op::Match || (c.0.op == Op::Eq && c.0.col >= ncol))
+                .any(|c| c.0.op == Op::Match || (!three && c.0.op == Op::Eq && c.0.col >= ncol))
             {
                 return None;
             }
@@ -150,6 +179,13 @@ fn fts_or(
         }
         if found.is_some() {
             continue;
+        }
+        // (`docid = 1 OR docid = 2` is the pin's `docid IN (1, 2)`.)
+        if three {
+            push(0, k, t, &mut cands, &mut virt);
+            if !cands.is_empty() {
+                continue;
+            }
         }
         let mut alts: AVec<&RExpr> = AVec::new();
         let mut stack: AVec<&RExpr> = AVec::new();
@@ -179,7 +215,11 @@ fn fts_or(
                 break;
             }
             let mut info = IndexInfo::new(bc.iter().map(|c| c.0).collect(), AVec::new());
-            if Module::Fts5.best_index(tab, &mut info).is_err() {
+            // (An fts3 / fts4 branch without a search of its own scans
+            // the table, which costs what scanning it once does.)
+            if tab.module.best_index(tab, &mut info).is_err()
+                || (three && info.idx_num & 0xffff == 0)
+            {
                 ok = false;
                 break;
             }
@@ -196,7 +236,7 @@ fn fts_or(
                     continue;
                 };
                 *slot.1 = c.1.clone();
-                if c.0.col < 0 {
+                if c.0.col < 0 || (three && c.0.col > ncol) {
                     eq.push((slot.0, c.0.op));
                 }
             }
@@ -219,23 +259,38 @@ pub(super) fn plan_content_used(sources: &mut [SourcePlan], offsets: &[usize], r
         let Some(n) = sources[k]
             .vt
             .as_deref()
-            .filter(|v| v.tab.fts.is_some())
+            .filter(|v| v.tab.is_fts())
             .map(|v| v.tab.visible())
         else {
             continue;
         };
         let here = offsets.get(k).copied().unwrap_or(0);
-        let r = RefRange {
-            w: (here, here + n),
-            s: (0, 0),
+        let reads = |w: (usize, usize)| {
+            let r = RefRange { w, s: (0, 0) };
+            rest.iter().any(|e| expr_refs_range(e, &r))
+                || sources.iter().enumerate().any(|(j, s)| {
+                    s.on.as_ref().is_some_and(|e| expr_refs_range(e, &r))
+                        || (j != k && s.derived.as_deref().is_some_and(|d| plan_refs_range(d, &r)))
+                })
         };
-        let used = rest.iter().any(|e| expr_refs_range(e, &r))
-            || sources.iter().enumerate().any(|(j, s)| {
-                s.on.as_ref().is_some_and(|e| expr_refs_range(e, &r))
-                    || (j != k && s.derived.as_deref().is_some_and(|d| plan_refs_range(d, &r)))
-            });
+        let used = reads((here, here + n));
+        #[cfg(feature = "fts4")]
+        let (aux, optimize) = {
+            use crate::fts3::aux::AuxFn;
+            let opt = |f| matches!(f, crate::query::ScalarFn::Fts3(AuxFn::Optimize));
+            let aux = reads((here + n + 3, here + n + 4));
+            (
+                aux,
+                aux && rest.iter().any(|e| crate::query::any_scalar(e, &opt)),
+            )
+        };
         if let Some(v) = sources[k].vt.as_deref_mut() {
             v.content_used = used;
+            #[cfg(feature = "fts4")]
+            {
+                v.aux_used = aux;
+                v.optimize = optimize;
+            }
         }
     }
 }
@@ -329,11 +384,16 @@ impl<S: Storage> Connection<S> {
     /// table (v0.16 review fix: the pin's "object name reserved for
     /// internal use"; hipp created `t_content` beside a contentless
     /// fts5 table `t`).
-    pub(super) fn shadow_name_free(&self, name: &[u8]) -> Result<(), S::Error> {
+    pub(super) fn shadow_name_free(&self, arena: &Arena, name: &[u8]) -> Result<(), S::Error> {
         // `writable_schema` lifts it, as the pin shell's `.dump`
         // replay (defensive mode off) does.
         if !self.prag.writable_schema && self.catalog.shadow_reserved(&self.catalog_arena, name) {
-            return Err(vt_err(SchemaKind::ReservedName));
+            return Err(crate::error::says!(
+                arena,
+                ReservedName,
+                "object name reserved for internal use: {}",
+                crate::error::Nm(name)
+            ));
         }
         Ok(())
     }
@@ -345,14 +405,36 @@ impl<S: Storage> Connection<S> {
         let ca = &self.catalog_arena;
         if let Some(v) = self.catalog.find_vtab(ca, name) {
             return Some(match &v.tab {
+                #[cfg(feature = "fts4")]
+                Ok(t) => self
+                    .ft3_complete(handle_bytes(ca, v.name), t.clone())
+                    .map(|t| (t, true)),
+                #[cfg(not(feature = "fts4"))]
                 Ok(t) => Ok((t.clone(), true)),
-                Err(k) => Err(vt_err(*k)),
+                Err(k) => {
+                    #[cfg(feature = "fts4")]
+                    if let Some(m) = Module::lookup(handle_bytes(ca, v.module)) {
+                        let args: AVec<&[u8]> =
+                            v.args.iter().map(|a| handle_bytes(ca, *a)).collect();
+                        self.ft3_explain(m, handle_bytes(ca, v.name), args.as_slice());
+                    }
+                    Err(vt_err(*k))
+                }
             });
         }
         if self.catalog.find_readable(ca, name).is_some()
             || self.catalog.find_view(ca, name).is_some()
         {
             return None;
+        }
+        // (A statement run on another database's connection answers a
+        // pragma function there, `pragma_source`.)
+        #[cfg(feature = "pragma_tables")]
+        if self.alias.is_none()
+            && !self.is_temp
+            && let Some(t) = super::pragma::tvf_tab(name)
+        {
+            return Some(Ok((t, false)));
         }
         let m = Module::lookup(name)?;
         if !m.eponymous() {
@@ -399,10 +481,21 @@ impl<S: Storage> Connection<S> {
         // (the pin's "too many arguments on X - max N").
         let nargs = s.args.as_ref().map_or(0, |a| a.len());
         if nargs > tab.hidden_cols().len() {
-            return Err(vt_err(SchemaKind::WrongArgumentCount));
+            return Err(says!(
+                arena,
+                WrongArgumentCount,
+                "too many arguments on {}() - max {}",
+                Nm(n),
+                tab.hidden_cols().len()
+            ));
         }
-        if matches!(s.indexed, Some(crate::sql::IndexHint::By(_))) {
-            return Err(vt_err(SchemaKind::UnknownIndex));
+        if let Some(crate::sql::IndexHint::By(ix)) = s.indexed {
+            return Err(says!(
+                arena,
+                UnknownIndex,
+                "no such index: {}",
+                Nm(handle_bytes(arena, ix))
+            ));
         }
         let mut cols = AVec::new();
         let mut names = AVec::new();
@@ -417,8 +510,12 @@ impl<S: Storage> Connection<S> {
         desc.db = 1;
         desc.vt_visible = if tab.visible() < w { tab.visible() } else { 0 };
         #[cfg(feature = "fts5")]
-        if tab.fts.is_some() {
+        if tab.is_fts() {
             desc.fts_col = Some(tab.visible());
+            #[cfg(feature = "fts4")]
+            {
+                desc.fts3 = tab.fts3.is_some();
+            }
         }
         descs.push(desc);
         let mut affs = AVec::new();
@@ -446,6 +543,12 @@ impl<S: Storage> Connection<S> {
             values: AVec::new(),
             comp_order: AVec::new(),
             comp_sub: false,
+            #[cfg(feature = "planner")]
+            nest: AVec::new(),
+            #[cfg(feature = "planner")]
+            written: None,
+            #[cfg(feature = "planner")]
+            backwards: false,
             result_names: names,
             result_affs,
             result_named,
@@ -461,6 +564,8 @@ impl<S: Storage> Connection<S> {
             sel: 0,
             #[cfg(feature = "planner")]
             view_names: AVec::new(),
+            #[cfg(feature = "nested_from")]
+            cols_in: AVec::new(),
             #[cfg(feature = "planner")]
             is_cte: false,
             #[cfg(feature = "planner")]
@@ -497,6 +602,12 @@ impl<S: Storage> Connection<S> {
                 in_mask: 0,
                 #[cfg(feature = "fts5")]
                 content_used: true,
+                #[cfg(feature = "fts4")]
+                aux_used: true,
+                #[cfg(feature = "fts4")]
+                optimize: false,
+                #[cfg(feature = "fts4")]
+                ordered: false,
                 #[cfg(feature = "fts5")]
                 ors: AVec::new(),
             })),
@@ -598,9 +709,24 @@ impl<S: Storage> Connection<S> {
             }
             let hidden = vt.tab.hidden_cols();
             #[cfg(feature = "attach")]
-            let in_loops = matches!(vt.tab.module, Module::Series | Module::Pragma { .. });
+            let in_loops = {
+                let m = vt.tab.module;
+                #[cfg(feature = "pragma_tables")]
+                let m = if m == Module::PragFn {
+                    Module::Pragma { quick: false }
+                } else {
+                    m
+                };
+                matches!(m, Module::Series | Module::Pragma { .. })
+            };
             #[cfg(not(feature = "attach"))]
             let in_loops = vt.tab.module == Module::Series;
+            // (An fts3 / fts4 table's docid and language id.)
+            #[cfg(feature = "fts4")]
+            let docids = vt.tab.fts3.is_some();
+            #[cfg(not(feature = "fts4"))]
+            let docids = false;
+            let in_loops = in_loops || docids;
             let push_term =
                 |src: u8,
                  k: usize,
@@ -616,60 +742,8 @@ impl<S: Storage> Connection<S> {
                         RExpr::InList(..) | RExpr::InSub(..) | RExpr::Binary(BinOp::Or, ..)
                             if in_loops =>
                         {
-                            let mut items = AVec::new();
-                            let mut col = None;
-                            let rhs = match t {
-                                RExpr::InList(x, l, false, f) => {
-                                    col = col_of(x);
-                                    RExpr::InList(
-                                        Box::new(RExpr::Literal(OwnedValue::Null)),
-                                        l.clone(),
-                                        false,
-                                        *f,
-                                    )
-                                }
-                                RExpr::InSub(x, p, false) => {
-                                    col = col_of(x);
-                                    RExpr::InSub(
-                                        Box::new(RExpr::Literal(OwnedValue::Null)),
-                                        p.clone(),
-                                        false,
-                                    )
-                                }
-                                _ => {
-                                    let mut stack: AVec<&RExpr> = AVec::new();
-                                    stack.push(t);
-                                    while let Some(e) = stack.pop() {
-                                        match e {
-                                            RExpr::Binary(BinOp::Or, l, r) => {
-                                                stack.push(r);
-                                                stack.push(l);
-                                            }
-                                            RExpr::Binary(BinOp::Eq, l, r) => {
-                                                let (c, v) = match (col_of(l), col_of(r)) {
-                                                    (Some(c), None) => (c, r),
-                                                    (None, Some(c)) => (c, l),
-                                                    _ => return,
-                                                };
-                                                if col.is_some_and(|k| k != c) {
-                                                    return;
-                                                }
-                                                col = Some(c);
-                                                items.push((**v).clone());
-                                            }
-                                            _ => return,
-                                        }
-                                    }
-                                    RExpr::InList(
-                                        Box::new(RExpr::Literal(OwnedValue::Null)),
-                                        items,
-                                        false,
-                                        false,
-                                    )
-                                }
-                            };
-                            if let Some(c) = col
-                                && hidden.as_slice().contains(&(c as usize))
+                            if let Some((c, rhs)) = super::json_tvf::in_constraint(t, &col_of)
+                                && (hidden.as_slice().contains(&(c as usize)) || (docids && c < 0))
                             {
                                 cands.push((
                                     Cons {
@@ -683,6 +757,13 @@ impl<S: Storage> Connection<S> {
                                 ));
                             }
                         }
+                        // (`fts3auxIsBinary`: fts4aux takes no
+                        // constraint compared by another collation.)
+                        #[cfg(feature = "fts4")]
+                        RExpr::Binary(_, l, r)
+                            if vt.tab.module == crate::vtab::Module::Fts4aux
+                                && crate::query::binary_coll(l, r)
+                                    != crate::record::Coll::Binary => {}
                         RExpr::Binary(op, l, r) => {
                             let o = match op {
                                 BinOp::Eq => Op::Eq,
@@ -731,7 +812,7 @@ impl<S: Storage> Connection<S> {
                         // `x MATCH q` (leaf `fts5`): the pin's
                         // SQLITE_INDEX_CONSTRAINT_MATCH on column x.
                         #[cfg(feature = "fts5")]
-                        RExpr::Scalar(crate::query::ScalarFn::Match, a) => {
+                        RExpr::Scalar(f, a) if a.len() == 2 && self.env.is_match(*f) => {
                             if let (Some(q), Some(x)) = (a.as_slice().first(), a.as_slice().get(1))
                                 && let Some(c) = col_of(x)
                                 && col_of(q).is_none()
@@ -824,7 +905,7 @@ impl<S: Storage> Connection<S> {
             let pushable = !sp.kind.pads_right() && !any_outer;
             // An OR of full-text constraints (leaf `fts5`).
             #[cfg(feature = "fts5")]
-            if is_fts
+            if vt.tab.is_fts()
                 && pushable
                 && let Some((k, ors)) = fts_or(&wterms, &push_term, &vt.tab)
             {
@@ -899,7 +980,13 @@ impl<S: Storage> Connection<S> {
             // number says so) read the ORDER BY; hipp sorts every result
             // itself.
             #[cfg(feature = "fts5")]
-            let order = order.filter(|_| module == Module::Fts5 || module == Module::Series);
+            let order = order.filter(|_| {
+                #[cfg(feature = "fts4")]
+                if matches!(module, Module::Fts3 { .. } | Module::Fts4aux) {
+                    return true;
+                }
+                module == Module::Fts5 || module == Module::Series
+            });
             #[cfg(not(feature = "fts5"))]
             let order: Option<(&[u8], bool)> = order.filter(|_| module == Module::Series);
             if let Some((name, desc)) = order {
@@ -1016,6 +1103,10 @@ impl<S: Storage> Connection<S> {
                 v.idx_num = info.idx_num;
                 v.idx_str = info.idx_str;
                 v.in_mask = in_mask;
+                #[cfg(feature = "fts4")]
+                {
+                    v.ordered = info.consumed;
+                }
             }
         }
         Ok(consumed)
@@ -1079,33 +1170,69 @@ impl<S: Storage> Connection<S> {
         // indexed here (the pin allows it, but hipp's R*Tree writes
         // would not maintain the index).
         // `PRAGMA writable_schema` (a `.dump` replayed) writes them.
-        if self.catalog.is_shadow(ca, t) && !(what == 0 && self.prag.writable_schema) {
-            return Err(vt_err(if what == 1 {
-                SchemaKind::ShadowNoDrop
+        // (A shadow name no table has is "no such table".)
+        if self.catalog.is_shadow(ca, t)
+            && self.catalog.taken(ca, t).is_some()
+            && !(what == 0 && self.prag.writable_schema)
+        {
+            let n = Nm(t);
+            return Err(if what == 1 {
+                says!(arena, ShadowNoDrop, "table {n} may not be dropped")
             } else {
-                SchemaKind::ShadowReadOnly
-            }));
+                says!(arena, ShadowReadOnly, "table {n} may not be modified")
+            });
         }
         let Some(v) = self.catalog.find_vtab(ca, t) else {
             return Ok(None);
         };
         match what {
             // xDestroy needs the module (the pin's "no such module").
-            1 => Ok(Some(Plan::Vtab(Box::new(VtPlan::Drop {
-                name: copy_vec(t),
-                tab: Some(v.tab.clone().map_err(vt_err)?),
-            })))),
-            2 | 4 => Err(vt_err(SchemaKind::VtabNotIndexable)),
+            1 => {
+                let tab = v.tab.clone().map_err(vt_err)?;
+                #[cfg(feature = "fts4")]
+                let tab = self.ft3_complete(t, tab)?;
+                Ok(Some(Plan::Vtab(Box::new(VtPlan::Drop {
+                    name: copy_vec(t),
+                    tab: Some(tab),
+                }))))
+            }
+            4 => Err(says!(
+                arena,
+                VtabNotIndexable,
+                "cannot create triggers on virtual tables"
+            )),
+            2 => Err(vt_err(SchemaKind::VtabNotIndexable)),
             #[cfg(any(feature = "rtree", feature = "fts5"))]
             3 if matches!(ast, Ast::AlterRename { .. }) => self.plan_vtab_rename(arena, ast, t, v),
+            #[cfg(feature = "error_text")]
+            3 if matches!(ast, Ast::AlterDropColumn { .. }) => Err(says!(
+                arena,
+                VtabNotAlterable,
+                "cannot drop column from virtual table \"{}\"",
+                Nm(t)
+            )),
+            #[cfg(feature = "error_text")]
+            3 if matches!(ast, Ast::AlterRenameColumn { .. }) => Err(says!(
+                arena,
+                VtabNotAlterable,
+                "cannot rename columns of virtual table \"{}\"",
+                Nm(t)
+            )),
             3 => Err(vt_err(SchemaKind::VtabNotAlterable)),
             _ => {
                 let tab = v.tab.clone().map_err(vt_err)?;
                 if !tab.module.writable() {
-                    return Err(vt_err(SchemaKind::VtabReadOnly));
+                    return Err(says!(
+                        arena,
+                        VtabReadOnly,
+                        "table {} may not be modified",
+                        Nm(t)
+                    ));
                 }
+                #[cfg(feature = "fts4")]
+                let tab = self.ft3_complete(t, tab)?;
                 #[cfg(feature = "fts5")]
-                if tab.fts.is_some() {
+                if tab.is_fts() {
                     return self.plan_fts5_write(arena, ast, t, tab).map(Some);
                 }
                 #[cfg(feature = "rtree")]
@@ -1136,7 +1263,7 @@ impl<S: Storage> Connection<S> {
         let Ast::AlterRename { to, .. } = ast else {
             return Err(Error::Unsupported);
         };
-        let Some(sfxs) = v.tab.as_ref().ok().and_then(shadow_suffixes) else {
+        let Ok(sfxs) = v.tab.as_ref().map(shadow_suffixes) else {
             return Err(vt_err(SchemaKind::VtabNotAlterable));
         };
         #[cfg(feature = "triggers")]
@@ -1147,8 +1274,8 @@ impl<S: Storage> Connection<S> {
             return Err(vt_err(SchemaKind::VtabNotAlterable));
         }
         let new = handle_bytes(arena, *to);
-        reserved_name::<S::Error>(new)?;
-        self.shadow_name_free(new)?;
+        reserved_name::<S::Error>(arena, new)?;
+        self.shadow_name_free(arena, new)?;
         let ca = &self.catalog_arena;
         for sfx in core::iter::once(b"" as &[u8]).chain(sfxs.iter().copied()) {
             let mut n = copy_vec(new);
@@ -1172,23 +1299,60 @@ impl<S: Storage> Connection<S> {
         args: &AVec<crate::arena::ABytes>,
         text: crate::arena::ABytes,
     ) -> Result<Plan, S::Error> {
-        reserved_name::<S::Error>(name)?;
+        reserved_name::<S::Error>(arena, name)?;
         let ca = &self.catalog_arena;
         match self.catalog.taken(ca, name) {
-            Some(true) => return Err(vt_err(SchemaKind::DuplicateIndex)),
+            Some(true) => {
+                return Err(says!(
+                    arena,
+                    DuplicateIndex,
+                    "there is already an index named {}",
+                    Nm(name)
+                ));
+            }
             Some(false) if if_not_exists => return Ok(Plan::Vtab(Box::new(VtPlan::Noop))),
-            Some(false) => return Err(vt_err(SchemaKind::DuplicateTable)),
+            Some(false) => {
+                return Err(says!(
+                    @at name;
+                    arena,
+                    DuplicateTable,
+                    "{} {} already exists",
+                    if self.catalog.find_view(ca, name).is_some() {
+                        "view"
+                    } else {
+                        "table"
+                    },
+                    Nm(name)
+                ));
+            }
             None => {}
         }
-        self.shadow_name_free(name)?;
+        self.shadow_name_free(arena, name)?;
         let m = Module::lookup(module)
             .filter(|m| m.creatable())
-            .ok_or(vt_err(SchemaKind::NoSuchModule))?;
+            .ok_or_else(|| says!(arena, NoSuchModule, "no such module: {}", Nm(module)))?;
         let mut spans: AVec<&[u8]> = AVec::new();
         for a in args.iter() {
             spans.push(handle_bytes(arena, *a));
         }
-        let tab = m.connect(name, spans.as_slice(), true).map_err(vt_err)?;
+        let tab = m.connect(name, spans.as_slice(), true);
+        // (The pin's xCreate runs when the statement does.)
+        #[cfg(feature = "fts4")]
+        if let Err(SchemaKind::Fts4Definition) = tab
+            && let Err(z) = m.fts3_check(name, spans.as_slice())
+        {
+            return Ok(Plan::Vtab(Box::new(VtPlan::Refused(z))));
+        }
+        let tab = tab.map_err(|k| {
+            #[cfg(feature = "error_text")]
+            crate::vtab::note_connect(arena, m, name, spans.as_slice(), k);
+            vt_err(k)
+        })?;
+        #[cfg(feature = "fts4")]
+        let tab = match self.ft3_connect(name, tab)? {
+            Ok(t) => t,
+            Err(z) => return Ok(Plan::Vtab(Box::new(VtPlan::Refused(z)))),
+        };
         // dbstat's schema argument must name a database (v0.16 review
         // fix: the pin's "no such database"; hipp made a table that
         // read no rows).
@@ -1199,7 +1363,7 @@ impl<S: Storage> Connection<S> {
             #[cfg(not(feature = "attach"))]
             let attached = false;
             if !(eq_ci(d, b"main") || eq_ci(d, b"temp") || attached) {
-                return Err(vt_err(SchemaKind::UnknownDatabase));
+                return Err(says!(arena, UnknownDatabase, "no such database: {}", Nm(d)));
             }
         }
         // The shadow tables xCreate makes must be free (v0.16 review
@@ -1210,7 +1374,12 @@ impl<S: Storage> Connection<S> {
             let mut n = copy_vec(name);
             n.extend_from_slice(sfx);
             if self.catalog.taken(ca, n.as_slice()).is_some() {
-                return Err(vt_err(SchemaKind::DuplicateTable));
+                return Err(says!(
+                    arena,
+                    DuplicateTable,
+                    "table \"{}\" already exists",
+                    Nm(n.as_slice())
+                ));
             }
         }
         let mut stored = copy_vec(b"CREATE VIRTUAL TABLE ");
@@ -1269,6 +1438,12 @@ impl<S: Storage> Statement<'_, S> {
         };
         match &**p {
             VtPlan::Noop => Ok(()),
+            #[cfg(feature = "fts4")]
+            VtPlan::Refused(z) => {
+                let kind = SchemaKind::Fts4Definition;
+                self.conn.env.notes.note(kind, &[z.as_slice()]);
+                Err(vt_err(kind))
+            }
             VtPlan::RawRow { name, sql } => {
                 let (name, sql) = (name.clone(), sql.clone());
                 self.insert_schema_row(
@@ -1300,7 +1475,7 @@ impl<S: Storage> Statement<'_, S> {
                     self.rtree_create(name.as_slice(), &tab).await?;
                 }
                 #[cfg(feature = "fts5")]
-                if tab.fts.is_some() {
+                if tab.is_fts() {
                     self.fts5_create(name.as_slice(), &tab).await?;
                 }
                 let _ = tab;
@@ -1340,21 +1515,62 @@ impl<S: Storage> Statement<'_, S> {
             .and_then(|v| v.tab.as_ref().ok())
             .cloned()
             .ok_or(vt_err(SchemaKind::VtabNotAlterable))?;
-        let sfxs = shadow_suffixes(&tab).ok_or(vt_err(SchemaKind::VtabNotAlterable))?;
+        let sfxs = shadow_suffixes(&tab);
         // fts5's xRename syncs the table first.
         #[cfg(feature = "fts5")]
         if let Some(cfg) = tab.fts.as_deref() {
             self.conn.fts5_sync_one(old, cfg).await?;
             self.conn.fts5_renamed(old, new);
         }
+        #[cfg(feature = "fts4")]
+        if tab.fts3.is_some() {
+            self.conn.ft3_sync_one(old).await?;
+            self.conn.fts5_renamed(old, new);
+        }
         // (schema rowid, new name, type, root page, new text).
         type Edit = (i64, AVec<u8>, AVec<u8>, i64, AVec<u8>);
         let mut edits: AVec<Edit> = AVec::new();
+        #[cfg(feature = "fts4")]
+        let mut index: Option<(i64, AVec<u8>)> = None;
         {
             let mut cursor = ScanCursor::new(1);
             let mut buf = AVec::new();
             while let Some(rowid) = cursor.next_row_into(&mut self.conn.pager, &mut buf).await? {
                 let values = crate::record::decode_record::<S::Error>(buf.as_slice(), 5)?;
+                #[cfg(feature = "fts4")]
+                if let [
+                    Value::Text(ty),
+                    Value::Text(_),
+                    Value::Text(t),
+                    Value::Integer(root),
+                    ..,
+                ] = values.as_slice()
+                    && eq_ci(ty, b"index")
+                    && tab.fts3.is_some()
+                    && t.len() == old.len() + 7
+                    && eq_ci(&t[..old.len()], old)
+                    && eq_ci(&t[old.len()..], b"_segdir")
+                {
+                    // `%_segdir`'s automatic index.
+                    let mut tbl = copy_vec(new);
+                    tbl.extend_from_slice(b"_segdir");
+                    let mut n = copy_vec(b"sqlite_autoindex_");
+                    n.extend_from_slice(tbl.as_slice());
+                    n.extend_from_slice(b"_1");
+                    let mut rec = AVec::new();
+                    encode_record(
+                        &[
+                            Value::Text(ty),
+                            Value::Text(n.as_slice()),
+                            Value::Text(tbl.as_slice()),
+                            Value::Integer(*root),
+                            Value::Null,
+                        ],
+                        &mut rec,
+                    );
+                    index = Some((rowid, rec));
+                    continue;
+                }
                 let (
                     Some(Value::Text(ty)),
                     Some(Value::Text(n)),
@@ -1404,6 +1620,11 @@ impl<S: Storage> Statement<'_, S> {
                 edits.push((rowid, name, copy_vec(ty), *root, text));
             }
         }
+        #[cfg(feature = "fts4")]
+        if let Some((rowid, rec)) = index {
+            btree::btree_delete(&mut self.conn.pager, 1, rowid).await?;
+            btree::btree_insert(&mut self.conn.pager, 1, rowid, rec.as_slice()).await?;
+        }
         for (rowid, name, ty, root, text) in edits.iter() {
             let mut rec = AVec::new();
             encode_record(
@@ -1416,8 +1637,7 @@ impl<S: Storage> Statement<'_, S> {
                 ],
                 &mut rec,
             );
-            btree::btree_delete(&mut self.conn.pager, 1, *rowid).await?;
-            btree::btree_insert(&mut self.conn.pager, 1, *rowid, rec.as_slice()).await?;
+            btree::btree_replace(&mut self.conn.pager, 1, *rowid, rec.as_slice()).await?;
         }
         self.conn.pager.bump_schema_cookie();
         if !self.conn.explicit_txn {
@@ -1455,7 +1675,7 @@ impl<S: Storage> Statement<'_, S> {
         }
         #[cfg(feature = "fts5")]
         if let Some(t) = tab
-            && t.fts.is_some()
+            && t.is_fts()
         {
             self.fts5_forget(name);
             for sfx in Self::fts5_shadows(t).iter() {
@@ -1468,10 +1688,27 @@ impl<S: Storage> Statement<'_, S> {
         self.drop_table_end().await
     }
 
-    /// Drop the ordinary table `name` (no indexes, no triggers): its
-    /// schema row and its pages, as DROP TABLE does.
+    /// The tree at root page `from` moved to `to`, for the shadow
+    /// tables (and their index) still to drop.
+    #[cfg(all(feature = "autovacuum", any(feature = "rtree", feature = "fts5")))]
+    fn root_moved(&mut self, from: u32, to: u32) {
+        let c = &mut self.conn.catalog;
+        if let Some(t) = c.tables.as_mut_slice().iter_mut().find(|t| t.root == from) {
+            t.root = to;
+        }
+        #[cfg(feature = "fts4")]
+        if let Some(i) = c.indexes.as_mut_slice().iter_mut().find(|i| i.root == from) {
+            i.root = to;
+        }
+    }
+
+    /// Drop the ordinary table `name` (no indexes but an automatic
+    /// one, no triggers): its schema row and its pages, as DROP TABLE
+    /// does.
     #[cfg(any(feature = "rtree", feature = "fts5"))]
     async fn drop_plain_table(&mut self, name: &[u8]) -> Result<(), S::Error> {
+        #[cfg(feature = "fts4")]
+        self.drop_autoindex(name).await?;
         let Some(root) = self
             .conn
             .catalog
@@ -1499,25 +1736,58 @@ impl<S: Storage> Statement<'_, S> {
             let moved = crate::autovac::drop_tree(&mut self.conn.pager, root).await?;
             if moved != 0 {
                 crate::autovac::schema_set_root(&mut self.conn.pager, moved, root).await?;
-                // The moved tree's root, for the shadow tables still
-                // to drop.
-                if let Some(t) = self
-                    .conn
-                    .catalog
-                    .tables
-                    .as_mut_slice()
-                    .iter_mut()
-                    .find(|t| t.root == moved)
-                {
-                    t.root = root;
-                }
+                self.root_moved(moved, root);
             }
             return Ok(());
         }
-        let pages = btree::collect_table_pages(&mut self.conn.pager, root).await?;
-        for p in pages.iter() {
-            self.conn.pager.free_page(*p).await?;
+        btree::clear_tree(&mut self.conn.pager, root, true).await?;
+        Ok(())
+    }
+
+    /// Drop the automatic index of table `name`, if it has one (an
+    /// fts3 / fts4 table's `%_segdir`).
+    #[cfg(feature = "fts4")]
+    async fn drop_autoindex(&mut self, name: &[u8]) -> Result<(), S::Error> {
+        let ca = &self.conn.catalog_arena;
+        let Some(root) = self
+            .conn
+            .catalog
+            .indexes_for(ca, name)
+            .map(|i| i.root)
+            // (A WITHOUT ROWID table's key is the table itself.)
+            .find(|r| {
+                self.conn
+                    .catalog
+                    .find(ca, name)
+                    .is_none_or(|t| t.root != *r)
+            })
+        else {
+            return Ok(());
+        };
+        let mut gone = None;
+        let mut cursor = ScanCursor::new(1);
+        let mut buf = AVec::new();
+        while let Some(rowid) = cursor.next_row_into(&mut self.conn.pager, &mut buf).await? {
+            let values = crate::record::decode_record::<S::Error>(buf.as_slice(), 5)?;
+            if matches!(values.as_slice(), [Value::Text(ty), _, Value::Text(t), ..]
+                if eq_ci(ty, b"index") && eq_ci(t, name))
+            {
+                gone = Some(rowid);
+            }
         }
+        if let Some(r) = gone {
+            btree::btree_delete(&mut self.conn.pager, 1, r).await?;
+        }
+        #[cfg(feature = "autovacuum")]
+        if self.conn.pager.autovac() {
+            let moved = crate::autovac::drop_tree(&mut self.conn.pager, root).await?;
+            if moved != 0 {
+                crate::autovac::schema_set_root(&mut self.conn.pager, moved, root).await?;
+                self.root_moved(moved, root);
+            }
+            return Ok(());
+        }
+        btree::clear_tree(&mut self.conn.pager, root, true).await?;
         Ok(())
     }
 
@@ -1564,30 +1834,7 @@ impl<S: Storage> Statement<'_, S> {
             if (vt.in_mask >> k.min(7)) & 1 == 0 || k > 7 {
                 continue;
             }
-            let vals = self.compute_sub_values(e, row).await?;
-            let e2 = crate::query::substitute(e, vals.as_slice(), &mut 0);
-            let RExpr::InList(_, items, _, sub) = &e2 else {
-                return Err(Error::Unsupported);
-            };
-            // (A written one-item list is the pin's `=`: a NULL is
-            // passed.)
-            let one = items.len() == 1 && !sub;
-            let mut vs: AVec<OwnedValue> = AVec::new();
-            for it in items.iter() {
-                // (The argument columns' type `HIDDEN` is NUMERIC
-                // affinity, which the pin's IN index applies.)
-                let v = crate::record::apply_affinity(
-                    crate::query::eval::<S::Error>(it, &Ctx::of(row).with(&self.conn.env))?,
-                    crate::record::Affinity::Numeric,
-                );
-                let cmp =
-                    |a: &OwnedValue| crate::record::compare_values(&a.as_value(), &v.as_value());
-                if (one || v != OwnedValue::Null)
-                    && let Err(at) = vs.as_slice().binary_search_by(cmp)
-                {
-                    vs.insert_at(at, v);
-                }
-            }
+            let vs = self.in_values(e, row).await?;
             if vs.is_empty() {
                 return Ok((AVec::new(), None));
             }
@@ -1604,6 +1851,8 @@ impl<S: Storage> Statement<'_, S> {
             let r = match vt.tab.module {
                 #[cfg(feature = "attach")]
                 Module::Pragma { quick } => self.integrity_tvf(argv.as_slice(), quick).await,
+                #[cfg(feature = "fts4")]
+                Module::Fts3 { .. } => self.ft3_filter(vt, argv.as_slice(), need).await,
                 _ => {
                     let a = argv.clone();
                     self.vtab_rows_of(vt, a, row, need).await.map(|r| (r, None))
@@ -1703,6 +1952,12 @@ impl<S: Storage> Statement<'_, S> {
                 let (rows, e) = self.integrity_tvf(argv.as_slice(), quick).await?;
                 VtCur::Rows(rows, 0, self.defer(e))
             }
+            // (Rows before a damaged one are read.)
+            #[cfg(feature = "fts4")]
+            Module::Fts3 { .. } if vt.ors.is_empty() => {
+                let (rows, e) = self.ft3_filter(vt, argv.as_slice(), need).await?;
+                VtCur::Rows(rows, 0, self.defer(e))
+            }
             _ => VtCur::Rows(self.vtab_rows_of(vt, argv, row, need).await?, 0, false),
         })
     }
@@ -1776,8 +2031,16 @@ impl<S: Storage> Statement<'_, S> {
             #[cfg(feature = "rtree")]
             Module::Check => self.rtreecheck_rows(argv.as_slice()).await,
             #[cfg(feature = "fts5")]
-            #[cfg(feature = "fts5")]
-            Module::Fts5 if !vt.ors.is_empty() => self.fts5_or_rows(vt, row).await,
+            _ if !vt.ors.is_empty() => self.fts5_or_rows(vt, row).await,
+            #[cfg(feature = "fts4")]
+            Module::Fts3 { .. } => {
+                let (rows, e) = self.ft3_filter(vt, argv.as_slice(), need).await?;
+                whole(rows, e, need)
+            }
+            #[cfg(feature = "fts4")]
+            Module::Fts4aux => self.ft3_aux_rows(vt, argv.as_slice(), need).await,
+            #[cfg(feature = "fts4")]
+            Module::Fts3tokenize => super::fts3::ft3_tokens(vt, argv.as_slice()),
             #[cfg(feature = "fts5")]
             Module::Fts5 => self.fts5_rows(vt, argv.as_slice(), need).await,
             #[cfg(feature = "fts5")]
@@ -1787,6 +2050,8 @@ impl<S: Storage> Statement<'_, S> {
                 let (rows, e) = self.integrity_tvf(argv.as_slice(), quick).await?;
                 whole(rows, e, need)
             }
+            #[cfg(feature = "pragma_tables")]
+            Module::PragFn => self.pragma_tvf(&vt.tab, argv.as_slice(), need).await,
         }
     }
 
@@ -1899,24 +2164,40 @@ fn created_shadows(t: &VTab) -> AVec<&'static [u8]> {
         }
         return out;
     }
-    if let Some(s) = shadow_suffixes(t) {
-        out.extend_from_slice(s);
+    #[cfg(feature = "fts4")]
+    if let Some(c) = &t.fts3 {
+        out.extend_from_slice(&[b"_segments", b"_segdir"]);
+        for (sfx, on) in [
+            (&b"_docsize"[..], c.docsize),
+            (b"_stat", c.fts4),
+            (b"_content", c.content.is_none()),
+        ] {
+            if on {
+                out.push(sfx);
+            }
+        }
+        return out;
     }
+    out.extend_from_slice(shadow_suffixes(t));
     out
 }
 
 /// The shadow tables' suffixes of a module whose tables can be
-/// renamed (R*Tree, fts5); None for the others.
+/// renamed (R*Tree, fts5); none for the others, which own no table.
 #[cfg(any(feature = "rtree", feature = "fts5"))]
-fn shadow_suffixes(t: &VTab) -> Option<&'static [&'static [u8]]> {
+fn shadow_suffixes(t: &VTab) -> &'static [&'static [u8]] {
     #[cfg(feature = "rtree")]
     if matches!(t.module, Module::Rtree { .. }) {
-        return Some(&[b"_node", b"_parent", b"_rowid"]);
+        return &[b"_node", b"_parent", b"_rowid"];
     }
     #[cfg(feature = "fts5")]
     if t.fts.is_some() {
-        return Some(&[b"_data", b"_idx", b"_content", b"_docsize", b"_config"]);
+        return &[b"_data", b"_idx", b"_content", b"_docsize", b"_config"];
+    }
+    #[cfg(feature = "fts4")]
+    if t.fts3.is_some() {
+        return &crate::vtab::FTS3_SHADOWS;
     }
     let _ = t;
-    None
+    &[]
 }

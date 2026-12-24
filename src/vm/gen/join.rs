@@ -746,6 +746,11 @@ fn kind_of<'p>(
         if sp.access.is_some() {
             return None;
         }
+        // (Nor is one read backwards.)
+        #[cfg(feature = "planner")]
+        if sp.derived.as_deref().is_some_and(|d| d.backwards) {
+            return None;
+        }
         return derived_source(sp).map(Kind::Derived);
     }
     #[cfg(feature = "expr_index")]

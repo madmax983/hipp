@@ -946,6 +946,10 @@ pub const SOURCE_ID: &[u8] =
 /// none of the pin's tuning defaults.
 pub const COMPILE_OPTIONS: &[(&[u8], bool)] = &[
     (b"ENABLE_DBSTAT_VTAB", cfg!(feature = "vtab")),
+    #[cfg(feature = "fts4")]
+    (b"ENABLE_FTS3", true),
+    #[cfg(feature = "fts4")]
+    (b"ENABLE_FTS4", true),
     (b"ENABLE_FTS5", cfg!(feature = "fts5")),
     (b"ENABLE_MATH_FUNCTIONS", cfg!(feature = "math")),
     (b"ENABLE_PERCENTILE", true),

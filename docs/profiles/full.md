@@ -4,7 +4,7 @@
 hipp = { git = "https://github.com/madmax983/hipp", default-features = false, features = ["full"] }
 ```
 
-**Budget:** 512 KiB of code on thumbv7em (ratchet 522,356 B). `no_std`.
+**Budget:** 512 KiB of code on thumbv7em (ratchet 507,032 B). `no_std`.
 **Example:** [`examples/full.rs`](../../examples/full.rs).
 
 ```bash
@@ -66,6 +66,9 @@ profile), and the connection keeps the last error's full message, object
 names included, as SQLite's `sqlite3_errmsg()` does
 (`Connection::error_message`; `full` and up). Without `full` the error's
 own message (`Error::message_in`) stops before the name (`no such table`).
+The names are those of missing and duplicate objects and of failed UNIQUE,
+NOT NULL and CHECK constraints; the [xl](xl.md) leaf `error_text` gives
+SQLite's text for the other errors too.
 
 ```text
 sqlite> INSERT INTO emp (name, salary) VALUES ('neg', -1)
@@ -194,6 +197,15 @@ Result-column aliases work in WHERE, GROUP BY, HAVING and ORDER BY, as on
 SQLite. LIMIT and OFFSET take expressions. `x IN table` and three-part names
 (`main.t.col`) work too.
 
+`TRUE` and `FALSE` are the integers 1 and 0 unless a column has that name,
+and `x IS TRUE` tests `x` for truth. An `IN` list may start with a
+parenthesised SELECT:
+
+```text
+sqlite> SELECT 2 IS TRUE, 2 = TRUE, 0 IS NOT FALSE, 3 IN ((SELECT 1) + 2, 9)
+1|0|0|1
+```
+
 ### Compound SELECTs
 
 ```text
@@ -209,9 +221,14 @@ sqlite> SELECT id FROM dept INTERSECT SELECT dept FROM emp
 1
 2
 3
+sqlite> SELECT id * 10 FROM dept UNION SELECT dept FROM emp WHERE dept = 3 ORDER BY id * 10 DESC LIMIT 2
+40
+30
 ```
 
-(The empty first row is NULL, which sorts first.)
+(The empty first row is NULL, which sorts first.) A compound's ORDER BY
+term is a column's number or name, or an expression one of its SELECTs has
+as a result column.
 
 ## Joins
 
@@ -225,6 +242,8 @@ sqlite> SELECT d.name, e.name FROM emp e RIGHT JOIN dept d ON d.id = e.dept WHER
 legal|
 sqlite> SELECT count(*) FROM emp e FULL OUTER JOIN dept d ON d.id = e.dept
 7
+sqlite> SELECT count(*), count(e.id) FROM emp e JOIN emp f ON 0 RIGHT JOIN dept d ON 1
+4|0
 sqlite> SELECT count(*) FROM dept a CROSS JOIN dept b
 16
 sqlite> SELECT name, city FROM emp JOIN loc USING (dept) ORDER BY name
@@ -286,6 +305,8 @@ legal|
 sqlite> SELECT dname, n FROM (SELECT d.name AS dname, count(e.id) AS n FROM dept d LEFT JOIN emp e ON e.dept = d.id GROUP BY d.id) WHERE n < 2
 sales|1
 legal|0
+sqlite> SELECT (SELECT sum((SELECT d.id * 10)) FROM (SELECT 1)) FROM dept d
+100
 ```
 
 Scalar, `IN (SELECT ...)`, `EXISTS`, correlated subqueries and FROM-clause
@@ -620,6 +641,27 @@ other journal modes and `locking_mode` come with the `journal_modes` leaf
 `VACUUM` rebuilds the file. `VACUUM INTO 'name'` writes a copy through
 `Config::vacuum_into` (a file under `std`). `REINDEX` rebuilds indexes, and
 `ANALYZE` writes `sqlite_stat1`.
+
+The file these statements leave is the file SQLite would leave, byte for
+byte. Only pages on the freelist may hold other old bytes, which nothing
+reads (a larger `Config::cache_pages` makes those match too).
+
+`INSERT INTO d SELECT * FROM s`, with both tables of the same shape, copies
+the rows as they are. If `d` was empty, has an index and has no INTEGER
+PRIMARY KEY, its rows keep the rowids they had in `s`:
+
+```text
+sqlite> CREATE TABLE src (a, b)
+sqlite> CREATE INDEX src_b ON src(b)
+sqlite> INSERT INTO src VALUES ('x', 1), ('y', 2), ('z', 3)
+sqlite> DELETE FROM src WHERE a = 'x'
+sqlite> CREATE TABLE dst (a, b)
+sqlite> CREATE INDEX dst_b ON dst(b)
+sqlite> INSERT INTO dst SELECT * FROM src
+sqlite> SELECT rowid, a FROM dst ORDER BY rowid
+2|y
+3|z
+```
 
 ## ALTER TABLE and AUTOINCREMENT
 

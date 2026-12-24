@@ -30,7 +30,13 @@
 # -160 B (Bolt): table interior pages measure and write divider
 # varints without a per-cell allocation (bolt_overflow instructions
 # -9.8% at n=1000, dhat blocks -59.0%).
-ratchet = 77480
+# 77,480 -> 77,340 (v0.17 file layout): -140 B, the page editor and balancer are ports of
+# btree.c (ADR 0011); tiny leaves out the freeblock search and in-place
+# page edit.
+# -16 B (v0.17, rest of #54): codegen shift; `error_text`'s texts
+# compile out.
+# Merged (13 parity PRs, #109 to #125): measured 77,324.
+ratchet = 77324
 # Hard gate (SPEC §4.1): 128 KiB.
 budget = 131072
 # Engine statics (.data + .bss, minus the demo's caller-supplied heap).
@@ -220,13 +226,44 @@ justify_over = 4096
 # main (#9, PR #94): measured 522,356.
 # -208 B (Bolt): table interior pages measure and write divider
 # varints without a per-cell allocation (bolt_overflow).
+# +12 B (v0.17, #89): a wrong answer fixed ungated: a computed
+# subquery column has no affinity (`Affinity::None`).
+# +212 B (v0.17, #55, ungated answers): `busy_timeout` names its column `timeout`, and MATCH
+# keeps its spelling in errors.
 # +104 B (v0.17, #67): layout (`query::resolve_agg` is its own function
 # so that `functions`, in xl, can share it).
+# +8 B (v0.17, JSON parity): layout only.
+# +352 B (v0.17, #98): RETURNING rows served before a deferred
+# foreign-key failure of a TEMP write, its counts seen by the
+# connection's functions, ALTER's quoting rule, the schema walk
+# order's incremental hash.
 # -264 B (v0.17, #67): `Storage::read_only` (a write to such a database
 # is refused before it starts) and no result columns for a PRAGMA that
 # sets a value. The step's write check, regrouped, is smaller. STATUS.md.
 # +48 B (v0.17, #67 collations): layout.
-ratchet = 522036
+# 521,988 -> 506,572 (v0.17 file layout): -15,416 B, one B-tree write path, ported from btree.c,
+# replaces the fitted ones (ADR 0011); it pays for sorted index builds
+# and the INSERT ... SELECT copy.
+# Merged with #89: measured 522,008.
+# +8 B (v0.17, ungated correctness; layout): a constant ON beside a RIGHT /
+# FULL JOIN is tested per row (`join_constants_hold`). STATUS.md.
+# +256 B (v0.17, #60 last part): a compound's merge key per core with
+# the ORDER BY's COLLATE, and a window class's keys taken from the
+# ORDER BY's calls too (ungated: `merge_member`, `window::class_keys`).
+# +8 B (v0.17 fix): a WITHOUT ROWID table's INTEGER PRIMARY KEY is
+# numbered after its UNIQUE sets (`dedupe_sets`).
+# +1,052 B (v0.17 small SQL gaps, ungated wrong answers and refusals;
+# STATUS.md): TRUE / FALSE as column names, `x IS TRUE`, INSERT ...
+# SELECT writing row by row, CREATE TABLE AS's placeholder row, NUL text
+# as a number, compound ORDER BY expressions, `IN ((SELECT ..) + 0, ..)`,
+# aggregates over a subquery owned further out, unread FROM subqueries.
+# +176 B (v0.17, rest of #54): `REINDEX nosuch.x` names the unknown
+# database's error; the rest is codegen around sites whose texts
+# compile out without `error_text`.
+# +112 B (v0.17, #65): parameters in a table-valued function's arguments
+# are bound (they read as NULL).
+# Merged (13 parity PRs, #109 to #125): measured 507,032.
+ratchet = 507032
 budget = 524288
 statics_budget = 8192
 justify_over = 16384
@@ -438,12 +475,67 @@ justify_over = 16384
 # +16 B (Bolt): table interior pages measure and write divider
 # varints without a per-cell allocation (bolt_overflow instructions
 # -9.8% at n=1000, dhat blocks -59.0%); codegen shift, tiny -160 B.
+# +208 B (v0.17, #89): a wrong answer fixed ungated: a computed
+# subquery column has no affinity (`Affinity::None`), and `json_each`
+# columns compare as the table columns they are.
+# +4,688 B (v0.17, JSON parity; ungated wrong answers): the subtype
+# through flattened FROM subqueries, min() / max() and scalar subqueries
+# (`jsub`), lost by a GROUP BY's sorter and windows; `subtype()`; the
+# refusal of hidden-column constraints, which are the `xl` leaf
+# `json_constraints`.
+# +348 B (v0.17, #55): `full`'s, REINDEX EXPRESSIONS, and generated
+# columns and indexes refusing the functions the pin registers
+# non-deterministic (rtreenode, highlight, ...). The pragmas themselves
+# are the `xl` leaves `pragma_tables` and `pragma_settings`.
+# +2,016 B (v0.17, #99): `max` stays without the `xl` leaf
+# `attach_index`. What remains: a TEMP `INSERT ... SELECT` with
+# parameters (refused before) and EXPLAIN QUERY PLAN of a TEMP write
+# main feeds (it printed nothing), a stored view's names printed as
+# the pin prints them (`view_cte`), and routed statements running
+# through `far::Lent` / `apart` in both builds.
 # +4 B (v0.17, #67): layout (`query::resolve_agg` is its own function).
+# Merged with main (#67, PR #119): measured 1,047,084 (+4,808 B over
+# its figure).
+# +2,264 B (v0.17, #96 / #98): fixes past the xl leaf, in every
+# build with `triggers` or `attach`: what a statement stopped by the
+# trigger depth limit keeps (`AbortWalk`, `table_may_abort`), TEMP
+# views read beside attached tables, REPLACE's reach (`table_replaces`).
 # +184 B (v0.17, #67): `Storage::read_only` (a write to such a database
 # is refused before it starts) and no result columns for a PRAGMA that
 # sets a value. STATUS.md.
 # +112 B (v0.17, #67 collations): layout.
-ratchet = 1042572
+# 1,042,460 -> 1,020,556 (v0.17 file layout): -21,904 B, as full (of
+# which +592 B: a WITHOUT ROWID row is written in its key's turn among
+# the table's indexes, `btree::store_in_turn`).
+# +968 B (v0.17, #62): statements that change the schema flush an fts5
+# table's pending terms inside a transaction (the pin's xSavepoint),
+# EXPLAIN QUERY PLAN prints an OR of full-text searches as MULTI-INDEX
+# OR, and dbstat / fts5vocab tables can be renamed.
+# Merged with #89: measured 1,042,684.
+# -24 B (v0.17, ungated correctness): a constant ON beside a RIGHT /
+# FULL JOIN is tested per row (`join_constants_hold`). STATUS.md.
+# +2,280 B (v0.17, #60 last part): the `full` growth, and EXPLAIN QUERY
+# PLAN's nested compounds, view copies' select numbers and one
+# co-routine per window class with its partial sort (`session::eqp`).
+# +56 B (v0.17 fix): a WITHOUT ROWID table's INTEGER PRIMARY KEY is
+# numbered after its UNIQUE sets (`dedupe_sets`).
+# +144 B: merged with main (#67, PR #119), layout.
+# +16 B: merged with main (#67, PR #122), layout.
+# Merged (PR #122): measured 1,047,252.
+# +1,388 B (v0.17 small SQL gaps; STATUS.md): full's +1,052 B, and UPDATE
+# ... FROM / WITH on a view, NEW / OLD names out of a trigger's VALUES, a
+# subquery's aggregate beside a window call, and an alias's subquery
+# moving with its access paths (`remap_expr` for `shift_expr`).
+# +96 B (v0.17, #67): the log scan split from `Wal::recover`, so that
+# `locking` (xl) can rebuild a shared wal-index with it.
+# +580 B (v0.17, rest of #54): a trigger ON a table of an unknown
+# database is refused rather than stored (the ATTACH router now tells
+# which database a statement names), an FTS5 NEAR distance given as a
+# string is an error; codegen around the compiled-out texts.
+# +168 B (v0.17, #65): parameters in a table-valued function's arguments
+# are bound (they read as NULL); a failed ATTACH names the file.
+# Merged (13 parity PRs, #109 to #125): measured 1,035,156.
+ratchet = 1035156
 budget = 1048576
 statics_budget = 8192
 justify_over = 32768
@@ -634,17 +726,80 @@ justify_over = 32768
 # (+14,336 B over #9's figure).
 # -24 B (Bolt): table interior pages measure and write divider
 # varints without a per-cell allocation (bolt_overflow).
+# +64 B (v0.17, #89): a wrong answer fixed ungated: a computed
+# subquery column has no affinity (`Affinity::None`), `json_each` columns
+# compare as BLOB / BINARY table columns, a merged LEFT JOIN keeps a
+# CAST column's affinity.
+# +7,216 B (v0.17, JSON parity): most of max's +4,688 B, and the leaf
+# `json_constraints` (`json_tvf::plan_json_cons`, the IN calls).
+# +15,508 B (v0.17, #55): the `pragma_tables` leaf (the pragma functions
+# as virtual tables running nested PRAGMAs) and the `pragma_settings` leaf
+# (18 pragmas: the reversed access plans, legacy ALTER, column naming,
+# counted writes, trusted_schema). STATUS.md.
+# +9,184 B (v0.17, #99): the `attach_index` leaf (writes of attached
+# and TEMP tables plan their reads of other databases with those
+# databases' indexes and statistics and read them page by page
+# through their own pagers: `session::far`, `FarLink`), FROM
+# subqueries, views and CTEs over other databases' tables flattened,
+# UPDATE ... FROM flattened (`flatten_update`, +496 B)
+# and `max`'s +2,016 B.
 # +32,504 B (v0.17, #67): the `functions` leaf (application-defined
 # scalar, aggregate and window functions: registry, lookup, the REGEXP
 # and MATCH operators, flags, errors; ADR 0010). STATUS.md.
+# Merged with main (#67, PR #119): measured 1,203,652 (+6,872 B over
+# its figure).
+# +38,940 B (v0.17, #96 / #97 / #98): `temp_triggers` across every
+# database (`trigger::xdb`: programs on TEMP and attached tables and
+# views reaching main, the frame that ends all databases together,
+# prepare-time validation, the pin's firing order) and ALTER TABLE's
+# edits of the TEMP schema (`alter::texts`). STATUS.md.
+# Merged: TEMP triggers and ALTER know the functions (+3,476 B past
+# both figures).
 # +128 B (v0.17, #67): `Storage::read_only` (a write to such a database
 # is refused before it starts) and no result columns for a PRAGMA that
 # sets a value. STATUS.md.
+# Merged (PR #122): measured 1,203,796.
 # -64 B (v0.17, #67): a window aggregate's `finish` cannot fail the
 # statement.
 # +7,064 B (v0.17, #67): application-defined collations (`Coll::User`,
 # the closure slots, the schema read again after a change; ADR 0014).
-ratchet = 1203908
-budget = 1310720
+# 1,196,844 -> 1,173,356 (v0.17 file layout): -23,488 B, as full (of
+# which +608 B: `btree::store_in_turn`, as max).
+# +110,808 B (v0.17, #62): the `fts4` leaf (FTS3 / FTS4: tokenizers,
+# options, query language and cursor, segment reader / writer /
+# incremental merge, snippet / offsets / matchinfo, integrity check,
+# fts4aux, fts3tokenize), and max's +968 B. STATUS.md.
+# +2,300 B: the two leaves together (merge): a full-text query and
+# its auxiliary functions keep working beside an application's own
+# `match` or `snippet`, +472 B, and one more variant in each dispatch.
+# Merged with #89: measured 1,196,772.
+# -24 B (v0.17, ungated correctness): a constant ON beside a RIGHT /
+# FULL JOIN is tested per row (`join_constants_hold`). STATUS.md.
+# +17,112 B (v0.17, #60 last part): UNION ALL subqueries flattened into
+# their reader (`session::unfold`), subqueries read backwards, the
+# estimate of enclosing loops (`QLoop`), push-down with propagated
+# constants and into window partitions, windows in the join planner,
+# and the `max` growth. STATUS.md.
+# +64 B (v0.17 fix): a WITHOUT ROWID table's INTEGER PRIMARY KEY is
+# numbered after its UNIQUE sets (`dedupe_sets`).
+# Merged with main (#67, PRs #122 and #128): measured 1,213,964.
+# Merged (PR #128): measured 1,203,740.
+# +7,712 B (v0.17 small SQL gaps; STATUS.md): max's +1,388 B and the
+# `nested_from` leaf (parenthesised joins: the source list in
+# parentheses, the columns' origins, `*` and name lookup through them).
+# +42,700 B (v0.17, #67): the `locking` leaf (SQLite's file locks, the
+# shared `-shm` wal-index, hot-journal recovery beside others, per
+# statement refresh of pages and schema, busy waiting). STATUS.md.
+# +48,652 B (v0.17, rest of #54): the `error_text` leaf, the pin's text
+# and offset for every error (over 200 format strings and their calls,
+# the FTS5 and ALTER wordings, offsets in routed statements).
+# Justified in STATUS.md.
+# +208 B (v0.17, #65): parameters in a table-valued function's arguments
+# are bound (they read as NULL); a failed ATTACH names the file.
+# Merged (13 parity PRs, #109 to #125): measured 1,473,944,
+# +270,036 B on main. Justified in STATUS.md.
+ratchet = 1473944
+# (1.5 MiB since 2026-12-23, 1.25 MiB before: ADR 0004.)
+budget = 1572864
 statics_budget = 8192
 justify_over = 32768

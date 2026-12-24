@@ -25,8 +25,8 @@
    SQLite.
 3. **SQLite's flags.** `DETERMINISTIC` is required in indexes and generated
    columns. `DIRECT_ONLY` refuses a call read from the schema of a database
-   file. `INNOCUOUS` is recorded; it matters only with
-   `PRAGMA trusted_schema = OFF`, which hipp does not have yet.
+   file. With `PRAGMA trusted_schema = OFF` (`pragma_settings`) the schema
+   may call only functions registered `INNOCUOUS`.
 4. **The registry lives with the connection's notes** (`error::note`, ADR
    0008), which every statement arena already points to. So the parser and
    the resolver see it without a new parameter, and attached and TEMP

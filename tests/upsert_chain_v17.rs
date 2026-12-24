@@ -353,7 +353,7 @@ fn compile_option_functions() {
     }
     let got = hipp_script(
         &path,
-        "SELECT sqlite_compileoption_used('THREADSAFE=1'), sqlite_compileoption_used('THREAD'), sqlite_compileoption_used(''), sqlite_compileoption_used('ENABLE_FTS3'), sqlite_compileoption_used(NULL), sqlite_compileoption_used(0)",
+        "SELECT sqlite_compileoption_used('THREADSAFE=1'), sqlite_compileoption_used('THREAD'), sqlite_compileoption_used(''), sqlite_compileoption_used('ENABLE_GEOPOLY'), sqlite_compileoption_used(NULL), sqlite_compileoption_used(0)",
     );
     assert_eq!(got.as_deref(), Ok("0|0|0|0||0\n"));
     let got = hipp_script(
@@ -363,6 +363,8 @@ fn compile_option_functions() {
     assert_eq!(got.as_deref(), Ok("|1|1|1|\n"));
     #[cfg(feature = "fts5")]
     assert!(opts.contains(&"ENABLE_FTS5"));
+    assert_eq!(opts.contains(&"ENABLE_FTS3"), cfg!(feature = "fts4"));
+    assert_eq!(opts.contains(&"ENABLE_FTS4"), cfg!(feature = "fts4"));
     #[cfg(not(feature = "json"))]
     assert!(opts.contains(&"OMIT_JSON"));
     #[cfg(feature = "json")]
