@@ -1862,7 +1862,7 @@ fn subst_cols(e: &mut Expr, place: Place<'_>, f: &mut dyn FnMut(&Expr, Place<'_>
             c,
         ) => {
             subst_cols(a, Place::Left, f);
-            subst_cols(c, Place::Right(&**a), f);
+            subst_cols(c, Place::Right(a), f);
         }
         Expr::Binary(_, a, c) | Expr::Like(a, c, _) => {
             subst_cols(a, Place::Other, f);
