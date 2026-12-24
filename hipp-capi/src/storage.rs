@@ -6,10 +6,11 @@ use core::cell::Cell;
 use core::ffi::{c_int, c_void};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use hipp::storage::{FileError, FileSidecar, MemSidecar, Sidecar, SidecarFile};
+use hipp::storage::{FileError, FileLocks, FileSidecar, MemSidecar, Sidecar, SidecarFile};
 use hipp::{AttachTarget, FileStorage, MemStorage, Storage};
 
 /// The shell's storage: a new file stays empty until something is
@@ -117,11 +118,11 @@ impl Stop {
     }
 }
 
-/// The files open in this process: how many connections only read each,
-/// or -1 for one that may write it. hipp caches pages without checking
-/// whether another connection changed them, so a writer is alone with its
-/// file: another connection is refused as busy, as SQLite refuses one
-/// under `locking_mode = EXCLUSIVE`.
+/// On a system whose file locks hipp does not know (ADR 0012), the files
+/// open in this process: how many connections only read each, or -1 for one
+/// that may write it. Without locks a writer has to be alone with its file:
+/// another connection is refused as busy, as SQLite refuses one under
+/// `locking_mode = EXCLUSIVE`.
 static OPEN: Mutex<BTreeMap<PathBuf, i32>> = Mutex::new(BTreeMap::new());
 
 /// This connection's claim on a file.
@@ -205,12 +206,15 @@ fn open_file(path: &Path, mode: Mode) -> Result<(FileStorage, bool), OpenError> 
 impl Store {
     pub fn file(path: &Path, mode: Mode, stop: Arc<Stop>) -> Result<Self, OpenError> {
         let (f, read_only) = open_file(path, mode)?;
-        let claim = Claim::new(path, read_only).ok_or(OpenError::Busy)?;
+        let claim = match f.locks() {
+            Some(_) => None,
+            None => Some(Claim::new(path, read_only).ok_or(OpenError::Busy)?),
+        };
         Ok(Self {
             medium: Medium::File(LazyFile::new(f, read_only)),
             read_only,
             stop,
-            _claim: Some(claim),
+            _claim: claim,
         })
     }
 
@@ -292,6 +296,21 @@ impl Storage for Store {
         match &self.medium {
             Medium::File(s) => s.file_name(),
             Medium::Mem(s) => s.file_name(),
+        }
+    }
+
+    fn locks(&self) -> Option<Rc<dyn FileLocks>> {
+        match &self.medium {
+            Medium::File(s) => s.locks(),
+            // (This connection's alone.)
+            Medium::Mem(_) => None,
+        }
+    }
+
+    async fn busy_wait(&self, ms: u32) -> bool {
+        match &self.medium {
+            Medium::File(s) => s.busy_wait(ms).await,
+            Medium::Mem(_) => false,
         }
     }
 
@@ -382,6 +401,12 @@ impl SidecarFile for Side {
         match self {
             Self::File(s) => s.existed(),
             Self::Mem(s) => s.existed(),
+        }
+    }
+    fn locks(&mut self) -> Option<Rc<dyn FileLocks>> {
+        match self {
+            Self::File(s) => s.locks(),
+            Self::Mem(_) => None,
         }
     }
     async fn len(&self) -> Result<u64, Fault> {

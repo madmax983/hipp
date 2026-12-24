@@ -67,11 +67,13 @@ flowchart LR
   dependency, in this crate only.
 - **Functions and collations** are kept with the C connection and given to
   the engine each time it opens its own, so registering one does not read the
-  file. While the
-  engine runs, a flag outside the connection's state turns away every call
-  that would touch that state: the engine has it, and a second reference
-  would be undefined behaviour. What a function may read (the counters, the
-  limits) is copied out before the engine starts.
+  file. While the engine runs, a flag outside the connection's state turns
+  away every call that would touch that state: the engine has it, and a second
+  reference would be undefined behaviour. What a function may read (the
+  counters, the limits) is copied out before the engine starts.
+- **Files are shared** as the engine shares them (ADR 0012), with other
+  connections and other processes, SQLite's included. The engine calls the
+  busy handler while it waits for a lock.
 - **Opening is lazy**, as in SQLite: the file is created at once and read
   on first use, so a file that is not a database fails in the first
   statement.
@@ -86,7 +88,6 @@ flowchart LR
 | Update, commit, rollback and WAL hooks | not exported |
 | Online backup, incremental blob I/O | `sqlite3_backup_init()` returns null, `sqlite3_blob_open()` fails |
 | Virtual tables in C, extensions, authorizers, VFSes, custom allocators | registering one fails |
-| Two connections to one file | one that may write has the file to itself in the process: another gets `SQLITE_BUSY`, through its busy handler |
 | A shared cache | `cache=shared` on a memory database fails |
 | Bytecode `EXPLAIN` | an error, as in the engine |
 
@@ -96,9 +97,13 @@ Smaller differences:
   statement starts, at each row, and when a read-only statement reads a page
   from its file. A long computation over cached pages runs to its end.
 - `INSERT ... RETURNING` outside a transaction commits at its first step.
-- `CREATE TABLE` of a table that exists fails in the first
-  `sqlite3_step()`, not in `sqlite3_prepare_v2()`; a `PRAGMA` that sets
-  something does so when stepped.
+- A `PRAGMA` that sets something does so when stepped.
+- A query part-way through holds its read lock until another statement of its
+  connection needs the engine. Its rows are in memory then, and another
+  connection may commit before it ends.
+- Where hipp does not know the system's file locks (ADR 0012 lists those it
+  knows), a connection that may write has the file to itself in its process,
+  and other processes are not kept out.
 - Alternating between statements prepares each again: a loop over two
   statements costs more than it does in SQLite.
 - Of a function's arguments, `sqlite3_value_frombind()` is always 0, and one
@@ -144,9 +149,8 @@ Smaller differences:
 
 - hipp can stand in for `libsqlite3` in programs that stay within the table
   above. Ubuntu's own Python runs on it unchanged: of the 466 tests of
-  Python 3.12's `sqlite3` module, 390 pass and 5 are skipped. Of the 71 that
-  fail, 68 need a feature in the table, one needs `PRAGMA count_changes`,
-  one sets `SQLITE_LIMIT_FUNCTION_ARG`, and one needs FTS4 (it fails on the
-  compared SQLite build too).
+  Python 3.12's `sqlite3` module, 401 pass and 5 are skipped. Of the 60 that
+  fail, 59 need a feature in the table and one sets
+  `SQLITE_LIMIT_FUNCTION_ARG`.
 - Each engine feature that SQLite exposes through C now has a second half: its
   entry points here and a probe.

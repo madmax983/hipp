@@ -94,6 +94,21 @@ enum Busy {
     Ask(BusyFn, *mut c_void),
 }
 
+impl Busy {
+    /// Has the engine wait so for the locks of its files.
+    fn apply(self, conn: &mut Connection<Store>) {
+        match self {
+            Self::Fail => conn.set_busy_timeout(0),
+            Self::Wait(ms) => conn.set_busy_timeout(ms.unsigned_abs()),
+            Self::Ask(f, arg) => conn.set_busy_handler(move |n| {
+                let n = c_int::try_from(n).unwrap_or(c_int::MAX);
+                // SAFETY: the application gave the handler for this use.
+                unsafe { f(arg, n) != 0 }
+            }),
+        }
+    }
+}
+
 /// `sqlite3_trace_v2()`'s and the older trace callbacks.
 #[derive(Clone, Copy)]
 pub enum Trace {
@@ -403,8 +418,8 @@ impl Db {
         }
     }
 
-    /// Waits, as the busy handler says, after `n` earlier waits; false to
-    /// give up.
+    /// Waits for a file that cannot be locked (`storage::Claim`), as the
+    /// busy handler says, after `n` earlier waits; false to give up.
     fn wait(&self, n: c_int) -> bool {
         match self.busy {
             Busy::Fail => false,
@@ -423,6 +438,17 @@ impl Db {
                 d > 0
             }
         }
+    }
+
+    fn set_busy(&mut self, busy: Busy) -> c_int {
+        self.busy = busy;
+        if self.is_open() {
+            match self.engine() {
+                Ok(conn) => busy.apply(conn),
+                Err(e) => return self.fail(e),
+            }
+        }
+        SQLITE_OK
     }
 
     fn ensure_open(&mut self) -> Result<(), Fail> {
@@ -455,6 +481,7 @@ impl Db {
         })?;
         self.functions.register(&mut conn)?;
         self.collations.register(&mut conn)?;
+        self.busy.apply(&mut conn);
         self.conn = Box::into_raw(Box::new(conn));
         Ok(())
     }
@@ -1038,13 +1065,11 @@ db_fns! {
         f: Option<unsafe extern "C" fn(*mut c_void, c_int) -> c_int>,
         arg: *mut c_void
     ) -> c_int, SQLITE_MISUSE, |d| {
-        d.busy = f.map_or(Busy::Fail, |f| Busy::Ask(f, arg));
-        SQLITE_OK
+        d.set_busy(f.map_or(Busy::Fail, |f| Busy::Ask(f, arg)))
     };
     /// Waits up to `ms` for a busy file.
     sqlite3_busy_timeout(ms: c_int) -> c_int, SQLITE_MISUSE, |d| {
-        d.busy = if ms > 0 { Busy::Wait(ms) } else { Busy::Fail };
-        SQLITE_OK
+        d.set_busy(if ms > 0 { Busy::Wait(ms) } else { Busy::Fail })
     };
     /// A no-op, as in SQLite's default build.
     sqlite3_setlk_timeout(ms: c_int, _flags: c_int) -> c_int, SQLITE_MISUSE, |_| {
@@ -1158,9 +1183,17 @@ db_fns! {
             Some(1) => c.temp_db().is_some_and(Connection::in_transaction),
             Some(n) => c.attached_db(n - 2).is_some_and(|(_, a)| a.in_transaction()),
         });
+        let reading = |c: &Connection<Store>| c.in_read_transaction();
+        let locked = || d.peek().is_some_and(|c| match n {
+            None => reading(c)
+                || (0..).map_while(|i| c.attached_db(i)).any(|(_, a)| reading(a)),
+            Some(0) => reading(c),
+            Some(1) => false,
+            Some(n) => c.attached_db(n - 2).is_some_and(|(_, a)| reading(a)),
+        });
         if writing {
             SQLITE_TXN_WRITE
-        } else if n != Some(1) && d.stmts.iter().any(|&s| (*s).reading()) {
+        } else if locked() || (n != Some(1) && d.stmts.iter().any(|&s| (*s).reading())) {
             SQLITE_TXN_READ
         } else {
             SQLITE_TXN_NONE
@@ -1416,6 +1449,41 @@ pub unsafe extern "C" fn hipp_rs_db_config(
     guard(SQLITE_ERROR, || unsafe { with(db, run) })
 }
 
+/// The pages of the main database in memory from `sqlite3_malloc()`, or
+/// null if only their `size` is wanted.
+fn image(d: &mut Db, size_only: bool, size: &dyn Fn(i64)) -> *mut u8 {
+    let Ok(c) = d.engine() else {
+        return ptr::null_mut();
+    };
+    let pager = c.pager_mut();
+    let n = pager.page_count();
+    let page = pager.page_size() as usize;
+    let total = page * n as usize;
+    size(total as i64);
+    if size_only {
+        // SQLITE_SERIALIZE_NOCOPY: there is no copy to lend.
+        return ptr::null_mut();
+    }
+    let out = mem::sqlite3_malloc64(total as u64).cast::<u8>();
+    if out.is_null() {
+        return out;
+    }
+    for i in 0..n {
+        // SAFETY: page `i` of the `n` the block holds.
+        unsafe {
+            let to = out.add(page * i as usize);
+            match block_on(pager.load(i + 1)) {
+                Ok(f) => {
+                    let data = pager.frame_data(f);
+                    ptr::copy_nonoverlapping(data.as_ptr(), to, page.min(data.len()));
+                }
+                Err(_) => ptr::write_bytes(to, 0, page),
+            }
+        }
+    }
+    out
+}
+
 /// The main or an attached database as the bytes of its file.
 ///
 /// # Safety
@@ -1444,31 +1512,17 @@ pub unsafe extern "C" fn sqlite3_serialize(
                 if d.index_of(schema) != Some(0) {
                     return ptr::null_mut();
                 }
-                let Ok(c) = d.engine() else {
+                // (One read of the file for all of its pages.)
+                let ours = d.engine().is_ok_and(|c| !c.in_explicit_transaction());
+                if ours && d.query("BEGIN").is_err() {
                     return ptr::null_mut();
+                }
+                let out = match d.query("SELECT count(*) FROM main.sqlite_schema") {
+                    Ok(_) => image(d, flags & 1 != 0, &set),
+                    Err(_) => ptr::null_mut(),
                 };
-                let pager = c.pager_mut();
-                let n = pager.page_count();
-                let page = pager.page_size() as usize;
-                let total = page * n as usize;
-                set(total as i64);
-                if flags & 1 != 0 {
-                    // SQLITE_SERIALIZE_NOCOPY: there is no copy to lend.
-                    return ptr::null_mut();
-                }
-                let out = mem::sqlite3_malloc64(total as u64).cast::<u8>();
-                if out.is_null() {
-                    return out;
-                }
-                for i in 0..n {
-                    let to = out.add(page * i as usize);
-                    match block_on(pager.load(i + 1)) {
-                        Ok(f) => {
-                            let data = pager.frame_data(f);
-                            ptr::copy_nonoverlapping(data.as_ptr(), to, page.min(data.len()));
-                        }
-                        Err(_) => ptr::write_bytes(to, 0, page),
-                    }
+                if ours {
+                    let _ = d.query("COMMIT");
                 }
                 out
             })

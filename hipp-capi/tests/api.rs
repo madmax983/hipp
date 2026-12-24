@@ -172,7 +172,7 @@ unsafe extern "C" fn thrice(_: *mut c_void, n: c_int) -> c_int {
 }
 
 #[test]
-fn a_file_another_connection_writes_is_busy() {
+fn a_locked_file_is_waited_for() {
     let f = File::new("busy.db");
     let a = Db::open(f.name());
     assert_eq!(
@@ -180,6 +180,8 @@ fn a_file_another_connection_writes_is_busy() {
         SQLITE_OK
     );
     let b = Db::open(f.name());
+    assert_eq!(b.int("SELECT a FROM t"), 7);
+    assert_eq!(a.exec("BEGIN EXCLUSIVE; UPDATE t SET a = 8"), SQLITE_OK);
     assert_eq!(b.exec("SELECT * FROM t"), SQLITE_BUSY);
     assert_eq!(b.message(), "database is locked");
     // The handler is asked until it gives up.
@@ -187,20 +189,46 @@ fn a_file_another_connection_writes_is_busy() {
     unsafe { sqlite3_busy_handler(b.0, Some(thrice), ptr::null_mut()) };
     assert_eq!(b.exec("SELECT * FROM t"), SQLITE_BUSY);
     assert_eq!(ASKED.load(SeqCst), 3);
-    // A timeout waits for the other connection to close.
+    // A timeout waits for the other connection's commit.
+    // SAFETY: as above.
     unsafe { sqlite3_busy_timeout(b.0, 20_000) };
     let wait = std::thread::spawn({
         let a = SendDb(a);
         move || {
             std::thread::sleep(std::time::Duration::from_millis(60));
-            drop(a);
+            let a = a;
+            assert_eq!(a.0.exec("COMMIT"), SQLITE_OK);
         }
     });
-    assert_eq!(b.int("SELECT a FROM t"), 7);
+    assert_eq!(b.int("SELECT a FROM t"), 8);
     wait.join().unwrap();
 }
 
-struct SendDb(#[allow(dead_code)] Db);
+#[test]
+fn threads_add_to_one_file_through_their_own_connections() {
+    const EACH: i64 = 25;
+    let f = File::new("adders.db");
+    let db = Db::open(f.name());
+    assert_eq!(
+        db.exec("CREATE TABLE t(n); INSERT INTO t VALUES(0)"),
+        SQLITE_OK
+    );
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                let db = Db::open(f.name());
+                // SAFETY: a live connection.
+                unsafe { sqlite3_busy_timeout(db.0, 60_000) };
+                for _ in 0..EACH {
+                    assert_eq!(db.exec("UPDATE t SET n = n + 1"), SQLITE_OK);
+                }
+            });
+        }
+    });
+    assert_eq!(db.int("SELECT n FROM t"), 4 * EACH);
+}
+
+struct SendDb(Db);
 // SAFETY: a connection may be used from any thread.
 unsafe impl Send for SendDb {}
 

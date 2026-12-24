@@ -15,6 +15,33 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### SQLite's C interface: shared files (2026-12-24, issue #67, fourth part)
+
+**Built** (ADR 0013; the engine's half is ADR 0012). `hipp-capi`'s storage
+hands the engine the file's locks, so connections share files with each other
+and with other processes. The busy handler or timeout is given to the engine
+when it is set and each time it opens. `sqlite3_serialize()` reads under one
+read transaction. The rule of one writer per process stays only where the
+system's locks are unknown. In the core:
+`Connection::in_read_transaction()`.
+
+**Evidence.** `hipp-capi/probes/locks.c` prints the same on the pin and on
+hipp: two connections in rollback, exclusive and WAL mode, handlers and what
+they are asked, a lock given up while the handler waits, two readers that
+both write, attached files, a schema changed by the other connection, old
+snapshots, checkpoints and closing. `tests/api.rs`: a commit waited for, and
+four threads that add to one row through their own connections. By hand:
+valgrind finds no memory error in the probe, and Python 3.12's `sqlite3`
+tests go from 390 to 401 passing of 466 (60 fail; ADR 0013 says on what),
+two of them thanks to the engine's `count_changes` and FTS4.
+
+**Size.** All four profiles +0: nothing in the core calls the new method.
+
+**Honest gaps.** A query part-way through gives its read lock up when another
+statement of its connection runs. `SQLITE_BUSY_SNAPSHOT` is plain
+`SQLITE_BUSY`, and `PRAGMA busy_timeout` on a connection that has not read
+its file yet is itself refused while the file is locked exclusively.
+
 ### SQLite's C interface: collations (2026-12-24, issue #67, third part)
 
 **Built** (ADR 0013; the engine's half is ADR 0014).
