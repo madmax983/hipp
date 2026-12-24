@@ -125,6 +125,13 @@ pub trait Storage {
     fn is_memory(&self) -> bool {
         false
     }
+    /// The database can only be read (v0.17, #67): a statement that
+    /// writes to it is refused before it starts, as the pin refuses it
+    /// on a file opened read-only.
+    #[cfg(feature = "sql")]
+    fn read_only(&self) -> bool {
+        false
+    }
     /// Open the storage of a database `ATTACH` names (v0.16,
     /// `attach`), or `None` when this kind of storage cannot reach
     /// it (the statement then fails with
@@ -741,6 +748,9 @@ mod file_storage {
         /// `FileStorage::anonymous`): it has no name to show, and it
         /// and its sidecars are removed when the storage is dropped.
         anon: Option<bool>,
+        /// Opened by `open_read_only`.
+        #[cfg_attr(not(feature = "sql"), allow(dead_code))]
+        read_only: bool,
     }
 
     impl FileStorage {
@@ -752,17 +762,36 @@ mod file_storage {
                 .create(true)
                 .truncate(false)
                 .open(&path)?;
+            Ok(FileStorage::named(file, path, false))
+        }
+
+        /// The storage over `file`, opened at `path`.
+        fn named(file: File, path: PathBuf, read_only: bool) -> FileStorage {
             let full = std::fs::canonicalize(&path)
                 .unwrap_or_else(|_| path.clone())
                 .to_string_lossy()
                 .into_owned()
                 .into_bytes();
-            Ok(FileStorage {
+            FileStorage {
                 file,
                 path,
                 full,
                 anon: None,
-            })
+                read_only,
+            }
+        }
+
+        /// Open an existing file for reading only (v0.17, #67): it is
+        /// never created, and a statement that writes to it fails with
+        /// `SQLITE_READONLY` before it starts.
+        ///
+        /// # Errors
+        ///
+        /// When the file does not exist or cannot be read.
+        pub fn open_read_only(path: impl Into<PathBuf>) -> Result<FileStorage, FileError> {
+            let path = path.into();
+            let file = File::open(&path)?;
+            Ok(FileStorage::named(file, path, true))
         }
 
         /// A private database in a fresh file of the system's
@@ -797,6 +826,7 @@ mod file_storage {
                             path,
                             full: std::vec::Vec::new(),
                             anon: Some(memory),
+                            read_only: false,
                         });
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -906,6 +936,10 @@ mod file_storage {
         }
         fn file_name(&self) -> &[u8] {
             &self.full
+        }
+        #[cfg(feature = "sql")]
+        fn read_only(&self) -> bool {
+            self.read_only
         }
         #[cfg(feature = "sql")]
         fn is_memory(&self) -> bool {
