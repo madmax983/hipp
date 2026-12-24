@@ -1239,3 +1239,27 @@ evaluates the ON clause for each pair of rows: O(n²).
 dhat, n=400: 4,407,417 blocks / 483,241,231 B, peak 524,352 B.
 Checksums: 746646 / 1585799 / 3507206, the same as SQLite 3.54.1's
 (apsw) over the same data.
+
+### After: each source's rows by the key its ON clause compares
+
+At a source's first loop, `join_step` sorts the positions of its rows
+(already in memory) by the column the ON clause compares
+(`query::on_key`). Every later combination binary-searches them. The
+rows found are visited in their old order and still pass the whole ON
+clause, so results, order and match flags are unchanged. A term that can
+fail ahead of the equality, a subquery in the ON clause, or a TEXT /
+no-affinity pairing the key cannot express keeps the whole read.
+
+| n   | Ir before     | Ir after    | Δ Ir        |
+|-----|---------------|-------------|-------------|
+| 200 | 481,559,785   | 53,071,897  | **-88.98%** |
+| 400 | 1,821,294,242 | 103,369,574 | **-94.32%** |
+| 800 | 7,094,555,877 | 222,572,060 | **-96.86%** |
+
+Doubling n multiplied the cost by 3.8 to 3.9; it is now 1.9 to 2.2.
+dhat, n=400: 4,407,417 → 118,634 blocks (**-97.3%**), 483,241,231 →
+50,590,915 B (**-89.5%**), peak unchanged at 524,352 B. Checksums are
+unchanged.
+
+Small joins do not pay for it: 300 runs of a correlated FULL JOIN of two
+3-row tables go from 119,755,630 to 115,172,177 Ir (whole CLI run).

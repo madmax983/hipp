@@ -6258,6 +6258,76 @@ pub(crate) fn index_probe_aff(key: &RExpr, val: &RExpr) -> Option<Option<Affinit
     }
 }
 
+/// The term of ON clause `on` that finds a source's matching rows
+/// by key (v0.17, `planner`): `(key, value, affinity, collation)` of a
+/// `key = value` whose key is a column or the rowid of the source
+/// at slot `base` / rowid source `src`, and whose value reads only
+/// what lies before it. `affinity` converts both sides as `adjust_cmp`
+/// does. A row the term rejects must have no other effect, so every
+/// term ahead of it compares plain columns, which cannot fail;
+/// an ON clause with a subquery or an integer literal operand, which
+/// are not evaluated left to right, has none.
+#[cfg(feature = "planner")]
+pub(crate) fn on_key(
+    on: &RExpr,
+    base: usize,
+    src: usize,
+) -> Option<(&RExpr, &RExpr, Option<Affinity>, Coll)> {
+    // A column, a literal, or USING's coalesce() of them.
+    fn plain(e: &RExpr) -> bool {
+        match e {
+            RExpr::Column(..) | RExpr::Rowid(_) | RExpr::Literal(_) => true,
+            RExpr::Scalar(ScalarFn::Coalesce, a) => a.iter().all(plain),
+            _ => false,
+        }
+    }
+    fn before(e: &RExpr, base: usize, src: usize) -> bool {
+        match e {
+            RExpr::Column(s, ..) => *s < base,
+            RExpr::Rowid(s) => *s < src,
+            RExpr::Scalar(_, a) => a.iter().all(|x| before(x, base, src)),
+            _ => true,
+        }
+    }
+    if has_sub(on) {
+        return None;
+    }
+    let mut terms: AVec<&RExpr> = AVec::new();
+    and_terms(on, &mut terms);
+    if terms.iter().any(|t| int_lit(t).is_some()) {
+        return None;
+    }
+    for t in terms.iter() {
+        let RExpr::Binary(op, l, r) = t else {
+            return None;
+        };
+        if !is_cmp_op(*op) || !plain(l) || !plain(r) {
+            return None;
+        }
+        if *op != BinOp::Eq {
+            continue;
+        }
+        for (k, v) in [(l, r), (r, l)] {
+            let own = matches!(&**k, RExpr::Column(s, ..) if *s >= base)
+                || matches!(&**k, RExpr::Rowid(s) if *s >= src);
+            if !own || !before(v, base, src) {
+                continue;
+            }
+            let aff = match (cmp_class(k), cmp_class(v)) {
+                (CmpClass::Numeric, _) | (_, CmpClass::Numeric) => Some(Affinity::Numeric),
+                (CmpClass::Text, CmpClass::None) => Some(Affinity::Text),
+                (CmpClass::None, CmpClass::Text) => continue,
+                _ => None,
+            };
+            let coll = binary_coll(l, r);
+            if coll != Coll::Unknown {
+                return Some((k, v, aff, coll));
+            }
+        }
+    }
+    None
+}
+
 /// Whether `e` has a TEXT comparison affinity of its own (v0.17,
 /// `planner`): against a FROM subquery's affinity-less column
 /// (`SQLITE_AFF_NONE`) it makes the comparison TEXT, which the pin's

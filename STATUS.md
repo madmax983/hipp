@@ -15,6 +15,29 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### Performance: RIGHT / FULL JOIN by key (2026-12-24, Bolt)
+
+**Built** (leaf `planner`). A RIGHT / FULL JOIN in the FROM clause leaves
+every source without an access path, and `join_step` compared every pair
+of rows. Now `query::on_key` picks an `=` term of a source's ON clause and
+`session::join::on_span` binary-searches the positions of its rows sorted
+by that key, built at the source's first loop. The rows found keep their
+scan order and still pass the whole clause.
+
+**Evidence.** `examples/bolt_reconcile` (new): instructions -89.0% / -94.3%
+/ -96.9% at n = 200 / 400 / 800, allocations -97.3% at n=400
+(`docs/perf-baselines.md`). `tests/right_join_keys_v17.rs` compares the
+keyed rows with the whole read's, in order, and with the pin's. 57,600
+random statements (2 to 4 sources, mixed types, collations, NULLs,
+UTF-16, subqueries) printed the same bytes before and after.
+
+**Size.** tiny and full +0, max -8 B (layout), xl +2,388 B.
+
+**Honest gaps.** EXPLAIN QUERY PLAN still says SCAN where the pin searches
+an index, and an unordered query's rows keep hipp's order. An equality in
+the WHERE clause, one behind a term that can fail, and `IS` are not used.
+Profiles without `planner` still compare every pair.
+
 ### SQLite's C interface: functions (2026-12-24, issue #67, second part)
 
 **Built** (ADR 0013; the engine's half is ADR 0010).

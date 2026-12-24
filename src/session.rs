@@ -15370,6 +15370,8 @@ impl<'c, S: Storage> Statement<'c, S> {
             matched: right_match_flags(sources, src_rows),
             #[cfg(feature = "planner")]
             bloom: AVec::new(),
+            #[cfg(feature = "planner")]
+            on_ix: join::on_indexes(sources),
         };
         self.join_step(sources, filter, src_rows, 0, outer.clone(), &mut st, out)
             .await?;
@@ -15510,8 +15512,35 @@ impl<'c, S: Storage> Statement<'c, S> {
                 }
                 _ => rows,
             };
+            // The rows whose key the ON clause accepts, in the order a
+            // whole read gives them; each still passes the clause.
+            #[cfg(feature = "planner")]
+            let span = match (st.on_ix.as_mut_slice().get_mut(idx), &sp.on) {
+                (Some(ix), Some(on)) => self.on_span(ix, rows.as_slice(), on, &acc)?,
+                _ => None,
+            };
+            #[cfg(feature = "planner")]
+            let each = {
+                let (lo, hi) = span.unwrap_or((0, rows.len()));
+                lo..hi
+            };
+            #[cfg(not(feature = "planner"))]
+            let each = rows.iter().enumerate();
             let mut any = false;
-            for (ri, (vals, rowid)) in rows.iter().enumerate() {
+            for at in each {
+                #[cfg(not(feature = "planner"))]
+                let (ri, (vals, rowid)) = at;
+                #[cfg(feature = "planner")]
+                let ri = match st.on_ix.as_slice().get(idx) {
+                    Some(Some(Some(ix))) if span.is_some() => {
+                        ix.as_slice().get(at).map_or(usize::MAX, |k| k.1)
+                    }
+                    _ => at,
+                };
+                #[cfg(feature = "planner")]
+                let Some((vals, rowid)) = rows.as_slice().get(ri) else {
+                    break;
+                };
                 let mut acc2 = acc.clone();
                 for v in vals.iter() {
                     acc2.vals.push(v.clone());
@@ -18499,6 +18528,11 @@ struct JoinState {
     matched: AVec<AVec<bool>>,
     #[cfg(feature = "planner")]
     bloom: AVec<Option<AVec<u8>>>,
+    /// Beside a RIGHT / FULL JOIN, where no source has an access path:
+    /// each source's rows by the key its ON clause compares, built at
+    /// its first loop. Empty for any other join.
+    #[cfg(feature = "planner")]
+    on_ix: AVec<Option<join::OnIndex>>,
 }
 
 /// Per-source "matched" flags for a join's RIGHT / FULL

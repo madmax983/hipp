@@ -157,7 +157,96 @@ pub(crate) fn auto_span(
     (lo, hi.max(lo))
 }
 
+/// The rows of one source of a RIGHT / FULL JOIN by the key its ON
+/// clause compares (`query::on_key`): each row's converted key and its
+/// position, in key order and by position within a key, without the
+/// NULL keys, which equal nothing. `None`: such a source is read whole.
+pub(crate) type OnIndex = Option<AVec<(OwnedValue, usize)>>;
+
+/// The unbuilt `OnIndex` of each source of a FROM clause with a RIGHT /
+/// FULL JOIN; of any other FROM clause, none: its sources have access
+/// paths of their own. Nor of one with a table-valued function whose
+/// rows change with the sources before it.
+pub(crate) fn on_indexes(sources: &[SourcePlan]) -> AVec<Option<OnIndex>> {
+    #[cfg(any(feature = "json", feature = "vtab"))]
+    if sources
+        .iter()
+        .any(|s| s.tvf & crate::query::TVF_LATERAL != 0)
+    {
+        return AVec::new();
+    }
+    if !sources.iter().any(|s| s.kind.pads_left()) {
+        return AVec::new();
+    }
+    sources.iter().map(|_| None).collect()
+}
+
+/// Build the `OnIndex` of `rows` for the source at slot `base`.
+fn on_index(
+    rows: &[(AVec<OwnedValue>, Option<i64>)],
+    on: &RExpr,
+    base: usize,
+    src: usize,
+    enc: crate::record::TextEnc,
+) -> OnIndex {
+    let (key, _, aff, coll) = crate::query::on_key(on, base, src)?;
+    let mut out: AVec<(OwnedValue, usize)> = AVec::new();
+    for (ri, (vals, rowid)) in rows.iter().enumerate() {
+        let v = match key {
+            RExpr::Column(slot, ..) => vals.as_slice().get(slot.checked_sub(base)?)?.clone(),
+            _ => rowid.map_or(OwnedValue::Null, OwnedValue::Integer),
+        };
+        match v {
+            OwnedValue::Null => continue,
+            // (A subquery's TEXT column holding a number: `adjust_cmp`
+            // converts it only against a string.)
+            OwnedValue::Integer(_) | OwnedValue::Real(_)
+                if aff == Some(crate::record::Affinity::Text) =>
+            {
+                return None;
+            }
+            v => out.push((crate::query::probe_value(v, aff), ri)),
+        }
+    }
+    crate::arena::sort_by(out.as_mut_slice(), &mut |a, b| {
+        crate::record::compare_coll_in(&a.0.as_value(), &b.0.as_value(), coll, enc)
+    });
+    Some(out)
+}
+
 impl<'c, S: Storage> Statement<'c, S> {
+    /// Where `ix` holds the rows whose key equals that of the joined
+    /// row `row`, which ends before slot `base`; `ix` is built from
+    /// `rows` at the first call. `None`: every row has to be compared.
+    pub(super) fn on_span(
+        &self,
+        ix: &mut Option<OnIndex>,
+        rows: &[(AVec<OwnedValue>, Option<i64>)],
+        on: &RExpr,
+        row: &RowData,
+    ) -> Result<Option<(usize, usize)>, S::Error> {
+        let (base, src) = (row.vals.len(), row.rowids.len());
+        let enc = self.conn.pager.text_enc();
+        let Some(ix) = ix.get_or_insert_with(|| on_index(rows, on, base, src, enc)) else {
+            return Ok(None);
+        };
+        let Some((_, val, aff, coll)) = crate::query::on_key(on, base, src) else {
+            return Ok(None);
+        };
+        let v = crate::query::eval::<S::Error>(val, &Ctx::of(row).with(&self.conn.env))?;
+        let v = crate::query::probe_value(v, aff);
+        if matches!(v, OwnedValue::Null) {
+            return Ok(Some((0, 0)));
+        }
+        let cmp = |k: &(OwnedValue, usize)| {
+            crate::record::compare_coll_in(&k.0.as_value(), &v.as_value(), coll, enc)
+        };
+        let ix = ix.as_slice();
+        let lo = ix.partition_point(|k| cmp(k) == core::cmp::Ordering::Less);
+        let hi = ix.partition_point(|k| cmp(k) != core::cmp::Ordering::Greater);
+        Ok(Some((lo, hi)))
+    }
+
     /// An automatic index's probe for the row `row`: each key's value,
     /// converted by the comparison's affinity; `None` when a NULL
     /// meets `=` (no row compares equal to it).

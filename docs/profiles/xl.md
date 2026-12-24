@@ -96,6 +96,11 @@ sqlite> SELECT count(*) FROM product p CROSS JOIN orders o WHERE o.product = p.i
 
 When the WHERE constrains that table alone, the automatic index is partial.
 
+Beside a RIGHT or FULL JOIN no source is searched through an index, and the
+plan shows a SCAN of each. The scanned rows are still found by the column
+the ON or USING clause compares, so such a join does not compare every pair
+of rows.
+
 ## A VALUES list in a join
 
 A multi-row `VALUES` in FROM is a source like a table: the planner places

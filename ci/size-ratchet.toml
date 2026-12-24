@@ -441,7 +441,8 @@ justify_over = 16384
 # +184 B (v0.17, #67): `Storage::read_only` (a write to such a database
 # is refused before it starts) and no result columns for a PRAGMA that
 # sets a value. STATUS.md.
-ratchet = 1042460
+# -8 B (Bolt): layout, from the join loop's `planner` form.
+ratchet = 1042452
 budget = 1048576
 statics_budget = 8192
 justify_over = 32768
@@ -640,7 +641,10 @@ justify_over = 32768
 # sets a value. STATUS.md.
 # -64 B (v0.17, #67): a window aggregate's `finish` cannot fail the
 # statement.
-ratchet = 1196844
+# +2,388 B (Bolt): beside a RIGHT / FULL JOIN a source's rows are found
+# by the key its ON clause compares, not compared pair by pair
+# (bolt_reconcile instructions -94.3% at n=400, O(n^2) -> O(n log n)).
+ratchet = 1199232
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768
