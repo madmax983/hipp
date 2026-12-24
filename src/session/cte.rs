@@ -37,7 +37,7 @@
 
 use super::*;
 use crate::arena::ABytes;
-use crate::error::ParseKind;
+use crate::error::{Nm, ParseKind, says};
 use crate::sql::{
     CompoundOp, Cte, CteUse, FromSource, JoinKind, M10d, RecMark, UpsertAction, With,
 };
@@ -581,9 +581,14 @@ impl Expander<'_> {
             } => {
                 let n = handle_bytes(self.arena, *table);
                 if self.catalog.find(self.ca, n).is_none()
-                    && self.catalog.find_view(self.ca, n).is_some()
+                    && let Some(v) = self.catalog.find_view(self.ca, n)
                 {
-                    return Err(schema_err(SchemaKind::IsView));
+                    return Err(says!(
+                        self.arena,
+                        IsView,
+                        "cannot modify {} because it is a view",
+                        Nm(handle_bytes(self.ca, v.name))
+                    ));
                 }
                 for row in rows.as_mut_slice() {
                     for e in row.as_mut_slice() {
@@ -689,7 +694,12 @@ impl Expander<'_> {
                 .skip(i + 1)
                 .any(|d| eq_ci(handle_bytes(self.arena, d.name), n))
             {
-                return Err(schema_err(SchemaKind::DuplicateCteName));
+                return Err(says!(
+                    self.arena,
+                    DuplicateCteName,
+                    "duplicate WITH table name: {}",
+                    Nm(n)
+                ));
             }
         }
         let mut busy = AVec::new();
@@ -1273,6 +1283,8 @@ impl Expander<'_> {
             // the statement.
             if self.returning && f.cte.is_none() {
                 f.cte = Some(Box::new(CteUse {
+                    #[cfg(feature = "error_text")]
+                    name: f.table,
                     columns: AVec::new(),
                     rec: RecMark::None,
                     view: false,
@@ -1523,7 +1535,12 @@ impl Expander<'_> {
     fn view<E>(&mut self, f: &mut FromSource, v: &crate::schema::ViewDef) -> Result<(), E> {
         let name = handle_bytes(self.ca, v.name);
         if self.views.iter().any(|n| eq_ci(n.as_slice(), name)) {
-            return Err(schema_err(SchemaKind::CircularView));
+            return Err(says!(
+                self.arena,
+                CircularView,
+                "view {} is circularly defined",
+                Nm(name)
+            ));
         }
         self.enter::<E>()?;
         let parsed =
@@ -1558,6 +1575,8 @@ impl Expander<'_> {
         }
         f.derived = Some(Box::new(select));
         f.cte = Some(Box::new(CteUse {
+            #[cfg(feature = "error_text")]
+            name: self.arena.alloc_copy_handle(name)?,
             columns: columns.unwrap_or_default(),
             rec: RecMark::None,
             view: true,
@@ -1590,6 +1609,22 @@ impl Expander<'_> {
             let mat = frame.ids.as_slice().get(ci).copied().unwrap_or(0);
             (cte.clone(), busy, mat)
         };
+        #[cfg(feature = "error_text")]
+        {
+            let n = handle_bytes(self.arena, cte.name);
+            let _: Error<E> = match busy {
+                Busy::Free => Error::Unsupported,
+                Busy::Circular => {
+                    says!(
+                        self.arena,
+                        CircularReference,
+                        "circular reference: {}",
+                        Nm(n)
+                    )
+                }
+                Busy::MultiRec => self.many_refs(n),
+            };
+        }
         match busy {
             Busy::Free => {}
             Busy::Circular => return Err(schema_err(SchemaKind::CircularReference)),
@@ -1642,6 +1677,8 @@ impl Expander<'_> {
         }
         f.derived = Some(Box::new(body));
         f.cte = Some(Box::new(CteUse {
+            #[cfg(feature = "error_text")]
+            name: cte.name,
             columns: cte.columns,
             rec: match split {
                 Some(split) => RecMark::Body { split, id },
@@ -1657,6 +1694,15 @@ impl Expander<'_> {
             grp: 0,
         }));
         Ok(())
+    }
+
+    fn many_refs<E>(&self, name: &[u8]) -> Error<E> {
+        says!(
+            self.arena,
+            RecursiveReferences,
+            "multiple references to recursive table: {}",
+            Nm(name)
+        )
     }
 
     fn set_busy(&mut self, fi: usize, ci: usize, b: Busy) {
@@ -1701,7 +1747,7 @@ impl Expander<'_> {
                     .filter(|s| is_ref(s, name, self.arena))
                     .count();
                 if refs > 1 {
-                    return Err(schema_err(SchemaKind::RecursiveReferences));
+                    return Err(self.many_refs(name));
                 }
                 if refs == 0 {
                     break;
@@ -1715,6 +1761,8 @@ impl Expander<'_> {
                             return Err(schema_err(SchemaKind::NestedTooDeep));
                         }
                         s.cte = Some(Box::new(CteUse {
+                            #[cfg(feature = "error_text")]
+                            name: s.table,
                             columns: AVec::new(),
                             rec: RecMark::Ref { id },
                             view: false,
@@ -2283,6 +2331,25 @@ impl<S: Storage> Connection<S> {
         match cte {
             Some(c) if !c.columns.is_empty() => {
                 if c.columns.len() != plan.width() {
+                    #[cfg(feature = "error_text")]
+                    {
+                        let (n, want) = (Nm(handle_bytes(arena, c.name)), c.columns.len());
+                        let got = plan.width();
+                        return Err(if c.view {
+                            says!(
+                                arena,
+                                ColumnCountMismatch,
+                                "expected {want} columns for '{n}' but got {got}"
+                            )
+                        } else {
+                            says!(
+                                arena,
+                                ColumnCountMismatch,
+                                "table {n} has {got} values for {want} columns"
+                            )
+                        });
+                    }
+                    #[cfg(not(feature = "error_text"))]
                     return Err(schema_err(SchemaKind::ColumnCountMismatch));
                 }
                 let mut out = AVec::new();
@@ -2410,7 +2477,7 @@ impl<S: Storage> Connection<S> {
                 }
                 let (mut p, kk) = self.plan_subquery_keyed(core, arena, scope)?;
                 if p.width() != width {
-                    return Err(schema_err(SchemaKind::ColumnCountMismatch));
+                    return Err(compound_width(arena, *op, false));
                 }
                 if recursive {
                     // The pin checks only the rightmost SELECT

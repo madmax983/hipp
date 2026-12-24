@@ -15,6 +15,81 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### Parity: the rest of the error messages (2026-12-22, issue #54)
+
+**Built** (new `xl` leaf `error_text`, implies `sql`; ADR 0008's
+amendment). `Connection::error_message` / `error_offset` give the pin's
+`sqlite3_errmsg()` / `sqlite3_error_offset()` at the sites that gave a
+plain message: column and value counts, STRICT types, `[db.]name` as
+written or as routed (`main.t`, `temp.t`, `aux.t`), result-term and
+row-value errors, aggregate and window misuse, parser errors that are
+not a syntax error, ALTER's `error in <kind> x [after ...]: ...`,
+trigger, foreign-key, WITH, PRAGMA, ATTACH, collation, JSON path,
+printf / date, virtual-table, FTS5 (configuration and query) and R*Tree
+errors, and `RAISE()`. A statement routed to the TEMP or an attached
+database reports offsets in the caller's text (`Notes::set_outer`). CREATE
+TABLE / INDEX / VIEW of a taken name now fails at prepare under the leaf.
+
+**Fixed on the way.** `CREATE TRIGGER ... ON nosuch.t` (no such
+database) was stored (`attach`). `REINDEX nosuch.x` is
+`UnknownDatabase`, not `ReindexTarget` (same result code). An FTS5
+`NEAR(a b, "3")` was accepted.
+
+Beside `functions`: a misused application-defined aggregate is named, and
+an expression planned where it stands in a CREATE is still the schema's
+for DIRECTONLY (`Notes::set_rule`). `f(1) FILTER (...)` of an unknown `f`
+is an unknown function, and `sum(*)` a wrong argument count (in every
+profile).
+
+**Evidence.** Of 896 probed statements (435 of them the main list, where
+277 differed on main), 70 still differ in message, offset or in whether
+they fail, most of them probes that lack a set-up statement in one of the
+two engines. `tests/fixtures/error_text_v17.tsv` holds the 759 statements
+that agree, with the 3.54.1 amalgamation's message and offset (through
+apsw 3.54.1.0); `tests/error_text_v17.rs` runs each on hipp, and each on
+the pin's shell. Also there: a note never outlives its error, routed
+offsets, the trigger fix. `hipp-cli/tests/cli_v17_errors.rs` compares the
+shell's lines, context included, with the pin's byte for byte.
+`tests/error_names_v17.rs`' four gaps are full matches under the leaf.
+`cargo test --workspace` against the pin (3.54.1 built from its GitHub
+source with `xtask/src/oracle.rs`'s options): all green, after
+`tests/query.rs` took the duplicate view's error at prepare.
+
+**Size.** tiny -16 B, full +176 B, max +580 B (the
+trigger and REINDEX fixes, codegen), xl +48,652 B. Justification for xl: over
+200 messages, each a format string and its call; the leaf is past what
+`max` has left (6 KB), so it is xl's, which stays 65 KB inside its
+1.25 MiB budget. Two helpers
+that parsed with an error type of `()` had added a second copy of the
+parser (24 KB); they use the caller's now.
+
+**Honest gaps.**
+- Offsets: an out-of-range ORDER BY term has none; a cross-database name
+  in a trigger body has one the pin lacks; statements with a TEMP keyword
+  have none. `full` and `max` also place a name in JOIN ON, which the pin
+  does not, and name a CHECK that starts with a quoted name by its whole
+  text (`"a"<>7`, the pin: `a`).
+- Another text: dropping the last ordinary column beside generated ones
+  (the pin: `must have at least one non-generated column`).
+- Another text: `CREATE INDEX i ON x.t(a)` and `main.x.*` (the token named
+  in the syntax error), `unknown function: f()` in an added CHECK (a
+  generated column that calls it is refused, the pin adds it),
+  `highlight(1, 2) FILTER (...)`, an aggregate in VACUUM INTO / ATTACH / DEFAULT, the hint for a
+  name holding a quote (`"it""s"`), `CREATE VIEW` reading a database that
+  does not exist, `CREATE INDEX temp.i`, `CREATE TRIGGER ... ON temp.t`,
+  writes to dbstat, `pragma_foreign_key_check()`, `PRAGMA
+  x.integrity_check(t)` for a table of another database, and the order of
+  two errors in one CREATE TABLE.
+- Accepted where the pin refuses: `UNIQUE(a,(a))`, `ON CONFLICT DO UPDATE
+  SET` of a generated column, ADD COLUMN `b AS (b)`. Refused where the pin
+  accepts: `VALUES(sum(1))` of one row, `INSERT` into a table whose VIRTUAL column calls `date('now')`
+  (the pin fails when it is read).
+- Refused where the pin accepts: ALTER TABLE beside a trigger that calls
+  an unknown function (the pin's rename does not resolve functions).
+- Phase: a module argument's error and ALTER's `after add column` errors
+  come from `prepare` in hipp and from the first `step` on the pin; a
+  foreign key mismatch from `PRAGMA foreign_key_check` the reverse.
+
 ### Parity: application-defined collations (2026-12-22, issue #67, one part)
 
 **Built** (in the `functions` leaf; ADR 0014). `src/collation.rs`:
@@ -449,8 +524,7 @@ says on what).
 (the engine cannot be re-entered; two of the Python tests do it).
 `sqlite3_value_frombind()`, pointer values, auxiliary data across rows and
 one definition per encoding are as ADR 0013 lists.
-`SQLITE_LIMIT_FUNCTION_ARG` is stored and not enforced, and "too many
-arguments on function" leaves out the name.
+`SQLITE_LIMIT_FUNCTION_ARG` is stored and not enforced.
 
 ### Fix: automatic index names of WITHOUT ROWID tables (2026-12-22)
 
@@ -610,9 +684,6 @@ kinds are matched). About 2.7% of xl's code, inside its 1.25 MiB budget.
   function that counts its calls, or `random()`, shows it.
 - A table with a generated column whose function is missing cannot be read
   at all; the pin reads its other columns.
-- "misuse of aggregate function" and "unable to use function in the
-  requested context" leave out the name, as for built-in functions. An
-  aggregate in VALUES is `Unsupported` where the pin says misuse.
 - No `sqlite3_get_auxdata`, and an aggregate's result carries no subtype.
   When a statement fails, a running aggregate is dropped, not finished.
 - The rest of #67 is separate (custom collations: the next unit up).
@@ -1256,7 +1327,8 @@ inline, not through a wrapper future: wrapping `step` overflowed the
 layout depth of the embassy example's task, and a wrapper cost tiny
 168 to 320 B.)
 
-**Honest gaps.**
+**Honest gaps** (closed in `xl` by `error_text`, 2026-12-22; they stand
+in `full` and `max`).
 - A schema qualifier the router or parser dropped is missing: `DROP TABLE
   main.x`, `SELECT * FROM temp.x` (routed to TEMP), `main.t.b`, and an
   unknown schema (`nosuch.t` gives the plain `no such table`).

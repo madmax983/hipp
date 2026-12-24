@@ -126,6 +126,19 @@ struct Walker<'x> {
     found: Option<AVec<(ABytes, ABytes)>>,
 }
 
+/// Note the reference `unknown` refused.
+#[cfg(feature = "error_text")]
+pub(crate) fn note_unknown(arena: &Arena, q: &[u8], name: &[u8]) {
+    use crate::error::Nm;
+    let _: Error<()> = crate::error::says!(
+        arena,
+        UnknownColumn,
+        "no such column: {}.{}",
+        Nm(q),
+        Nm(name)
+    );
+}
+
 fn unknown<E>() -> Error<E> {
     Error::Schema {
         kind: SchemaKind::UnknownColumn,
@@ -155,7 +168,13 @@ impl Walker<'_> {
         if self.shadowed(q) {
             return Ok(None);
         }
-        let Some(r) = ref_value::<E>(self.b, q, handle_bytes(self.arena, name))? else {
+        let n = handle_bytes(self.arena, name);
+        let r = ref_value::<E>(self.b, q, n);
+        #[cfg(feature = "error_text")]
+        if r.is_err() {
+            note_unknown(self.arena, q, n);
+        }
+        let Some(r) = r? else {
             return Ok(None);
         };
         let name = Some(alloc::boxed::Box::new(name));

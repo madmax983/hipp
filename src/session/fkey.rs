@@ -49,6 +49,7 @@
 //!   before dropping when that leaves immediate violations.
 
 use super::*;
+use crate::error::{Nm, Qn, says};
 use crate::record::{Affinity, Coll, KeyOrder};
 use crate::sql::ast::{BinOp, Expr, Literal};
 use alloc::rc::Rc;
@@ -189,10 +190,16 @@ fn violation<E>() -> Error<E> {
     }
 }
 
-fn mismatch<E>() -> Error<E> {
-    Error::Schema {
-        kind: SchemaKind::ForeignKeyMismatch,
-    }
+/// Table `child`'s key does not fit table `parent`.
+#[inline(always)]
+fn mismatch<E>(env: &crate::query::Env, child: &[u8], parent: &[u8]) -> Error<E> {
+    says!(
+        env.notes,
+        ForeignKeyMismatch,
+        "foreign key mismatch - \"{}\" referencing \"{}\"",
+        Nm(child),
+        Nm(parent)
+    )
 }
 
 /// A table's columns as the checks read its rows.
@@ -555,17 +562,21 @@ impl<S: Storage> Connection<S> {
                     continue;
                 }
                 if self.catalog.find_view(ca, ptab).is_some() {
-                    return Err(mismatch());
+                    return Err(mismatch(&self.env, handle_bytes(ca, t.name), ptab));
                 }
-                return Err(Error::Schema {
-                    kind: SchemaKind::UnknownTable,
-                });
+                let db = if self.is_temp { &b"temp"[..] } else { b"main" };
+                return Err(says!(
+                    self.env.notes,
+                    UnknownTable,
+                    "no such table: {}",
+                    Qn(Some(db), ptab)
+                ));
             };
             let Some((index, ccols, pcols)) = self.fk_locate(t, p, f, &sc) else {
                 if ignore {
                     continue;
                 }
-                return Err(mismatch());
+                return Err(mismatch(&self.env, handle_bytes(ca, t.name), ptab));
             };
             out.child.push(Fk {
                 id: (t.root, fi),
@@ -608,6 +619,13 @@ impl<S: Storage> Connection<S> {
                             }
                         }
                         if !modified(named.as_slice(), assigned, rowid_set, t.rowid_alias) {
+                            // (Noted now: the check after the loop
+                            // knows no names.)
+                            let _: Error<S::Error> = mismatch(
+                                &self.env,
+                                handle_bytes(ca, c.name),
+                                handle_bytes(&sc, f.table),
+                            );
                             unusable = true;
                             continue;
                         }
@@ -616,7 +634,11 @@ impl<S: Storage> Connection<S> {
                     {
                         continue;
                     }
-                    return Err(mismatch());
+                    return Err(mismatch(
+                        &self.env,
+                        handle_bytes(ca, c.name),
+                        handle_bytes(&sc, f.table),
+                    ));
                 };
                 if let Event::Update(assigned, rowid_set) = ev {
                     if !modified(pcols.as_slice(), assigned, rowid_set, t.rowid_alias) {
@@ -669,7 +691,9 @@ impl<S: Storage> Connection<S> {
             }
         }
         if unusable && required {
-            return Err(mismatch());
+            return Err(Error::Schema {
+                kind: SchemaKind::ForeignKeyMismatch,
+            });
         }
         // An UPDATE that changes no key checks none — not even a
         // self-referencing key (the pin's `sqlite3FkRequired`; v0.16
@@ -868,7 +892,7 @@ impl<S: Storage> Connection<S> {
                 match self.catalog.find(ca, ptab) {
                     None => {
                         if self.catalog.find_view(ca, ptab).is_some() {
-                            return Err(mismatch());
+                            return Err(mismatch(&self.env, name.as_slice(), ptab));
                         }
                         let mut ccols = AVec::new();
                         for h in f.from.iter() {
@@ -884,8 +908,9 @@ impl<S: Storage> Connection<S> {
                         keys.push((parent, ccols, None));
                     }
                     Some(p) => {
-                        let (index, ccols, pcols) =
-                            self.fk_locate(t, p, f, &sc).ok_or_else(mismatch)?;
+                        let (index, ccols, pcols) = self
+                            .fk_locate(t, p, f, &sc)
+                            .ok_or_else(|| mismatch(&self.env, name.as_slice(), ptab))?;
                         keys.push((
                             parent,
                             ccols,

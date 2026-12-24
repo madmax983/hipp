@@ -29,6 +29,7 @@
 
 use super::*;
 use crate::arena::ABytes;
+use crate::error::{Nm, Qn, says};
 use crate::pager::{be_u32, put_be_u32};
 #[cfg(feature = "indexes")]
 use crate::record::compare_coll;
@@ -171,7 +172,7 @@ impl<S: Storage> Connection<S> {
             Ast::Vacuum { schema, into } => {
                 let temp = match schema {
                     None => false,
-                    Some(h) => self.schema_is_temp(handle_bytes(arena, *h))?,
+                    Some(h) => self.schema_is_temp(arena, *h)?,
                 };
                 match (temp, into) {
                     (true, None) => Maint::Nothing,
@@ -203,15 +204,14 @@ impl<S: Storage> Connection<S> {
 
     /// `main` → false, `temp` → true, anything else the pin's
     /// "unknown database".
-    fn schema_is_temp(&self, s: &[u8]) -> Result<bool, S::Error> {
+    fn schema_is_temp(&self, arena: &Arena, s: ABytes) -> Result<bool, S::Error> {
+        let s = handle_bytes(arena, s);
         if eq_ci(s, b"main") {
             Ok(false)
         } else if eq_ci(s, b"temp") {
             Ok(true)
         } else {
-            Err(Error::Schema {
-                kind: SchemaKind::UnknownDatabase,
-            })
+            Err(unknown_db(arena, s))
         }
     }
 
@@ -241,7 +241,14 @@ impl<S: Storage> Connection<S> {
         };
         let n = handle_bytes(arena, name);
         match schema {
-            Some(s) if !eq_ci(handle_bytes(arena, s), b"main") => return Err(fail),
+            Some(s) if !eq_ci(handle_bytes(arena, s), b"main") => {
+                let s = handle_bytes(arena, s);
+                return Err(if eq_ci(s, b"temp") {
+                    fail
+                } else {
+                    unknown_db(arena, s)
+                });
+            }
             Some(_) => {}
             None => {
                 if let Some(c) = Coll::lookup(n, arena) {
@@ -282,10 +289,13 @@ impl<S: Storage> Connection<S> {
             // here, they are the TEMP database's own statements.
             None if eq_ci(n, b"temp") => return Err(Error::Unsupported),
             None => {}
-            Some(s) if self.schema_is_temp(handle_bytes(arena, s))? => {
-                return Err(Error::Schema {
-                    kind: SchemaKind::UnknownTable,
-                });
+            Some(s) if self.schema_is_temp(arena, s)? => {
+                return Err(says!(
+                    arena,
+                    UnknownTable,
+                    "no such table: {}",
+                    Qn(Some(b"temp"), n)
+                ));
             }
             Some(_) => {}
         }
@@ -301,10 +311,12 @@ impl<S: Storage> Connection<S> {
         } else if Catalog::is_schema_name(n) {
             Ok(Analyze::Table(copy_vec(b"sqlite_master")))
         } else {
-            Err(crate::error::named_err!(
+            Err(crate::error::named_q!(
                 arena,
                 UnknownTable,
-                b"no such table: ",
+                "no such table: ",
+                self,
+                name,
                 n
             ))
         }
@@ -533,9 +545,11 @@ impl<S: Storage> Statement<'_, S> {
                 let name = match self.eval_row_sub(&e, &RowData::empty()).await? {
                     OwnedValue::Text(t) => t,
                     _ => {
-                        return Err(Error::Schema {
-                            kind: SchemaKind::VacuumTarget,
-                        });
+                        return Err(says!(
+                            self.conn.env.notes,
+                            VacuumTarget,
+                            "non-text filename"
+                        ));
                     }
                 };
                 self.vacuum(Some(name.as_slice())).await?
@@ -584,10 +598,13 @@ impl<S: Storage> Statement<'_, S> {
         Ok(())
     }
 
-    fn no_such_savepoint() -> Error<S::Error> {
-        Error::Schema {
-            kind: SchemaKind::NoSuchSavepoint,
-        }
+    fn no_such_savepoint(&self, name: &[u8]) -> Error<S::Error> {
+        says!(
+            self.conn.env.notes,
+            NoSuchSavepoint,
+            "no such savepoint: {}",
+            Nm(name)
+        )
     }
 
     /// `RELEASE name`: closes the newest savepoint so named and
@@ -599,7 +616,7 @@ impl<S: Storage> Statement<'_, S> {
             .conn
             .pager
             .sp_find(name)
-            .ok_or_else(Self::no_such_savepoint)?;
+            .ok_or_else(|| self.no_such_savepoint(name))?;
         if level == 0 && self.conn.pager.sp_starts_txn(0) {
             // Outstanding deferred foreign-key violations fail it,
             // everything staying open (`foreign_keys`).
@@ -631,7 +648,7 @@ impl<S: Storage> Statement<'_, S> {
             .conn
             .pager
             .sp_find(name)
-            .ok_or_else(Self::no_such_savepoint)?;
+            .ok_or_else(|| self.no_such_savepoint(name))?;
         if let Err(e) = self.conn.pager.sp_rollback(level).await {
             let _ = self.conn.pager.rollback().await;
             self.conn.explicit_txn = false;

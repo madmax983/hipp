@@ -458,13 +458,18 @@ sees the same thing:
   constraint failed: t.a`, `CHECK constraint failed: a > 0`, `table t
   already exists`), or `not an error` after a call that succeeded.
   `Statement::error_message()` is the same text while the statement
-  still borrows the connection. Where hipp does not know a name (a
-  schema qualifier it dropped, `main.t`), the message is the error's own
-  text, never another object's name.
+  still borrows the connection. With `error_text` (`xl`) every other error
+  reads as SQLite's too (`table t has 2 columns but 1 values were
+  supplied`, `no such table: main.t`, a trigger's `RAISE()` message).
+  Without it, where hipp does not know a name (a schema qualifier it
+  dropped, `main.t`), the message is the error's own text, never another
+  object's name.
 - `db.error_offset()` (`full` and up) is SQLite's `sqlite3_error_offset()`:
   the byte offset in the prepared SQL of a parse error's token, or of the
   function or column name `prepare` could not resolve (`no such
-  function: f`, `no such column: t.b`), else `None`.
+  function: f`, `no such column: t.b`), else `None`. With `error_text`
+  (`xl`) every error SQLite places has its offset, also in a statement
+  that runs on the TEMP or an attached database.
 - `e.message()`, and `Display` (`{e}`), are the error's own text: the
   errors carry no strings (they are plain values, in every profile), so
   where SQLite names an object they stop before the name (`no such

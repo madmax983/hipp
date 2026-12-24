@@ -6,7 +6,7 @@ hipp = { git = "https://github.com/madmax983/hipp" }   # default features: std +
 hipp = { git = "https://github.com/madmax983/hipp", default-features = false, features = ["xl"] }
 ```
 
-**Budget:** 1.25 MiB of code on thumbv7em (ratchet 1,203,476 B). `no_std`.
+**Budget:** 1.25 MiB of code on thumbv7em (ratchet 1,245,496 B). `no_std`.
 It is the default profile.
 **Example:** [`examples/xl.rs`](../../examples/xl.rs).
 
@@ -15,6 +15,7 @@ cargo run --example xl --no-default-features --features xl
 ```
 
 xl is [max](max.md) plus the five leaves that do not fit max's 1 MiB
+xl is [max](max.md) plus the leaves that do not fit max's 1 MiB
 (ADR 0004):
 
 | feature | adds |
@@ -28,6 +29,8 @@ xl is [max](max.md) plus the five leaves that do not fit max's 1 MiB
 | `pragma_settings` | the settings pragmas max refuses: `trusted_schema`, `count_changes`, `reverse_unordered_selects`, `automatic_index`, `legacy_alter_table`, `full_column_names` / `short_column_names`, `default_cache_size` and the stored-only ones |
 | `nested_from` | parenthesised joins in a FROM clause: `a LEFT JOIN (b JOIN c USING (id)) ON ...`, `(a, b)`, `(t) AS x`, nested to any depth |
 | `json_constraints` | `FROM json_each WHERE json = X`: the JSON table-valued functions take their arguments from constraints on their hidden columns |
+
+| `error_text` | SQLite's full error messages and error offsets, for every error (max names only missing and duplicate objects and failed constraints) |
 | `functions` | SQL functions the application defines: scalar, aggregate and window ones, in place of a built-in one if it likes, the REGEXP operator, and collating sequences |
 | `locking` | several connections on one database file at once, in one process or many, SQLite's included: its file locks, its shared `-shm` wal-index, busy timeout and handler |
 
@@ -705,6 +708,31 @@ Linux, Android, macOS and Windows, and `MemStorage::connect` does in memory.
 Other storage, and builds without `locking`, allow one connection per file,
 as in [max](max.md#write-ahead-logging-wal).
 
+## Error messages (`error_text`)
+
+`Connection::error_message()` and `error_offset()` answer as
+`sqlite3_errmsg()` and `sqlite3_error_offset()` do. max gives the full text
+for missing and duplicate names and for UNIQUE, NOT NULL and CHECK failures;
+xl gives it for the rest too, and names an object's database as SQLite does.
+
+```text
+sqlite> INSERT INTO pair VALUES (1)
+Error: table pair has 2 columns but 1 values were supplied (1 SQLITE_ERROR)
+sqlite> INSERT INTO pair VALUES ('x', 2)
+Error: cannot store TEXT value in INT column pair.a (3091 SQLITE_CONSTRAINT_DATATYPE)
+sqlite> SELECT * FROM main.missing
+Error: no such table: main.missing (1 SQLITE_ERROR)
+sqlite> SELECT a, b FROM pair ORDER BY 3
+Error: 1st ORDER BY term out of range - should be between 1 and 2 (1 SQLITE_ERROR)
+sqlite> SELECT sum(count(*)) FROM pair
+Error: misuse of aggregate function count() (1 SQLITE_ERROR)
+sqlite> ALTER TABLE pair DROP COLUMN a
+Error: error in view pairs after drop column: no such column: a (1 SQLITE_ERROR)
+```
+
+Without the feature the same errors have the same kind and result code, and
+a shorter message that names nothing (`ORDER BY term out of range`).
+
 ## Known differences
 
 With `locking`, `PRAGMA journal_mode` reads the file, so it answers the mode
@@ -720,6 +748,11 @@ A deterministic function called with constants runs once per row, where
 SQLite runs it once per statement. A GROUP BY term, or the argument of a
 min() / max(), may be computed twice for a row. Only a function that counts
 its calls can tell.
+
+A few messages still differ: see "Parity: the rest of the error messages" in
+[`STATUS.md`](../../STATUS.md). hipp has no double-quoted strings, so an
+unknown `"name"` is an error with SQLite's hint (`should this be a string
+literal in single-quotes?`), where SQLite's default build reads a string.
 
 xl's plans follow SQLite 3.54.1's planner. Remaining differences are listed
 in [`STATUS.md`](../../STATUS.md) under each unit's "Still open".

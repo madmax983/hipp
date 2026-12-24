@@ -463,6 +463,8 @@ impl<S: Storage> Connection<S> {
             }
             let u = f.cte.get_or_insert_with(|| {
                 Box::new(CteUse {
+                    #[cfg(feature = "error_text")]
+                    name: f.table,
                     columns: AVec::new(),
                     rec: RecMark::None,
                     view: false,

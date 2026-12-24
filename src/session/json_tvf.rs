@@ -36,9 +36,12 @@ impl<S: Storage> Connection<S> {
         let nargs = s.args.as_ref().map_or(0, |a| a.len());
         // The pin's "too many arguments on json_each() - max 2".
         if nargs > 2 {
-            return Err(Error::Schema {
-                kind: SchemaKind::WrongArgumentCount,
-            });
+            return Err(crate::error::says!(
+                arena,
+                WrongArgumentCount,
+                "too many arguments on {}() - max 2",
+                crate::error::Nm(handle_bytes(arena, s.table))
+            ));
         }
         let mut cols = AVec::new();
         let mut names = AVec::new();
@@ -788,8 +791,15 @@ impl<S: Storage> Statement<'_, S> {
         for (i, v) in args.as_mut_slice().iter_mut().enumerate() {
             crate::query::json_arg16(v, |i| i < 2, i, self.conn.pager.text_enc());
         }
-        crate::json::tvf_rows(sp.tvf & 7, args.as_slice(), need, &self.conn.env.json_docs)
-            .map_err(|kind| Error::Schema { kind })
+        crate::json::tvf_rows(sp.tvf & 7, args.as_slice(), need, &self.conn.env.json_docs).map_err(
+            |kind| {
+                #[cfg(feature = "error_text")]
+                if let Some(p) = args.as_slice().get(1) {
+                    crate::query::note_json_path(&self.conn.env.notes, p, kind);
+                }
+                Error::Schema { kind }
+            },
+        )
     }
 
     /// `json_tvf_rows` where an argument is an IN constraint's values

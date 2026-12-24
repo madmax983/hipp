@@ -38,11 +38,15 @@ sql,triggers,attach
 sql,temp_triggers
 sql,nested_from
 sql,attach_index
+sql,error_text
+sql,triggers,foreign_keys,error_text
+max,error_text
 sql,functions
 sql,window,json,functions
 sql,functions,vm
 sql,locking
 std,sql,locking
+max,error_text,functions
 sql,indexes,expr_index,planner
 query,vm
 sql,vm

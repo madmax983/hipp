@@ -29,6 +29,7 @@
 //!   pin shell's defensive mode.
 
 use super::*;
+use crate::error::{Nm, says};
 use crate::query::{
     RefRange, SourceDesc, SubPlan, TVF_LATERAL, TVF_VTAB, and_terms, expr_refs_range,
 };
@@ -383,11 +384,16 @@ impl<S: Storage> Connection<S> {
     /// table (v0.16 review fix: the pin's "object name reserved for
     /// internal use"; hipp created `t_content` beside a contentless
     /// fts5 table `t`).
-    pub(super) fn shadow_name_free(&self, name: &[u8]) -> Result<(), S::Error> {
+    pub(super) fn shadow_name_free(&self, arena: &Arena, name: &[u8]) -> Result<(), S::Error> {
         // `writable_schema` lifts it, as the pin shell's `.dump`
         // replay (defensive mode off) does.
         if !self.prag.writable_schema && self.catalog.shadow_reserved(&self.catalog_arena, name) {
-            return Err(vt_err(SchemaKind::ReservedName));
+            return Err(crate::error::says!(
+                arena,
+                ReservedName,
+                "object name reserved for internal use: {}",
+                crate::error::Nm(name)
+            ));
         }
         Ok(())
     }
@@ -475,10 +481,21 @@ impl<S: Storage> Connection<S> {
         // (the pin's "too many arguments on X - max N").
         let nargs = s.args.as_ref().map_or(0, |a| a.len());
         if nargs > tab.hidden_cols().len() {
-            return Err(vt_err(SchemaKind::WrongArgumentCount));
+            return Err(says!(
+                arena,
+                WrongArgumentCount,
+                "too many arguments on {}() - max {}",
+                Nm(n),
+                tab.hidden_cols().len()
+            ));
         }
-        if matches!(s.indexed, Some(crate::sql::IndexHint::By(_))) {
-            return Err(vt_err(SchemaKind::UnknownIndex));
+        if let Some(crate::sql::IndexHint::By(ix)) = s.indexed {
+            return Err(says!(
+                arena,
+                UnknownIndex,
+                "no such index: {}",
+                Nm(handle_bytes(arena, ix))
+            ));
         }
         let mut cols = AVec::new();
         let mut names = AVec::new();
@@ -1158,11 +1175,12 @@ impl<S: Storage> Connection<S> {
             && self.catalog.taken(ca, t).is_some()
             && !(what == 0 && self.prag.writable_schema)
         {
-            return Err(vt_err(if what == 1 {
-                SchemaKind::ShadowNoDrop
+            let n = Nm(t);
+            return Err(if what == 1 {
+                says!(arena, ShadowNoDrop, "table {n} may not be dropped")
             } else {
-                SchemaKind::ShadowReadOnly
-            }));
+                says!(arena, ShadowReadOnly, "table {n} may not be modified")
+            });
         }
         let Some(v) = self.catalog.find_vtab(ca, t) else {
             return Ok(None);
@@ -1178,14 +1196,38 @@ impl<S: Storage> Connection<S> {
                     tab: Some(tab),
                 }))))
             }
-            2 | 4 => Err(vt_err(SchemaKind::VtabNotIndexable)),
+            4 => Err(says!(
+                arena,
+                VtabNotIndexable,
+                "cannot create triggers on virtual tables"
+            )),
+            2 => Err(vt_err(SchemaKind::VtabNotIndexable)),
             #[cfg(any(feature = "rtree", feature = "fts5"))]
             3 if matches!(ast, Ast::AlterRename { .. }) => self.plan_vtab_rename(arena, ast, t, v),
+            #[cfg(feature = "error_text")]
+            3 if matches!(ast, Ast::AlterDropColumn { .. }) => Err(says!(
+                arena,
+                VtabNotAlterable,
+                "cannot drop column from virtual table \"{}\"",
+                Nm(t)
+            )),
+            #[cfg(feature = "error_text")]
+            3 if matches!(ast, Ast::AlterRenameColumn { .. }) => Err(says!(
+                arena,
+                VtabNotAlterable,
+                "cannot rename columns of virtual table \"{}\"",
+                Nm(t)
+            )),
             3 => Err(vt_err(SchemaKind::VtabNotAlterable)),
             _ => {
                 let tab = v.tab.clone().map_err(vt_err)?;
                 if !tab.module.writable() {
-                    return Err(vt_err(SchemaKind::VtabReadOnly));
+                    return Err(says!(
+                        arena,
+                        VtabReadOnly,
+                        "table {} may not be modified",
+                        Nm(t)
+                    ));
                 }
                 #[cfg(feature = "fts4")]
                 let tab = self.ft3_complete(t, tab)?;
@@ -1232,8 +1274,8 @@ impl<S: Storage> Connection<S> {
             return Err(vt_err(SchemaKind::VtabNotAlterable));
         }
         let new = handle_bytes(arena, *to);
-        reserved_name::<S::Error>(new)?;
-        self.shadow_name_free(new)?;
+        reserved_name::<S::Error>(arena, new)?;
+        self.shadow_name_free(arena, new)?;
         let ca = &self.catalog_arena;
         for sfx in core::iter::once(b"" as &[u8]).chain(sfxs.iter().copied()) {
             let mut n = copy_vec(new);
@@ -1257,18 +1299,38 @@ impl<S: Storage> Connection<S> {
         args: &AVec<crate::arena::ABytes>,
         text: crate::arena::ABytes,
     ) -> Result<Plan, S::Error> {
-        reserved_name::<S::Error>(name)?;
+        reserved_name::<S::Error>(arena, name)?;
         let ca = &self.catalog_arena;
         match self.catalog.taken(ca, name) {
-            Some(true) => return Err(vt_err(SchemaKind::DuplicateIndex)),
+            Some(true) => {
+                return Err(says!(
+                    arena,
+                    DuplicateIndex,
+                    "there is already an index named {}",
+                    Nm(name)
+                ));
+            }
             Some(false) if if_not_exists => return Ok(Plan::Vtab(Box::new(VtPlan::Noop))),
-            Some(false) => return Err(vt_err(SchemaKind::DuplicateTable)),
+            Some(false) => {
+                return Err(says!(
+                    @at name;
+                    arena,
+                    DuplicateTable,
+                    "{} {} already exists",
+                    if self.catalog.find_view(ca, name).is_some() {
+                        "view"
+                    } else {
+                        "table"
+                    },
+                    Nm(name)
+                ));
+            }
             None => {}
         }
-        self.shadow_name_free(name)?;
+        self.shadow_name_free(arena, name)?;
         let m = Module::lookup(module)
             .filter(|m| m.creatable())
-            .ok_or(vt_err(SchemaKind::NoSuchModule))?;
+            .ok_or_else(|| says!(arena, NoSuchModule, "no such module: {}", Nm(module)))?;
         let mut spans: AVec<&[u8]> = AVec::new();
         for a in args.iter() {
             spans.push(handle_bytes(arena, *a));
@@ -1281,7 +1343,11 @@ impl<S: Storage> Connection<S> {
         {
             return Ok(Plan::Vtab(Box::new(VtPlan::Refused(z))));
         }
-        let tab = tab.map_err(vt_err)?;
+        let tab = tab.map_err(|k| {
+            #[cfg(feature = "error_text")]
+            crate::vtab::note_connect(arena, m, name, spans.as_slice(), k);
+            vt_err(k)
+        })?;
         #[cfg(feature = "fts4")]
         let tab = match self.ft3_connect(name, tab)? {
             Ok(t) => t,
@@ -1297,7 +1363,7 @@ impl<S: Storage> Connection<S> {
             #[cfg(not(feature = "attach"))]
             let attached = false;
             if !(eq_ci(d, b"main") || eq_ci(d, b"temp") || attached) {
-                return Err(vt_err(SchemaKind::UnknownDatabase));
+                return Err(says!(arena, UnknownDatabase, "no such database: {}", Nm(d)));
             }
         }
         // The shadow tables xCreate makes must be free (v0.16 review
@@ -1308,7 +1374,12 @@ impl<S: Storage> Connection<S> {
             let mut n = copy_vec(name);
             n.extend_from_slice(sfx);
             if self.catalog.taken(ca, n.as_slice()).is_some() {
-                return Err(vt_err(SchemaKind::DuplicateTable));
+                return Err(says!(
+                    arena,
+                    DuplicateTable,
+                    "table \"{}\" already exists",
+                    Nm(n.as_slice())
+                ));
             }
         }
         let mut stored = copy_vec(b"CREATE VIRTUAL TABLE ");

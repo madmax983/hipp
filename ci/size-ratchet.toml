@@ -33,7 +33,9 @@
 # 77,480 -> 77,340 (v0.17 file layout): -140 B, the page editor and balancer are ports of
 # btree.c (ADR 0011); tiny leaves out the freeblock search and in-place
 # page edit.
-ratchet = 77340
+# -16 B (v0.17, rest of #54): codegen shift; `error_text`'s texts
+# compile out.
+ratchet = 77324
 # Hard gate (SPEC §4.1): 128 KiB.
 budget = 131072
 # Engine statics (.data + .bss, minus the demo's caller-supplied heap).
@@ -250,7 +252,10 @@ justify_over = 4096
 # SELECT writing row by row, CREATE TABLE AS's placeholder row, NUL text
 # as a number, compound ORDER BY expressions, `IN ((SELECT ..) + 0, ..)`,
 # aggregates over a subquery owned further out, unread FROM subqueries.
-ratchet = 508184
+# +176 B (v0.17, rest of #54): `REINDEX nosuch.x` names the unknown
+# database's error; the rest is codegen around sites whose texts
+# compile out without `error_text`.
+ratchet = 508312
 budget = 524288
 statics_budget = 8192
 justify_over = 16384
@@ -511,7 +516,11 @@ justify_over = 16384
 # moving with its access paths (`remap_expr` for `shift_expr`).
 # +96 B (v0.17, #67): the log scan split from `Wal::recover`, so that
 # `locking` (xl) can rebuild a shared wal-index with it.
-ratchet = 1032900
+# +580 B (v0.17, rest of #54): a trigger ON a table of an unknown
+# database is refused rather than stored (the ATTACH router now tells
+# which database a statement names), an FTS5 NEAR distance given as a
+# string is an error; codegen around the compiled-out texts.
+ratchet = 1033368
 budget = 1048576
 statics_budget = 8192
 justify_over = 32768
@@ -759,7 +768,11 @@ justify_over = 32768
 # +42,700 B (v0.17, #67): the `locking` leaf (SQLite's file locks, the
 # shared `-shm` wal-index, hot-journal recovery beside others, per
 # statement refresh of pages and schema, busy waiting). STATUS.md.
-ratchet = 1392480
+# +48,652 B (v0.17, rest of #54): the `error_text` leaf, the pin's text
+# and offset for every error (over 200 format strings and their calls,
+# the FTS5 and ALTER wordings, offsets in routed statements).
+# Justified in STATUS.md.
+ratchet = 1434068
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768

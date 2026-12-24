@@ -94,16 +94,15 @@ impl<S: Storage> Connection<S> {
             srcs.push(src);
             ScopeGroup::new(srcs, offsets.clone(), 0)
         };
-        let check = |r: &RExpr, part: &str| -> Result<(), S::Error> {
+        #[cfg_attr(not(feature = "error_text"), allow(unused_variables))]
+        let check = |e: &crate::sql::Expr, r: &RExpr, part: &str| -> Result<(), S::Error> {
             if crate::query::has_sub(r) {
                 return Err(Error::Schema {
                     kind: SchemaKind::SubqueryInIndex,
                 });
             }
             if crate::query::has_agg(r) {
-                return Err(Error::Schema {
-                    kind: SchemaKind::MisusedAggregate,
-                });
+                return Err(crate::query::agg_misuse(arena, e, &[], false));
             }
             #[cfg(feature = "window")]
             if crate::window::has_win(r) {
@@ -112,6 +111,14 @@ impl<S: Storage> Connection<S> {
                 });
             }
             if crate::query::any_scalar(r, &crate::query::ScalarFn::varies_in_schema) {
+                #[cfg(feature = "error_text")]
+                {
+                    crate::rules::note_nondet(e, arena, part);
+                    return Err(Error::Schema {
+                        kind: SchemaKind::NonDeterministic,
+                    });
+                }
+                #[cfg(not(feature = "error_text"))]
                 return Err(crate::error::named(
                     arena,
                     SchemaKind::NonDeterministic,
@@ -136,12 +143,17 @@ impl<S: Storage> Connection<S> {
         let pred = match filter {
             None => None,
             Some(text) => {
-                let owned = copy_vec(text);
-                let e =
-                    crate::sql::parser::parse_expr_text::<S::Error>(owned.as_slice(), arena, lim)?;
+                let e = crate::rules::parse_rule::<S::Error>(text, arena, lim)?;
+                #[cfg(feature = "error_text")]
+                crate::rules::note_subquery(
+                    &e,
+                    arena,
+                    SchemaKind::SubqueryInIndex,
+                    "partial index WHERE clauses",
+                );
                 let cur = scope(handle_bytes(ca, t.name), t.has_rowid());
                 let r = resolve_scoped::<S::Error>(&e, arena, &cur, &[], &mut refuse)?;
-                check(&r, "partial index WHERE clauses")?;
+                check(&e, &r, "partial index WHERE clauses")?;
                 Some(r)
             }
         };
@@ -151,16 +163,29 @@ impl<S: Storage> Connection<S> {
                 out.push(None);
                 continue;
             };
-            let owned = copy_vec(text);
-            let e = crate::sql::parser::parse_expr_text::<S::Error>(owned.as_slice(), arena, lim)?;
+            let e = crate::rules::parse_rule::<S::Error>(text, arena, lim)?;
+            #[cfg(feature = "error_text")]
+            crate::rules::note_subquery(
+                &e,
+                arena,
+                SchemaKind::SubqueryInIndex,
+                "index expressions",
+            );
             if qualified(&e) {
+                #[cfg(feature = "error_text")]
+                crate::rules::note_dot(
+                    &e,
+                    arena,
+                    SchemaKind::QualifiedIndexColumn,
+                    "index expressions",
+                );
                 return Err(Error::Schema {
                     kind: SchemaKind::QualifiedIndexColumn,
                 });
             }
             let cur = scope(b"", false);
             let mut r = resolve_scoped::<S::Error>(&e, arena, &cur, &[], &mut refuse)?;
-            check(&r, "index expressions")?;
+            check(&e, &r, "index expressions")?;
             if let RExpr::Collate(inner, _) = r {
                 r = *inner;
             }
@@ -217,15 +242,25 @@ pub(super) fn ext_key<E>(
     // Index expressions are "pure" for the date and time functions.
     #[cfg(feature = "datetime")]
     let ctx = ctx.pure();
+    let note = |e: Error<E>| {
+        #[cfg(all(feature = "error_text", feature = "datetime"))]
+        crate::rules::note_impure(
+            &e,
+            env,
+            x.pred.iter().chain(x.exprs.iter().flatten()),
+            "an index",
+        );
+        e
+    };
     if let Some(p) = &x.pred
-        && !crate::query::cond::<E>(p, &ctx)?
+        && !crate::query::cond::<E>(p, &ctx).map_err(note)?
     {
         return Ok(None);
     }
     let mut key = AVec::new();
     for (i, c) in cols.iter().enumerate() {
         key.push(match x.exprs.as_slice().get(i) {
-            Some(Some(e)) => crate::query::eval::<E>(e, &ctx)?,
+            Some(Some(e)) => crate::query::eval::<E>(e, &ctx).map_err(note)?,
             _ => match c.col {
                 Some(i) if Some(i) != x.rowid_alias => {
                     rec.get(i).cloned().unwrap_or(OwnedValue::Null)

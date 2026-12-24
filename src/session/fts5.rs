@@ -21,6 +21,7 @@
 
 use super::vtab::VtPlan;
 use super::*;
+use crate::error::{Nm, says};
 use crate::fts5::aux::{AuxRow, AuxTab, Slot};
 use crate::fts5::config::{Config, Content, Runtime};
 use crate::fts5::expr::Expr as FtExpr;
@@ -335,7 +336,7 @@ impl<S: Storage> Connection<S> {
             if eq_ci(n, b"rowid") || eq_ci(n, b"oid") || eq_ci(n, b"_rowid_") {
                 return Ok(Target::Rowid);
             }
-            Err(ft_err(SchemaKind::UnknownColumn))
+            Err(no_such_col(arena, ast, name, n))
         };
         let mut ret = AVec::new();
         let (conflict, kind, multi) = match ast {
@@ -369,13 +370,20 @@ impl<S: Storage> Connection<S> {
                 let mut planner = self.sub_planner(arena);
                 for row in rows.iter() {
                     if row.len() != targets.len() && !(row.is_empty() && columns.is_none()) {
-                        return Err(ft_err(SchemaKind::ColumnCountMismatch));
+                        return Err(width_err!(
+                            arena,
+                            columns.is_some(),
+                            Qn(None, name),
+                            targets.len(),
+                            row.len(),
+                            rows.as_slice(),
+                        ));
                     }
                     let mut out = AVec::new();
                     for e in row.iter() {
                         let r = resolve_scoped::<S::Error>(e, arena, &cur, &[], &mut planner)?;
                         if has_agg(&r) {
-                            return Err(ft_err(SchemaKind::MisusedAggregate));
+                            return Err(agg_unsupported(arena, e, &[], false));
                         }
                         out.push(r);
                     }
@@ -385,7 +393,14 @@ impl<S: Storage> Connection<S> {
                     Some(s) => {
                         let p = self.plan_subquery(s, arena, &[])?;
                         if p.result_names.len() != targets.len() {
-                            return Err(ft_err(SchemaKind::ColumnCountMismatch));
+                            return Err(width_err!(
+                                arena,
+                                columns.is_some(),
+                                Qn(None, name),
+                                targets.len(),
+                                p.result_names.len(),
+                                &[] as &[AVec<crate::sql::Expr>],
+                            ));
                         }
                         Some(Box::new(p))
                     }
@@ -1886,7 +1901,11 @@ impl<S: Storage> Statement<'_, S> {
                 .await?
                 .is_some()
             {
-                return Err(ft_err(SchemaKind::UniqueViolation));
+                return Err(says!(
+                    self.conn.env.notes,
+                    UniqueViolation,
+                    "constraint failed"
+                ));
             }
             let mut v = AVec::new();
             v.push(Value::Null);
@@ -2244,7 +2263,7 @@ impl<S: Storage> Statement<'_, S> {
                 }
                 (Some(o), None) => {
                     if contentless && !cfg.contentless_delete {
-                        return Err(ft_err(SchemaKind::Fts5Contentless));
+                        return Err(self.contentless("DELETE from", t));
                     }
                     self.ft_delete(t, &rt, st, o, None).await?;
                     self.conn.env.note_change();
@@ -2269,7 +2288,7 @@ impl<S: Storage> Statement<'_, S> {
                 (Some(o), Some((rid, vals, _, _))) => {
                     #[cfg(not(feature = "fts5_delete"))]
                     if contentless {
-                        return Err(ft_err(SchemaKind::Fts5Contentless));
+                        return Err(self.contentless("UPDATE", t));
                     }
                     #[cfg(feature = "fts5_delete")]
                     if contentless {
@@ -2294,7 +2313,7 @@ impl<S: Storage> Statement<'_, S> {
                             continue;
                         }
                         if !cfg.contentless_delete {
-                            return Err(ft_err(SchemaKind::Fts5Contentless));
+                            return Err(self.contentless("UPDATE", t));
                         }
                         if unset > 0 {
                             return Err(ft_err(SchemaKind::Fts5ContentlessSubset));
@@ -2355,6 +2374,17 @@ impl<S: Storage> Statement<'_, S> {
         o: i64,
     ) -> Result<(), S::Error> {
         self.ft_delete(t, rt, st, o, None).await
+    }
+
+    /// A write (`what`) contentless table `t` does not take.
+    #[inline(always)]
+    fn contentless(&self, what: &str, t: &Tab) -> Error<S::Error> {
+        says!(
+            self.conn.env.notes,
+            Fts5Contentless,
+            "cannot {what} contentless fts5 table: {}",
+            Nm(t.name.as_slice())
+        )
     }
 
     /// `fts5SpecialInsert`.
@@ -2735,10 +2765,31 @@ impl<S: Storage> Statement<'_, S> {
                     }
                     let q = crate::fts5::aux::text_of(&v).unwrap_or_default();
                     if q.as_slice().first() == Some(&b'*') {
+                        #[cfg(feature = "error_text")]
+                        {
+                            let z = q.as_slice().get(1..).unwrap_or_default();
+                            let z = z.trim_ascii_start();
+                            let n = z.iter().position(|c| *c == b' ').unwrap_or(z.len());
+                            self.conn.env.notes.say(
+                                crate::error::Key::Unsupported,
+                                None,
+                                format_args!(
+                                    "unknown special query: {}",
+                                    Nm(z.get(..n).unwrap_or_default())
+                                ),
+                            );
+                        }
                         return Err(Error::Unsupported);
                     }
                     let e = FtExpr::parse(q.as_slice(), &cfg, (col < ncol).then_some(col))
-                        .map_err(|e| ft_err(expr_kind(e)))?;
+                        .map_err(|e| {
+                            let kind = expr_kind(e);
+                            #[cfg(feature = "error_text")]
+                            FtExpr::fault(q.as_slice(), &cfg, &|text| {
+                                self.conn.env.notes.say(kind.into(), None, text);
+                            });
+                            ft_err(kind)
+                        })?;
                     expr = Some(match expr.take() {
                         Some(x) => x.and(e),
                         None => e,
@@ -3114,7 +3165,12 @@ impl<S: Storage> Statement<'_, S> {
         let (name, args) = crate::fts5::config::parse_rank(text.as_slice())
             .ok_or(ft_err(SchemaKind::Fts5Command))?;
         if !eq_ci(name.as_slice(), b"bm25") {
-            return Err(ft_err(SchemaKind::UnknownFunction));
+            return Err(says!(
+                self.conn.env.notes,
+                UnknownFunction,
+                "no such function: {}",
+                Nm(name.as_slice())
+            ));
         }
         if args.iter().all(|b| b.is_ascii_whitespace()) {
             return Ok(w);
@@ -3156,7 +3212,12 @@ impl<S: Storage> Statement<'_, S> {
             .and_then(|v| v.tab.as_ref().ok())
             .and_then(|t| t.fts.as_deref().cloned());
         let Some(cfg) = found else {
-            return Err(ft_err(SchemaKind::UnknownTable));
+            return Err(says!(
+                self.conn.env.notes,
+                UnknownTable,
+                "no such fts5 table: main.{}",
+                Nm(table.as_slice())
+            ));
         };
         let t = self.conn.ft_tab(table.as_slice(), &cfg)?;
         // An fts5vocab cursor flushes the table (sqlite3Fts5FlushToDisk).
@@ -3288,9 +3349,9 @@ impl<S: Storage> Statement<'_, S> {
 fn expr_kind(e: crate::fts5::expr::ExprErr) -> SchemaKind {
     use crate::fts5::expr::ExprErr;
     match e {
-        ExprErr::Syntax => SchemaKind::Fts5Syntax,
+        ExprErr::Syntax | ExprErr::Integer => SchemaKind::Fts5Syntax,
         ExprErr::NoColumn => SchemaKind::Fts5NoColumn,
-        ExprErr::ColumnQuery | ExprErr::PhraseQuery | ExprErr::TooDeep => {
+        ExprErr::ColumnQuery | ExprErr::PhraseQuery | ExprErr::NearQuery | ExprErr::TooDeep => {
             SchemaKind::Fts5Unsupported
         }
     }

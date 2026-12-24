@@ -1022,7 +1022,7 @@ where
 {
     match run_statement_inner(db, sql, io).await {
         Ok(()) => Ok(()),
-        Err((phase, e)) => Err(err_msg(db, phase, &e, sql, rest)),
+        Err((phase, e)) => Err(err_msg(db, phase, &e, rest)),
     }
 }
 
@@ -1044,7 +1044,6 @@ fn err_msg<S: hipp::Storage>(
     db: &Connection<S>,
     phase: Phase,
     e: &hipp::Error<S::Error>,
-    sql: &str,
     rest: &str,
 ) -> String {
     use std::fmt::Write as _;
@@ -1065,9 +1064,9 @@ fn err_msg<S: hipp::Storage>(
     if rc > 1 && matches!(phase, Phase::Prepare) {
         let _ = write!(m, " ({rc})");
     }
-    // (A name the pin places, `no such function: f`, has its offset
-    // in the connection: v0.17, #54.)
-    let off = e.error_offset(sql).or_else(|| db.error_offset());
+    // (The connection knows where the pin places a named error, or that
+    // it does not, and falls back to the error's own offset: v0.17, #54.)
+    let off = db.error_offset();
     if let (Phase::Prepare, Some(off)) = (phase, off) {
         m.push_str(&error_context(rest, off));
     }

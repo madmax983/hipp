@@ -37,7 +37,7 @@
 use alloc::boxed::Box;
 
 use crate::arena::{AVec, Arena};
-use crate::error::{Error, Result, SchemaKind};
+use crate::error::{Error, Nm, Result, SchemaKind, says};
 use crate::query::{
     Ctx, RExpr, RefRange, RowData, ScopeGroup, SourceDesc, SubPlan, eval, expr_refs_range, has_agg,
     resolve_scoped,
@@ -187,6 +187,10 @@ pub struct TableRules {
     /// (the message then names none).
     #[cfg(feature = "sql")]
     pub labels: AVec<AVec<u8>>,
+    /// Each STRICT column's `table.column` and declared type, which its
+    /// type error names (`error_text`).
+    #[cfg(feature = "error_text")]
+    pub strict_names: AVec<(AVec<u8>, AVec<u8>)>,
 }
 
 impl TableRules {
@@ -214,6 +218,33 @@ impl TableRules {
             }
         }
         Ok(())
+    }
+
+    /// Note the pin's message for `v`, which STRICT column `i` refuses.
+    #[cfg(feature = "error_text")]
+    fn note_strict(&self, i: usize, v: Option<&OwnedValue>, env: Option<&crate::query::Env>) {
+        let (Some(env), Some((name, decl)), Some(v)) =
+            (env, self.strict_names.as_slice().get(i), v)
+        else {
+            return;
+        };
+        let ty = match v {
+            OwnedValue::Null => "NULL",
+            OwnedValue::Integer(_) => "INT",
+            OwnedValue::Real(_) => "REAL",
+            OwnedValue::Text(_) => "TEXT",
+            OwnedValue::Blob(_) => "BLOB",
+        };
+        // (The pin prints its own name of a standard type.)
+        let mut decl = copy(crate::record::decl_token(decl.as_slice()));
+        decl.as_mut_slice().make_ascii_uppercase();
+        let _: Error<()> = says!(
+            env.notes,
+            StrictTypeViolation,
+            "cannot store {ty} value in {} column {}",
+            Nm(decl.as_slice()),
+            Nm(name.as_slice())
+        );
     }
 
     /// The VIRTUAL-column mask for record encode / decode.
@@ -286,7 +317,12 @@ impl TableRules {
             return Ok(false);
         }
         if let Some(g) = gcols {
-            g.fill::<E>(row, rowid, false)?;
+            let r = g.fill::<E>(row, rowid, false);
+            #[cfg(all(feature = "error_text", feature = "datetime"))]
+            if let Err(e) = &r {
+                note_impure(e, env, g.order.iter().map(|(_, e)| e), "a generated column");
+            }
+            r?;
             let mut nn: AVec<bool> = AVec::new();
             for (i, f) in not_null.iter().enumerate() {
                 nn.push(*f && g.is_gen(i));
@@ -306,6 +342,8 @@ impl TableRules {
         }
         for (i, ty) in self.strict.iter().enumerate() {
             if Some(i) != rowid_alias && !row.get(i).is_none_or(|v| ty.admits(v)) {
+                #[cfg(feature = "error_text")]
+                self.note_strict(i, row.get(i), env);
                 return Err(Error::Schema {
                     kind: SchemaKind::StrictTypeViolation,
                 });
@@ -335,7 +373,12 @@ impl TableRules {
                 let ctx = ctx.pure();
                 // AND / OR stop early, as the pin's jump code
                 // (`query::cond_false`; v0.16 review fix).
-                if crate::query::cond_false::<E>(c, &ctx)? {
+                let failed = crate::query::cond_false::<E>(c, &ctx);
+                #[cfg(all(feature = "error_text", feature = "datetime"))]
+                if let Err(e) = &failed {
+                    note_impure(e, env, core::iter::once(c), "a CHECK constraint");
+                }
+                if failed? {
                     if action == ConflictAction::Ignore {
                         return Ok(false);
                     }
@@ -354,6 +397,42 @@ impl TableRules {
             }
         }
         Ok(true)
+    }
+}
+
+/// Note the pin's message for `err`, when a date function of `exprs` read
+/// the clock in `place`.
+#[cfg(all(feature = "error_text", feature = "datetime"))]
+pub(crate) fn note_impure<'a, E>(
+    err: &Error<E>,
+    env: Option<&crate::query::Env>,
+    exprs: impl Iterator<Item = &'a RExpr>,
+    place: &str,
+) {
+    let Error::Schema {
+        kind: SchemaKind::NonDeterministic,
+    } = err
+    else {
+        return;
+    };
+    let f = core::cell::Cell::new(None);
+    for e in exprs {
+        crate::query::any_scalar(e, &|s| {
+            if let crate::query::ScalarFn::Date(d) = s
+                && f.get().is_none()
+            {
+                f.set(Some(d));
+            }
+            false
+        });
+    }
+    if let (Some(env), Some(f)) = (env, f.get()) {
+        let _: Error<()> = says!(
+            env.notes,
+            NonDeterministic,
+            "non-deterministic use of {}() in {place}",
+            f.name()
+        );
     }
 }
 
@@ -505,6 +584,63 @@ pub struct ColSpec<'a> {
     pub coll: crate::record::Coll,
 }
 
+/// Note where the first qualified name of `e` is, which `place` has not.
+#[cfg(feature = "error_text")]
+pub(crate) fn note_dot(e: &Expr, arena: &Arena, kind: SchemaKind, place: &str) {
+    let mut at = None;
+    expr_any(e, &mut |x| {
+        if let Expr::Column {
+            table: Some(t),
+            schema,
+            ..
+        } = x
+        {
+            at = Some(crate::sql::handle_bytes(arena, schema.unwrap_or(*t)));
+        }
+        at.is_some()
+    });
+    arena.say(
+        crate::error::Key::Schema(kind),
+        at,
+        format_args!("the \".\" operator prohibited in {place}"),
+    );
+}
+
+/// Note the pin's message for a subquery in `e`, when it holds one
+/// (`x IN (SELECT ...)` has a place: its left side's).
+#[cfg(feature = "error_text")]
+pub(crate) fn note_subquery(e: &Expr, arena: &Arena, kind: SchemaKind, place: &str) {
+    if expr_any(e, &mut |x| {
+        matches!(
+            x,
+            Expr::ScalarSubquery(_) | Expr::ExistsSubquery(_) | Expr::InSubquery(..)
+        )
+    }) {
+        let mut at = None;
+        if let Expr::InSubquery(x, ..) = e
+            && let Expr::Column { table, name, .. } = &**x
+        {
+            at = Some(crate::sql::handle_bytes(arena, table.unwrap_or(*name)));
+        }
+        arena.say(
+            crate::error::Key::Schema(kind),
+            at,
+            format_args!("subqueries prohibited in {place}"),
+        );
+    }
+}
+
+/// Note where `e` calls a function that is not deterministic, which
+/// `place` may not.
+#[cfg(feature = "error_text")]
+pub(crate) fn note_nondet(e: &Expr, arena: &Arena, place: &str) {
+    arena.say(
+        crate::error::Key::Schema(SchemaKind::NonDeterministic),
+        crate::query::nondet_name(e, arena),
+        format_args!("non-deterministic functions prohibited in {place}"),
+    );
+}
+
 fn subquery_refused<E>(
     kind: SchemaKind,
 ) -> impl FnMut(&SelectStmt, &ScopeGroup, &[ScopeGroup]) -> Result<SubPlan, E> {
@@ -519,7 +655,16 @@ fn copy(b: &[u8]) -> AVec<u8> {
 
 /// Re-parse one stored rule text into `arena`. The text is copied
 /// first: it may live in `arena` itself (CREATE TABLE validation).
-fn parse_rule<E>(text: &[u8], arena: &Arena, lim: Limits) -> Result<Expr, E> {
+pub(crate) fn parse_rule<E>(text: &[u8], arena: &Arena, lim: Limits) -> Result<Expr, E> {
+    // (Its names keep their places in the statement: `error::Notes`.)
+    #[cfg(feature = "error_text")]
+    if arena.holds(text) {
+        #[cfg(feature = "functions")]
+        if let Some(n) = arena.functions() {
+            n.set_rule(text);
+        }
+        return parse_expr_text::<E>(text, arena, lim);
+    }
     let owned = copy(text);
     parse_expr_text::<E>(owned.as_slice(), arena, lim)
 }
@@ -542,13 +687,34 @@ pub fn plan_rules<E>(
 ) -> Result<TableRules, E> {
     let mut rules = TableRules::default();
     if strict {
+        #[cfg(feature = "error_text")]
+        for c in cols.iter() {
+            let mut n = copy(tname);
+            n.push(b'.');
+            n.extend_from_slice(c.name);
+            rules.strict_names.push((n, copy(c.decl)));
+        }
         for c in cols.iter() {
             match StrictType::of(c.decl) {
                 Some(t) => rules.strict.push(t),
+                None if c.decl.is_empty() => {
+                    return Err(says!(
+                        arena,
+                        StrictColumnType,
+                        "missing datatype for {}.{}",
+                        Nm(tname),
+                        Nm(c.name)
+                    ));
+                }
                 None => {
-                    return Err(Error::Schema {
-                        kind: SchemaKind::StrictColumnType,
-                    });
+                    return Err(says!(
+                        arena,
+                        StrictColumnType,
+                        "unknown datatype for {}.{}: \"{}\"",
+                        Nm(tname),
+                        Nm(c.name),
+                        Nm(c.decl)
+                    ));
                 }
             }
         }
@@ -565,9 +731,11 @@ pub fn plan_rules<E>(
     offsets.push(0);
     if cols.iter().any(|c| c.gen_text.is_some()) {
         if cols.iter().all(|c| c.gen_text.is_some()) {
-            return Err(Error::Schema {
-                kind: SchemaKind::InvalidGeneratedColumn,
-            });
+            return Err(says!(
+                arena,
+                InvalidGeneratedColumn,
+                "must have at least one non-generated column"
+            ));
         }
         // The pin's generated-column scope: the table's columns
         // by bare name only — no `rowid` (a rowid alias column
@@ -588,19 +756,33 @@ pub fn plan_rules<E>(
             if expr_any(&e, &mut |x| {
                 matches!(x, Expr::Column { table: Some(_), .. })
             }) {
+                #[cfg(feature = "error_text")]
+                note_dot(
+                    &e,
+                    arena,
+                    SchemaKind::InvalidGeneratedColumn,
+                    "generated columns",
+                );
                 return Err(Error::Schema {
                     kind: SchemaKind::InvalidGeneratedColumn,
                 });
             }
+            #[cfg(feature = "error_text")]
+            note_subquery(
+                &e,
+                arena,
+                SchemaKind::SubqueryInConstraint,
+                "generated columns",
+            );
             let mut planner = subquery_refused::<E>(SchemaKind::SubqueryInConstraint);
             let r = resolve_scoped::<E>(&e, arena, &cur, &[], &mut planner)?;
             if has_agg(&r) {
-                return Err(Error::Schema {
-                    kind: SchemaKind::MisusedAggregate,
-                });
+                return Err(crate::query::agg_misuse(arena, &e, &[], false));
             }
             #[cfg(feature = "sql")]
             if crate::query::any_scalar(&r, &crate::query::ScalarFn::varies_in_schema) {
+                #[cfg(feature = "error_text")]
+                note_nondet(&e, arena, "generated columns");
                 return Err(Error::Schema {
                     kind: SchemaKind::NonDeterministic,
                 });
@@ -641,9 +823,14 @@ pub fn plan_rules<E>(
                 }
             }
             if !progressed {
-                return Err(Error::Schema {
-                    kind: SchemaKind::GeneratedColumnLoop,
-                });
+                // (The pin names the last column still to compute.)
+                let last = next.as_slice().last().and_then(|(i, _)| cols.get(*i));
+                return Err(says!(
+                    arena,
+                    GeneratedColumnLoop,
+                    "generated column loop on \"{}\"",
+                    Nm(last.map_or(b"", |c| c.name))
+                ));
             }
             pending = next;
         }
@@ -675,6 +862,13 @@ pub fn plan_rules<E>(
         let cur = ScopeGroup::new(srcs, offsets, 0);
         for text in checks.iter() {
             let e = parse_rule::<E>(text, arena, lim)?;
+            #[cfg(feature = "error_text")]
+            note_subquery(
+                &e,
+                arena,
+                SchemaKind::SubqueryInConstraint,
+                "CHECK constraints",
+            );
             let mut planner = subquery_refused::<E>(SchemaKind::SubqueryInConstraint);
             #[cfg(feature = "sql")]
             let r = {
@@ -687,9 +881,7 @@ pub fn plan_rules<E>(
             #[cfg(not(feature = "sql"))]
             let r = resolve_scoped::<E>(&e, arena, &cur, &[], &mut planner)?;
             if has_agg(&r) {
-                return Err(Error::Schema {
-                    kind: SchemaKind::MisusedAggregate,
-                });
+                return Err(crate::query::agg_misuse(arena, &e, &[], false));
             }
             rules.checks.push(r);
         }
@@ -723,12 +915,34 @@ pub fn validate_def<E>(
         if c.generated
             && (c.default.is_some() || c.default_expr.is_some() || c.primary_key || c.pk_desc)
         {
-            return Err(Error::Schema {
-                kind: SchemaKind::InvalidGeneratedColumn,
+            return Err(if c.primary_key || c.pk_desc {
+                says!(
+                    arena,
+                    InvalidGeneratedColumn,
+                    "generated columns cannot be part of the PRIMARY KEY"
+                )
+            } else {
+                // (With a DEFAULT: the parser noted which came first.)
+                Error::Schema {
+                    kind: SchemaKind::InvalidGeneratedColumn,
+                }
             });
         }
         if let Some(h) = c.default_expr {
-            check_default_const::<E>(handle_bytes(arena, h), arena, lim)?;
+            let r = check_default_const::<E>(handle_bytes(arena, h), arena, lim);
+            #[cfg(feature = "error_text")]
+            if let Err(Error::Schema {
+                kind: SchemaKind::NotConstantDefault,
+            }) = r
+            {
+                let _: Error<E> = says!(
+                    arena,
+                    NotConstantDefault,
+                    "default value of column [{}] is not constant",
+                    Nm(handle_bytes(arena, c.name))
+                );
+            }
+            r?;
         }
         let decl = handle_bytes(arena, c.decl);
         let name = handle_bytes(arena, c.name);

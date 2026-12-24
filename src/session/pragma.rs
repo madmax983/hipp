@@ -1081,9 +1081,7 @@ impl<S: Storage> Connection<S> {
             if eq_ci(b, b"temp") {
                 temp = true;
             } else if !eq_ci(b, b"main") && !att {
-                return Err(Error::Schema {
-                    kind: SchemaKind::UnknownDatabase,
-                });
+                return Err(unknown_db(arena, b));
             }
         }
         let prag = lookup::<S::Error>(handle_bytes(arena, name))?;
@@ -1121,9 +1119,12 @@ impl<S: Storage> Connection<S> {
                 .find_readable(&self.catalog_arena, a.as_slice())
                 .is_none()
         {
-            return Err(Error::Schema {
-                kind: SchemaKind::UnknownTable,
-            });
+            return Err(crate::error::says!(
+                arena,
+                UnknownTable,
+                "no such table: {}",
+                crate::error::Qn(schema.map(|h| handle_bytes(arena, h)), a.as_slice())
+            ));
         }
         // `foreign_key_check(t)` must name a table (the pin's "no such
         // table").
@@ -1134,9 +1135,12 @@ impl<S: Storage> Connection<S> {
                 .find(&self.catalog_arena, a.as_slice())
                 .is_none()
         {
-            return Err(Error::Schema {
-                kind: SchemaKind::UnknownTable,
-            });
+            return Err(crate::error::says!(
+                arena,
+                UnknownTable,
+                "no such table: {}",
+                crate::error::Qn(schema.map(|h| handle_bytes(arena, h)), a.as_slice())
+            ));
         }
         Ok(Plan::Pragma(alloc::rc::Rc::new(PragmaPlan {
             prag,
@@ -2194,9 +2198,13 @@ CAST(NULL AS TEXT) AS tbl_name, CAST(NULL AS INT) AS rootpage, CAST(NULL AS TEXT
         // arguments on pragma_x() - max N".
         let (has_arg, has_schema) = prag.hidden();
         if vals.len() > usize::from(has_arg) + usize::from(has_schema) {
-            return Err(Error::Schema {
-                kind: SchemaKind::WrongArgumentCount,
-            });
+            return Err(crate::error::says!(
+                arena,
+                WrongArgumentCount,
+                "too many arguments on {}() - max {}",
+                crate::error::Nm(name),
+                usize::from(has_arg) + usize::from(has_schema)
+            ));
         }
         let arg = vals
             .as_slice()
@@ -2264,9 +2272,12 @@ CAST(NULL AS TEXT) AS tbl_name, CAST(NULL AS INT) AS rootpage, CAST(NULL AS TEXT
                 return Err(Error::Unsupported);
             }
             if !temp && !eq_ci(s.as_slice(), b"main") {
-                return Err(Error::Schema {
-                    kind: SchemaKind::UnknownDatabase,
-                });
+                return Err(crate::error::says!(
+                    arena,
+                    UnknownDatabase,
+                    "unknown database '{}'",
+                    crate::error::Nm(s.as_slice())
+                ));
             }
         }
         // v0.16: a name the TEMP database has (temp first, as on the
@@ -2844,9 +2855,12 @@ impl<S: Storage> Statement<'_, S> {
                     Some(i) if NAMES.get(i).is_some_and(|n| n.1) => Ok(AVec::new()),
                     #[cfg(not(feature = "utf16"))]
                     Some(_) => Err(Error::UnsupportedEncoding),
-                    None => Err(Error::Schema {
-                        kind: SchemaKind::UnknownEncoding,
-                    }),
+                    None => Err(crate::error::says!(
+                        self.conn.env.notes,
+                        UnknownEncoding,
+                        "unsupported encoding: {}",
+                        crate::error::Nm(arg)
+                    )),
                 }
             }
             Prag::AutoVacuum => {
@@ -3105,13 +3119,14 @@ impl<S: Storage> Statement<'_, S> {
             let ca = &self.conn.catalog_arena;
             match &p.arg {
                 Some(a) => {
-                    let t = self
-                        .conn
-                        .catalog
-                        .find(ca, a.as_slice())
-                        .ok_or(Error::Schema {
-                            kind: SchemaKind::UnknownTable,
-                        })?;
+                    let t = self.conn.catalog.find(ca, a.as_slice()).ok_or_else(|| {
+                        crate::error::says!(
+                            self.conn.env.notes,
+                            UnknownTable,
+                            "no such table: {}",
+                            crate::error::Nm(a.as_slice())
+                        )
+                    })?;
                     names.push(copy_vec(handle_bytes(ca, t.name)));
                 }
                 None => {

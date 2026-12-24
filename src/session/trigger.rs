@@ -63,6 +63,7 @@
 //! triggers for each, changing nothing themselves (`changes()` 0).
 
 use super::*;
+use crate::error::{Nm, says};
 use crate::record::Coll;
 use crate::sql::ast::{CreateTrigger, TrigEvent, TrigTime};
 use alloc::rc::Rc;
@@ -247,6 +248,11 @@ impl Target {
 
 /// A row a trigger fires for (values in table order, rowid).
 pub(super) type Row<'x> = Option<(&'x [OwnedValue], i64)>;
+
+/// A trigger ON one of SQLite's own tables.
+fn on_system<E>(arena: &Arena) -> Error<E> {
+    says!(arena, SystemTable, "cannot create trigger on system table")
+}
 
 fn err<E>(kind: SchemaKind) -> Error<E> {
     Error::Schema { kind }
@@ -771,7 +777,13 @@ impl<S: Storage> Connection<S> {
         let table = handle_bytes(arena, t.table);
         // TEMP objects belong to the TEMP database (routed there).
         if t.table_temp && !self.is_temp {
-            return Err(err(SchemaKind::TriggerTempReference));
+            return Err(says!(
+                @at name;
+                arena,
+                TriggerTempReference,
+                "trigger {} cannot reference objects in database temp",
+                Nm(name)
+            ));
         }
         let ca = &self.catalog_arena;
         // A TEMP trigger on a main table (v0.17, #57): the main
@@ -789,7 +801,7 @@ impl<S: Storage> Connection<S> {
                 return Err(Error::Unsupported);
             }
             if Catalog::is_schema_name(table) {
-                return Err(err(SchemaKind::SystemTable));
+                return Err(on_system(arena));
             }
             return Err(crate::error::named(
                 arena,
@@ -798,7 +810,7 @@ impl<S: Storage> Connection<S> {
             ));
         }
         if table.get(..7).is_some_and(|p| eq_ci(p, b"sqlite_")) {
-            return Err(err(SchemaKind::SystemTable));
+            return Err(on_system(arena));
         }
         if self.catalog.find_trigger(ca, name).is_some() {
             if t.if_not_exists {
@@ -816,14 +828,29 @@ impl<S: Storage> Connection<S> {
                 &[b"trigger ", name, b" already exists"],
             ));
         }
-        reserved_name::<S::Error>(name)?;
+        reserved_name::<S::Error>(arena, name)?;
         #[cfg(feature = "vtab")]
-        self.shadow_name_free(name)?;
+        self.shadow_name_free(arena, name)?;
         if is_view && t.time != TrigTime::Instead {
-            return Err(err(SchemaKind::TriggerOnView));
+            return Err(says!(
+                arena,
+                TriggerOnView,
+                "cannot create {} trigger on view: {}",
+                if t.time == TrigTime::After {
+                    "AFTER"
+                } else {
+                    "BEFORE"
+                },
+                self.qn(arena, t.table)
+            ));
         }
         if is_table && t.time == TrigTime::Instead {
-            return Err(err(SchemaKind::InsteadOfTable));
+            return Err(says!(
+                arena,
+                InsteadOfTable,
+                "cannot create INSTEAD OF trigger on table: {}",
+                self.qn(arena, t.table)
+            ));
         }
         Ok(Plan::CreateTrigger {
             span: (t.name_at, t.end),
@@ -882,7 +909,20 @@ impl<S: Storage> Connection<S> {
             names
                 .iter()
                 .position(|c| eq_ci(c.as_slice(), nb))
-                .ok_or(err(SchemaKind::UnknownColumn))
+                .ok_or_else(|| {
+                    let _ = nb;
+                    if event == TrigEvent::Insert {
+                        says!(
+                            arena,
+                            UnknownColumn,
+                            "table {} has no column named {}",
+                            Nm(name),
+                            Nm(nb)
+                        )
+                    } else {
+                        says!(arena, UnknownColumn, "no such column: {}", Nm(nb))
+                    }
+                })
         };
         let mut map = AVec::new();
         let mut assigned = AVec::new();
@@ -1003,7 +1043,18 @@ impl<S: Storage> Connection<S> {
             .len()
             .max(source.values.as_slice().first().map_or(0, |r| r.len()));
         if event == TrigEvent::Insert && width != map.len() {
-            return Err(err(SchemaKind::ColumnCountMismatch));
+            let (named, rows) = match ast {
+                Ast::Insert { columns, rows, .. } => (columns.is_some(), rows.as_slice()),
+                _ => (false, &[][..]),
+            };
+            return Err(width_err!(
+                arena,
+                named,
+                self.qn(arena, table),
+                map.len(),
+                width,
+                rows,
+            ));
         }
         // RETURNING reads the view's columns under its name (no
         // affinity, no rowid: the pin's "no such column: rowid").
@@ -1065,10 +1116,13 @@ impl<S: Storage> Connection<S> {
                 name: Some(copy_vec(handle_bytes(&self.catalog_arena, t.name))),
             }),
             None if if_exists => Ok(Plan::DropTrigger { name: None }),
-            None => Err(crate::error::named(
+            None => Err(crate::error::named_q!(
                 arena,
-                SchemaKind::UnknownTrigger,
-                &[b"no such trigger: ", n],
+                UnknownTrigger,
+                "no such trigger: ",
+                self,
+                name,
+                n
             )),
         }
     }
@@ -1256,7 +1310,12 @@ impl<S: Storage> Connection<S> {
             return Ok((names, colls, t.rowid_alias, !t.has_rowid()));
         }
         let Some(v) = self.catalog.find_view(ca, table) else {
-            return Err(err(SchemaKind::UnknownTable));
+            return Err(says!(
+                arena,
+                UnknownTable,
+                "no such table: main.{}",
+                Nm(table)
+            ));
         };
         let ckpt = arena.checkpoint();
         let r = self.view_names(arena, v);

@@ -23,6 +23,7 @@
 //!   `reverse_unordered_selects` and the other settings pragmas.
 //! - `attach_index`: writes of attached and TEMP tables that read
 //!   other databases through their indexes.
+//! - `error_text`: SQLite's full message for every error.
 //! - `functions`: SQL functions the application defines: scalar,
 //!   aggregate and window ones, the REGEXP operator, collations.
 //! - `locking`: several connections on one database at once, held
@@ -40,7 +41,7 @@
 
 mod common;
 
-use common::{check, exec, exec_all, fails, plan, section};
+use common::{check, exec, exec_all, fails, fails_as, plan, section};
 use hipp::storage::{AttachTarget, block_on};
 use hipp::{
     Aggregate, Config, Connection, Context, FunctionError, FunctionFlags, MemStorage, OwnedValue,
@@ -74,6 +75,7 @@ fn main() {
         json_constraints(&mut db).await;
         pragmas(&mut db).await;
         attach_index(&mut db).await;
+        error_text(&mut db).await;
         functions(&mut db).await;
         several_connections().await;
     });
@@ -686,6 +688,52 @@ async fn attach_index(db: &mut Db) {
         &["map|900", "pen|120"],
     )
     .await;
+}
+
+async fn error_text(db: &mut Db) {
+    section("SQLite's error messages (feature `error_text`)");
+    exec_all(
+        db,
+        &[
+            "CREATE TABLE pair (a INT, b INT) STRICT",
+            "CREATE VIEW pairs AS SELECT a FROM pair",
+        ],
+    )
+    .await;
+    for (sql, code, message) in [
+        (
+            "INSERT INTO pair VALUES (1)",
+            1,
+            "table pair has 2 columns but 1 values were supplied",
+        ),
+        (
+            "INSERT INTO pair VALUES ('x', 2)",
+            3091,
+            "cannot store TEXT value in INT column pair.a",
+        ),
+        (
+            "SELECT * FROM main.missing",
+            1,
+            "no such table: main.missing",
+        ),
+        (
+            "SELECT a, b FROM pair ORDER BY 3",
+            1,
+            "1st ORDER BY term out of range - should be between 1 and 2",
+        ),
+        (
+            "SELECT sum(count(*)) FROM pair",
+            1,
+            "misuse of aggregate function count()",
+        ),
+        (
+            "ALTER TABLE pair DROP COLUMN a",
+            1,
+            "error in view pairs after drop column: no such column: a",
+        ),
+    ] {
+        fails_as(db, sql, code, message).await;
+    }
 }
 
 /// `product(x)`: the product of the values in a group or a frame.

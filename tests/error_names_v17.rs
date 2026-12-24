@@ -378,11 +378,10 @@ const CASES: &[(&[&str], &str, &str)] = &[
     (&[], "CREATE TABLE x(a,a)", "duplicate column name: a"),
 ];
 
-/// `(setup, sql, the pin's message)` where hipp does not know the
-/// whole name yet (STATUS.md, #54's honest gaps): a schema qualifier
-/// the router or parser dropped before the error. hipp's message is
-/// the pin's without that qualifier, or a prefix of it: never another
-/// object's name.
+/// `(setup, sql, the pin's message)` where a build without `error_text`
+/// does not know the whole name: a schema qualifier the router or
+/// parser dropped before the error. Its message is the pin's without
+/// that qualifier, or a prefix of it: never another object's name.
 const GAPS: &[(&[&str], &str, &str)] = &[
     (
         &[],
@@ -424,6 +423,10 @@ fn messages_name_the_object() {
 fn a_gap_names_less_never_wrongly() {
     for (setup, sql, want) in GAPS {
         let got = message(setup, sql).expect("fails");
+        if cfg!(feature = "error_text") {
+            assert_eq!(got, *want, "{sql}");
+            continue;
+        }
         // The pin's message without the name's schema qualifier.
         let (head, name) = want.split_once(": ").expect("names an object");
         let bare = name.split_once('.').map_or(name, |(_, n)| n);

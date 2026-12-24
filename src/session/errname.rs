@@ -243,12 +243,18 @@ pub(super) fn check_labels<E>(sql: &[u8], arena: &Arena) -> AVec<AVec<u8>> {
             Tok::LParen => depth += 1,
             Tok::RParen => depth -= 1,
             Tok::Comma if depth == 1 => seg_start = true,
-            _ if depth == 1 && kw(i, b"CONSTRAINT") => {
-                if let Some(Tok::Ident(h, _)) = toks.get(i + 1).map(|t| &t.tok) {
+            _ if depth == 1 && kw(i, b"CONSTRAINT") => match toks.get(i + 1).map(|t| &t.tok) {
+                Some(Tok::Ident(h, _)) => {
                     name = Some(handle_bytes(arena, *h));
                     i += 1;
                 }
-            }
+                #[cfg(feature = "error_text")]
+                Some(Tok::Text(h)) => {
+                    name = Some(handle_bytes(arena, *h));
+                    i += 1;
+                }
+                _ => {}
+            },
             _ if depth == 1
                 && kw(i, b"CHECK")
                 && matches!(toks.get(i + 1).map(|t| &t.tok), Some(Tok::LParen)) =>
@@ -280,6 +286,13 @@ pub(super) fn check_labels<E>(sql: &[u8], arena: &Arena) -> AVec<AVec<u8>> {
                 if l.try_reserve(label.len()).is_err() {
                     return AVec::new();
                 }
+                #[cfg(feature = "error_text")]
+                if name.is_none() {
+                    push_dequoted(&mut l, label);
+                } else {
+                    l.extend_from_slice(label);
+                }
+                #[cfg(not(feature = "error_text"))]
                 l.extend_from_slice(label);
                 out.push(l);
                 i = j;
@@ -289,4 +302,19 @@ pub(super) fn check_labels<E>(sql: &[u8], arena: &Arena) -> AVec<AVec<u8>> {
         i += 1;
     }
     out
+}
+
+/// Append `text` as the pin names a CHECK by it (`sqlite3Dequote`): one
+/// that starts with a quoted token is that token's value (`"a"<>7` is
+/// `a`).
+#[cfg(feature = "error_text")]
+fn push_dequoted(out: &mut AVec<u8>, text: &[u8]) {
+    let (body, close) = crate::record::dequote_q(text);
+    let mut twice = false;
+    for &c in body {
+        twice = close != 0 && c == close && !twice;
+        if !twice {
+            out.push(c);
+        }
+    }
 }

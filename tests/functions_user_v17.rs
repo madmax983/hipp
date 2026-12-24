@@ -23,27 +23,6 @@ use hipp::{
 /// Where hipp is known to answer otherwise: these need only the pin's
 /// result code and number of rows.
 const DIFFERS: &[(&str, &str)] = &[
-    // The messages leave out the built-in function's name, or any
-    // aggregate's.
-    ("operators", "SELECT 'a' MATCH 'b'"),
-    ("full-text tables", "SELECT a FROM f3 WHERE 'two' MATCH a"),
-    ("full-text tables", "SELECT a, a MATCH 'two' FROM f3"),
-    (
-        "full-text tables",
-        "SELECT a MATCH 'two' FROM f3 WHERE f3 MATCH 'one'",
-    ),
-    ("full-text tables", "SELECT 'two' MATCH a FROM f3"),
-    ("full-text tables", "SELECT a, f5 MATCH 'two' FROM f5"),
-    ("full-text tables", "SELECT a FROM f3 WHERE +a MATCH 'two'"),
-    ("aggregates", "SELECT x FROM t WHERE a(x)"),
-    ("aggregates", "SELECT a(a(x)) FROM t"),
-    ("aggregates", "SELECT a(sum(x)) FROM t"),
-    ("window functions", "SELECT a(w(x) OVER ()) FROM t"),
-    ("more of the above", "SELECT x FROM t ORDER BY a(x)"),
-    ("more of the above", "VALUES(1, 2), (a(1), 2)"),
-    ("more of the above", "VALUES(1, 2), (sum(1), 2)"),
-    ("more of the above", "INSERT INTO t VALUES(a(3))"),
-    ("more of the above", "INSERT INTO t VALUES(sum(3))"),
     // A table's generated columns resolve before the query that reads
     // it does.
     ("the schema: a deterministic function", "SELECT * FROM v"),

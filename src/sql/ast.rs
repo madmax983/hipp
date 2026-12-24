@@ -501,7 +501,7 @@ pub fn chain_window(
     list: &[(ABytes, WindowDef)],
     arena: &crate::arena::Arena,
 ) -> Result<(), crate::error::SchemaKind> {
-    use crate::error::SchemaKind;
+    use crate::error::{Nm, SchemaKind, says};
     let Some(base) = w.base else {
         return Ok(());
     };
@@ -511,12 +511,26 @@ pub fn chain_window(
         .rev()
         .find(|(n, _)| crate::sql::eq_ci(crate::sql::handle_bytes(arena, *n), name))
     else {
+        let _: crate::error::Error<()> = says!(arena, NoSuchWindow, "no such window: {}", Nm(name));
         return Err(SchemaKind::NoSuchWindow);
     };
     if !w.partition.is_empty()
         || (!b.order_by.is_empty() && !w.order_by.is_empty())
         || b.frame.is_some()
     {
+        let what = if !w.partition.is_empty() {
+            "PARTITION clause"
+        } else if !b.order_by.is_empty() && !w.order_by.is_empty() {
+            "ORDER BY clause"
+        } else {
+            "frame specification"
+        };
+        let _: crate::error::Error<()> = says!(
+            arena,
+            WindowOverride,
+            "cannot override {what} of window: {}",
+            Nm(name)
+        );
         return Err(SchemaKind::WindowOverride);
     }
     w.partition = b.partition.clone();
@@ -734,6 +748,9 @@ pub enum IndexHint {
 #[cfg(feature = "sql")]
 #[derive(Debug, Clone)]
 pub struct CteUse {
+    /// The view's or CTE's own name, for the width error's message.
+    #[cfg(feature = "error_text")]
+    pub name: ABytes,
     /// The view's or CTE's column-name list, empty when none was
     /// written. The planner checks its length against the SELECT's
     /// width when the source is used (the pin's "expected N

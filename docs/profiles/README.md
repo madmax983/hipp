@@ -11,7 +11,7 @@ tiny  ⊂  full  ⊂  max  ⊂  xl
 |---|---|---|---|---|
 | cargo | `default-features = false` | `features = ["full"]` | `features = ["max"]` | `features = ["xl"]` (default, with `std`) |
 | code budget (thumbv7em, `opt-level = "z"`, LTO) | 128 KiB | 512 KiB | 1 MiB | 1.25 MiB |
-| ratchet (CI fails above it) | 77,508 B | 498,188 B | 1,002,324 B | 1,106,664 B |
+| ratchet (CI fails above it) | 77,464 B | 522,164 B | 1,043,040 B | 1,245,496 B |
 | example | [`tiny.rs`](../../examples/tiny.rs) | [`full.rs`](../../examples/full.rs) | [`max.rs`](../../examples/max.rs) | [`xl.rs`](../../examples/xl.rs) |
 
 The ratchet figures are the ceilings in
@@ -41,6 +41,7 @@ identically.
 | Expressions, WHERE / ORDER BY / LIMIT, joins, aggregates, CHECK / DEFAULT / generated / STRICT | `query` | | ✓ | ✓ | ✓ |
 | UPDATE, DELETE, DROP TABLE | `write` | | ✓ | ✓ | ✓ |
 | Subqueries, upsert, RETURNING, compounds, views, CTEs, PRAGMA, savepoints, VACUUM, ALTER, TEMP, the function library | `sql` | | ✓ | ✓ | ✓ |
+| SQLite's full text and offset for every error, not only missing names and failed constraints | `error_text` | | | | ✓ |
 | Math functions | `math` | | ✓ | ✓ | ✓ |
 | Window functions | `window` | | | ✓ | ✓ |
 | Triggers | `triggers` | | | ✓ | ✓ |
