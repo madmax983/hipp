@@ -119,6 +119,22 @@ All notable changes to hipp. Versions follow the milestones in
   refused.
 - With `functions`, "no such collation sequence" names the collation where
   the statement does.
+### Fixed: wrong rows comparing a computed subquery column (issue #89)
+
+- A computed column of a FROM subquery, view or CTE (`count(*)`, `a + 0`,
+  a literal) compared with a TEXT column is now a TEXT comparison, as in
+  SQLite: `SELECT * FROM (SELECT count(*) n FROM t) s, w WHERE s.n = w.f`
+  with `f TEXT` returned no rows. It covers every comparison operator,
+  BETWEEN, IN, CASE, `IN (SELECT ...)`, EXISTS and correlated terms, and
+  index lookups, in every profile with subqueries in FROM.
+- A CAST (or unary plus) column of a subquery on the right of a LEFT JOIN
+  keeps its type affinity and collation when the subquery is merged into
+  the join: `... LEFT JOIN (SELECT CAST(x AS INTEGER) n FROM t) s ON s.n =
+  w.g` missed matches.
+- `json_each` / `json_tree` columns compare as the BINARY table columns
+  they are, typeless but for the hidden `json` and `root` (NUMERIC): the number 2 no longer
+  equals a TEXT column's `'2'`, nor `'a'` a NOCASE column's `'A'` in
+  `j.value = t.c`.
 
 ### Performance: table interior pages are written without a per-cell allocation
 

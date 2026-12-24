@@ -624,6 +624,25 @@ pub enum Affinity {
     Blob,
     Real,
     Numeric,
+    /// None at all: a FROM subquery's computed column (the pin's
+    /// `SQLITE_AFF_NONE`, #89). It converts and stores like `Blob`,
+    /// but a comparison with a TEXT column is a TEXT one, as a bare
+    /// expression's is. No declared type gives it.
+    #[cfg(feature = "sql")]
+    None,
+}
+
+impl Affinity {
+    /// Whether it converts no stored value: BLOB or none (the pin's
+    /// `<=SQLITE_AFF_BLOB`).
+    #[cfg(feature = "query")]
+    pub(crate) fn untyped(self) -> bool {
+        #[cfg(feature = "sql")]
+        if self == Affinity::None {
+            return true;
+        }
+        self == Affinity::Blob
+    }
 }
 
 /// A column's declared type token span with the pin's
@@ -1144,6 +1163,8 @@ pub fn text_to_number(t: &[u8]) -> Option<OwnedValue> {
 pub fn apply_affinity(v: OwnedValue, aff: Affinity) -> OwnedValue {
     match aff {
         Affinity::Blob => v,
+        #[cfg(feature = "sql")]
+        Affinity::None => v,
         Affinity::Text => match v {
             OwnedValue::Integer(i) => {
                 let mut t = AVec::new();

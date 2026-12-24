@@ -1185,7 +1185,7 @@ fn ident_put(out: &mut AVec<u8>, z: &[u8]) {
 #[cfg(feature = "sql")]
 fn aff_type(aff: Affinity) -> &'static [u8] {
     match aff {
-        Affinity::Blob => b"",
+        Affinity::Blob | Affinity::None => b"",
         Affinity::Text => b" TEXT",
         Affinity::Numeric => b" NUM",
         Affinity::Integer => b" INT",
@@ -1296,7 +1296,7 @@ pub fn item_datatype(e: &RExpr) -> u8 {
             match item_affinity(e) {
                 Affinity::Numeric | Affinity::Integer | Affinity::Real => 0x05,
                 Affinity::Text => 0x06,
-                Affinity::Blob => 0x07,
+                Affinity::Blob | Affinity::None => 0x07,
             }
         }
         RExpr::Case {

@@ -53,7 +53,7 @@
 
 use crate::arena::AVec;
 use crate::query::RExpr;
-use crate::record::{Affinity, KeyOrder};
+use crate::record::KeyOrder;
 use crate::sql::SortOrder;
 use crate::xplan::{
     IdxKey, JMask, Loop, Query, Src, TOp, Table, Term, candidates, est_log, log_est_add, sort_cost,
@@ -74,9 +74,8 @@ pub struct JSrc<'x> {
     /// Per table column: read by the statement (`colUsed`; the rowid
     /// alias is the rowid, not a column).
     pub used: AVec<bool>,
-    /// Per table column: its affinity, and whether no index starts
-    /// with it (`columnIsGoodIndexCandidate`).
-    pub affs: AVec<Affinity>,
+    /// Per table column: whether no index starts with it
+    /// (`columnIsGoodIndexCandidate`).
     pub good: AVec<bool>,
     /// The right side of a LEFT JOIN (not made inner by the WHERE).
     pub left: bool,
@@ -815,14 +814,14 @@ fn path_order(
                 if !same {
                     return false;
                 }
-                if let Some(c) = col {
+                if col.is_some() {
                     if t.coll != o.coll && !t.isnull {
                         return false;
                     }
                     // An affinity conversion would be required.
-                    let kaff = js.affs.as_slice().get(c).copied();
-                    if let RExpr::Column(_, a, _) = strip(&t.val)
-                        && Some(*a) != kaff
+                    if let (RExpr::Column(_, k, _), RExpr::Column(_, a, _)) =
+                        (&t.key, strip(&t.val))
+                        && a != k
                     {
                         return false;
                     }

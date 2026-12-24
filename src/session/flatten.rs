@@ -104,8 +104,18 @@ fn mergeable(dp: &SubPlan) -> bool {
 
 /// The NULL-row guard of a LEFT JOIN's merged column (the pin's
 /// `TK_IF_NULL_ROW`): NULL while source `src` is the NULL row, else
-/// `x`, evaluated only then.
-fn if_null_row(src: usize, x: RExpr) -> RExpr {
+/// `x`, evaluated only then. The guard goes under a CAST, COLLATE or
+/// unary plus, which a comparison reads the affinity and collation of
+/// (#89: `ON s.n = w.g` over `CAST(x AS INTEGER) n` lost both), and
+/// around no column of `src` itself (`is_col`), NULL there anyway.
+fn if_null_row(src: usize, x: RExpr, is_col: &dyn Fn(&RExpr) -> bool) -> RExpr {
+    let x = match x {
+        RExpr::Cast(y, a) => return RExpr::Cast(Box::new(if_null_row(src, *y, is_col)), a),
+        RExpr::Collate(y, c) => return RExpr::Collate(Box::new(if_null_row(src, *y, is_col)), c),
+        RExpr::Pos(y) => return RExpr::Pos(Box::new(if_null_row(src, *y, is_col))),
+        x if is_col(&x) => return x,
+        x => x,
+    };
     RExpr::Case {
         base: None,
         whens: {
@@ -352,13 +362,18 @@ fn splice(p: &mut Parts<'_>, i: usize, base: (usize, usize)) -> Option<usize> {
     for e in dp.items.as_mut_slice() {
         remap_expr(e, &ms);
         let mut x = e.clone();
-        let is_col = match &x {
-            RExpr::Column(s, ..) => (o_k..o_k.saturating_add(w1)).contains(s),
-            RExpr::Rowid(s) => *s == s_here,
-            _ => false,
-        };
-        if left && !is_col {
-            x = if_null_row(s_here, x);
+        if left {
+            let is_col = |x: &RExpr| match x {
+                RExpr::Column(s, ..) => (o_k..o_k.saturating_add(w1)).contains(s),
+                RExpr::Rowid(s) => *s == s_here,
+                _ => false,
+            };
+            let aff = crate::query::item_result_affinity(&x);
+            x = if_null_row(s_here, x, &is_col);
+            // (A scalar subquery's affinity the guard would hide.)
+            if crate::query::item_result_affinity(&x) != aff {
+                return None;
+            }
         }
         xs.push(x);
     }

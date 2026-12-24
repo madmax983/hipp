@@ -375,7 +375,7 @@ fn propagate(conj: &[&RExpr], excl: &[bool], nofix: &[bool], srcs: &[Src]) -> AV
             if fixed.iter().any(|f| f.slot == nd) {
                 continue;
             }
-            let v = if matches!(aff, crate::record::Affinity::Blob) {
+            let v = if aff.untyped() {
                 v
             } else {
                 crate::record::apply_affinity(v, aff)
@@ -390,9 +390,7 @@ fn propagate(conj: &[&RExpr], excl: &[bool], nofix: &[bool], srcs: &[Src]) -> AV
         }
     }
     let mut out = AVec::new();
-    let blob = fixed
-        .iter()
-        .any(|f| matches!(f.aff, crate::record::Affinity::Blob));
+    let blob = fixed.iter().any(|f| f.aff.untyped());
     for (ci, c) in conj.iter().enumerate() {
         let mut e = (*c).clone();
         if !fixed.is_empty() && !excl.get(ci).copied().unwrap_or(true) {
@@ -426,7 +424,7 @@ fn rewrite_one(
     if f.at == ci && top {
         return true;
     }
-    if ignore_blob && matches!(f.aff, crate::record::Affinity::Blob) {
+    if ignore_blob && f.aff.untyped() {
         return true;
     }
     *e = RExpr::AffLiteral(f.val.clone(), Some(f.aff), f.coll);
@@ -556,7 +554,6 @@ fn equivalences(
     conj: &[&RExpr],
     on_of: &[Option<usize>],
     srcs: &[Src],
-    none: &dyn Fn(usize) -> bool,
 ) -> AVec<(usize, usize, RExpr, RExpr)> {
     use crate::record::Affinity;
     let mut out = AVec::new();
@@ -573,7 +570,10 @@ fn equivalences(
         if a == b {
             continue;
         }
-        let aff = |e: &RExpr| crate::query::item_result_affinity(e).unwrap_or(Affinity::Blob);
+        // (A FROM subquery's column without affinity is the pin's
+        // `SQLITE_AFF_NONE`, not a typeless table column's BLOB:
+        // v0.17, #60.)
+        let aff = |e: &RExpr| crate::query::item_result_affinity(e).unwrap_or(Affinity::None);
         let coll = |e: &RExpr| match e {
             RExpr::Column(_, _, c) => c.unwrap_or_default(),
             _ => crate::record::Coll::Binary,
@@ -581,12 +581,6 @@ fn equivalences(
         let num = |x: Affinity| matches!(x, Affinity::Integer | Affinity::Real | Affinity::Numeric);
         let (aa, ba) = (aff(l), aff(r));
         if aa != ba && !(num(aa) && num(ba)) {
-            continue;
-        }
-        // (A FROM subquery's column without affinity is the pin's
-        // `SQLITE_AFF_NONE`, not a typeless table column's BLOB:
-        // v0.17, #60.)
-        if none(a) != none(b) {
             continue;
         }
         if coll(l) != coll(r) {
@@ -1584,7 +1578,6 @@ impl<S: Storage> Connection<S> {
                     tmask: AVec::new(),
                     derived: AVec::new(),
                     used: none.clone(),
-                    affs: AVec::new(),
                     good: none,
                     left: sp.kind == crate::sql::JoinKind::Left,
                     cross: sp.kind == crate::sql::JoinKind::Cross,
@@ -1611,21 +1604,6 @@ impl<S: Storage> Connection<S> {
                 Some(src_mask(e, bands.as_slice()) != 0)
             };
             let left = sp.kind == crate::sql::JoinKind::Left;
-            let none_col = |k: &RExpr| match (k, sp.derived.as_deref()) {
-                (RExpr::Column(slot, ..), Some(d)) if !virtual_source(sp) => slot
-                    .checked_sub(s.base)
-                    .and_then(|c| {
-                        let a = *d.result_affs.as_slice().get(c)?;
-                        Some(crate::rules::compound_affinity(
-                            a,
-                            d,
-                            d.compound.as_slice(),
-                            c,
-                        ))
-                    })
-                    .is_some_and(|a| a.is_none()),
-                _ => false,
-            };
             let mut ts: AVec<Term> = AVec::new();
             for t in terms(conj.as_slice(), truth.as_slice(), &s, &avail).iter() {
                 let owner = on_of.as_slice().get(t.parent).copied().flatten();
@@ -1645,14 +1623,6 @@ impl<S: Storage> Connection<S> {
                                 })
                             })
                         }));
-                // (A FROM subquery's affinity-less column takes no
-                // `=` probe of TEXT affinity: the comparison is TEXT,
-                // which the pin's `sqlite3IndexAffinityOk` refuses for
-                // its automatic index.)
-                let ok = ok
-                    && !(matches!(t.op, crate::xplan::TOp::Eq | crate::xplan::TOp::Is)
-                        && crate::query::text_class(&t.val)
-                        && none_col(&t.key));
                 if ok {
                     ts.push(t.clone());
                 }
@@ -1705,19 +1675,11 @@ impl<S: Storage> Connection<S> {
                 )
             };
             let mut used: AVec<bool> = AVec::new();
-            let mut affs: AVec<crate::record::Affinity> = AVec::new();
             let mut good: AVec<bool> = AVec::new();
             for c in 0..sp.ncols {
                 used.push(
                     xindex::core_reads(&core_info, sources.as_slice(), s.base + c)
                         && sp.rowid_alias != Some(c),
-                );
-                affs.push(
-                    sp.affs
-                        .as_slice()
-                        .get(c)
-                        .copied()
-                        .unwrap_or(crate::record::Affinity::Blob),
                 );
                 // (A VALUES clause has no index, so no column starts
                 // one.)
@@ -1744,7 +1706,6 @@ impl<S: Storage> Connection<S> {
                 tmask,
                 derived: AVec::new(),
                 used,
-                affs,
                 good,
                 left,
                 cross: sp.kind == crate::sql::JoinKind::Cross,
@@ -1783,21 +1744,7 @@ impl<S: Storage> Connection<S> {
         }
         // Terms on columns a `x = y` term makes equivalent (the pin's
         // `whereScan` equivalence classes): `y op value` probes `x`.
-        // (A FROM subquery's column without affinity, by its node.)
-        let none = |nd: usize| -> bool {
-            sources.iter().zip(srcs_s.iter()).any(|(sp, s)| {
-                nd >= s.base
-                    && nd < s.base + s.ncols
-                    && !virtual_source(sp)
-                    && sp.derived.as_deref().is_some_and(|d| {
-                        d.result_affs
-                            .as_slice()
-                            .get(nd - s.base)
-                            .is_some_and(Option::is_none)
-                    })
-            })
-        };
-        let equiv = equivalences(conj.as_slice(), on_of.as_slice(), srcs_s.as_slice(), &none);
+        let equiv = equivalences(conj.as_slice(), on_of.as_slice(), srcs_s.as_slice());
         for (i, js) in jsrcs.as_mut_slice().iter_mut().enumerate() {
             for _ in js.ts.iter() {
                 js.derived.push(false);

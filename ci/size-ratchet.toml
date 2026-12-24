@@ -223,6 +223,8 @@ justify_over = 4096
 # main (#9, PR #94): measured 522,356.
 # -208 B (Bolt): table interior pages measure and write divider
 # varints without a per-cell allocation (bolt_overflow).
+# +12 B (v0.17, #89): a wrong answer fixed ungated: a computed
+# subquery column has no affinity (`Affinity::None`).
 # +104 B (v0.17, #67): layout (`query::resolve_agg` is its own function
 # so that `functions`, in xl, can share it).
 # -264 B (v0.17, #67): `Storage::read_only` (a write to such a database
@@ -232,7 +234,8 @@ justify_over = 4096
 # 521,988 -> 506,572 (v0.17 file layout): -15,416 B, one B-tree write path, ported from btree.c,
 # replaces the fitted ones (ADR 0011); it pays for sorted index builds
 # and the INSERT ... SELECT copy.
-ratchet = 506620
+# Merged with #89: measured 522,008.
+ratchet = 506640
 budget = 524288
 statics_budget = 8192
 justify_over = 16384
@@ -444,6 +447,9 @@ justify_over = 16384
 # +16 B (Bolt): table interior pages measure and write divider
 # varints without a per-cell allocation (bolt_overflow instructions
 # -9.8% at n=1000, dhat blocks -59.0%); codegen shift, tiny -160 B.
+# +208 B (v0.17, #89): a wrong answer fixed ungated: a computed
+# subquery column has no affinity (`Affinity::None`), and `json_each`
+# columns compare as the table columns they are.
 # +4 B (v0.17, #67): layout (`query::resolve_agg` is its own function).
 # +184 B (v0.17, #67): `Storage::read_only` (a write to such a database
 # is refused before it starts) and no result columns for a PRAGMA that
@@ -456,7 +462,8 @@ justify_over = 16384
 # table's pending terms inside a transaction (the pin's xSavepoint),
 # EXPLAIN QUERY PLAN prints an OR of full-text searches as MULTI-INDEX
 # OR, and dbstat / fts5vocab tables can be renamed.
-ratchet = 1021564
+# Merged with #89: measured 1,042,684.
+ratchet = 1021788
 budget = 1048576
 statics_budget = 8192
 justify_over = 32768
@@ -647,6 +654,10 @@ justify_over = 32768
 # (+14,336 B over #9's figure).
 # -24 B (Bolt): table interior pages measure and write divider
 # varints without a per-cell allocation (bolt_overflow).
+# +64 B (v0.17, #89): a wrong answer fixed ungated: a computed
+# subquery column has no affinity (`Affinity::None`), `json_each` columns
+# compare as BLOB / BINARY table columns, a merged LEFT JOIN keeps a
+# CAST column's affinity.
 # +32,504 B (v0.17, #67): the `functions` leaf (application-defined
 # scalar, aggregate and window functions: registry, lookup, the REGEXP
 # and MATCH operators, flags, errors; ADR 0010). STATUS.md.
@@ -666,7 +677,8 @@ justify_over = 32768
 # +2,300 B: the two leaves together (merge): a full-text query and
 # its auxiliary functions keep working beside an application's own
 # `match` or `snippet`, +472 B, and one more variant in each dispatch.
-ratchet = 1293440
+# Merged with #89: measured 1,196,772.
+ratchet = 1293368
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768
