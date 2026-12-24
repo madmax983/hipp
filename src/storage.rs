@@ -207,8 +207,63 @@ pub trait AdvisoryLock {
 #[derive(Debug)]
 pub struct MemError;
 
+/// Where a connection reads another database's pages (v0.17,
+/// `attach_index`; `session::far`). The reader (a `MemStorage` made by
+/// `MemStorage::far`) asks for a page and waits; the connection that
+/// drives the reader's future sees the request, reads the page through
+/// that database's own pager and drives on.
+#[cfg(feature = "attach_index")]
+#[derive(Default)]
+pub(crate) struct FarLink {
+    /// The database (its connection's numbering) and page asked for.
+    want: core::cell::Cell<Option<(u8, u32)>>,
+    /// The answer: the page's bytes, or `None` when reading it failed.
+    got: RefCell<Option<Option<Vec<u8>>>>,
+    /// Someone is answering (`session::far`): a read outside such a
+    /// run fails instead of waiting for ever.
+    pub(crate) served: core::cell::Cell<bool>,
+}
+
+#[cfg(feature = "attach_index")]
+impl FarLink {
+    /// Take the pending request.
+    pub(crate) fn wanted(&self) -> Option<(u8, u32)> {
+        self.want.take()
+    }
+
+    /// Answer it.
+    pub(crate) fn answer(&self, page: Option<Vec<u8>>) {
+        *self.got.borrow_mut() = Some(page);
+    }
+
+    async fn page(&self, db: u8, page: u32, buf: &mut [u8]) -> Result<(), MemError> {
+        *self.got.borrow_mut() = None;
+        self.want.set(Some((db, page)));
+        core::future::poll_fn(|_| {
+            use core::task::Poll;
+            if !self.served.get() {
+                return Poll::Ready(Err(MemError));
+            }
+            match self.got.borrow_mut().take() {
+                None => Poll::Pending,
+                Some(Some(p)) if p.len() == buf.len() => {
+                    buf.copy_from_slice(&p);
+                    Poll::Ready(Ok(()))
+                }
+                Some(_) => Poll::Ready(Err(MemError)),
+            }
+        })
+        .await
+    }
+}
+
 struct MemInner {
     data: Vec<u8>,
+    /// This is database `.1` of another connection, `.2` bytes long,
+    /// read through its link; `data` holds its header (v0.17,
+    /// `attach_index`).
+    #[cfg(feature = "attach_index")]
+    far: Option<(Rc<FarLink>, u8, u64)>,
     journal: Option<Vec<u8>>,
     /// The `-wal` sidecar (v0.16, `wal`).
     #[cfg(feature = "wal")]
@@ -235,6 +290,8 @@ impl MemStorage {
         MemStorage {
             inner: Rc::new(RefCell::new(MemInner {
                 data: Vec::new(),
+                #[cfg(feature = "attach_index")]
+                far: None,
                 journal: None,
                 #[cfg(feature = "wal")]
                 wal: None,
@@ -251,6 +308,8 @@ impl MemStorage {
         MemStorage {
             inner: Rc::new(RefCell::new(MemInner {
                 data,
+                #[cfg(feature = "attach_index")]
+                far: None,
                 journal: None,
                 #[cfg(feature = "wal")]
                 wal: None,
@@ -270,6 +329,15 @@ impl MemStorage {
             memory: true,
             ..MemStorage::new()
         }
+    }
+
+    /// Database `db` of the connection answering `link`: `len` bytes
+    /// long, with file header `header` (v0.17, `attach_index`). Read only.
+    #[cfg(feature = "attach_index")]
+    pub(crate) fn far(link: Rc<FarLink>, db: u8, len: u64, header: Vec<u8>) -> MemStorage {
+        let s = MemStorage::from_bytes(header);
+        s.inner.borrow_mut().far = Some((link, db, len));
+        s
     }
 
     /// Snapshot the main file's current persisted bytes.
@@ -435,9 +503,28 @@ impl Storage for MemStorage {
     type Sidecar = MemSidecar;
 
     async fn len(&self) -> Result<u64, MemError> {
+        #[cfg(feature = "attach_index")]
+        if let Some((_, _, len)) = &self.inner.borrow().far {
+            return Ok(*len);
+        }
         Ok(self.inner.borrow().data.len() as u64)
     }
     async fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), MemError> {
+        // (The pager reads whole pages; anything shorter is the
+        // header's, which `data` holds.)
+        #[cfg(feature = "attach_index")]
+        {
+            let far = match &self.inner.borrow().far {
+                Some((link, db, _)) if buf.len() >= 512 => {
+                    let page = offset / buf.len() as u64 + 1;
+                    Some((Rc::clone(link), *db, page as u32))
+                }
+                _ => None,
+            };
+            if let Some((link, db, page)) = far {
+                return link.page(db, page, buf).await;
+            }
+        }
         read_exact(&self.inner.borrow().data, offset, buf)
     }
     async fn write_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), MemError> {

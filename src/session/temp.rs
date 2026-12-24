@@ -84,7 +84,7 @@ pub(super) struct FedRoute {
 /// temp database's CREATE TABLE text (run first; the statement's own
 /// text is then the INSERT of the rows).
 pub(super) struct TempFeed {
-    select: Box<crate::query::SubPlan>,
+    pub(super) select: Box<crate::query::SubPlan>,
     create: Option<AVec<u8>>,
     /// A CREATE TABLE ... AS's FLEXNUM columns (`rules::flex_col`):
     /// a REAL goes in as it is (v0.17).
@@ -95,6 +95,12 @@ pub(super) struct TempFeed {
 /// (its storage is memory: it fails only as memory does).
 pub(super) fn mem_err<E>(e: Error<MemError>) -> Error<E> {
     e.map_storage(|_| Error::Unsupported)
+}
+
+/// Whether the statement holds a parameter.
+#[cfg(all(feature = "attach", feature = "params"))]
+pub(super) fn has_params(t: &[Token]) -> bool {
+    t.iter().any(|x| matches!(x.tok, Tok::Param(..)))
 }
 
 /// A boxed future (the temp database is a `Connection` too, so its
@@ -1951,6 +1957,12 @@ impl<S: Storage> Connection<S> {
                 returning,
                 ..
             } if returning.is_empty() && !self.target_in_main(ast, t, arena) => {
+                // With parameters it runs on the temp database, handed
+                // the tables it reads (`route_attach`; v0.17, #99).
+                #[cfg(all(feature = "attach", feature = "params"))]
+                if has_params(t) {
+                    return Ok(None);
+                }
                 let Some(ti) = tok_index(t, *table) else {
                     return Ok(None);
                 };

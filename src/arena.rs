@@ -444,6 +444,25 @@ impl Arena {
         Some(Arena { max, ..self })
     }
 
+    /// A copy of this arena's bytes: every handle this arena gave
+    /// resolves in the copy too (v0.17, `attach_index`: a catalog
+    /// lent to another database's statement).
+    #[cfg(feature = "attach_index")]
+    pub(crate) fn duplicate(&self) -> Result<Arena, ArenaError> {
+        let used = self.used.get();
+        let out = Arena::new(self.scope, 0, self.max.max(used.saturating_add(ALIGN)));
+        if used > 0 {
+            let mut to = out.alloc(used)?;
+            let inner = unsafe { &*self.inner.get() };
+            for (i, n) in inner.offs.iter().enumerate() {
+                let (a, b) = to.split_at_mut((*n).min(to.len()));
+                a.copy_from_slice(inner.range(i, 0, a.len()));
+                to = b;
+            }
+        }
+        Ok(out)
+    }
+
     /// O(1) reset: all consumption forgotten, chunks retained.
     pub fn reset(&self) {
         let inner = unsafe { &mut *self.inner.get() };

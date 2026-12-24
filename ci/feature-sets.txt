@@ -37,6 +37,7 @@ sql,vtab,attach,pragma_tables
 sql,triggers,attach
 sql,temp_triggers
 sql,nested_from
+sql,attach_index
 sql,functions
 sql,window,json,functions
 sql,functions,vm

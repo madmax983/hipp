@@ -33,7 +33,7 @@ default = ["std", "xl"]
 # `max`'s 1 MiB budget (ADR 0003 closed it to leaves that do not
 # fit). Std builds (the CLI, the differential tests) use it; CI
 # ratchets its size separately (budget 1.25 MiB).
-xl = ["max", "fts5_delete", "fts4", "planner", "temp_triggers", "pragma_tables", "pragma_settings", "functions", "json_constraints", "nested_from"]
+xl = ["max", "fts5_delete", "fts4", "planner", "temp_triggers", "pragma_tables", "pragma_settings", "functions", "json_constraints", "nested_from", "attach_index"]
 # Everything (ADR 0002): `full` plus the heavyweight leaves (window
 # functions, triggers, foreign keys, JSON, ...) that do not fit
 # `full`'s 512 KiB embedded budget. Std builds (the CLI, the
@@ -417,6 +417,18 @@ nested_from = ["sql"]
 # syntax error. Builds on the function library of `sql`, so it implies
 # `sql`.
 functions = ["sql"]
+
+# Index and rowid access into other databases from a write of an
+# attached or TEMP table (issue #99; ADR 0004: past `max`, in `xl`) --
+# `UPDATE aux.t SET y = (SELECT a FROM m WHERE m.id = t.x)` plans its
+# read of `m` with main's indexes, join order and statistics, as the
+# pin does, and reads only the pages the plan visits
+# (`session::far`). Without it each table such a write reads in
+# another database is read whole, in rowid / key order, before the
+# write runs: the values are the same, but the rows of a SELECT
+# without ORDER BY can come (and be given rowids) in another order
+# than the pin's. Implies `attach` and `expr_index`.
+attach_index = ["attach", "expr_index"]
 
 # The pin's query planner past the single-table access paths (ADR
 # 0004 / 0006: past `max`'s budget, in `xl`):

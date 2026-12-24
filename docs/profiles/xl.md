@@ -23,6 +23,7 @@ xl is [max](max.md) plus the five leaves that do not fit max's 1 MiB
 | `fts5_delete` | FTS5 deletes on `contentless_delete=1` tables (tombstone pages) and `secure-delete` |
 | `fts4` | FTS3 and FTS4 full-text search, with SQLite's shadow tables, plus the `fts4aux` and `fts3tokenize` modules |
 | `temp_triggers` | TEMP triggers on main tables: bodies that write main, TEMP and attached tables, undone together, committed through one super-journal |
+| `attach_index` | index and rowid access into other databases from a write of an attached or TEMP table |
 | `pragma_tables` | the `pragma_*` functions as table sources: joined to other tables, `arg` and `schema` as hidden columns, `pragma_foreign_key_check` and `temp.pragma_*` |
 | `pragma_settings` | the settings pragmas max refuses: `trusted_schema`, `count_changes`, `reverse_unordered_selects`, `automatic_index`, `legacy_alter_table`, `full_column_names` / `short_column_names`, `default_cache_size` and the stored-only ones |
 | `nested_from` | parenthesised joins in a FROM clause: `a LEFT JOIN (b JOIN c USING (id)) ON ...`, `(a, b)`, `(t) AS x`, nested to any depth |
@@ -554,6 +555,40 @@ hipp: `cache_spill`, `checkpoint_fullfsync`, `empty_result_callbacks`,
 `temp_store_directory` (TEMP databases are in memory) and `threads`
 (always 0). The heap limits do not limit the heap: use the limits in
 `Config`. They are per connection here, and per process in SQLite.
+
+## Index access across databases (`attach_index`)
+
+A write of an attached or TEMP table may read main (or any other attached
+database). xl plans that read with the indexes, rowids and statistics of
+the database it is in, as SQLite does, and reads only the pages the plan
+visits:
+
+```sql
+CREATE TABLE price (sku INTEGER PRIMARY KEY, name TEXT, cents INT);
+CREATE INDEX price_name ON price(name);
+INSERT INTO price VALUES (1, 'pen', 120), (2, 'ink', 450), (3, 'map', 900);
+ATTACH DATABASE 'orders.db' AS sales;
+CREATE TABLE sales.line (id INTEGER PRIMARY KEY, item TEXT, cents INT);
+INSERT INTO sales.line (item) VALUES ('map'), ('pen');
+```
+
+```text
+sqlite> EXPLAIN QUERY PLAN UPDATE sales.line SET cents = (SELECT cents FROM price WHERE name = line.item)
+|--SCAN sales.line
+`--CORRELATED SCALAR SUBQUERY 1
+   `--SEARCH price USING INDEX price_name (name=?)
+sqlite> UPDATE sales.line SET cents = (SELECT cents FROM price WHERE name = line.item)
+sqlite> SELECT item, cents FROM sales.line
+map|900
+pen|120
+```
+
+Without `attach_index` (in max) each such table is read whole, in rowid or
+key order, before the write runs. The values are the same, but an
+`INSERT ... SELECT` without ORDER BY can give its rows rowids in another
+order than SQLite, and `EXPLAIN QUERY PLAN` shows a SCAN. Queries that only
+read (`SELECT ... FROM sales.line`) seek into other databases in both
+profiles.
 
 ## Application-defined functions (`functions`)
 

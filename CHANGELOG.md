@@ -144,6 +144,26 @@ Statements that were refused and now run:
 - Fixed: `rtreenode()`, `rtreedepth()`, `highlight()`, `snippet()`, `bm25()`
   and `MATCH` are refused in generated columns and indexes, as in SQLite.
   They were accepted.
+### Writes to attached and TEMP tables use main's indexes (issue #99)
+
+- New leaf feature `attach_index` (in `xl`, the default profile): a write
+  of an attached or TEMP table that reads another database now plans that
+  read as SQLite does, with that database's indexes, rowid lookups,
+  statistics and join order, and reads only the pages the plan visits.
+  `UPDATE aux.t SET y = (SELECT a FROM m WHERE m.id = t.x)` used to copy
+  all of `m` first and scan the copy for every row. `EXPLAIN QUERY PLAN`
+  shows the same plans as SQLite, `INDEXED BY` works there, and an
+  `INSERT ... SELECT` without ORDER BY gives its rows the rowids SQLite
+  gives them when SQLite walks an index. `max` keeps the whole-table reads.
+- With `planner` too, FROM subqueries, views and CTEs over another
+  database's tables are flattened into the query that reads them.
+- `UPDATE ... FROM` a subquery, view or CTE is flattened as SQLite does it
+  (with `planner`, in one database too). When several source rows match one
+  target row, the row that wins is now SQLite's in the shapes this covers.
+- `INSERT INTO temp.t SELECT ...` reading main accepts bound parameters
+  (it was refused), in every profile with `attach`.
+- `EXPLAIN QUERY PLAN` of a TEMP `INSERT ... SELECT` or `CREATE TEMP TABLE
+  ... AS SELECT` that reads main shows the SELECT's plan (it was empty).
 
 ### Custom SQL functions from C (issue #67, ADR 0013)
 

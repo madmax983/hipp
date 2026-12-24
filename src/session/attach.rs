@@ -45,6 +45,9 @@
 //!   catalog (`Connection::owner`, `xindex::Own`) and its access
 //!   paths read that database's B-trees through its own pager
 //!   (`pager_of`), so main seeks into it as into its own tables.
+//!   A statement that runs on an attached or the TEMP database reads
+//!   the others' tables the same way with `attach_index` (they are
+//!   lent to it: `session::far`), and whole, beforehand, without.
 //! - An unqualified `PRAGMA integrity_check` / `quick_check` checks
 //!   main, the TEMP database and each attached database in turn under
 //!   one error limit (`Statement::integrity_rest`, v0.17).
@@ -62,6 +65,9 @@
 //!   rollback-journal database is made atomic by the pin's
 //!   super-journal (`commit_all`; `Pager::commit_phase_one`).
 
+#[cfg(feature = "attach_index")]
+use super::far::FAR;
+use super::far::{Lent, Target};
 use super::temp::{Kind, apply_cuts, ast_names, tok_index};
 use super::*;
 use crate::record::{Affinity, Coll};
@@ -80,7 +86,7 @@ type Boxed<'x, T> = core::pin::Pin<Box<dyn core::future::Future<Output = T> + 'x
 
 /// The rows of a table read from another database: values (defaults
 /// materialised, VIRTUAL columns computed, REAL forced) and rowids.
-type Rows = AVec<(AVec<OwnedValue>, Option<i64>)>;
+pub(super) type Rows = AVec<(AVec<OwnedValue>, Option<i64>)>;
 
 /// One attached database.
 pub(super) struct Attached<S: Storage> {
@@ -97,8 +103,8 @@ pub(super) struct Attached<S: Storage> {
 /// columns, and — once read — its rows.
 pub(super) struct ExtTab {
     /// The FROM name's schema as written (`None`: unqualified).
-    schema: Option<AVec<u8>>,
-    name: AVec<u8>,
+    pub(super) schema: Option<AVec<u8>>,
+    pub(super) name: AVec<u8>,
     /// Its database in the main connection's numbering: 0 main,
     /// 1 temp, 2 + i attached database i.
     pub(super) db: u8,
@@ -107,7 +113,7 @@ pub(super) struct ExtTab {
     colls: AVec<Coll>,
     rowid_alias: Option<usize>,
     has_rowid: bool,
-    rows: Option<Rows>,
+    pub(super) rows: Option<Rows>,
     /// Its database's name (`main`, `temp` or the attached name): a
     /// three-part name reaches it by that on the database it is
     /// handed to (v0.17).
@@ -119,8 +125,8 @@ pub(super) struct ExtTab {
 #[derive(Clone)]
 pub(super) struct ExtReq {
     schema: Option<AVec<u8>>,
-    name: AVec<u8>,
-    db: u8,
+    pub(super) name: AVec<u8>,
+    pub(super) db: u8,
 }
 
 /// A statement that runs on attached database `db`, as `sql`.
@@ -338,6 +344,48 @@ fn table_meta<T: Storage>(c: &Connection<T>, name: &[u8]) -> Option<ExtTab> {
         rows: None,
         dbname: AVec::new(),
     })
+}
+
+/// Where a source planned through its own database's catalog is read:
+/// its table's root, and what decoding its rows needs (the columns'
+/// defaults, the generated columns), with the index its `INDEXED BY`
+/// names.
+#[cfg(feature = "expr_index")]
+type Placed = (
+    u32,
+    AVec<OwnedValue>,
+    crate::query::Hint,
+    Option<Box<crate::rules::GenCols>>,
+);
+
+/// `Placed` for table `name` of `c`, `ncols` columns wide.
+#[cfg(feature = "expr_index")]
+fn placed<T: Storage>(
+    c: &Connection<T>,
+    name: &[u8],
+    ncols: usize,
+    indexed: Option<crate::sql::IndexHint>,
+    arena: &Arena,
+) -> Result<Option<Placed>, T::Error> {
+    let ca = &c.catalog_arena;
+    let Some(t) = c
+        .catalog
+        .find_readable(ca, name)
+        .filter(|t| t.columns.len() == ncols)
+    else {
+        return Ok(None);
+    };
+    let mut defaults = AVec::new();
+    for x in t.columns.iter() {
+        defaults.push(super::read_default(ca, x));
+    }
+    let hint = c.index_hint(arena, t, indexed)?;
+    let gcols = if t.has_generated() {
+        c.table_rules(arena, t)?.and_then(|r| r.gcols).map(Box::new)
+    } else {
+        None
+    };
+    Ok(Some((t.root, defaults, hint, gcols)))
 }
 
 /// Every row of table `name` of `c`, as a query reads them (rowid
@@ -979,7 +1027,13 @@ impl<S: Storage> Connection<S> {
             Ast::Update { .. } | Ast::Delete { .. } | Ast::Insert { select: None, .. } => true,
             Ast::Insert {
                 upsert, returning, ..
-            } => with || upsert.is_some() || !returning.is_empty(),
+            } => {
+                #[cfg(feature = "params")]
+                let binds = super::temp::has_params(t);
+                #[cfg(not(feature = "params"))]
+                let binds = false;
+                with || upsert.is_some() || !returning.is_empty() || binds
+            }
             _ => false,
         } && target_ref.is_some_and(|r| r.loc == Loc::Temp)
             && refs.iter().any(|r| r.loc == Loc::Main);
@@ -1269,7 +1323,7 @@ impl<S: Storage> Connection<S> {
             if let Some(k) = r.schema_tok.and_then(|k| t.get(k)) {
                 cuts.push((k.offset, at, AVec::new()));
             }
-            self.view_cte(r.loc, r.name.as_slice(), arena, &mut order, 0)?;
+            self.view_cte(r.loc, r.name.as_slice(), arena, &mut order, ctes, 0)?;
         }
         // A three-part column name of such a view (`temp.v.k`) reads
         // its CTE (`v.k`).
@@ -1340,13 +1394,15 @@ impl<S: Storage> Connection<S> {
     /// Add view `name` of database `loc` to `order` as a common table
     /// expression, `"name"(columns) AS (body)`, after the views it
     /// reads (`expand_views`): its body's table names qualified, the
-    /// views it reads left to their CTEs.
+    /// views it reads left to their CTEs. `user`: the statement's own
+    /// CTE names.
     fn view_cte(
         &self,
         loc: Loc,
         name: &[u8],
         arena: &Arena,
         order: &mut Views,
+        user: &[crate::arena::ABytes],
         depth: usize,
     ) -> Result<(), S::Error> {
         if order
@@ -1423,13 +1479,25 @@ impl<S: Storage> Connection<S> {
             };
             if !index && self.is_view_in(to, n) {
                 // Read through its own CTE: the qualifier goes.
-                self.view_cte(to, n, arena, order, depth + 1)?;
+                self.view_cte(to, n, arena, order, user, depth + 1)?;
                 if let Some(k) = sk.and_then(|k| t.get(k)) {
                     quals.push((k.offset, at, AVec::new()));
                 }
                 continue;
             }
             if sk.is_some() {
+                continue;
+            }
+            // (A name that binds the same way in the statement keeps its
+            // text, which EXPLAIN QUERY PLAN shows, #99.)
+            let viewed = |l: Loc| self.is_view_in(l, n);
+            if !index
+                && self.locate(None, n, false) == Ok(to)
+                && !user.iter().any(|c| eq_ci(handle_bytes(arena, *c), n))
+                && !(viewed(Loc::Main)
+                    || viewed(Loc::Temp)
+                    || (0..self.attached.len()).any(|j| viewed(Loc::Att(j))))
+            {
                 continue;
             }
             if let Some(q) = label(to) {
@@ -1597,7 +1665,16 @@ impl<S: Storage> Connection<S> {
     }
 
     /// Every row of table `name` of database `db` (main's numbering).
-    async fn ext_rows(&mut self, db: u8, name: &[u8]) -> Result<Rows, S::Error> {
+    pub(super) async fn ext_rows(&mut self, db: u8, name: &[u8]) -> Result<Rows, S::Error> {
+        #[cfg(feature = "attach_index")]
+        if self.alias.is_some() || self.is_temp {
+            return match self.lent_mut(db) {
+                Some(c) => table_rows(c, name).await.map_err(super::temp::mem_err),
+                None => Err(Error::Schema {
+                    kind: SchemaKind::UnknownTable,
+                }),
+            };
+        }
         match db {
             0 => {
                 let f: Boxed<'_, Result<Rows, S::Error>> = Box::pin(table_rows(self, name));
@@ -1783,32 +1860,32 @@ impl<S: Storage> Connection<S> {
         #[cfg(feature = "expr_index")]
         let mut hint = crate::query::Hint::Any;
         #[cfg(feature = "expr_index")]
-        if self.alias.is_none()
-            && !self.is_temp
-            && let Some(a) = self
-                .attached
-                .as_slice()
-                .get(usize::from(e.db).wrapping_sub(2))
-            && let Some(t) = a
-                .conn
-                .catalog
-                .find_readable(&a.conn.catalog_arena, e.name.as_slice())
-            && t.columns.len() == e.cols.len()
         {
-            let ca = &a.conn.catalog_arena;
-            defaults.clear();
-            for c in t.columns.iter() {
-                defaults.push(super::read_default(ca, c));
+            let (n, w) = (e.name.as_slice(), e.cols.len());
+            let own = self.alias.is_none() && !self.is_temp;
+            let at = if own {
+                match self
+                    .attached
+                    .as_slice()
+                    .get(usize::from(e.db).wrapping_sub(2))
+                {
+                    Some(a) => placed(&a.conn, n, w, s.indexed, arena)?,
+                    None => None,
+                }
+            } else {
+                #[cfg(not(feature = "attach_index"))]
+                {
+                    None
+                }
+                #[cfg(feature = "attach_index")]
+                match self.lent(e.db) {
+                    Some(c) => placed(c, n, w, s.indexed, arena).map_err(super::temp::mem_err)?,
+                    None => None,
+                }
+            };
+            if let Some(p) = at {
+                (root, defaults, hint, gcols) = p;
             }
-            hint = a.conn.index_hint(arena, t, s.indexed)?;
-            if t.has_generated() {
-                gcols = a
-                    .conn
-                    .table_rules(arena, t)?
-                    .and_then(|r| r.gcols)
-                    .map(Box::new);
-            }
-            root = t.root;
         }
         plans.push(super::SourcePlan {
             #[cfg(feature = "explain")]
@@ -2202,7 +2279,7 @@ impl<S: Storage> Connection<S> {
     /// again when it runs.
     pub(super) async fn prepare_att(&mut self, r: OnRoute) -> Result<Plan, S::Error> {
         let OnRoute { db, sql, ext, lock } = r;
-        let tabs = self.ext_tabs(ext.as_slice())?;
+        let mut lent = self.lend_tabs(ext.as_slice(), false).await?;
         self.sync_att();
         let Ok(text) = core::str::from_utf8(sql.as_slice()) else {
             return Err(Error::Unsupported);
@@ -2230,23 +2307,25 @@ impl<S: Storage> Connection<S> {
                 $f
             };
         }
-        let width = if db == TEMP_DB {
+        if db == TEMP_DB {
             self.sync_temp();
-            // (The route exists only while the TEMP database does.)
-            let Some(c) = self.temp.as_deref_mut() else {
-                return Err(Error::Unsupported);
-            };
-            nested!(c, width_on(c, tabs, text).await).map_err(super::temp::mem_err)
-        } else {
-            let Some(a) = self.attached.as_mut_slice().get_mut(db) else {
-                return Err(Error::Unsupported);
-            };
-            nested!(&mut a.conn, {
-                let f: Boxed<'_, Result<usize, S::Error>> =
-                    Box::pin(width_on(&mut a.conn, tabs, text));
-                f.await
-            })
+        }
+        // (The route exists only while its database does.)
+        let Some((target, mut host)) = self.apart(db, &lent) else {
+            return Err(Error::Unsupported);
         };
+        let mut width = Err(Error::Unsupported);
+        let served = host
+            .serve(Box::pin(async {
+                width = match target {
+                    Target::Temp(c) => {
+                        nested!(c, width_on(c, &mut lent, text).await).map_err(super::temp::mem_err)
+                    }
+                    Target::Att(c) => nested!(c, width_on(c, &mut lent, text).await),
+                };
+            }))
+            .await;
+        served?;
         Ok(Plan::Att(Box::new(AttPlan {
             db,
             sql,
@@ -2261,19 +2340,19 @@ impl<S: Storage> Connection<S> {
 /// write reading other databases runs there, handed their tables).
 pub(super) const TEMP_DB: usize = usize::MAX;
 
-/// The result width of `text` prepared on `c` with external sources
-/// `tabs`.
+/// The result width of `text` prepared on `c` with other databases'
+/// tables `lent`.
 async fn width_on<T: Storage>(
     c: &mut Connection<T>,
-    tabs: AVec<ExtTab>,
+    lent: &mut Lent,
     text: &str,
 ) -> Result<usize, T::Error> {
-    *c.ext.borrow_mut() = tabs;
+    lent.install(c);
     let r = {
         let prep: Boxed<'_, Result<Statement<'_, T>, T::Error>> = Box::pin(c.prepare(text));
         prep.await.map(|st| st.column_count())
     };
-    c.ext.borrow_mut().clear();
+    super::far::give_back(c);
     r
 }
 
@@ -2290,13 +2369,13 @@ struct Ran {
     ended: bool,
 }
 
-/// Run `text` to its end on `c` with external sources `tabs` (rows
-/// read) and bindings `binds`, starting from the main connection's
+/// Run `text` to its end on `c` with other databases' tables `lent`
+/// and bindings `binds`, starting from the main connection's
 /// `last` / `changes`.
 async fn run_routed<T: Storage>(
     c: &mut Connection<T>,
     text: &str,
-    tabs: AVec<ExtTab>,
+    lent: Option<&mut Lent>,
     binds: &[OwnedValue],
     last: i64,
     changes: i64,
@@ -2305,7 +2384,9 @@ async fn run_routed<T: Storage>(
     c.env.last_rowid.set(last);
     c.env.changes.set(changes);
     let before = c.env.total_changes.get();
-    *c.ext.borrow_mut() = tabs;
+    if let Some(l) = lent {
+        l.install(c);
+    }
     let mut rows = AVec::new();
     let mut rowids = AVec::new();
     let r = async {
@@ -2332,7 +2413,7 @@ async fn run_routed<T: Storage>(
         }
     }
     .await;
-    c.ext.borrow_mut().clear();
+    super::far::give_back(c);
     let ran = Ran {
         rows,
         rowids,
@@ -2352,7 +2433,7 @@ async fn run_kept<T: Storage>(c: &mut Connection<T>, text: &str) -> (Ran, Result
     #[cfg(feature = "without_rowid")]
     let kept = c.pager.wr.take_handles();
     let (last, changes) = (c.env.last_rowid.get(), c.env.changes.get());
-    let r = run_routed(c, text, AVec::new(), &[], last, changes).await;
+    let r = run_routed(c, text, None, &[], last, changes).await;
     #[cfg(feature = "without_rowid")]
     c.pager.wr.put_handles(kept);
     r
@@ -2371,11 +2452,16 @@ impl<S: Storage> Statement<'_, S> {
                 return Err(Error::Unsupported);
             };
             let (db, sql, ext, lock) = (p.db, p.sql.clone(), p.ext.clone(), p.lock);
-            // The tables it reads elsewhere, read now.
-            let mut tabs = self.conn.ext_tabs(ext.as_slice())?;
-            for t in tabs.as_mut_slice().iter_mut() {
-                let rows = self.conn.ext_rows(t.db, t.name.as_slice()).await?;
-                t.rows = Some(rows);
+            // Its text reads other databases' tables: lent to it.
+            let mut lent = self.conn.lend_tabs(ext.as_slice(), true).await?;
+            #[cfg(feature = "attach_index")]
+            if self.conn.explicit_txn {
+                let att = self.conn.attached.as_mut_slice();
+                for r in ext.iter() {
+                    if let Some(a) = att.get_mut(usize::from(r.db).wrapping_sub(2)) {
+                        a.used.set(true);
+                    }
+                }
             }
             #[cfg(feature = "params")]
             let binds = self.binds.values.clone();
@@ -2403,50 +2489,54 @@ impl<S: Storage> Statement<'_, S> {
             });
             #[cfg(feature = "temp_triggers")]
             let mut note = None;
-            let (ran, r) = if db == TEMP_DB {
+            if db == TEMP_DB {
                 conn.sync_temp();
-                let Some(c) = conn.temp.as_deref_mut() else {
-                    return Err(Error::Unsupported);
-                };
-                #[cfg(feature = "temp_triggers")]
-                let joined = nest
-                    .as_ref()
-                    .and_then(|(st, oc, j)| super::trigger::xdb_enter(c, st.as_slice(), *oc, *j));
-                let (ran, r) = run_routed(c, text, tabs, binds.as_slice(), last, changes).await;
-                #[cfg(feature = "temp_triggers")]
-                if nest.is_some() {
-                    note = Some((joined, super::trigger::xdb_leave(c)));
-                }
-                (ran, r.map_err(super::temp::mem_err))
-            } else {
-                let in_main_txn = conn.explicit_txn;
-                let Some(a) = conn.attached.as_mut_slice().get_mut(db) else {
-                    return Err(Error::Schema {
-                        kind: SchemaKind::NoSuchDatabase,
-                    });
-                };
-                if in_main_txn && lock {
-                    a.used.set(true);
-                }
-                #[cfg(feature = "temp_triggers")]
-                let joined = nest.as_ref().and_then(|(st, oc, j)| {
-                    super::trigger::xdb_enter(&mut a.conn, st.as_slice(), *oc, *j)
+            } else if conn.explicit_txn
+                && lock
+                && let Some(a) = conn.attached.as_slice().get(db)
+            {
+                a.used.set(true);
+            }
+            let Some((target, mut host)) = conn.apart(db, &lent) else {
+                return Err(Error::Schema {
+                    kind: SchemaKind::NoSuchDatabase,
                 });
-                let f: Boxed<'_, (Ran, Result<(), S::Error>)> = Box::pin(run_routed(
-                    &mut a.conn,
-                    text,
-                    tabs,
-                    binds.as_slice(),
-                    last,
-                    changes,
-                ));
-                let out = f.await;
-                #[cfg(feature = "temp_triggers")]
-                if nest.is_some() {
-                    note = Some((joined, super::trigger::xdb_leave(&mut a.conn)));
-                }
-                out
             };
+            macro_rules! ran_on {
+                ($c:expr) => {{
+                    let c = $c;
+                    #[cfg(feature = "temp_triggers")]
+                    let joined = nest.as_ref().and_then(|(st, oc, j)| {
+                        super::trigger::xdb_enter(c, st.as_slice(), *oc, *j)
+                    });
+                    let out =
+                        run_routed(c, text, Some(&mut lent), binds.as_slice(), last, changes).await;
+                    #[cfg(feature = "temp_triggers")]
+                    if nest.is_some() {
+                        note = Some((joined, super::trigger::xdb_leave(c)));
+                    }
+                    out
+                }};
+            }
+            let mut out = None;
+            let served = host
+                .serve(Box::pin(async {
+                    out = Some(match target {
+                        Target::Temp(c) => {
+                            let (ran, r) = ran_on!(c);
+                            (ran, r.map_err(super::temp::mem_err))
+                        }
+                        Target::Att(c) => ran_on!(c),
+                    });
+                }))
+                .await;
+            #[cfg(feature = "attach_index")]
+            drop(host);
+            let Some((ran, r)) = out else {
+                return Err(Error::Unsupported);
+            };
+            // (A page that could not be read is the statement's error.)
+            let r = served.and(r);
             #[cfg(feature = "temp_triggers")]
             if let Some((joined, resolve)) = note {
                 let id = if db == TEMP_DB {
@@ -2792,8 +2882,9 @@ impl<S: Storage> Statement<'_, S> {
         Ok((out, err))
     }
 
-    /// The rows of external source `sp.ext` (`ext_source`): the ones
-    /// main handed over, or — on main — read from its database now.
+    /// The rows of external source `sp.ext` (`ext_source`), read from
+    /// its database now (on an attached or TEMP database, from what
+    /// main lent it: `session::far`).
     pub(super) async fn scan_ext(&mut self, sp: &super::SourcePlan) -> Result<Rows, S::Error> {
         let k = usize::from(sp.ext).saturating_sub(1);
         let (db, name) = {
@@ -2808,6 +2899,7 @@ impl<S: Storage> Statement<'_, S> {
             }
             (e.db, e.name.clone())
         };
+        #[cfg(not(feature = "attach_index"))]
         if self.conn.alias.is_some() || self.conn.is_temp {
             return Err(Error::Schema {
                 kind: SchemaKind::UnknownTable,
@@ -2840,18 +2932,25 @@ impl<S: Storage> Statement<'_, S> {
 impl<S: Storage> Connection<S> {
     /// The connection whose catalog holds source `sp`'s table (`Own`):
     /// this one for a table of its own; for a table of another
-    /// database read by a statement of main, that database's, when its
-    /// B-tree can be read in place (a rowid table: `sp.root` is set,
+    /// database, that database's (or, on an attached or the TEMP
+    /// database, what main lent it: `session::far`), when its B-tree
+    /// can be read in place (a rowid table: `sp.root` is set,
     /// `plan_ext_source` / `plan_temp_source`). `None` otherwise (the
     /// source's rows are read whole, `scan_temp`).
     pub(super) fn owner(&self, sp: &super::SourcePlan) -> Option<super::xindex::Own<'_, S>> {
         if !sp.temp {
             return Some(super::xindex::Own::Db(self));
         }
-        if sp.root <= 1 || self.is_temp || self.alias.is_some() {
+        if sp.root <= 1 {
+            return None;
+        }
+        #[cfg(not(feature = "attach_index"))]
+        if self.is_temp || self.alias.is_some() {
             return None;
         }
         match self.src_db(sp) {
+            #[cfg(feature = "attach_index")]
+            d if d >= FAR => self.lent(d & !FAR).map(super::xindex::Own::Temp),
             1 => self.temp.as_deref().map(super::xindex::Own::Temp),
             d => self
                 .attached
@@ -2862,14 +2961,28 @@ impl<S: Storage> Connection<S> {
     }
 
     /// Source `sp`'s database in main's numbering (0 this one, 1 the
-    /// TEMP database, 2 + i attached database i).
+    /// TEMP database, 2 + i attached database i); on an attached or
+    /// the TEMP database, 0 or `FAR` | the number of a lent one.
     pub(super) fn src_db(&self, sp: &super::SourcePlan) -> u8 {
         if !sp.temp {
             return 0;
         }
+        #[cfg(feature = "attach_index")]
+        let far = if self.alias.is_some() || self.is_temp {
+            FAR
+        } else {
+            0
+        };
+        #[cfg(not(feature = "attach_index"))]
+        let far = 0;
         match usize::from(sp.ext).checked_sub(1) {
             None => 1,
-            Some(k) => self.ext.borrow().as_slice().get(k).map_or(0, |e| e.db),
+            Some(k) => self
+                .ext
+                .borrow()
+                .as_slice()
+                .get(k)
+                .map_or(0, |e| e.db | far),
         }
     }
 
@@ -2894,6 +3007,8 @@ impl<S: Storage> Connection<S> {
         let here = match db {
             0 => true,
             1 => self.temp.as_deref().is_some_and(|c| ok(&c.catalog)),
+            #[cfg(feature = "attach_index")]
+            d if d >= FAR => self.lent(d & !FAR).is_some_and(|c| ok(&c.catalog)),
             d => self
                 .attached
                 .as_slice()
@@ -2918,6 +3033,11 @@ impl<S: Storage> Connection<S> {
         match db {
             0 => Ok(Pg::Db(&mut self.pager)),
             1 => match self.temp.as_deref_mut() {
+                Some(c) => Ok(Pg::Temp(&mut c.pager)),
+                None => Err(Error::Unsupported),
+            },
+            #[cfg(feature = "attach_index")]
+            d if d >= FAR => match self.lent_mut(d & !FAR) {
                 Some(c) => Ok(Pg::Temp(&mut c.pager)),
                 None => Err(Error::Unsupported),
             },

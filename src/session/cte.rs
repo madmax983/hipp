@@ -183,6 +183,11 @@ struct Expander<'c> {
     att: AVec<(&'c [u8], &'c Catalog, &'c Arena)>,
     #[cfg(feature = "attach")]
     tmp: Option<(&'c Catalog, &'c Arena)>,
+    /// The other databases' tables lent to the attached or TEMP
+    /// database that runs the statement (`session::far`): each one's
+    /// FROM name (schema, name) and columns.
+    #[cfg(all(feature = "attach_index", feature = "planner"))]
+    lent: AVec<super::far::LentTable<'c>>,
     /// Walking the body of attached database `db`'s view (`catalog`
     /// and `ca` are that database's then).
     #[cfg(feature = "attach")]
@@ -238,6 +243,8 @@ impl<S: Storage> Connection<S> {
                 .collect(),
             #[cfg(feature = "attach")]
             tmp: self.temp.as_deref().map(|c| (&c.catalog, &c.catalog_arena)),
+            #[cfg(all(feature = "attach_index", feature = "planner"))]
+            lent: self.lent_tables(),
             #[cfg(feature = "attach")]
             db: None,
             #[cfg(feature = "pragma_settings")]
@@ -997,6 +1004,10 @@ impl Expander<'_> {
         if f.derived.is_some() {
             return true;
         }
+        #[cfg(feature = "attach_index")]
+        if let Some(t) = self.foreign_table(f) {
+            return f.args.is_none() && t.is_some();
+        }
         #[cfg(feature = "attach")]
         if f.schema.is_some() {
             return false;
@@ -1009,6 +1020,55 @@ impl Expander<'_> {
         f.args.is_none() && !f.in_temp && self.catalog.find(self.ca, n).is_some()
     }
 
+    /// The table of another database FROM name `f` reads in place
+    /// (`Connection::owner`), found as the planner will find it
+    /// (`ext_source`, then the TEMP database): `Some(None)` when it
+    /// names none that can be, `None` for a name of this database.
+    #[cfg(all(feature = "attach_index", feature = "planner"))]
+    fn foreign_table(&self, f: &FromSource) -> Option<Option<&crate::schema::TableDef>> {
+        let n = handle_bytes(self.arena, f.table);
+        let q = f.schema.map(|h| handle_bytes(self.arena, h));
+        let lent = self.lent.iter().find(|(s, x, _)| {
+            eq_ci(x.as_slice(), n)
+                && match (s, q) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => eq_ci(a.as_slice(), b),
+                    _ => false,
+                }
+        });
+        if let Some((_, _, t)) = lent {
+            return Some(Some(*t));
+        }
+        let tmp = || self.tmp.map(|(c, a)| c.find(a, n));
+        let att = |i: usize| self.att.as_slice().get(i).and_then(|a| a.1.find(a.2, n));
+        if f.in_temp {
+            return Some(tmp().flatten());
+        }
+        if let Some(q) = q {
+            if eq_ci(q, b"main") && self.db.is_none() {
+                #[cfg(feature = "vtab")]
+                if self.catalog.find_vtab(self.ca, n).is_some() {
+                    return Some(None);
+                }
+                return Some(self.catalog.find(self.ca, n));
+            }
+            return Some(self.att.iter().position(|a| eq_ci(a.0, q)).and_then(att));
+        }
+        if self.db.is_some() || self.fix_main || f.qualified {
+            return None;
+        }
+        if let Some(Some(t)) = tmp() {
+            return Some(Some(t));
+        }
+        if self.catalog.taken(self.ca, n).is_some() {
+            return None;
+        }
+        self.att
+            .iter()
+            .position(|a| a.1.taken(a.2, n) == Some(false))
+            .map(att)
+    }
+
     /// Whether the pin's flattener merges FROM subquery `f` (source
     /// `idx` of a reader shaped `o`, the next source's join `next`)
     /// into its reader, as far as hipp's flattener follows it (v0.17,
@@ -1018,7 +1078,8 @@ impl Expander<'_> {
     /// compound reader. hipp's own limits: no compound body, no
     /// top-level COLLATE result column (the pin's substituted column
     /// keeps an implicit collation hipp's expressions cannot carry),
-    /// only tables of main and FROM subqueries in the body, and a
+    /// only tables read in place (main's; with `attach_index` another
+    /// database's) and FROM subqueries in the body, and a
     /// LEFT JOIN's right side only as one table with a rowid (whose
     /// NULL row guards the substituted expressions).
     #[cfg(feature = "planner")]
@@ -1048,6 +1109,8 @@ impl Expander<'_> {
             let t = self
                 .catalog
                 .find(self.ca, handle_bytes(self.arena, g.table));
+            #[cfg(feature = "attach_index")]
+            let t = self.foreign_table(g).unwrap_or(t);
             if g.derived.is_some() || !t.is_some_and(|t| t.has_rowid()) {
                 return false;
             }

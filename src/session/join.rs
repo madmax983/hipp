@@ -2602,7 +2602,7 @@ fn vt_masks(
 /// index gets `sqlite3DefaultRowEst` from its table's estimate then,
 /// a dropped object takes its numbers with it (review fix: a DROP
 /// INDEX after ANALYZE leaves the table's estimate in place).
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct StatState {
     tabs: AVec<(AVec<u8>, i32, bool)>,
     idxs: AVec<(AVec<u8>, AVec<i32>, bool, IdxOpts)>,

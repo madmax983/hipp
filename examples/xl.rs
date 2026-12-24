@@ -21,6 +21,8 @@
 //!   to other tables.
 //! - `pragma_settings`: `trusted_schema`, `count_changes`,
 //!   `reverse_unordered_selects` and the other settings pragmas.
+//! - `attach_index`: writes of attached and TEMP tables that read
+//!   other databases through their indexes.
 //! - `functions`: SQL functions the application defines: scalar,
 //!   aggregate and window ones, the REGEXP operator, collations.
 //!
@@ -69,6 +71,7 @@ fn main() {
         temp_triggers(&mut db).await;
         json_constraints(&mut db).await;
         pragmas(&mut db).await;
+        attach_index(&mut db).await;
         functions(&mut db).await;
     });
     println!("\nxl: ok");
@@ -641,6 +644,43 @@ async fn json_constraints(db: &mut Db) {
         db,
         "SELECT fullkey, value FROM json_each WHERE json = '{\"a\":[5,6]}' AND root = '$.a'",
         &["$.a[0]|5", "$.a[1]|6"],
+    )
+    .await;
+}
+
+async fn attach_index(db: &mut Db) {
+    section("Index access across databases (feature `attach_index`)");
+    exec_all(
+        db,
+        &[
+            "CREATE TABLE price (sku INTEGER PRIMARY KEY, name TEXT, cents INT)",
+            "CREATE INDEX price_name ON price(name)",
+            "INSERT INTO price VALUES (1, 'pen', 120), (2, 'ink', 450), (3, 'map', 900)",
+            // (Storage by the attach hook of the section above.)
+            "ATTACH DATABASE 'orders.db' AS sales",
+            "CREATE TABLE sales.line (id INTEGER PRIMARY KEY, item TEXT, cents INT)",
+            "INSERT INTO sales.line (item) VALUES ('map'), ('pen')",
+        ],
+    )
+    .await;
+    // The write runs on the attached database; its read of main seeks
+    // by main's index.
+    let update = "UPDATE sales.line SET cents = (SELECT cents FROM price WHERE name = line.item)";
+    plan(
+        db,
+        update,
+        &[
+            "SCAN sales.line",
+            "CORRELATED SCALAR SUBQUERY 1",
+            "SEARCH price USING INDEX price_name (name=?)",
+        ],
+    )
+    .await;
+    exec(db, update).await;
+    check(
+        db,
+        "SELECT item, cents FROM sales.line",
+        &["map|900", "pen|120"],
     )
     .await;
 }
