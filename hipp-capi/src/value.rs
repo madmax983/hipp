@@ -117,6 +117,7 @@ pub struct sqlite3_value {
     wide: [Option<Buf>; 2],
     pointer: Option<Pointer>,
     enc: c_int,
+    subtype: u8,
 }
 
 impl Default for sqlite3_value {
@@ -190,7 +191,19 @@ impl sqlite3_value {
             wide: [None, None],
             pointer: None,
             enc: SQLITE_UTF8,
+            subtype: 0,
         }
+    }
+
+    /// A function's argument.
+    pub const fn with_subtype(val: Val, subtype: u8) -> Self {
+        let mut v = Self::new(val);
+        v.subtype = subtype;
+        v
+    }
+
+    pub const fn subtype(&self) -> u8 {
+        self.subtype
     }
 
     pub const fn val(&self) -> &Val {
@@ -334,12 +347,12 @@ getters! {
         _ => v.utf16(NATIVE).map_or(0, |b| b.bytes().len() as c_int),
     };
     /// Whether the value came from a bound parameter, which only a
-    /// function's arguments tell; column values answer 0.
+    /// function's arguments tell in SQLite: hipp always answers 0.
     sqlite3_value_frombind -> c_int = |_| 0;
     /// The text encoding the value is held in.
     sqlite3_value_encoding -> c_int = |v| v.enc;
     /// The subtype a function gave the value; column values have none.
-    sqlite3_value_subtype -> c_uint = |_| 0;
+    sqlite3_value_subtype -> c_uint = |v| v.subtype.into();
     /// Whether an UPDATE of a virtual table leaves the column alone:
     /// never, there being no C virtual tables.
     sqlite3_value_nochange -> c_int = |_| 0;
@@ -381,7 +394,10 @@ pub unsafe extern "C" fn sqlite3_value_pointer(
 pub unsafe extern "C" fn sqlite3_value_dup(v: *const sqlite3_value) -> *mut sqlite3_value {
     // SAFETY: the caller's promise.
     match unsafe { v.as_ref() } {
-        Some(v) => Box::into_raw(Box::new(sqlite3_value::new(v.val.clone()))),
+        Some(v) => Box::into_raw(Box::new(sqlite3_value::with_subtype(
+            v.val.clone(),
+            v.subtype,
+        ))),
         None => ptr::null_mut(),
     }
 }

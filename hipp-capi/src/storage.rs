@@ -58,6 +58,42 @@ pub struct Stop {
     /// Used only by the thread that holds the connection's mutex.
     pub progress: Cell<Option<Progress>>,
     ticks: Cell<u32>,
+    /// The engine is running, and may be calling the application.
+    pub running: Cell<bool>,
+    /// The connection as it was when the engine started.
+    pub seen: Cell<Seen>,
+}
+
+/// What a function the engine calls may ask of its connection, whose
+/// state the engine holds then.
+#[derive(Clone, Copy, Default)]
+pub struct Seen {
+    pub rowid: i64,
+    pub changes: i64,
+    pub total: i64,
+    pub explicit: bool,
+    pub limits: [c_int; 15],
+}
+
+/// Marks the engine as running until dropped.
+pub struct Inside {
+    stop: Arc<Stop>,
+    before: bool,
+}
+
+impl Inside {
+    pub fn new(stop: &Arc<Stop>) -> Self {
+        Self {
+            stop: Arc::clone(stop),
+            before: stop.running.replace(true),
+        }
+    }
+}
+
+impl Drop for Inside {
+    fn drop(&mut self) {
+        self.stop.running.set(self.before);
+    }
 }
 
 // SAFETY: the `Cell`s are touched only under the connection's mutex; the

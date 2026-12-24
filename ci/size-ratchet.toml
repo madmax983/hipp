@@ -642,9 +642,11 @@ justify_over = 32768
 # +128 B (v0.17, #67): `Storage::read_only` (a write to such a database
 # is refused before it starts) and no result columns for a PRAGMA that
 # sets a value. STATUS.md.
+# -64 B (v0.17, #67): a window aggregate's `finish` cannot fail the
+# statement.
 # +208 B (v0.17, #65): parameters in a table-valued function's arguments
 # are bound (they read as NULL); a failed ATTACH names the file.
-ratchet = 1197116
+ratchet = 1197052
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768
