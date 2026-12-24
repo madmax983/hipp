@@ -48,7 +48,7 @@ subqueries, compounds, aggregates and windows over JSON values: 42 of
 15,000 queries differed before its findings were fixed, 20 of 31,000
 after. `examples/max.rs` and `examples/xl.rs` check the documented output.
 
-**Size.** tiny +0, full +8 B (layout), max +4,792 B, xl +6,888 B (under
+**Size.** tiny +0, full +8 B (layout), max +4,792 B, xl +6,896 B (under
 `justify_over`). `json_constraints` is an xl leaf because max has 1,324 B
 left under its hard budget.
 
@@ -70,6 +70,37 @@ left under its hard budget.
   index loses the subtype.
 - Found, not fixed here: `GROUP BY` over `A UNION B UNION ALL C` in FROM
   splits equal groups.
+
+### SQLite's C interface: functions (2026-12-24, issue #67, second part)
+
+**Built** (ADR 0013; the engine's half is ADR 0010).
+`hipp-capi/src/function.rs`: registration, `sqlite3_context` and the
+`sqlite3_result_*()` calls over `Connection::create_*_function`. An
+aggregate that has memory is always finished, so `xFinal` frees what it
+holds when the statement fails. `Db::enter` marks the engine as running,
+and every entry point that uses the connection's state checks it. In the
+core, a window aggregate's `finish` error is dropped, as the pin does (it
+releases the state and ignores the outcome); a frame with EXCLUDE is the
+same.
+
+**Evidence.** `hipp-capi/probes/functions.c` prints the same on the pin and
+on hipp (412 lines): accessors on every type, each way to return, error
+codes and messages, lookup, replacing and removing, busy statements, misuse,
+flags, aggregates, windows, stand-ins, the REGEXP operator, and how many
+destructors and `xFinal` calls ran at each point. `tests/api.rs`: calls back
+into the connection, and functions across `sqlite3_deserialize()`. By hand:
+valgrind finds no memory error in the probe, and Python 3.12's `sqlite3`
+tests go from 330 to 384 passing of 466 (5 skipped, 77 failing; ADR 0013
+says on what).
+
+**Size.** tiny, full and max +0, xl -64 B.
+
+**Honest gaps.** SQL inside a function on its own connection is refused
+(the engine cannot be re-entered; two of the Python tests do it).
+`sqlite3_value_frombind()`, pointer values, auxiliary data across rows and
+one definition per encoding are as ADR 0013 lists.
+`SQLITE_LIMIT_FUNCTION_ARG` is stored and not enforced, and "too many
+arguments on function" leaves out the name.
 
 ### SQLite's C interface (2026-12-22, issue #67, first part)
 

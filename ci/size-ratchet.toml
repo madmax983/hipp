@@ -652,7 +652,10 @@ justify_over = 32768
 # is refused before it starts) and no result columns for a PRAGMA that
 # sets a value. STATUS.md.
 # Merged (PR #122): measured 1,203,796.
-ratchet = 1203796
+# -64 B (v0.17, #67): a window aggregate's `finish` cannot fail the
+# statement.
+# Merged (PR #128): measured 1,203,740.
+ratchet = 1203740
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768
