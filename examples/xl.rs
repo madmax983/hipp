@@ -1,5 +1,5 @@
 //! Everything the **xl** profile adds over max
-//! (`--no-default-features --features xl`, ≤ 1.25 MiB of code on
+//! (`--no-default-features --features xl`, ≤ 1.5 MiB of code on
 //! thumbv7em; the default features are `std` + `xl`): the leaves past
 //! `max`'s budget (ADR 0004).
 //!

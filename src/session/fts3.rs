@@ -245,7 +245,8 @@ impl<S: Storage> Connection<S> {
         }
         let mut sql = copy_vec(b"SELECT * FROM ");
         quote_dq(from.as_slice(), &mut sql);
-        let arena = Arena::new(crate::error::Scope::Statement, 0, 1 << 20);
+        let arena =
+            Arena::new(crate::error::Scope::Statement, 0, 1 << 20).with_functions(&self.env.notes);
         let Ast::Select(sel) = crate::sql::parse::<S::Error>(sql.as_slice(), &arena, self.lim())?
         else {
             return Err(logic());

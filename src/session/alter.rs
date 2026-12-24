@@ -1564,8 +1564,6 @@ impl<'c, S: Storage> Statement<'c, S> {
         #[cfg(not(feature = "pragma_settings"))]
         let legacy = false;
         let bare = legacy && matches!(op, AlterOp::Rename { .. });
-        // ... nor does DROP COLUMN, which edits none, look at them.
-        let quiet = legacy && !matches!(op, AlterOp::RenameCol { .. });
         // TEMP views reading this main table (`temp_views_read`).
         #[cfg(not(feature = "temp_triggers"))]
         if !bare && self.conn.temp_views_read(tn, &arena) {
@@ -1643,7 +1641,7 @@ impl<'c, S: Storage> Statement<'c, S> {
             } else if cfg!(feature = "triggers") && eq_ci(row.ty.as_slice(), b"trigger") {
                 #[cfg(feature = "triggers")]
                 {
-                    let (eds, second) = on_err!(self.conn.trace_trigger(&arena, sql, tn, &op, quiet), e => {
+                    let (eds, second) = on_err!(self.conn.trace_trigger(&arena, sql, tn, &op, bare), e => {
                         let n = Nm(row.name.as_slice());
                         let notes = &self.conn.env.notes;
                         notes.within(e, format_args!("error in trigger {n}: "));
@@ -1660,7 +1658,7 @@ impl<'c, S: Storage> Statement<'c, S> {
                 }
                 #[cfg(not(feature = "triggers"))]
                 None
-            } else if !quiet && eq_ci(row.ty.as_slice(), b"view") {
+            } else if !bare && eq_ci(row.ty.as_slice(), b"view") {
                 let vn = row.name.as_slice();
                 let (from, hits) = on_err!(self.conn.trace_view(&arena, vn, sql, tn), e => {
                     let notes = &self.conn.env.notes;

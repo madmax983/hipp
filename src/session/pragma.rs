@@ -2326,8 +2326,8 @@ CAST(NULL AS TEXT) AS tbl_name, CAST(NULL AS INT) AS rootpage, CAST(NULL AS TEXT
                 return Err(crate::error::says!(
                     arena,
                     UnknownDatabase,
-                    "unknown database '{}'",
-                    crate::error::Nm(s.as_slice())
+                    "unknown database {}",
+                    crate::error::Nm(literal(s.as_slice()).as_slice())
                 ));
             }
         }
@@ -2565,6 +2565,19 @@ pub(super) fn tvf_tab(name: &[u8]) -> Option<crate::vtab::VTab> {
     Some(tab)
 }
 
+/// `s` as an SQL string literal.
+pub(super) fn literal(s: &[u8]) -> AVec<u8> {
+    let mut out = copy_vec(b"'");
+    for b in s {
+        out.push(*b);
+        if *b == b'\'' {
+            out.push(b'\'');
+        }
+    }
+    out.push(b'\'');
+    out
+}
+
 #[cfg(feature = "pragma_tables")]
 impl<S: Storage> Statement<'_, S> {
     /// The rows (at most `need`) of pragma function `tab` for the
@@ -2620,14 +2633,8 @@ impl<S: Storage> Statement<'_, S> {
             sql.push(b'=');
             dec(mask | 1, &mut sql);
         } else if let Some(a) = &az[0] {
-            sql.extend_from_slice(b"='");
-            for b in a.iter() {
-                sql.push(*b);
-                if *b == b'\'' {
-                    sql.push(b'\'');
-                }
-            }
-            sql.push(b'\'');
+            sql.push(b'=');
+            sql.extend_from_slice(literal(a.as_slice()).as_slice());
         }
         let text = core::str::from_utf8(sql.as_slice()).map_err(|_| Error::Unsupported)?;
         // The other databases' tables this statement reads stay its own
@@ -2639,6 +2646,19 @@ impl<S: Storage> Statement<'_, S> {
         self.conn.env.notes.set_place(place);
         self.conn.prag_nest = was;
         *self.conn.ext.borrow_mut() = ext;
+        // (The pin's text names the schema as a string, and its error
+        // shows the token.)
+        #[cfg(feature = "error_text")]
+        if let (Err(Error::Schema { kind }), Some(s)) = (&r, &az[1])
+            && *kind == SchemaKind::UnknownDatabase
+        {
+            return Err(crate::error::says!(
+                self.conn.env.notes,
+                UnknownDatabase,
+                "unknown database {}",
+                crate::error::Nm(literal(s.as_slice()).as_slice())
+            ));
+        }
         let rows = r?;
         if would_run && !rows.is_empty() {
             return Err(Error::Unsupported);

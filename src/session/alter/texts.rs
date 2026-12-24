@@ -422,8 +422,8 @@ pub(super) struct Texts {
     /// The scratch connection, and what it holds.
     scratch: Box<Connection<MemStorage>>,
     made: AVec<AVec<u8>>,
-    /// `PRAGMA legacy_alter_table`: RENAME TO edits no body, and only
-    /// RENAME COLUMN resolves a text (to edit it).
+    /// `PRAGMA legacy_alter_table`: RENAME TO edits and resolves no
+    /// body, and none is resolved after an ALTER.
     legacy: bool,
 }
 
@@ -499,7 +499,7 @@ impl Texts {
         let arena = Arena::new(Scope::Statement, c.cfg.stmt_init, c.cfg.stmt_max)
             .with_functions(&c.env.notes);
         let r = self.env.rename(sql, None, &arena, c.lim())?;
-        let bare = self.legacy && !matches!(op, AlterOp::RenameCol { .. });
+        let bare = self.legacy && matches!(op, AlterOp::Rename { .. });
         if !bare {
             self.make(r.needs.clone(), &arena).await?;
         }

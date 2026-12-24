@@ -28,6 +28,7 @@ All notable changes to hipp. Versions follow the milestones in
   times for random inserts, 5 to 7 times for bulk deletes and updates.
 - Every profile is smaller: `full` by 15 KB, `max` by 21 KB and `xl` by
   23 KB.
+
 ### FTS3 and FTS4 full-text search (issue #62)
 
 - New leaf feature `fts4` (in `xl`, the default profile; at about 110 KB it
@@ -51,6 +52,7 @@ All notable changes to hipp. Versions follow the milestones in
 - `ALTER TABLE ... RENAME TO` works on `dbstat` and `fts5vocab` tables,
   and dropping a table that does not exist but has a shadow table's name
   is "no such table" rather than "may not be dropped".
+
 ### JSON parity: nested values, hidden columns, `subtype()`
 
 - Fixed wrong answers (every profile with `json`): a nested JSON value stays
@@ -68,6 +70,7 @@ All notable changes to hipp. Versions follow the milestones in
   has no room for it): `FROM json_each WHERE json = X`, `root = X`,
   `json IN (...)`, and the same in ON, USING and `UPDATE ... FROM`. Without
   it such a clause is refused. `FROM json_each` without one has no rows.
+
 ### Small SQL gaps: wrong answers and refusals from the parity audit
 
 Wrong answers fixed, in every profile that has the feature involved:
@@ -109,6 +112,7 @@ Statements that were refused and now run:
 - `new.k` by name out of a trigger's `(VALUES (new.k), ...)`.
 - `SELECT 1 offset` (an alias), and a FROM subquery that would fail but is
   never read (`... WHERE 0`, `LIMIT 0`).
+
 ### The last pragmas (issue #55)
 
 - New leaf feature `pragma_settings` (in `xl`, the default profile): the 18
@@ -144,6 +148,7 @@ Statements that were refused and now run:
 - Fixed: `rtreenode()`, `rtreedepth()`, `highlight()`, `snippet()`, `bm25()`
   and `MATCH` are refused in generated columns and indexes, as in SQLite.
   They were accepted.
+
 ### Writes to attached and TEMP tables use main's indexes (issue #99)
 
 - New leaf feature `attach_index` (in `xl`, the default profile): a write
@@ -164,6 +169,7 @@ Statements that were refused and now run:
   (it was refused), in every profile with `attach`.
 - `EXPLAIN QUERY PLAN` of a TEMP `INSERT ... SELECT` or `CREATE TEMP TABLE
   ... AS SELECT` that reads main shows the SELECT's plan (it was empty).
+
 ### Error messages are SQLite's (rest of issue #54)
 
 - New leaf feature `error_text` (in `xl`, the default profile):
@@ -190,6 +196,7 @@ Statements that were refused and now run:
   argument count; hipp said "not supported" (every profile with aggregates).
 - Changed (`error_text`): CREATE TABLE / INDEX / VIEW of a name in use fails
   in `prepare`, as in SQLite, rather than in the first `step`.
+
 ### The shell: the rest of the pin's commands, options and modes (issue #65)
 
 - **Fixed: a parameter in a table-valued function's arguments was never
@@ -320,6 +327,7 @@ Statements that were refused and now run:
   refused.
 - With `functions`, "no such collation sequence" names the collation where
   the statement does.
+
 ### Fixed: wrong rows comparing a computed subquery column (issue #89)
 
 - A computed column of a FROM subquery, view or CTE (`count(*)`, `a + 0`,
@@ -336,6 +344,7 @@ Statements that were refused and now run:
   they are, typeless but for the hidden `json` and `root` (NUMERIC): the number 2 no longer
   equals a TEXT column's `'2'`, nor `'a'` a NOCASE column's `'A'` in
   `j.value = t.c`.
+
 ### Several connections and processes on one database (issue #67)
 
 - New leaf feature `locking` (in `xl`, the default profile): any number of
@@ -379,6 +388,7 @@ Statements that were refused and now run:
   for any inner join whose ON clause was false without reading a column
   (`ON NULL`, `ON 1=2`), before or after a RIGHT or FULL JOIN. Every profile
   had it.
+
 ### TEMP triggers across databases (issues #96, #97, #98)
 
 - TEMP triggers (leaf `temp_triggers`, in `xl`) now work wherever SQLite
@@ -770,7 +780,6 @@ Statements that were refused and now run:
 - `docs/GUIDE.md` §9 now has a per-runtime table, `runtimes/README.md` is
   new, and the README and `examples/README.md` link to them.
 
-
 ### Documentation: a real README, a usage guide, and tested per-profile examples
 
 - `README.md` rewritten as a front page: what hipp is, a quick start, the
@@ -798,7 +807,6 @@ Statements that were refused and now run:
   `WHERE col = literal`. Tiny filters only on the rowid (or its INTEGER
   PRIMARY KEY alias), and other columns need `full` (or `indexes` for an
   indexed column).
-
 
 ### Review fixes: ORDER BY / LIMIT answers and plan lines (wave 21, unit `order_eqp`)
 

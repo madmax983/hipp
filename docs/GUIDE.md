@@ -44,7 +44,7 @@ choose a profile:
 | store and scan records, rowid lookups, transactions | *(none)*: the **tiny** profile | ≤ 128 KiB |
 | real SQL: WHERE, joins, aggregates, indexes, UPDATE / DELETE, views, parameters | `["full"]` | ≤ 512 KiB |
 | window functions, triggers, foreign keys, JSON, FTS5, WAL, date / time, ... | `["max"]` | ≤ 1 MiB |
-| SQLite's join planner and other optimisations | `["xl"]` | ≤ 1.25 MiB |
+| SQLite's join planner and other optimisations | `["xl"]` | ≤ 1.5 MiB |
 
 ```toml
 hipp = { git = "https://github.com/madmax983/hipp", default-features = false, features = ["full"] }

@@ -3004,7 +3004,7 @@ impl<S: Storage> Statement<'_, S> {
                         self.conn.env.notes,
                         UnknownDatabase,
                         "unknown database {}",
-                        Nm(s.as_slice())
+                        Nm(super::pragma::literal(s.as_slice()).as_slice())
                     ));
                 }
             },

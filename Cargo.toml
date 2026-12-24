@@ -32,7 +32,7 @@ default = ["std", "xl"]
 # Past `max` (ADR 0004): `max` plus the leaves that no longer fit
 # `max`'s 1 MiB budget (ADR 0003 closed it to leaves that do not
 # fit). Std builds (the CLI, the differential tests) use it; CI
-# ratchets its size separately (budget 1.25 MiB).
+# ratchets its size separately (budget 1.5 MiB).
 xl = ["max", "fts5_delete", "fts4", "planner", "temp_triggers", "pragma_tables", "pragma_settings", "functions", "json_constraints", "nested_from", "attach_index", "locking", "error_text"]
 # Everything (ADR 0002): `full` plus the heavyweight leaves (window
 # functions, triggers, foreign keys, JSON, ...) that do not fit

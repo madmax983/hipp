@@ -10,8 +10,8 @@ tiny  ⊂  full  ⊂  max  ⊂  xl
 | | [tiny](tiny.md) | [full](full.md) | [max](max.md) | [xl](xl.md) |
 |---|---|---|---|---|
 | cargo | `default-features = false` | `features = ["full"]` | `features = ["max"]` | `features = ["xl"]` (default, with `std`) |
-| code budget (thumbv7em, `opt-level = "z"`, LTO) | 128 KiB | 512 KiB | 1 MiB | 1.25 MiB |
-| ratchet (CI fails above it) | 77,464 B | 522,164 B | 1,043,040 B | 1,245,496 B |
+| code budget (thumbv7em, `opt-level = "z"`, LTO) | 128 KiB | 512 KiB | 1 MiB | 1.5 MiB |
+| ratchet (CI fails above it) | 77,324 B | 507,032 B | 1,035,156 B | 1,473,600 B |
 | example | [`tiny.rs`](../../examples/tiny.rs) | [`full.rs`](../../examples/full.rs) | [`max.rs`](../../examples/max.rs) | [`xl.rs`](../../examples/xl.rs) |
 
 The ratchet figures are the ceilings in
@@ -96,6 +96,6 @@ It refuses, and never guesses:
 - **Files coming from or going to desktop SQLite, which may use any feature
   (WAL, JSON, FTS5, ...):** max, the smallest profile that opens every file
   format.
-- **A host, or anywhere 1.25 MiB of code is cheap:** xl. The planner only
+- **A host, or anywhere 1.5 MiB of code is cheap:** xl. The planner only
   changes speed, not results, so a database built and tested under xl gives
   the same answers under max.

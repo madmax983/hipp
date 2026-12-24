@@ -969,7 +969,11 @@ impl<S: Storage> Connection<S> {
     /// TEMP triggers, so it runs in main's place, and whether it is a
     /// write, which joins the frame.
     pub(in crate::session) fn att_crosses(&self, db: usize, sql: &[u8]) -> (bool, bool) {
-        let on = self.attached.as_slice().get(db).map_or(0, |a| a.conn.db_id);
+        // (`TEMP_DB`: `temp_crosses`.)
+        let Some(a) = self.attached.as_slice().get(db) else {
+            return (false, false);
+        };
+        let on = a.conn.db_id;
         let has = self.temp.as_deref().is_some_and(|tc| {
             tc.catalog
                 .triggers

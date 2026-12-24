@@ -15,6 +15,41 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### Merge: thirteen parity units in one (2026-12-24)
+
+PRs #109, #110, #113 to #118, #120, #121 and #123 to #125 changed the same
+planner, ALTER, ATTACH and write code, so they were merged together, each by
+its own merge commit. Their entries below stand; this one records only what
+the combination needed.
+
+**Where two units met.**
+
+- *Writes across databases (#99 with #96):* a statement of an attached or
+  the TEMP database is lent main's tables and indexes (`session::far`),
+  unless its triggers write other databases. Then it runs in main's place
+  (`trigger::xdb::routed`) and reads those tables whole, because their pages
+  may change under it.
+- *ALTER TABLE:* the schema rows are written in the pin's order (ADR 0011)
+  by `write_rows`, for TEMP texts too. `PRAGMA legacy_alter_table` now also
+  leaves the TEMP views and triggers of a RENAME alone. An error in a TEMP
+  text names it.
+- *Whole-database images (#65 with #67):* `backup_image` and
+  `restore_image` take SQLite's file locks and give them back
+  (`tests/locking_v17.rs`), and the shell's storage hands the locks on.
+- *A new collation (#67):* the schema it makes hipp read again is read under
+  the read lock, which is then given back.
+
+**Size.** Against main: tiny -156 B, full -15,004 B, max -7,416 B, xl
++269,692 B (1,203,908 to 1,473,600; budget 1.5 MiB, ADR 0004).
+Justification for xl: eight new leaves, each justified in its own entry:
+`fts4` (110,808 B), `error_text` (48,652 B), `locking` (42,700 B),
+`pragma_tables`, `pragma_settings`, `attach_index`, `json_constraints` and
+`nested_from`, plus subquery flattening and TEMP triggers on every database.
+
+**Honest gap.** A write whose TEMP triggers reach another database reads
+main's tables without their indexes, so without an ORDER BY its rows may be
+taken in another order than the pin's.
+
 ### Parity: the rest of the error messages (2026-12-22, issue #54)
 
 **Built** (new `xl` leaf `error_text`, implies `sql`; ADR 0008's

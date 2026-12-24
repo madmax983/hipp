@@ -14552,7 +14552,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         }
         // (`PRAGMA count_changes` counts the rows the WHERE found.)
         #[cfg(feature = "pragma_settings")]
-        {
+        if each {
             self.count.0 = rows.len() as i64 - self.conn.env.pending.get();
         }
         #[cfg(feature = "sql")]
