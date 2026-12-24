@@ -99,4 +99,78 @@ impl<S: Storage> Connection<S> {
             .set(name, n_args, flags, body)
             .map_err(|kind| Error::Schema { kind })
     }
+
+    /// Define the collating sequence `name` as `compare`, which orders
+    /// two strings given in UTF-8, as the pin's
+    /// `sqlite3_create_collation_v2()` does. It replaces one defined
+    /// earlier under that name, and NOCASE or RTRIM if named so.
+    ///
+    /// `compare` must be a total order that never changes: an index
+    /// keeps its rows in that order in the file. A collation belongs to
+    /// the connection (its TEMP and attached databases included), so a
+    /// file whose tables name one needs it defined again each time it is
+    /// opened. `REINDEX name` rebuilds the indexes after a change.
+    ///
+    /// ```
+    /// # use hipp::storage::block_on;
+    /// # use hipp::{Config, Connection, MemStorage, Step};
+    /// # block_on(async {
+    /// let mut db = Connection::open(MemStorage::new(), Config::default()).await?;
+    /// db.create_collation("backwards", |a, b| b.cmp(a))?;
+    /// let mut q = db.prepare("SELECT 'a' > 'b' COLLATE backwards").await?;
+    /// assert_eq!(q.step().await?, Step::Row);
+    /// assert_eq!(q.column_i64(0), Some(1));
+    /// # Ok::<(), hipp::Error<_>>(())
+    /// # }).unwrap();
+    /// ```
+    ///
+    /// # Errors
+    /// `SchemaKind::FunctionDefinition` for the name BINARY, which
+    /// hipp does not let an application replace.
+    pub fn create_collation(
+        &mut self,
+        name: &str,
+        compare: impl Fn(&[u8], &[u8]) -> core::cmp::Ordering + 'static,
+    ) -> Result<(), S::Error> {
+        self.env
+            .notes
+            .collations
+            .set(name, Some(alloc::rc::Rc::new(compare)))
+            .map_err(|kind| Error::Schema { kind })
+    }
+
+    /// Remove the collation the application defined as `name`; nothing
+    /// happens when there is none. A built-in one it had replaced comes
+    /// back.
+    ///
+    /// # Errors
+    /// As `create_collation`.
+    pub fn remove_collation(&mut self, name: &str) -> Result<(), S::Error> {
+        self.env
+            .notes
+            .collations
+            .set(name, None)
+            .map_err(|kind| Error::Schema { kind })
+    }
+
+    /// Read again the schema of each database of the connection that was
+    /// read before the application's collations last changed.
+    pub(super) async fn refresh_collations(&mut self) -> Result<(), S::Error> {
+        let now = self.env.notes.collations.changes();
+        if self.colls_seen != now {
+            self.rebuild_catalog().await?;
+        }
+        if let Some(t) = self.temp.as_mut()
+            && t.colls_seen != now
+        {
+            t.rebuild_catalog().await.map_err(temp::mem_err)?;
+        }
+        #[cfg(feature = "attach")]
+        for a in self.attached.as_mut_slice() {
+            if a.conn.colls_seen != now {
+                a.conn.rebuild_catalog().await?;
+            }
+        }
+        Ok(())
+    }
 }

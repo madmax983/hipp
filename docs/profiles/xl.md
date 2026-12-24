@@ -6,7 +6,7 @@ hipp = { git = "https://github.com/madmax983/hipp" }   # default features: std +
 hipp = { git = "https://github.com/madmax983/hipp", default-features = false, features = ["xl"] }
 ```
 
-**Budget:** 1.25 MiB of code on thumbv7em (ratchet 1,196,780 B). `no_std`.
+**Budget:** 1.25 MiB of code on thumbv7em (ratchet 1,203,476 B). `no_std`.
 It is the default profile.
 **Example:** [`examples/xl.rs`](../../examples/xl.rs).
 
@@ -22,7 +22,7 @@ xl is [max](max.md) plus the four leaves that do not fit max's 1 MiB
 | `planner` | SQLite's query planner past single-table access paths: cost-based join order (`wherePathSolver`), automatic indexes and Bloom filters, `sqlite_stat1` estimates, MULTI-INDEX OR, the min() / max() lookup, skip-scans, the IN operator's statistics rules, the subquery flattener, WHERE push-down, unused-column removal, EXISTS-to-join |
 | `fts5_delete` | FTS5 deletes on `contentless_delete=1` tables (tombstone pages) and `secure-delete` |
 | `temp_triggers` | TEMP triggers on tables and views of any database: bodies that write main, TEMP and attached tables, undone together, committed through one super-journal; `ALTER TABLE` rewrites TEMP triggers and views |
-| `functions` | SQL functions the application defines: scalar, aggregate and window ones, in place of a built-in one if it likes, and the REGEXP operator |
+| `functions` | SQL functions the application defines: scalar, aggregate and window ones, in place of a built-in one if it likes, the REGEXP operator, and collating sequences |
 
 **The planner changes speed, never results.** Without it (in full and max)
 joins run in FROM order, each table read by its own best access path. OR
@@ -396,6 +396,24 @@ sqlite> SELECT product(books) OVER (ORDER BY id ROWS 1 PRECEDING) FROM author
 3
 15
 20
+```
+
+The application can also define a collating sequence. Here `by_number`
+compares the digits of two strings as a number:
+
+```sql
+CREATE TABLE release (tag TEXT COLLATE by_number UNIQUE);
+INSERT INTO release VALUES ('v10'), ('v9'), ('v100');
+```
+
+```text
+sqlite> SELECT tag FROM release ORDER BY tag
+v9
+v10
+v100
+sqlite> SELECT tag FROM release WHERE tag > 'v9'
+v10
+v100
 ```
 
 Lookup, argument counts, flags and error messages follow SQLite. Without

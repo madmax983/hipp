@@ -14,7 +14,7 @@
 //!   bodies may write main, TEMP and attached tables, undone together,
 //!   and which ALTER TABLE rewrites.
 //! - `functions`: SQL functions the application defines: scalar,
-//!   aggregate and window ones, and the REGEXP operator.
+//!   aggregate and window ones, the REGEXP operator, collations.
 //!
 //! The planner changes how fast a query runs, never what it returns:
 //! a `max` build answers every query here identically, in FROM order.
@@ -621,4 +621,34 @@ async fn functions(db: &mut Db) {
     .await;
     // Its error ends the statement.
     fails(db, "SELECT product(id * 4611686018427387904) FROM author").await;
+    // A collating sequence: the digits of a tag, as a number.
+    let number = |s: &[u8]| {
+        s.iter().filter(|c| c.is_ascii_digit()).fold(0_u64, |n, c| {
+            n.saturating_mul(10).saturating_add(u64::from(c - b'0'))
+        })
+    };
+    db.create_collation("by_number", move |a, b| {
+        number(a).cmp(&number(b)).then(a.cmp(b))
+    })
+    .expect("define by_number");
+    exec_all(
+        db,
+        &[
+            "CREATE TABLE release (tag TEXT COLLATE by_number UNIQUE)",
+            "INSERT INTO release VALUES ('v10'), ('v9'), ('v100')",
+        ],
+    )
+    .await;
+    check(
+        db,
+        "SELECT tag FROM release ORDER BY tag",
+        &["v9", "v10", "v100"],
+    )
+    .await;
+    check(
+        db,
+        "SELECT tag FROM release WHERE tag > 'v9'",
+        &["v10", "v100"],
+    )
+    .await;
 }

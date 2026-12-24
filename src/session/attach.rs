@@ -750,7 +750,7 @@ impl<S: Storage> Connection<S> {
                 if analyze && let Some(i) = self.att_index(n) {
                     return on(i, copy_vec(b"ANALYZE"), AVec::new());
                 }
-                if !analyze && crate::record::Coll::named(n).is_some() {
+                if !analyze && crate::record::Coll::lookup(n, arena).is_some() {
                     return Ok(None);
                 }
                 for index in [false, true] {

@@ -789,7 +789,8 @@ impl<S: Storage> Connection<S> {
                 Some((
                     schema,
                     n.is_some_and(|n| {
-                        (analyze || crate::record::Coll::named(n).is_none()) && self.temp_taken(n)
+                        (analyze || crate::record::Coll::lookup(n, arena).is_none())
+                            && self.temp_taken(n)
                     }),
                 ))
             }

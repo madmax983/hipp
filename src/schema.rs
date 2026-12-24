@@ -692,10 +692,11 @@ fn place_clustered_keys(
 /// building the catalog from the collected rows are sync
 /// (`collect_schema_row`, `catalog_from_rows`), so that code is
 /// not carried inside the state machine (ADR 0005 Stage 1).
-pub async fn build_catalog<S: Storage>(
+pub(crate) async fn build_catalog<S: Storage>(
     pager: &mut Pager<S>,
     catalog_arena: &Arena,
     lim: crate::sql::parser::Limits,
+    #[cfg(feature = "functions")] notes: &alloc::rc::Rc<crate::error::Notes>,
 ) -> Result<Catalog, S::Error> {
     // Pass 0: collect the raw schema rows (tables must be built
     // before indexes can resolve their columns).
@@ -706,7 +707,14 @@ pub async fn build_catalog<S: Storage>(
             collect_schema_row::<S::Error>(&mut rows, payload.as_slice())?;
         }
     }
-    catalog_from_rows::<S::Error>(&rows, pager.schema_cookie(), catalog_arena, lim)
+    catalog_from_rows::<S::Error>(
+        &rows,
+        pager.schema_cookie(),
+        catalog_arena,
+        lim,
+        #[cfg(feature = "functions")]
+        notes,
+    )
 }
 
 /// Decode one `sqlite_schema` record into `rows`; a record without
@@ -746,6 +754,7 @@ fn catalog_from_rows<E>(
     cookie: u32,
     catalog_arena: &Arena,
     lim: crate::sql::parser::Limits,
+    #[cfg(feature = "functions")] notes: &alloc::rc::Rc<crate::error::Notes>,
 ) -> Result<Catalog, E> {
     let mut catalog = Catalog::empty(cookie);
     #[cfg(feature = "sql")]
@@ -801,6 +810,8 @@ fn catalog_from_rows<E>(
     // Scratch arena for parse trees (names are interned out of it
     // into the catalog arena before the next row).
     let scratch = Arena::new(crate::error::Scope::Statement, 0, 1 << 20);
+    #[cfg(feature = "functions")]
+    let scratch = scratch.with_functions(notes);
 
     // Pass 1: tables (+ their constraint sets).
     for row in rows.iter() {

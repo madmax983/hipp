@@ -63,6 +63,8 @@ pub mod arena;
 #[cfg(feature = "autovacuum")]
 pub mod autovac;
 pub mod btree;
+#[cfg(feature = "functions")]
+pub mod collation;
 #[cfg(feature = "datetime")]
 pub mod datetime;
 pub mod error;

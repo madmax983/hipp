@@ -28,6 +28,9 @@ pub(crate) struct Notes {
     /// the same way.
     #[cfg(feature = "functions")]
     pub(crate) functions: crate::function::Registry,
+    /// The application-defined collations, likewise.
+    #[cfg(feature = "functions")]
+    pub(crate) collations: crate::collation::Collations,
 }
 
 #[derive(Default)]
