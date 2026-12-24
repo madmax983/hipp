@@ -5,22 +5,16 @@ All notable changes to hipp. Versions follow the milestones in
 
 ## Unreleased (0.17)
 
-### Fixed: wrong rows comparing a computed subquery column (issue #89)
+### Custom SQL functions from C (issue #67, ADR 0013)
 
-- A computed column of a FROM subquery, view or CTE (`count(*)`, `a + 0`,
-  a literal) compared with a TEXT column is now a TEXT comparison, as in
-  SQLite: `SELECT * FROM (SELECT count(*) n FROM t) s, w WHERE s.n = w.f`
-  with `f TEXT` returned no rows. It covers every comparison operator,
-  BETWEEN, IN, CASE, `IN (SELECT ...)`, EXISTS and correlated terms, and
-  index lookups, in every profile with subqueries in FROM.
-- A CAST (or unary plus) column of a subquery on the right of a LEFT JOIN
-  keeps its type affinity and collation when the subquery is merged into
-  the join: `... LEFT JOIN (SELECT CAST(x AS INTEGER) n FROM t) s ON s.n =
-  w.g` missed matches.
-- `json_each` / `json_tree` columns compare as the BINARY table columns
-  they are, typeless but for the hidden `json` and `root` (NUMERIC): the number 2 no longer
-  equals a TEXT column's `'2'`, nor `'a'` a NOCASE column's `'A'` in
-  `j.value = t.c`.
+- `hipp-capi`: `sqlite3_create_function()`, `_v2()` and `16()`,
+  `sqlite3_create_window_function()`, `sqlite3_overload_function()`,
+  `sqlite3_aggregate_context()`, `sqlite3_user_data()`, the auxiliary data
+  calls and every `sqlite3_result_*()` work. A function cannot run SQL on
+  the connection that calls it.
+- Fixed: an error from a window aggregate's `finish` after an OVER clause
+  failed the statement. SQLite does not look at it there, and neither does
+  hipp now.
 
 ### SQLite's C interface (issue #67, ADR 0013)
 
@@ -32,7 +26,7 @@ All notable changes to hipp. Versions follow the milestones in
   `sqlite3_deserialize()`, checkpoints, `sqlite3_mprintf()` and the rest of
   the interface that the engine can serve. This supersedes decision D3
   ("no C ABI, ever").
-- What the engine lacks returns an error: custom functions and collations,
+- What the engine lacks returns an error: custom collations,
   online backup, incremental blob I/O, virtual tables in C, extensions and
   authorizers. The four commit, rollback, update and WAL hooks cannot return
   one, so they are not exported.
@@ -65,6 +59,23 @@ All notable changes to hipp. Versions follow the milestones in
   longer computed a second time, so `SELECT random() ... ORDER BY 1` is in
   order.
 - New `ResultCode::from_raw`.
+
+### Fixed: wrong rows comparing a computed subquery column (issue #89)
+
+- A computed column of a FROM subquery, view or CTE (`count(*)`, `a + 0`,
+  a literal) compared with a TEXT column is now a TEXT comparison, as in
+  SQLite: `SELECT * FROM (SELECT count(*) n FROM t) s, w WHERE s.n = w.f`
+  with `f TEXT` returned no rows. It covers every comparison operator,
+  BETWEEN, IN, CASE, `IN (SELECT ...)`, EXISTS and correlated terms, and
+  index lookups, in every profile with subqueries in FROM.
+- A CAST (or unary plus) column of a subquery on the right of a LEFT JOIN
+  keeps its type affinity and collation when the subquery is merged into
+  the join: `... LEFT JOIN (SELECT CAST(x AS INTEGER) n FROM t) s ON s.n =
+  w.g` missed matches.
+- `json_each` / `json_tree` columns compare as the BINARY table columns
+  they are, typeless but for the hidden `json` and `root` (NUMERIC): the number 2 no longer
+  equals a TEXT column's `'2'`, nor `'a'` a NOCASE column's `'A'` in
+  `j.value = t.c`.
 
 ### Performance: table interior pages are written without a per-cell allocation
 

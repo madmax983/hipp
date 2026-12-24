@@ -15,34 +15,36 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
-### Parity: affinity of computed subquery columns (2026-12-22, issue #89)
+### SQLite's C interface: functions (2026-12-24, issue #67, second part)
 
-**Built** (ungated, ADR 0001). `record::Affinity::None` (`sql`) is the
-pin's `SQLITE_AFF_NONE`: `derived_col_affinity` and `plan_rec_ref` give
-it to a FROM subquery's, view's or CTE's column no arm of which has an
-affinity, where they gave BLOB. It is `CmpClass::None` to a comparison,
-so TEXT against it converts; it stores, casts and declares as BLOB, and
-constant propagation treats both alike (`Affinity::untyped`, the pin's
-`<=SQLITE_AFF_BLOB`). A table-valued function's column stays BLOB. The
-planner's two workarounds for the missing distinction (`none_col`, the
-`none` closure of `equivalences`) and `JSrc::affs` are gone: the column
-says it. Two bugs of the same kind the fuzzing found: `if_null_row`
-hid a CAST's affinity (and a unary plus's collation) in a merged LEFT
-JOIN, and a `json_each` column, read through `Op::EachValue` and the
-like, compared as an expression (`Op::each_affinity`: BLOB, the hidden
-`json` and `root` NUMERIC).
+**Built** (ADR 0013; the engine's half is ADR 0010).
+`hipp-capi/src/function.rs`: registration, `sqlite3_context` and the
+`sqlite3_result_*()` calls over `Connection::create_*_function`. An
+aggregate that has memory is always finished, so `xFinal` frees what it
+holds when the statement fails. `Db::enter` marks the engine as running,
+and every entry point that uses the connection's state checks it. In the
+core, a window aggregate's `finish` error is dropped, as the pin does (it
+releases the state and ignores the outcome); a frame with EXCLUDE is the
+same.
 
-**Evidence.** `tests/sub_affinity_v17.rs` (rows from the 3.54.1 library,
-with and without indexes). Random joins, LEFT JOINs, EXISTS and
-correlated subqueries over computed subqueries, views, CTEs, compounds
-and `json_each`, against the 3.54.1 library: 13,200 queries, 805
-mismatches on main, 7 here, all of them #108.
+**Evidence.** `hipp-capi/probes/functions.c` prints the same on the pin and
+on hipp (412 lines): accessors on every type, each way to return, error
+codes and messages, lookup, replacing and removing, busy statements, misuse,
+flags, aggregates, windows, stand-ins, the REGEXP operator, and how many
+destructors and `xFinal` calls ran at each point. `tests/api.rs`: calls back
+into the connection, and functions across `sqlite3_deserialize()`. By hand:
+valgrind finds no memory error in the probe, and Python 3.12's `sqlite3`
+tests go from 330 to 384 passing of 466 (5 skipped, 77 failing; ADR 0013
+says on what).
 
-**Size.** tiny +0, full +12 B, max +208 B, xl +64 B.
+**Size.** tiny, full and max +0, xl -64 B.
 
-**Honest gaps.**
-- A flattened subquery's computed column loses its implicit BINARY
-  collation against a NOCASE column on the right (#108, on main too).
+**Honest gaps.** SQL inside a function on its own connection is refused
+(the engine cannot be re-entered; two of the Python tests do it).
+`sqlite3_value_frombind()`, pointer values, auxiliary data across rows and
+one definition per encoding are as ADR 0013 lists.
+`SQLITE_LIMIT_FUNCTION_ARG` is stored and not enforced, and "too many
+arguments on function" leaves out the name.
 
 ### SQLite's C interface (2026-12-22, issue #67, first part)
 
@@ -130,6 +132,35 @@ kinds are matched). About 2.7% of xl's code, inside its 1.25 MiB budget.
   When a statement fails, a running aggregate is dropped, not finished.
 - `INNOCUOUS` has no effect until `PRAGMA trusted_schema` exists.
 - The rest of #67 (custom collations next) is separate.
+
+### Parity: affinity of computed subquery columns (2026-12-22, issue #89)
+
+**Built** (ungated, ADR 0001). `record::Affinity::None` (`sql`) is the
+pin's `SQLITE_AFF_NONE`: `derived_col_affinity` and `plan_rec_ref` give
+it to a FROM subquery's, view's or CTE's column no arm of which has an
+affinity, where they gave BLOB. It is `CmpClass::None` to a comparison,
+so TEXT against it converts; it stores, casts and declares as BLOB, and
+constant propagation treats both alike (`Affinity::untyped`, the pin's
+`<=SQLITE_AFF_BLOB`). A table-valued function's column stays BLOB. The
+planner's two workarounds for the missing distinction (`none_col`, the
+`none` closure of `equivalences`) and `JSrc::affs` are gone: the column
+says it. Two bugs of the same kind the fuzzing found: `if_null_row`
+hid a CAST's affinity (and a unary plus's collation) in a merged LEFT
+JOIN, and a `json_each` column, read through `Op::EachValue` and the
+like, compared as an expression (`Op::each_affinity`: BLOB, the hidden
+`json` and `root` NUMERIC).
+
+**Evidence.** `tests/sub_affinity_v17.rs` (rows from the 3.54.1 library,
+with and without indexes). Random joins, LEFT JOINs, EXISTS and
+correlated subqueries over computed subqueries, views, CTEs, compounds
+and `json_each`, against the 3.54.1 library: 13,200 queries, 805
+mismatches on main, 7 here, all of them #108.
+
+**Size.** tiny +0, full +12 B, max +208 B, xl +64 B.
+
+**Honest gaps.**
+- A flattened subquery's computed column loses its implicit BINARY
+  collation against a NOCASE column on the right (#108, on main too).
 
 ### Parity: TEMP triggers on main tables (2026-12-14, issue #57, first part)
 
