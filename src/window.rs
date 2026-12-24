@@ -944,11 +944,12 @@ fn run_partition(
         out: &mut sink,
     };
     sim.run(rows.len())?;
-    // (The pin finalizes each window aggregate as its partition ends.)
+    // (The pin finalizes each window aggregate as its partition ends, by
+    // releasing its state: the result and a failure go unused.)
     #[cfg(feature = "functions")]
     for m in ms.as_mut_slice() {
         if let Some(run) = m.user.take() {
-            run.finish()?;
+            let _ = run.finish();
         }
     }
     Ok(())

@@ -650,6 +650,8 @@ justify_over = 32768
 # +128 B (v0.17, #67): `Storage::read_only` (a write to such a database
 # is refused before it starts) and no result columns for a PRAGMA that
 # sets a value. STATUS.md.
+# -64 B (v0.17, #67): a window aggregate's `finish` cannot fail the
+# statement.
 # +17,112 B (v0.17, #60 last part): UNION ALL subqueries flattened into
 # their reader (`session::unfold`), subqueries read backwards, the
 # estimate of enclosing loops (`QLoop`), push-down with propagated
@@ -657,8 +659,8 @@ justify_over = 32768
 # and the `max` growth. STATUS.md.
 # +64 B (v0.17 fix): a WITHOUT ROWID table's INTEGER PRIMARY KEY is
 # numbered after its UNIQUE sets (`dedupe_sets`).
-# Merged with main (#67, PR #122): measured 1,214,020.
-ratchet = 1214020
+# Merged with main (#67, PRs #122 and #128): measured 1,213,964.
+ratchet = 1213964
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768

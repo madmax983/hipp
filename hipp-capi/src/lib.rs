@@ -25,6 +25,7 @@ pub mod abi;
 pub mod config;
 pub mod db;
 pub mod exec;
+pub mod function;
 pub mod mem;
 pub mod meta;
 pub mod mutex;
