@@ -1371,7 +1371,9 @@ impl<'a> Parser<'a> {
         } else if self.cur_is_kw(b"BEGIN") {
             self.pos += 1;
             // BEGIN [TRANSACTION]; deferred/immediate/exclusive all
-            // parse — the engine has one lock level in v0.2.
+            // parse (their locks need `locking`).
+            #[cfg(feature = "locking")]
+            let exclusive = self.cur_is_kw(b"EXCLUSIVE");
             #[cfg(feature = "sql")]
             let immediate = !self.eat_kw(b"DEFERRED")
                 && (self.eat_kw(b"IMMEDIATE") || self.eat_kw(b"EXCLUSIVE"));
@@ -1381,7 +1383,10 @@ impl<'a> Parser<'a> {
             let _ = self.eat_kw(b"TRANSACTION");
             #[cfg(feature = "sql")]
             if immediate {
-                return Ok(Ast::BeginImmediate);
+                return Ok(Ast::BeginImmediate {
+                    #[cfg(feature = "locking")]
+                    exclusive,
+                });
             }
             Ok(Ast::Begin)
         } else if self.cur_is_kw(b"COMMIT") || self.cur_is_kw(b"END") {

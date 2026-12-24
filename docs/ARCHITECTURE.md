@@ -33,10 +33,11 @@ and writes pages through the caller's `Storage`.
 
 | module | role | feature |
 |---|---|---|
-| `arena` | scoped bump arenas with hard maxima. Exhaustion is an error, not an abort. The only `unsafe` in the engine (a bounded exception, SPEC §6). | core |
+| `arena` | scoped bump arenas with hard maxima. Exhaustion is an error, not an abort. The only `unsafe` blocks in the engine (a bounded exception, SPEC §6). | core |
 | `storage` | the async `Storage` / `SidecarFile` traits, `MemStorage`, `FileStorage`, `block_on` | core (`FileStorage`: `std`) |
 | `pager` | the page pool, the rollback-journal protocol, the resumable commit machine, hot-journal recovery | core (the MEMORY / OFF / TRUNCATE / PERSIST journal modes: `journal_modes`) |
 | `wal` | the write-ahead log: frames, checksums, the heap wal-index, checkpoints | `wal` |
+| `lock`, `oslock`, `pager/share`, `wal/shm`, `session/share` | several connections per file (ADR 0012): the lock levels, the OS calls behind them, read and write transactions with refresh and hot-journal recovery, the shared wal-index, and schema refresh per statement | `locking` |
 | `btree` | table and index B-trees: search, cursors, overflow chains | core |
 | `btree/node`, `btree/balance`, `btree/edit` | the write side, ported from SQLite's `btree.c` so that files match byte for byte (ADR 0011): one page edited in place, siblings balanced, rows and entries stored and removed | core |
 | `btree/load` | an index filled from a whole table: a sort in bounded memory, then a bulk load | `indexes` |

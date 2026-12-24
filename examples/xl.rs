@@ -25,6 +25,8 @@
 //!   other databases through their indexes.
 //! - `functions`: SQL functions the application defines: scalar,
 //!   aggregate and window ones, the REGEXP operator, collations.
+//! - `locking`: several connections on one database at once, held
+//!   apart by SQLite's own file locks.
 //!
 //! The planner changes how fast a query runs, never what it returns:
 //! a `max` build answers every query here identically, in FROM order.
@@ -73,6 +75,7 @@ fn main() {
         pragmas(&mut db).await;
         attach_index(&mut db).await;
         functions(&mut db).await;
+        several_connections().await;
     });
     println!("\nxl: ok");
 }
@@ -861,4 +864,39 @@ async fn pragmas(db: &mut Db) {
     exec(db, "PRAGMA reverse_unordered_selects = ON").await;
     check(db, "SELECT name FROM writer", &["Bob", "Ann"]).await;
     exec(db, "PRAGMA reverse_unordered_selects = OFF").await;
+}
+
+async fn several_connections() {
+    section("Several connections on one database (feature `locking`)");
+    // Two openings of one file, each with its own locks. With
+    // `FileStorage` the second could as well be another process, or
+    // SQLite itself.
+    let file = MemStorage::new();
+    let mut a = Connection::open(file.connect(), Config::default())
+        .await
+        .expect("open a");
+    let mut b = Connection::open(file.connect(), Config::default())
+        .await
+        .expect("open b");
+    exec(&mut a, "CREATE TABLE stock (item TEXT, n INTEGER)").await;
+    exec(&mut a, "INSERT INTO stock VALUES ('pen', 5)").await;
+    check(&mut b, "SELECT n FROM stock", &["5"]).await;
+    // One writer at a time; readers see the last commit.
+    exec(&mut a, "BEGIN IMMEDIATE").await;
+    exec(&mut a, "UPDATE stock SET n = 4").await;
+    check(&mut b, "SELECT n FROM stock", &["5"]).await;
+    assert_eq!(
+        fails(&mut b, "UPDATE stock SET n = 0").await,
+        "DatabaseBusy"
+    );
+    exec(&mut a, "COMMIT").await;
+    check(&mut b, "SELECT n FROM stock", &["4"]).await;
+    // In WAL mode a reader keeps its snapshot while others commit.
+    check(&mut a, "PRAGMA journal_mode = WAL", &["wal"]).await;
+    exec(&mut b, "BEGIN").await;
+    check(&mut b, "SELECT n FROM stock", &["4"]).await;
+    exec(&mut a, "UPDATE stock SET n = 3").await;
+    check(&mut b, "SELECT n FROM stock", &["4"]).await;
+    exec(&mut b, "COMMIT").await;
+    check(&mut b, "SELECT n FROM stock", &["3"]).await;
 }

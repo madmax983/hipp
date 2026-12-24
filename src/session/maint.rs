@@ -344,7 +344,7 @@ impl<S: Storage> Statement<'_, S> {
             Plan::Query(_)
             | Plan::Scan { .. }
             | Plan::Begin
-            | Plan::BeginImmediate
+            | Plan::BeginImmediate { .. }
             | Plan::Commit
             | Plan::Rollback => false,
             Plan::Maint(m) => matches!(m, Maint::Reindex(_) | Maint::Analyze(_)),

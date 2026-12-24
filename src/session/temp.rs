@@ -794,7 +794,7 @@ impl<S: Storage> Connection<S> {
         if matches!(
             ast,
             Ast::Begin
-                | Ast::BeginImmediate
+                | Ast::BeginImmediate { .. }
                 | Ast::Commit
                 | Ast::Rollback
                 | Ast::Savepoint { .. }

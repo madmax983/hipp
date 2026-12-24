@@ -380,6 +380,33 @@ query, as in SQLite's defensive shell.
 `Schema { kind: ReadOnlyDatabase }`. `PRAGMA max_page_count` caps the file,
 and a write past the cap fails with `Schema { kind: DatabaseFull }`.
 
+### Sharing a database (feature `locking`)
+
+With `locking` (in `xl`, the default) any number of connections may open the
+same file, in one process or many, and SQLite may be among them. Open a second
+connection as you opened the first:
+
+```rust
+let mut db = Connection::open(FileStorage::open("app.db")?, Config::default()).await?;
+db.set_busy_timeout(5_000);   // or: PRAGMA busy_timeout = 5000
+```
+
+- One connection writes at a time, and a reader never sees half a commit.
+  When a lock is held elsewhere, `prepare` or `step` fails with
+  `Error::DatabaseBusy`. Nothing has happened then: `reset` and try again. A
+  `COMMIT` that fails so leaves its transaction open, so commit again.
+- `set_busy_timeout(ms)` waits first. `set_busy_handler(|tries| ...)` asks you
+  each time whether to go on. Each replaces the other.
+- A transaction that began with a read and then writes may find that another
+  connection got there first. Waiting cannot help, so it fails at once: roll
+  back and start over, or begin with `BEGIN IMMEDIATE`.
+- A statement holds its read lock until it is `Done`, reset or dropped. In
+  rollback mode that keeps writers from committing, so do not leave one
+  half-read.
+- `FileStorage` waits by sleeping, which blocks the thread. On an async runtime
+  implement [`Storage::busy_wait`](#10-implementing-storage) with its timer.
+- Without `locking`, or on storage without locks, open each file once.
+
 ## 7. Errors
 
 Every fallible call returns `Result<T, hipp::Error<E>>`, where `E` is your
@@ -592,7 +619,7 @@ pub trait Storage {
     async fn sync(&mut self) -> Result<(), Self::Error>;
     async fn sidecar(&mut self, kind: Sidecar) -> Result<Self::Sidecar, Self::Error>;
     // ...plus methods with defaults: file_name, log_beside, is_memory, read_only,
-    // open_attached, open_named, claim_wal / release_wal
+    // open_attached, open_named, claim_wal / release_wal, locks, busy_wait
 }
 
 pub trait SidecarFile {   // the -journal (and -wal / -shm with `wal`)
@@ -639,7 +666,13 @@ Optional methods worth knowing:
 - `open_named(name)`: a named sidecar, used for the super-journal of a
   multi-database commit.
 - `claim_wal` / `release_wal` (feature `wal`): refuse WAL mode when another
-  process holds the database.
+  process holds the database. Not used when `locks` gives some.
+- `locks()` (feature `locking`): byte-range locks (`FileLocks`) on the
+  database file, which let several connections share it. `SidecarFile::locks`
+  gives the same for the `-shm` file, and `sidecar(kind)` must then look at the
+  medium afresh every time. The default has none.
+- `busy_wait(ms)` (feature `locking`): wait before a held lock is tried again.
+  The default does not wait, so it fails at once.
 
 ## 11. Embedded (`no_std`) targets
 
@@ -748,8 +781,9 @@ turns it off, as SQLite's does.
 - hipp opens files SQLite writes, as far as the build's features cover the
   file's format ([§1](#1-add-the-dependency-and-choose-a-profile)).
 - A rollback journal hipp leaves behind is recovered by SQLite, and SQLite's
-  is recovered by hipp. With `wal`, the same holds for the `-wal` log, as long
-  as only one process has the database open.
+  is recovered by hipp. With `wal`, the same holds for the `-wal` log.
+- With `locking` both may have the file open at once
+  ([§6](#sharing-a-database-feature-locking)). Without it, only one may.
 - SQL behaves as on SQLite 3.54.1: the same answers, the same type affinity
   and collation rules, the same row order where SQLite defines one. Error
   values are hipp's own enum rather than SQLite's messages. The CLI prints

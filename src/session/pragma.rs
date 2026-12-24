@@ -2717,7 +2717,11 @@ impl<S: Storage> Statement<'_, S> {
         #[cfg(feature = "wal")]
         if prag == Prag::WalCheckpoint {
             return self
-                .wal_checkpoint(p.arg.as_ref().map(|a| a.as_slice()))
+                .wal_checkpoint(
+                    p.arg.as_ref().map(|a| a.as_slice()),
+                    #[cfg(feature = "locking")]
+                    !p.main_only,
+                )
                 .await;
         }
         // v0.16 (`autovacuum`): one empty row per page removed; a
@@ -2729,6 +2733,8 @@ impl<S: Storage> Statement<'_, S> {
                 Some(n) if n > 0 => n as u32,
                 _ => i32::MAX as u32,
             };
+            #[cfg(feature = "locking")]
+            self.conn.create_empty().await?;
             let steps = crate::autovac::incremental(&mut self.conn.pager, limit).await?;
             if self.conn.pager.in_txn() && !self.conn.explicit_txn {
                 auto_commit!(self.conn)?;
@@ -2774,7 +2780,12 @@ impl<S: Storage> Statement<'_, S> {
             Prag::PageCount | Prag::FreelistCount => self.conn.pragma_rows(&self.arena, &p),
             // The pin's shell runs in defensive mode, where this
             // write does nothing; so does hipp.
-            Prag::SchemaVersion => Ok(AVec::new()),
+            // (The transaction it opens creates an empty file.)
+            Prag::SchemaVersion => {
+                #[cfg(feature = "locking")]
+                self.conn.create_empty().await?;
+                Ok(AVec::new())
+            }
             Prag::PageSize => {
                 let n = atoi(arg);
                 let ok = (512..=65536).contains(&n) && (n as u32).is_power_of_two();
@@ -3035,6 +3046,11 @@ impl<S: Storage> Statement<'_, S> {
             }
             Prag::BusyTimeout => {
                 self.conn.prag.busy_timeout = atoi(arg).max(0);
+                #[cfg(feature = "locking")]
+                {
+                    let ms = self.conn.prag.busy_timeout;
+                    self.conn.set_busy_timeout(ms.unsigned_abs());
+                }
                 self.conn.pragma_rows(&self.arena, &p)
             }
             Prag::ForeignKeys => {
@@ -4580,17 +4596,57 @@ impl<S: Storage> Statement<'_, S> {
 
     /// `PRAGMA wal_checkpoint [(PASSIVE | FULL | RESTART | TRUNCATE |
     /// NOOP)]` (v0.16, `wal`; any other value is PASSIVE): the pin's
-    /// row `busy | log | checkpointed` — hipp is the file's only
-    /// process, so never busy; `0 | -1 | -1` outside WAL mode. A
+    /// row `busy | log | checkpointed` — without `locking` hipp is the
+    /// file's only user, so never busy; `0 | -1 | -1` outside WAL mode. A
     /// transaction that has read or written the database refuses it
     /// (the pin's "database table is locked"), in either mode.
-    async fn wal_checkpoint(&mut self, arg: Option<&[u8]>) -> Result<Rows, S::Error> {
+    /// With `locking`, `all` checkpoints the attached databases too, as
+    /// the pin does when no schema is named; the counts are main's.
+    async fn wal_checkpoint(
+        &mut self,
+        arg: Option<&[u8]>,
+        #[cfg(feature = "locking")] all: bool,
+    ) -> Result<Rows, S::Error> {
         use crate::pager::Checkpoint;
         let is = |w: &[u8]| arg.is_some_and(|a| eq_ci(a, w));
         if self.conn.pager.in_txn() || (self.conn.explicit_txn && self.conn.pager.touched()) {
             return Err(Error::Schema {
                 kind: SchemaKind::CheckpointLocked,
             });
+        }
+        #[cfg(feature = "locking")]
+        if self.conn.pager.shared() {
+            let mode = if is(b"noop") {
+                None
+            } else if is(b"full") {
+                Some(Checkpoint::Full)
+            } else if is(b"restart") {
+                Some(Checkpoint::Restart)
+            } else if is(b"truncate") {
+                Some(Checkpoint::Truncate)
+            } else {
+                Some(Checkpoint::Passive)
+            };
+            let (mut busy, log, done) = self.conn.pager.checkpoint_shared(mode).await?;
+            self.conn.pager.open_fresh_wal();
+            if all {
+                for a in self.conn.attached.as_mut_slice().iter_mut() {
+                    let c = &mut a.conn;
+                    if !c.pager.shared() {
+                        continue;
+                    }
+                    if c.pager.in_txn() || (c.explicit_txn && c.pager.touched()) {
+                        return Err(Error::Schema {
+                            kind: SchemaKind::CheckpointLocked,
+                        });
+                    }
+                    busy |= c.pager.checkpoint_shared(mode).await?.0;
+                    c.pager.open_fresh_wal();
+                }
+            }
+            let mut rows = AVec::new();
+            push_row(&mut rows, &[int(i64::from(busy)), int(log), int(done)]);
+            return Ok(rows);
         }
         let r = if is(b"noop") {
             self.conn.pager.wal_frames()

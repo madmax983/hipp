@@ -365,7 +365,7 @@ impl<S: Storage> Connection<S> {
             && f.uflat
             && counts(c, arena)
         {
-            if self.look(f, arena, enclosing).is_some() {
+            if self.body_shape(f, arena, enclosing).is_some() {
                 count_arms(c, arena);
             } else {
                 clear(c);
@@ -736,7 +736,7 @@ impl<S: Storage> Connection<S> {
         arena: &Arena,
         enclosing: &[crate::query::ScopeGroup],
     ) -> Option<AVec<crate::arena::ABytes>> {
-        let (desc, sp) = self.look(f, arena, enclosing)?;
+        let (desc, sp) = self.body_shape(f, arena, enclosing)?;
         let p = sp.derived.as_deref()?;
         let coll = |p: &crate::query::SubPlan, c: usize| {
             p.items
@@ -760,7 +760,7 @@ impl<S: Storage> Connection<S> {
 
     /// The plan of FROM subquery `f` as written, to look at: what the
     /// planner carries from core to core is put back.
-    fn look(
+    fn body_shape(
         &self,
         f: &FromSource,
         arena: &Arena,

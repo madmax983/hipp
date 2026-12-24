@@ -41,6 +41,8 @@ sql,attach_index
 sql,functions
 sql,window,json,functions
 sql,functions,vm
+sql,locking
+std,sql,locking
 sql,indexes,expr_index,planner
 query,vm
 sql,vm

@@ -509,7 +509,9 @@ justify_over = 16384
 # ... FROM / WITH on a view, NEW / OLD names out of a trigger's VALUES, a
 # subquery's aggregate beside a window call, and an alias's subquery
 # moving with its access paths (`remap_expr` for `shift_expr`).
-ratchet = 1032804
+# +96 B (v0.17, #67): the log scan split from `Wal::recover`, so that
+# `locking` (xl) can rebuild a shared wal-index with it.
+ratchet = 1032900
 budget = 1048576
 statics_budget = 8192
 justify_over = 32768
@@ -754,7 +756,10 @@ justify_over = 32768
 # +7,712 B (v0.17 small SQL gaps; STATUS.md): max's +1,388 B and the
 # `nested_from` leaf (parenthesised joins: the source list in
 # parentheses, the columns' origins, `*` and name lookup through them).
-ratchet = 1349780
+# +42,700 B (v0.17, #67): the `locking` leaf (SQLite's file locks, the
+# shared `-shm` wal-index, hot-journal recovery beside others, per
+# statement refresh of pages and schema, busy waiting). STATUS.md.
+ratchet = 1392480
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768

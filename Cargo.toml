@@ -33,7 +33,7 @@ default = ["std", "xl"]
 # `max`'s 1 MiB budget (ADR 0003 closed it to leaves that do not
 # fit). Std builds (the CLI, the differential tests) use it; CI
 # ratchets its size separately (budget 1.25 MiB).
-xl = ["max", "fts5_delete", "fts4", "planner", "temp_triggers", "pragma_tables", "pragma_settings", "functions", "json_constraints", "nested_from", "attach_index"]
+xl = ["max", "fts5_delete", "fts4", "planner", "temp_triggers", "pragma_tables", "pragma_settings", "functions", "json_constraints", "nested_from", "attach_index", "locking"]
 # Everything (ADR 0002): `full` plus the heavyweight leaves (window
 # functions, triggers, foreign keys, JSON, ...) that do not fit
 # `full`'s 512 KiB embedded budget. Std builds (the CLI, the
@@ -429,6 +429,18 @@ functions = ["sql"]
 # without ORDER BY can come (and be given rowids) in another order
 # than the pin's. Implies `attach` and `expr_index`.
 attach_index = ["attach", "expr_index"]
+# Several connections on one database file, in one process or many,
+# SQLite's included (issue #67; ADR 0012; past `max`, in `xl`) -- the
+# pin's SHARED / RESERVED / PENDING / EXCLUSIVE byte-range locks on
+# rollback-journal files, its shared wal-index (`-shm`) with readers
+# beside one writer in WAL mode, hot journals recovered by whoever
+# finds them, pages and schema reread once another connection commits,
+# PRAGMA busy_timeout (`src/lock.rs`, `src/wal/shm.rs`). It needs storage
+# that has locks (`Storage::locks`: `FileStorage` on Linux, macOS and
+# Windows); on any other, and without the leaf, one connection owns
+# the file, as before. Implies the journal machinery it coordinates
+# and ATTACH, whose files it locks too.
+locking = ["attach", "params", "wal", "journal_modes"]
 
 # The pin's query planner past the single-table access paths (ADR
 # 0004 / 0006: past `max`'s budget, in `xl`):

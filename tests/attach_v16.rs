@@ -974,10 +974,12 @@ fn storage_hook() {
 
 /// Without the hook's help, each attached connection is the main
 /// one's storage type: a file attached to a file-backed connection
-/// is a `FileStorage`, and the same file twice is refused (hipp has
-/// no shared page cache), as is a file that is main itself.
+/// is a `FileStorage`. The same file twice, or a file that is main
+/// itself, needs the file locks that keep two connections on it apart
+/// (`locking`); without them it is refused.
 #[test]
-fn same_file_twice_is_refused() {
+fn same_file_twice() {
+    let locks = cfg!(feature = "locking");
     let d = fresh_dir("twice");
     block_on(async {
         let fs = FileStorage::open(d.join("main.db")).expect("fs");
@@ -985,10 +987,10 @@ fn same_file_twice_is_refused() {
         let a = d.join("a.db");
         for (sql, ok) in [
             (format!("ATTACH '{}' AS a", a.display()), true),
-            (format!("ATTACH '{}' AS b", a.display()), false),
+            (format!("ATTACH '{}' AS b", a.display()), locks),
             (
                 format!("ATTACH '{}' AS c", d.join("main.db").display()),
-                false,
+                locks,
             ),
         ] {
             let r = db.prepare(&sql).await.expect("prep").step().await;
