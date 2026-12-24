@@ -329,6 +329,7 @@ impl<S: Storage> Connection<S> {
                         table: None,
                         name: *n,
                         schema: None,
+                        dquoted: false,
                     },
                     arena,
                     &cur,

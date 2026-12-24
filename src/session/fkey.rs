@@ -2625,6 +2625,7 @@ impl<'c, S: Storage> Statement<'c, S> {
                     table: None,
                     name: col(i)?,
                     schema: None,
+                    dquoted: false,
                 }),
             );
             filter = Some(match filter {

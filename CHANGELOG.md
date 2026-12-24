@@ -575,6 +575,26 @@ Statements that were refused and now run:
   12.8% fewer instructions at 500 to 2,000 rows and makes 59% fewer
   allocations. File bytes are unchanged.
 
+### Double-quoted text
+
+- A double-quoted name that matches no column is text, as in SQLite's
+  default build (`WHERE city = "Oslo"`), in queries, DML, CHECK, DEFAULT,
+  generated columns, indexes, views and triggers (every profile with
+  `sql`: full and up). It was an "unknown column" error. **A misspelled
+  `"name"` is therefore no error any more.** `[name]`, `` `name` `` and
+  `t."name"` still are.
+- `ALTER TABLE` RENAME COLUMN and DROP COLUMN rewrite such texts with
+  single quotes throughout the schema, as SQLite does.
+- A function's name may be quoted: `"abs"(-1)`.
+- `ADD COLUMN c DEFAULT 0x10000000000000000` (a hex literal of more than
+  64 bits) works with `alter_constraints`; existing rows read its text.
+- Fix: a subquery's column written `x COLLATE nocase` keeps its name `x`.
+- Fix: a view whose text names an unknown column is refused inside a
+  correlated subquery too, where it could read the outer query's column.
+- **Fix, a row lost without an error:** with `a NOT NULL ON CONFLICT
+  REPLACE` (no DEFAULT) before `b NOT NULL ON CONFLICT IGNORE`, a row with
+  NULL in both was skipped. It is now an error naming `a`, as in SQLite.
+
 ### ALTER TABLE adds and drops NOT NULL and CHECK constraints
 
 - New leaf feature `alter_constraints` (in `xl`, the default profile):

@@ -201,6 +201,13 @@ async fn expressions(db: &mut Db) {
         &["real|1"],
     )
     .await;
+    // A double-quoted name that is no column is text.
+    check(
+        db,
+        "SELECT \"no such column\", typeof(\"no such column\")",
+        &["no such column|text"],
+    )
+    .await;
 }
 
 async fn indexes(db: &mut Db) {

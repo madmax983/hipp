@@ -281,24 +281,14 @@ impl<S: Storage> Connection<S> {
         if self.nothing_to_expand::<S::Error>(arena, ast)? {
             return Ok(None);
         }
+        let Some(mut out) = ast.copy_run() else {
+            return Ok(None);
+        };
         let mut x = self.expander(arena);
-        match ast {
-            Ast::Select(_)
-            | Ast::Insert { .. }
-            | Ast::Update { .. }
-            | Ast::Delete { .. }
-            | Ast::With { .. }
-            | Ast::CreateTable {
-                as_select: Some(_), ..
-            } => {
-                let mut out = ast.clone();
-                x.ast::<S::Error>(&mut out)?;
-                x.fixing = true;
-                x.ast::<S::Error>(&mut out)?;
-                Ok(Some(out))
-            }
-            _ => Ok(None),
-        }
+        x.ast::<S::Error>(&mut out)?;
+        x.fixing = true;
+        x.ast::<S::Error>(&mut out)?;
+        Ok(Some(out))
     }
 
     /// Whether both of `expand_ast`'s walks would leave `ast` as it is
@@ -1857,7 +1847,7 @@ impl Expander<'_> {
 
     fn expr<E>(&mut self, e: &mut Expr) -> Result<(), E> {
         match e {
-            Expr::Literal(_) | Expr::Column { .. } | Expr::HexTooBig(_) => {}
+            Expr::Literal(_) | Expr::Column { .. } | Expr::HexTooBig(..) => {}
             #[cfg(feature = "params")]
             Expr::Param(..) => {}
             #[cfg(any(feature = "triggers", feature = "foreign_keys", feature = "planner"))]

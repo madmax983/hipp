@@ -1198,6 +1198,7 @@ impl<S: Storage> Connection<S> {
                                             table: None,
                                             name: arena.alloc_copy_handle(n.as_slice()).ok()?,
                                             schema: None,
+                                            dquoted: false,
                                         },
                                     ))
                                 }

@@ -452,6 +452,7 @@ impl<S: Storage> Connection<S> {
                         table: None,
                         name: arena.alloc_copy_handle(c.name.as_slice())?,
                         schema: None,
+                        dquoted: false,
                     });
                 }
                 for (c, e) in assignments.iter() {
@@ -1210,6 +1211,7 @@ fn rowid_expr<E>(arena: &Arena) -> Result<Expr, E> {
         table: None,
         name: arena.alloc_copy_handle(b"rowid")?,
         schema: None,
+        dquoted: false,
     })
 }
 
@@ -3093,6 +3095,7 @@ impl<S: Storage> Statement<'_, S> {
             return Ok(out);
         };
         // A full-text query.
+        let e = Rc::new(e);
         let store = self.conn.ft_store(&t).await?;
         let pending = self
             .conn
@@ -3172,7 +3175,7 @@ impl<S: Storage> Statement<'_, S> {
             nrow: totals.0,
             ntok: totals.1.iter().sum(),
             contentless: cfg.contentless(),
-            expr: (detail != Detail::Full && sorted).then(|| e.clone()),
+            expr: (detail != Detail::Full && sorted).then(|| Rc::clone(&e)),
             sorted: false,
         });
         // The rows the sorter hands back read their phrases as the

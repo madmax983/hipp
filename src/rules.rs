@@ -1065,7 +1065,7 @@ pub fn expr_any(e: &Expr, f: &mut dyn FnMut(&Expr) -> bool) -> bool {
     }
     match e {
         Expr::Literal(_)
-        | Expr::HexTooBig(_)
+        | Expr::HexTooBig(..)
         | Expr::Column { .. }
         | Expr::ScalarSubquery(_)
         | Expr::ExistsSubquery(_) => false,
@@ -1120,7 +1120,7 @@ pub fn expr_any(e: &Expr, f: &mut dyn FnMut(&Expr) -> bool) -> bool {
 /// such a CHECK to the statements that evaluate it.
 pub fn has_big_hex<E>(text: &[u8], arena: &Arena, lim: Limits) -> Result<bool, E> {
     let e = parse_rule::<E>(text, arena, lim)?;
-    Ok(expr_any(&e, &mut |x| matches!(x, Expr::HexTooBig(_))))
+    Ok(expr_any(&e, &mut |x| matches!(x, Expr::HexTooBig(..))))
 }
 
 /// The wall-clock pseudo-columns a DEFAULT expression resolves
@@ -1173,20 +1173,47 @@ pub fn check_default_const<E>(text: &[u8], arena: &Arena, lim: Limits) -> Result
     Ok(())
 }
 
-/// ALTER TABLE ADD COLUMN's DEFAULT rule (v0.16; the pin's
-/// `sqlite3ValueFromExpr` subset): a literal, possibly signed
-/// (`-'3'`, `-x'01'`, `-NULL`) or CAST — never an operator,
-/// function or clock keyword ("Cannot add a column with
-/// non-constant default").
-pub fn alter_default_ok<E>(text: &[u8], arena: &Arena, lim: Limits) -> Result<bool, E> {
-    fn ok(e: &Expr) -> bool {
-        match e {
-            Expr::Literal(_) => true,
-            Expr::Neg(a) | Expr::Pos(a) | Expr::Cast(a, _) => ok(a),
-            _ => false,
-        }
+/// What a row stored before the column was added reads for its DEFAULT
+/// `text` (the pin's `sqlite3ValueFromExpr`): a literal, possibly signed
+/// (`-'3'`, `-x'01'`, `-NULL`) or CAST. `None` for an operator, a
+/// function or a clock keyword, which ALTER TABLE ADD COLUMN refuses
+/// ("Cannot add a column with non-constant default").
+///
+/// An INSERT refuses a hex literal that is too big; here it is its text
+/// (v0.17, `alter_constraints`: ADD COLUMN refused it, and still does
+/// without the leaf).
+pub fn old_row_default<E>(
+    text: &[u8],
+    arena: &Arena,
+    lim: Limits,
+) -> Result<Option<OwnedValue>, E> {
+    let mut e = parse_rule::<E>(text, arena, lim)?;
+    let mut p = &mut e;
+    while let Expr::Neg(a) | Expr::Pos(a) | Expr::Cast(a, _) = p {
+        p = &mut **a;
     }
-    Ok(ok(&parse_rule::<E>(text, arena, lim)?))
+    #[cfg(feature = "alter_constraints")]
+    if let Expr::HexTooBig(at, ..) = p {
+        let mut digits = AVec::new();
+        for c in text.get(*at..).unwrap_or(&[]) {
+            match c {
+                b'_' => {}
+                c if c.is_ascii_alphanumeric() => digits.push(*c),
+                _ => break,
+            }
+        }
+        // (No digits there: `-0x8000000000000000`, one node.)
+        *p = Expr::Literal(if digits.is_empty() {
+            crate::sql::Literal::Real(-(i64::MIN as f64))
+        } else {
+            crate::sql::Literal::Text(arena.alloc_copy_handle(digits.as_slice())?)
+        });
+    }
+    if !matches!(p, Expr::Literal(_)) {
+        return Ok(None);
+    }
+    let (r, row) = resolve_default::<E>(&e, arena, &mut Clock::new(None))?;
+    Ok(Some(eval_prepared_default::<E>(&r, &row, None)?.0))
 }
 
 /// Whether a value has the JSON subtype.
@@ -1229,7 +1256,11 @@ pub fn prepare_default<E>(
     lim: Limits,
     clock: &mut Clock,
 ) -> Result<(RExpr, RowData), E> {
-    let e = parse_rule::<E>(text, arena, lim)?;
+    resolve_default::<E>(&parse_rule::<E>(text, arena, lim)?, arena, clock)
+}
+
+/// `prepare_default` of the parsed expression.
+fn resolve_default<E>(e: &Expr, arena: &Arena, clock: &mut Clock) -> Result<(RExpr, RowData), E> {
     let mut cols = AVec::new();
     for c in CTIME.iter() {
         cols.push((copy(c), Affinity::Blob));
@@ -1240,7 +1271,7 @@ pub fn prepare_default<E>(
     offsets.push(0);
     let cur = ScopeGroup::new(srcs, offsets, 0);
     let mut planner = subquery_refused::<E>(SchemaKind::NotConstantDefault);
-    let r = match resolve_scoped::<E>(&e, arena, &cur, &[], &mut planner) {
+    let r = match resolve_scoped::<E>(e, arena, &cur, &[], &mut planner) {
         Err(Error::Schema {
             kind: SchemaKind::UnknownColumn | SchemaKind::AmbiguousColumn,
         }) => {
@@ -1253,7 +1284,7 @@ pub fn prepare_default<E>(
     // The pin looks an aggregate up as a plain function here.
     if has_agg(&r) {
         #[cfg(feature = "error_text")]
-        expr_any(&e, &mut |x| {
+        expr_any(e, &mut |x| {
             let name = crate::query::agg_call(x, arena);
             if let Some(n) = name {
                 let n = crate::error::Nm(crate::sql::handle_bytes(arena, n));
@@ -1393,24 +1424,31 @@ pub fn boxed_gen(r: &TableRules) -> Option<Box<GenCols>> {
 /// The pin's keywords (147, as `sqlite3_keyword_name` lists them;
 /// verified against the oracle): a CREATE TABLE ... AS SELECT
 /// column or table name that is one of them is double-quoted in
-/// the derived schema text.
+/// the derived schema text. The ones in small letters never fall back
+/// to an identifier (`Parser::reserved`).
 #[cfg(feature = "sql")]
-const KEYWORDS: &str = "ABORT ACTION ADD AFTER ALL ALTER ALWAYS ANALYZE AND AS ASC ATTACH \
-AUTOINCREMENT BEFORE BEGIN BETWEEN BY CASCADE CASE CAST CHECK COLLATE COLUMN COMMIT CONFLICT \
-CONSTRAINT CREATE CROSS CURRENT CURRENT_DATE CURRENT_TIME CURRENT_TIMESTAMP DATABASE DEFAULT \
-DEFERRABLE DEFERRED DELETE DESC DETACH DISTINCT DO DROP EACH ELSE END ESCAPE EXCEPT EXCLUDE \
-EXCLUSIVE EXISTS EXPLAIN FAIL FILTER FIRST FOLLOWING FOR FOREIGN FROM FULL GENERATED GLOB GROUP \
-GROUPS HAVING IF IGNORE IMMEDIATE IN INDEX INDEXED INITIALLY INNER INSERT INSTEAD INTERSECT \
-INTO IS ISNULL JOIN KEY LAST LEFT LIKE LIMIT MATCH MATERIALIZED NATURAL NO NOT NOTHING NOTNULL \
-NULL NULLS OF OFFSET ON OR ORDER OTHERS OUTER OVER PARTITION PLAN PRAGMA PRECEDING PRIMARY \
-QUERY RAISE RANGE RECURSIVE REFERENCES REGEXP REINDEX RELEASE RENAME REPLACE RESTRICT \
-RETURNING RIGHT ROLLBACK ROW ROWS SAVEPOINT SELECT SET TABLE TEMP TEMPORARY THEN TIES TO \
-TRANSACTION TRIGGER UNBOUNDED UNION UNIQUE UPDATE USING VACUUM VALUES VIEW VIRTUAL WHEN WHERE \
+const KEYWORDS: &str = "ABORT ACTION add AFTER all alter ALWAYS ANALYZE and as ASC ATTACH \
+autoincrement BEFORE BEGIN between BY CASCADE case CAST check collate COLUMN commit CONFLICT \
+constraint create CROSS CURRENT CURRENT_DATE CURRENT_TIME CURRENT_TIMESTAMP DATABASE default \
+deferrable DEFERRED delete DESC DETACH distinct DO drop EACH else END escape except EXCLUDE \
+EXCLUSIVE exists EXPLAIN FAIL FILTER FIRST FOLLOWING FOR foreign from FULL GENERATED GLOB group \
+GROUPS having IF IGNORE IMMEDIATE in index INDEXED INITIALLY INNER insert INSTEAD intersect \
+into is isnull join KEY LAST LEFT LIKE limit MATCH MATERIALIZED NATURAL NO not nothing notnull \
+null NULLS OF OFFSET on or order OTHERS OUTER OVER PARTITION PLAN PRAGMA PRECEDING primary \
+QUERY RAISE RANGE RECURSIVE references REGEXP REINDEX RELEASE RENAME REPLACE RESTRICT \
+returning RIGHT ROLLBACK ROW ROWS SAVEPOINT select set table TEMP TEMPORARY then TIES to \
+transaction TRIGGER UNBOUNDED union unique update using VACUUM values VIEW VIRTUAL when where \
 WINDOW WITH WITHOUT";
+
+/// The entry of `KEYWORDS` for `w`.
+#[cfg(feature = "sql")]
+pub fn keyword(w: &[u8]) -> Option<&'static str> {
+    KEYWORDS.split(' ').find(|k| eq_ci(k.as_bytes(), w))
+}
 
 #[cfg(feature = "sql")]
 fn is_keyword(w: &[u8]) -> bool {
-    KEYWORDS.split(' ').any(|k| eq_ci(k.as_bytes(), w))
+    keyword(w).is_some()
 }
 
 /// The pin's `identLength`: the name's length with each `"`

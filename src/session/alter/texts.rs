@@ -581,13 +581,13 @@ impl Texts {
         } else if bare {
             (AVec::new(), Second::Fine)
         } else {
-            let (from, hits) = self.scratch.trace_view(&arena, b"", text, tn)?;
+            let (from, hits, strings) = self.scratch.trace_view(&arena, b"", text, tn)?;
             let second = if reads_twice(text, hits.as_slice(), op) {
                 Second::Fine
             } else {
                 Second::Resolves
             };
-            let eds = view_edits(text, from.as_slice(), hits.as_slice(), op);
+            let eds = view_edits(text, from.as_slice(), hits.as_slice(), strings, op);
             (eds, second)
         };
         let mut eds = AVec::new();
@@ -731,7 +731,8 @@ impl<S: Storage> Connection<S> {
     /// one has no view or trigger).
     pub(in crate::session) fn alter_env(&self) -> Option<Env> {
         let tc = self.trigger_db()?;
-        if tc.catalog.triggers.is_empty() && tc.catalog.views.is_empty() {
+        let c = &tc.catalog;
+        if c.triggers.is_empty() && c.views.is_empty() && c.tables.is_empty() {
             return None;
         }
         let mut dbs = AVec::new();
@@ -774,9 +775,23 @@ impl<S: Storage> Connection<S> {
             return Ok(None);
         };
         let rows = schema_rows(tc).await.map_err(mem_err)?;
+        let arena = Arena::new(Scope::Statement, tc.cfg.stmt_init, tc.cfg.stmt_max)
+            .with_functions(&tc.env.notes);
         let mut changed = AVec::new();
-        for (i, row) in rows.iter().enumerate().filter(|(_, r)| is_text(r)) {
-            let (tbl, sql) = texts.edit(row, table, op).await?;
+        for (i, row) in rows.iter().enumerate() {
+            let (tbl, sql) = if is_text(row) {
+                texts.edit(row, table, op).await?
+            } else if let (Some(sql), false) = (&row.sql, matches!(op, AlterOp::Rename { .. })) {
+                // A TEMP table or index has only its strings in double
+                // quotes rewritten.
+                arena.reset();
+                let new = tc
+                    .edit_own(row, sql.as_slice(), b"", op, false, &arena)
+                    .map_err(mem_err)?;
+                (row.tbl.clone(), new.unwrap_or_else(|| sql.clone()))
+            } else {
+                continue;
+            };
             let same = row
                 .sql
                 .as_ref()

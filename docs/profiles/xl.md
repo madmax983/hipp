@@ -917,6 +917,17 @@ CREATE TABLE stock (item TEXT NOT NULL, n INT)
 Only the stored `CREATE TABLE` text changes, as in SQLite, so no row is
 rewritten. Without `alter_constraints` (in max) these are syntax errors.
 
+The feature also lets `ADD COLUMN` take a hex DEFAULT of more than 64 bits.
+SQLite can't compute such a number, so existing rows read its text, and an
+INSERT that needs the default fails:
+
+```text
+sqlite> ALTER TABLE stock ADD COLUMN big DEFAULT 0x10000000000000000
+sqlite> SELECT item, big FROM stock
+pen|0x10000000000000000
+ink|0x10000000000000000
+```
+
 ## Known differences
 
 With `locking`, `PRAGMA journal_mode` reads the file, so it answers the mode
@@ -932,9 +943,7 @@ min() / max(), may be computed twice for a row. Only a function that counts
 its calls can tell.
 
 A few messages still differ: see "Parity: the rest of the error messages" in
-[`STATUS.md`](../../STATUS.md). hipp has no double-quoted strings, so an
-unknown `"name"` is an error with SQLite's hint (`should this be a string
-literal in single-quotes?`), where SQLite's default build reads a string.
+[`STATUS.md`](../../STATUS.md).
 
 xl's plans follow SQLite 3.54.1's planner. Remaining differences are listed
 in [`STATUS.md`](../../STATUS.md) under each unit's "Still open".

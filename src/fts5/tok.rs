@@ -6,11 +6,11 @@
 //! bytes are code points, surrogates and U+FFFE / U+FFFF read as
 //! U+FFFD) and its Unicode tables (`unicode`).
 
-use super::unicode::{CAT_INDEX, CAT_RUNS, FOLD, FOLD_HIGH, MARKED, UNMARKED};
+use super::unicode::{CAT_INDEX, CAT_RUNS, FOLD, FOLD_HIGH, FOLD_RUN, MARKED, PAIRS, UNMARKED};
 use crate::arena::AVec;
 
 /// A configured tokenizer.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum Tokenizer {
     Unicode61(U61),
     /// `ascii`: its ASCII token characters.
@@ -22,6 +22,22 @@ pub enum Tokenizer {
         fold: bool,
         rd: u8,
     },
+}
+
+/// Written out, not derived: a derived `clone` is `#[inline]`, and each
+/// crate gets a copy of its own (v0.17 size pass).
+impl Clone for Tokenizer {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Unicode61(u) => Self::Unicode61(u.clone()),
+            Self::Ascii(a) => Self::Ascii(*a),
+            Self::Porter(t) => Self::Porter(t.clone()),
+            Self::Trigram { fold, rd } => Self::Trigram {
+                fold: *fold,
+                rd: *rd,
+            },
+        }
+    }
 }
 
 /// `unicode61`'s settings.
@@ -50,7 +66,7 @@ pub fn category(c: u32) -> u8 {
     };
     let mut i = usize::from(off);
     while let Some(run) = CAT_RUNS.get(i) {
-        let cat = run & 0x1F;
+        let mut cat = run & 0x1F;
         i += 1;
         let mut n = u32::from(run >> 5);
         let mut sh = 0;
@@ -63,6 +79,11 @@ pub fn category(c: u32) -> u8 {
             if b & 0x80 == 0 {
                 break;
             }
+        }
+        if *run == PAIRS {
+            n = 2 * CAT_RUNS.get(i).copied().map_or(0, u32::from);
+            i += 1;
+            cat = if (c - start) & 1 == 0 { 9 } else { 5 };
         }
         if c < start + n {
             return cat;
@@ -98,7 +119,7 @@ pub fn fold(c: u32, rd: u8) -> u32 {
     } else if let Ok(c) = u16::try_from(c) {
         let k = FOLD.partition_point(|e| e.0 <= c);
         if k > 0 {
-            let (s, d, nb) = FOLD[k - 1];
+            let ((s, d), nb) = (FOLD[k - 1], FOLD_RUN[k - 1]);
             let stride = if nb & 0x80 != 0 { 2 } else { 1 };
             let n = u16::from(nb & 0x7F);
             if c - s < n * stride && (c - s).is_multiple_of(stride) {
@@ -752,5 +773,29 @@ fn porter(b: &mut AVec<u8>) {
     let n = b.len();
     if n > 1 && b[n - 1] == b'l' && b[n - 2] == b'l' && m_gt1(&b.as_slice()[..n - 1]) {
         b.truncate(n - 1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{category, fold};
+
+    /// The packed Unicode tables answer for every code point as the
+    /// tables generated from the pin did (FNV-1a of all answers).
+    #[test]
+    fn unicode_tables() {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut eat = |v: u32| {
+            for b in v.to_le_bytes() {
+                h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+            }
+        };
+        for c in 0..0x11_0001 {
+            eat(u32::from(category(c)));
+            for rd in 0..3 {
+                eat(fold(c, rd));
+            }
+        }
+        assert_eq!(h, 0xA9FA_0D50_40AB_0E14);
     }
 }

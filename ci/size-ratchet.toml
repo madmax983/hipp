@@ -290,7 +290,12 @@ justify_over = 4096
 # Merged (13 follow-up PRs, #130 and #132 to #143): measured 510,784. The
 # entries above add to 512,536; writing out the `Clone` of the syntax tree
 # and the plans, which each crate had compiled again, takes 1,544 B back.
-ratchet = 510784
+# +1,420 B (v0.17): a double-quoted name that is no column is text
+# (`Expr::Column.dquoted`, `query::resolve_col_ref`), which RENAME and
+# DROP COLUMN rewrite in the stored schema (`Arena::note_string`).
+# (On main with the 13 follow-up PRs: +1,148 B, and -1,280 B from
+# `Ast::copy_run` and sharing the upsert's clauses. STATUS.md.)
+ratchet = 510652
 budget = 524288
 statics_budget = 8192
 justify_over = 16384
@@ -594,7 +599,11 @@ justify_over = 16384
 # Merged (13 follow-up PRs, #130 and #132 to #143): measured 1,047,788. The
 # units came to 1,055,220, past the budget. FTS5's Unicode tables, packed
 # (-3,928 B), and `Clone` written out (-3,504 B; see full) bring it back.
-ratchet = 1047788
+# +1,708 B (v0.17): double-quoted text as in full, with the views,
+# triggers, upserts and index expressions ALTER rewrites it in.
+# (On main with the 13 follow-up PRs: +2,948 B, and -3,188 B of copies
+# and tables. STATUS.md.)
+ratchet = 1047548
 budget = 1048576
 statics_budget = 8192
 justify_over = 32768
@@ -894,7 +903,11 @@ justify_over = 32768
 # upsert and triggers (TEMP and cross-database ones included).
 # Merged (13 follow-up PRs, #130 and #132 to #143): measured 1,539,064,
 # +65,120 B on main, with full's and max's savings. Justified in STATUS.md.
-ratchet = 1539064
+# +1,768 B (v0.17): double-quoted text, as in max, and ADD COLUMN's
+# oversized hex DEFAULT (`alter_constraints`).
+# (On main with the 13 follow-up PRs: +3,208 B, and -4,884 B of copies
+# and tables. STATUS.md.)
+ratchet = 1537388
 # (1.5 MiB since 2026-12-23, 1.25 MiB before: ADR 0004.)
 budget = 1572864
 statics_budget = 8192
