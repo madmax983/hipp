@@ -71,6 +71,11 @@ pub struct JSrc<'x> {
     /// Per term: found through an equivalence (`a = b AND b op v`
     /// probes `a`), which no automatic index uses.
     pub derived: AVec<bool>,
+    /// Per term: its comparison has no collation of its own (a rowid
+    /// against a rowid or a plain value), so it never holds an ORDER BY
+    /// column constant (`wherePathSatisfiesOrderBy`'s `pColl2==0`).
+    /// Only a derived term can: the ORDER BY column has one.
+    pub nocoll: AVec<bool>,
     /// Per table column: read by the statement (`colUsed`; the rowid
     /// alias is the rowid, not a column).
     pub used: AVec<bool>,
@@ -109,6 +114,8 @@ pub struct JSrc<'x> {
     /// result column and direction of each of its ORDER BY terms,
     /// which a full scan of it delivers (`wherePathMatchSubqueryOB`).
     pub sub_ob: AVec<(Option<usize>, crate::sql::SortOrder)>,
+    /// That subquery is materialized, so it can be read backwards.
+    pub sub_rev: bool,
 }
 
 /// The statement around the join.
@@ -141,6 +148,9 @@ pub struct JQuery<'x> {
     /// constant.
     pub omask: &'x [u64],
     pub oconst: &'x [bool],
+    /// The solver's first row estimate: how often the loops around the
+    /// core run it (`MIN(nQueryLoop, 48)`), 0 for a statement's own.
+    pub start: i32,
 }
 
 /// One candidate loop of the solver.
@@ -473,6 +483,7 @@ pub(crate) fn all_loops(srcs: &[JSrc<'_>], jq: &JQuery<'_>, pre: &[u64]) -> AVec
             #[cfg(feature = "explain")]
             dset: &[],
             jm: Some(&jm),
+            start: 0,
         };
         // The rowid "index" first on a rowid table, then the indexes
         // in the pin's list order (`iSortIdx` counts from 1).
@@ -800,33 +811,43 @@ fn path_order(
                 continue;
             }
             let Some(col) = ob_col(js, e) else { continue };
-            let hit = js.ts.iter().enumerate().any(|(ti, t)| {
-                if !matches!(t.op, TOp::Eq | TOp::Is) {
+            // The term `sqlite3WhereFindTerm` gives: the first that
+            // reads no other source, else the first computable one.
+            let mask = |ti: usize| js.tmask.as_slice().get(ti).copied().unwrap_or(0);
+            let found = |all: bool| {
+                js.ts.iter().enumerate().find(|(ti, t)| {
+                    matches!(t.op, TOp::Eq | TOp::Is)
+                        && (if all {
+                            mask(*ti) & !ready == 0
+                        } else {
+                            mask(*ti) == 0 && !t.isnull
+                        })
+                        && match col {
+                            None => js.s.is_rowid(&t.key),
+                            Some(c) => js.s.is_col(&t.key, c),
+                        }
+                })
+            };
+            let hit = found(false).or_else(|| found(true)).is_some_and(|(ti, t)| {
+                if col.is_none() || t.isnull {
+                    return true;
+                }
+                if t.coll != o.coll || js.nocoll.as_slice().get(ti).copied().unwrap_or(false) {
                     return false;
                 }
-                if js.tmask.as_slice().get(ti).copied().unwrap_or(0) & !ready != 0 {
-                    return false;
+                // An affinity conversion would be required. (A FROM
+                // subquery's column, by its own affinity.)
+                if let (RExpr::Column(_, k, _), RExpr::Column(v, a, _)) = (&t.key, strip(&t.val))
+                    && srcs
+                        .iter()
+                        .any(|o| (o.s.base..o.s.base + o.s.ncols).contains(v))
+                {
+                    return a == k;
                 }
-                let same = match col {
-                    None => js.s.is_rowid(&t.key),
-                    Some(c) => js.s.is_col(&t.key, c),
-                };
-                if !same {
-                    return false;
-                }
-                if col.is_some() {
-                    if t.coll != o.coll && !t.isnull {
-                        return false;
-                    }
-                    // An affinity conversion would be required.
-                    if let (RExpr::Column(_, k, _), RExpr::Column(_, a, _)) =
-                        (&t.key, strip(&t.val))
-                        && a != k
-                    {
-                        return false;
-                    }
-                }
-                true
+                crate::query::holds_unconverted(
+                    crate::query::item_result_affinity(&t.key),
+                    &t.val,
+                )
             });
             if hit {
                 ob_sat |= 1u64 << i;
@@ -844,6 +865,7 @@ fn path_order(
             if jl.l.or.is_some() {
                 return 0;
             }
+            let mut back = false;
             // The ordered columns: an index's key (then the rowid or a
             // WITHOUT ROWID table's key suffix), or the rowid alone.
             let mut cols: AVec<(OCol<'_>, KeyOrder)> = AVec::new();
@@ -853,7 +875,10 @@ fn path_order(
                 // ORDER BY terms that order repeats, from the first one
                 // not yet delivered (`wherePathMatchSubqueryOB`); its
                 // rows are then no more distinct than its rowid's.
-                None if sub_order(js, jq, &mut ob_sat) => {
+                None if sub_order(js, jq, &mut ob_sat, &mut back) => {
+                    if back {
+                        *rev |= 1u64 << i_loop;
+                    }
                     distinct = false;
                 }
                 None => {
@@ -1017,10 +1042,9 @@ fn path_order(
 /// `wherePathMatchSubqueryOB` for FROM subquery `js` read in full:
 /// each next ORDER BY term not yet delivered that is a bare column of
 /// the subquery, in its order's sequence, NULLS placement and (but for
-/// a GROUP BY) one direction; never backwards (a co-routine cannot be,
-/// and hipp reads a materialization forward too). Marks those terms;
-/// whether any matched.
-fn sub_order(js: &JSrc<'_>, jq: &JQuery<'_>, ob_sat: &mut u64) -> bool {
+/// a GROUP BY) one direction, `back` when that is backwards (which a
+/// co-routine cannot be read). Marks those terms; whether any matched.
+fn sub_order(js: &JSrc<'_>, jq: &JQuery<'_>, ob_sat: &mut u64, back: &mut bool) -> bool {
     let n = jq.order.len();
     let first = (0..n).find(|i| *ob_sat & (1u64 << i) == 0).unwrap_or(n);
     let mut k = 0usize;
@@ -1031,10 +1055,16 @@ fn sub_order(js: &JSrc<'_>, jq: &JQuery<'_>, ob_sat: &mut u64) -> bool {
         if !matches!(e, RExpr::Column(..)) || ob_col(js, e) != Some(Some(*c)) {
             break;
         }
-        if !jq.group_by
-            && ((o.nulls_first == o.desc) != (so.nulls_first == so.desc) || so.desc != o.desc)
-        {
-            break;
+        if !jq.group_by {
+            if (o.nulls_first == o.desc) != (so.nulls_first == so.desc) {
+                break;
+            }
+            let r = so.desc != o.desc;
+            if k == 0 && js.sub_rev {
+                *back = r;
+            } else if r != *back {
+                break;
+            }
         }
         *ob_sat |= 1u64 << i;
         k += 1;
@@ -1141,7 +1171,7 @@ fn solve(
     from.push(Path {
         mask: 0,
         rev: 0,
-        nrow: 0,
+        nrow: jq.start,
         cost: 0,
         unsort: 0,
         ordered: if n_ob > 0 { -1 } else { 0 },
@@ -1162,6 +1192,8 @@ fn solve(
         #[cfg(feature = "explain")]
         dset: &[],
         jm: None,
+        #[cfg(feature = "planner")]
+        start: 0,
     };
     for i_loop in 0..nloop {
         let mut to: AVec<Path> = AVec::new();
@@ -1307,13 +1339,13 @@ fn solve(
     from.as_slice().first().cloned()
 }
 
-/// Plan the join (two or more sources, at most 64, as the pin): the loops in
+/// Plan the join (at most 64 sources, as the pin): the loops in
 /// the order the pin runs them. `None` when no path exists (the pin's
 /// "no query solution" cannot arise here: the full scans need only
 /// the FROM-order prerequisites).
 pub(crate) fn plan(srcs: &[JSrc<'_>], jq: &JQuery<'_>) -> Option<JPlan> {
     let n = srcs.len();
-    if !(2..=64).contains(&n) {
+    if !(1..=64).contains(&n) {
         return None;
     }
     let pre = from_prereqs(srcs);

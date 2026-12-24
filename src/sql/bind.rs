@@ -174,7 +174,7 @@ impl Binder<'_> {
             Expr::Literal(_) | Expr::Column { .. } => {}
             #[cfg(feature = "query")]
             Expr::HexTooBig(_) => {}
-            #[cfg(any(feature = "triggers", feature = "foreign_keys"))]
+            #[cfg(any(feature = "triggers", feature = "foreign_keys", feature = "planner"))]
             Expr::TrigValue(..) => {}
             #[cfg(feature = "triggers")]
             Expr::Raise(_, None, _) => {}
@@ -447,7 +447,7 @@ fn constant(e: &Expr) -> bool {
         Expr::Literal(_) | Expr::Column { .. } | Expr::Param(..) => true,
         #[cfg(feature = "query")]
         Expr::HexTooBig(_) => true,
-        #[cfg(any(feature = "triggers", feature = "foreign_keys"))]
+        #[cfg(any(feature = "triggers", feature = "foreign_keys", feature = "planner"))]
         Expr::TrigValue(..) => true,
         #[cfg(feature = "triggers")]
         Expr::Raise(_, None, _) => true,

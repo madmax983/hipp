@@ -61,6 +61,7 @@ and writes pages through the caller's `Storage`.
 | `session/trigger`, `session/fkey` | trigger programs, foreign-key actions and checks | `triggers`, `foreign_keys` |
 | `session/xindex` | the access planner for expression / partial indexes | `expr_index` |
 | `session/join`, `session/flatten` | the join planner (path solver, automatic indexes, Bloom filters, stat1), the subquery flattener, push-down | `planner` |
+| `session/unfold` | UNION ALL subqueries flattened into their reader (one copy of it per arm), a compound's ORDER BY by name | `planner` |
 | `xplan`, `xmulti`, `xjoin` | index strategies: single-table loops, MULTI-INDEX OR, skip-scans, min / max, join loops | `expr_index`, `planner` |
 | `session/eqp` | EXPLAIN QUERY PLAN | `explain` |
 | `session/attach` | ATTACH / DETACH, cross-database statements, the super-journal | `attach` |

@@ -170,6 +170,8 @@ mod stream;
 mod temp;
 #[cfg(feature = "triggers")]
 mod trigger;
+#[cfg(feature = "planner")]
+mod unfold;
 #[cfg(feature = "vtab")]
 mod vtab;
 #[cfg(all(feature = "sql", feature = "indexes"))]
@@ -1135,6 +1137,10 @@ pub(crate) struct QueryPlan {
     /// See `SubPlan::comp_sub`.
     #[cfg(feature = "sql")]
     comp_sub: bool,
+    /// The cores one flattened reader became (`SelectStmt::nest`).
+    #[cfg(feature = "planner")]
+    #[cfg_attr(not(feature = "explain"), allow(dead_code))]
+    nest: AVec<(usize, usize)>,
     /// The pin's select number (v0.16, `explain`; `SubPlan::sel`).
     #[cfg(feature = "explain")]
     sel: u32,
@@ -1172,6 +1178,8 @@ impl QueryPlan {
             values: p.values.clone(),
             comp_order: p.comp_order.clone(),
             comp_sub: p.comp_sub,
+            #[cfg(feature = "planner")]
+            nest: p.nest.clone(),
             #[cfg(feature = "explain")]
             sel: p.sel,
             #[cfg(feature = "explain")]
@@ -1593,6 +1601,10 @@ pub struct Connection<S: Storage> {
     /// `plan_accesses`, -1 when neither estimated it.
     #[cfg(feature = "planner")]
     plan_out: core::cell::Cell<i32>,
+    /// The estimated runs of the loops around the core planned next
+    /// (v0.17, `planner`; see `QLoop`).
+    #[cfg(feature = "planner")]
+    qloop: core::cell::Cell<QLoop>,
     /// The next SELECT core to plan is a FROM subquery the query
     /// flattener merges into its reader (v0.17, `planner`): it is
     /// planned without access paths or join order, which its reader
@@ -1746,6 +1758,8 @@ impl<S: Storage> Connection<S> {
             merge_core: core::cell::Cell::new(None),
             #[cfg(feature = "planner")]
             plan_out: core::cell::Cell::new(-1),
+            #[cfg(feature = "planner")]
+            qloop: core::cell::Cell::new(QLoop::NONE),
             #[cfg(feature = "planner")]
             flat_raw: core::cell::Cell::new(false),
             #[cfg(feature = "planner")]
@@ -4130,6 +4144,17 @@ impl<S: Storage> Connection<S> {
         enclosing: &[crate::query::ScopeGroup],
     ) -> Result<(crate::query::SubPlan, CompKeys), S::Error> {
         use crate::query::SubPlan;
+        #[cfg(feature = "planner")]
+        if let Some(s) = self.unfold(stmt, arena, enclosing) {
+            return match self.plan_subquery_keyed(&s, arena, enclosing) {
+                Err(_) => self.plan_subquery_keyed(&unfold::unmarked(stmt), arena, enclosing),
+                r => r,
+            };
+        }
+        #[cfg(feature = "planner")]
+        let numbered = self.numbered(stmt, arena);
+        #[cfg(feature = "planner")]
+        let stmt = numbered.as_deref().unwrap_or(stmt);
         let (base_width, base_src) = crate::query::ScopeGroup::stack_end(enclosing);
         // A VALUES core (v0.9): no sources of its own; the rows
         // resolve against the enclosing scopes alone.
@@ -4174,6 +4199,12 @@ impl<S: Storage> Connection<S> {
                 comp_order,
                 #[cfg(feature = "sql")]
                 comp_sub: comp_sub(stmt),
+                #[cfg(feature = "planner")]
+                nest: stmt.nest.clone(),
+                #[cfg(feature = "planner")]
+                written: None,
+                #[cfg(feature = "planner")]
+                backwards: false,
                 result_names,
                 result_affs,
                 result_named,
@@ -4249,6 +4280,12 @@ impl<S: Storage> Connection<S> {
             comp_order,
             #[cfg(feature = "sql")]
             comp_sub: comp_sub(stmt),
+            #[cfg(feature = "planner")]
+            nest: stmt.nest.clone(),
+            #[cfg(feature = "planner")]
+            written: None,
+            #[cfg(feature = "planner")]
+            backwards: false,
             result_names: core.result_names,
             result_affs: core.result_affs,
             result_named: core.result_named,
@@ -5090,6 +5127,8 @@ impl<S: Storage> Connection<S> {
             flat: false,
             #[cfg(feature = "planner")]
             vflat: false,
+            #[cfg(feature = "planner")]
+            uflat: false,
         };
         let mut descs = AVec::new();
         let mut offs = AVec::new();
@@ -5505,6 +5544,19 @@ impl<S: Storage> Connection<S> {
         stmt: &SelectStmt,
         arena: &Arena,
     ) -> Result<(QueryPlan, CompKeys), S::Error> {
+        // (A statement whose rewriting does not plan is planned as
+        // written: `session::unfold`.)
+        #[cfg(feature = "planner")]
+        if let Some(s) = self.unfold(stmt, arena, &[]) {
+            return match self.plan_query_keyed(&s, arena) {
+                Err(_) => self.plan_query_keyed(&unfold::unmarked(stmt), arena),
+                r => r,
+            };
+        }
+        #[cfg(feature = "planner")]
+        let numbered = self.numbered(stmt, arena);
+        #[cfg(feature = "planner")]
+        let stmt = numbered.as_deref().unwrap_or(stmt);
         // A VALUES core (v0.9): no sources; rows resolve
         // against the empty scope.
         #[cfg(feature = "sql")]
@@ -5540,6 +5592,8 @@ impl<S: Storage> Connection<S> {
                 comp_order,
                 #[cfg(feature = "sql")]
                 comp_sub: comp_sub(stmt),
+                #[cfg(feature = "planner")]
+                nest: stmt.nest.clone(),
                 #[cfg(feature = "explain")]
                 sel: stmt.sel,
                 #[cfg(feature = "explain")]
@@ -5586,6 +5640,8 @@ impl<S: Storage> Connection<S> {
             comp_order,
             #[cfg(feature = "sql")]
             comp_sub: comp_sub(stmt),
+            #[cfg(feature = "planner")]
+            nest: stmt.nest.clone(),
             #[cfg(feature = "explain")]
             sel: stmt.sel,
             #[cfg(feature = "explain")]
@@ -5628,6 +5684,16 @@ impl<S: Storage> Connection<S> {
         Ok((plan, core.keys))
     }
 
+    /// Plan the next subqueries as run by `q`'s loops, keeping what
+    /// the plan has learnt so far (`QLoop::sens`).
+    #[cfg(feature = "planner")]
+    fn enter_loops(&self, q: QLoop) {
+        self.qloop.set(QLoop {
+            sens: self.qloop.get().sens,
+            ..q
+        });
+    }
+
     /// The shared core planner (v0.16: the common body of
     /// `plan_query` and `plan_subquery`, formerly duplicated):
     /// FROM sources and their join constraints, result items,
@@ -5636,8 +5702,71 @@ impl<S: Storage> Connection<S> {
     /// every slot / source of `enclosing` (nearest first);
     /// derived tables plan against `enclosing` only — SQLite has
     /// no LATERAL, so a FROM subquery never sees its siblings.
+    ///
+    /// Under `planner` a subquery in one of the core's expressions is
+    /// planned for the rows the core's own loops give it (`QLoop`),
+    /// which only the core's plan tells: the core is planned once to
+    /// learn them, and again when such a subquery's plan depends on
+    /// them.
     #[cfg(feature = "query")]
     fn plan_core(
+        &self,
+        stmt: &SelectStmt,
+        arena: &Arena,
+        enclosing: &[crate::query::ScopeGroup],
+    ) -> Result<CorePlan, S::Error> {
+        #[cfg(feature = "planner")]
+        {
+            let was = self.qloop.get();
+            // (A body its reader merges runs in its reader's loops.)
+            if self.flat_raw.get() {
+                let r = self.plan_core_in(stmt, arena, enclosing);
+                self.qloop.set(was);
+                return r;
+            }
+            let mut q = was;
+            q.inner = was.outer;
+            if was.probe || !core_has_sub(stmt) {
+                self.qloop.set(q);
+                let r = self.plan_core_in(stmt, arena, enclosing);
+                self.qloop.set(QLoop {
+                    sens: self.qloop.get().sens,
+                    ..was
+                });
+                return r;
+            }
+            let merge = self.merge_core.take();
+            self.merge_core.set(merge.clone());
+            self.qloop.set(QLoop {
+                outer: was.outer,
+                inner: QLoop::UNKNOWN,
+                probe: true,
+                sens: false,
+            });
+            let mut r = self.plan_core_in(stmt, arena, enclosing);
+            if r.is_ok() && self.qloop.get().sens {
+                let mut out = self.plan_out.get();
+                if out != -1 {
+                    if stmt.distinct && !cte::core_is_agg(stmt, arena) {
+                        out -= 30;
+                    }
+                    q.inner = was.outer + out;
+                }
+                self.merge_core.set(merge);
+                self.qloop.set(q);
+                r = self.plan_core_in(stmt, arena, enclosing);
+            }
+            self.qloop.set(was);
+            r
+        }
+        #[cfg(not(feature = "planner"))]
+        self.plan_core_in(stmt, arena, enclosing)
+    }
+
+    /// `plan_core`, its expressions' subqueries run `QLoop::inner`
+    /// times.
+    #[cfg(feature = "query")]
+    fn plan_core_in(
         &self,
         stmt: &SelectStmt,
         arena: &Arena,
@@ -5684,6 +5813,20 @@ impl<S: Storage> Connection<S> {
             cur.win.ok.set(true);
         }
         let using = plan_using::<S::Error>(stmt.from.as_slice(), arena, &mut cur)?;
+        // The subqueries of the clauses the pin codes inside the
+        // core's loops; an aggregate core's result list, HAVING and
+        // ORDER BY come after them.
+        #[cfg(feature = "planner")]
+        let (before, after, inside) = {
+            let q = self.qloop.get();
+            let i = QLoop {
+                outer: q.inner,
+                ..q
+            };
+            (q, if cte::core_is_agg(stmt, arena) { q } else { i }, i)
+        };
+        #[cfg(feature = "planner")]
+        self.enter_loops(after);
         let mut planner = self.sub_planner(arena);
         // Items, with star expansion (USING-aware, v0.16);
         // aliases are remembered for term resolution.
@@ -5764,6 +5907,8 @@ impl<S: Storage> Connection<S> {
                 cur.aliases.push((a.clone(), r.clone()));
             }
         }
+        #[cfg(feature = "planner")]
+        self.enter_loops(inside);
         let hoisted = self.plan_on(
             stmt.from.as_slice(),
             arena,
@@ -5895,6 +6040,8 @@ impl<S: Storage> Connection<S> {
                 )?;
             }
         }
+        #[cfg(feature = "planner")]
+        self.enter_loops(after);
         #[cfg_attr(not(feature = "planner"), allow(unused_mut))]
         let mut having = match &stmt.having {
             None => None,
@@ -6105,8 +6252,33 @@ impl<S: Storage> Connection<S> {
         if exists {
             order_by.clear();
         }
+        #[cfg(feature = "planner")]
+        self.enter_loops(before);
         #[cfg_attr(not(feature = "planner"), allow(unused_mut))]
         let mut limit = self.plan_limit(stmt.limit.as_deref(), arena)?;
+        // The unread columns that only read subqueries about to be
+        // merged (`flatten::replan_pruned`).
+        #[cfg(feature = "planner")]
+        let mut unread: AVec<usize> = AVec::new();
+        #[cfg(feature = "planner")]
+        for c in stmt.unread.iter() {
+            let kept = |(i, f): (usize, &crate::sql::FromSource)| {
+                let o = cur.offsets.as_slice().get(i).copied().unwrap_or(0);
+                let n = sources.as_slice().get(i).map_or(0, |s| s.ncols);
+                let r = crate::query::RefRange {
+                    w: (o, o.saturating_add(n)),
+                    s: (cur.first_src + i, cur.first_src + i + 1),
+                };
+                !f.flat
+                    && items
+                        .as_slice()
+                        .get(*c)
+                        .is_some_and(|e| crate::query::expr_refs_range(e, &r))
+            };
+            if !stmt.from.iter().enumerate().any(kept) {
+                unread.push(*c);
+            }
+        }
         // v0.17 (`planner`): the pin's query flattener, WHERE
         // push-down, unused subquery columns and EXISTS-to-join
         // (`session::flatten`), before the join is planned.
@@ -6133,6 +6305,12 @@ impl<S: Storage> Connection<S> {
         )?;
         #[cfg(feature = "planner")]
         cur.aliases.clear();
+        #[cfg(feature = "planner")]
+        for c in unread.iter() {
+            if let Some(it) = items.as_mut_slice().get_mut(*c) {
+                *it = RExpr::Literal(OwnedValue::Null);
+            }
+        }
         // v0.16 (`expr_index`): each table source's index access
         // path, the pin's choice (`xplan`).
         // A merged compound member's loop delivers the merge key if
@@ -6140,18 +6318,15 @@ impl<S: Storage> Connection<S> {
         #[cfg(feature = "expr_index")]
         let merge_key: AVec<(RExpr, crate::sql::SortOrder)> = match merge {
             Some((terms, rest, colls)) if order_by.is_empty() && !has_agg => {
-                let key = |j: usize, desc: bool, nulls_first: bool| {
+                let key = |j: usize, desc: bool, nulls_first: bool, c: Option<_>| {
                     items.as_slice().get(j).map(|e| {
                         (
                             e.clone(),
                             crate::sql::SortOrder {
                                 desc,
                                 nulls_first,
-                                coll: colls
-                                    .as_slice()
-                                    .get(j)
-                                    .copied()
-                                    .flatten()
+                                coll: c
+                                    .or_else(|| colls.as_slice().get(j).copied().flatten())
                                     .or_else(|| crate::query::expr_coll(e))
                                     .unwrap_or_default(),
                             },
@@ -6159,15 +6334,15 @@ impl<S: Storage> Connection<S> {
                     })
                 };
                 let mut out: AVec<(RExpr, crate::sql::SortOrder)> = AVec::new();
-                for (j, d, n) in terms.iter() {
-                    if let Some(k) = key(*j, *d, *n) {
+                for (j, d, n, c) in terms.iter() {
+                    if let Some(k) = key(*j, *d, *n, *c) {
                         out.push(k);
                     }
                 }
                 for j in 0..items.len() {
                     if rest
                         && !terms.iter().any(|t| t.0 == j)
-                        && let Some(k) = key(j, false, true)
+                        && let Some(k) = key(j, false, true, None)
                     {
                         out.push(k);
                     }
@@ -6182,13 +6357,21 @@ impl<S: Storage> Connection<S> {
         // order then keep the pin's order).
         #[cfg(all(feature = "expr_index", feature = "window"))]
         let win_key = if !has_agg && group_by.is_empty() {
-            crate::window::class_keys(items.as_slice(), None)
+            crate::window::class_keys(items.as_slice(), order_by.as_slice(), None)
         } else {
             None
         };
         // (A window core's key replaces its ORDER BY even when empty,
         // `OVER ()`: its rows are read in their natural order — v0.16
         // review fix.)
+        #[cfg(feature = "planner")]
+        let own_key = !merge_key.is_empty();
+        #[cfg(all(feature = "planner", not(feature = "window")))]
+        let windowed = false;
+        #[cfg(all(feature = "planner", feature = "window"))]
+        let windowed = win_key.is_some();
+        #[cfg(feature = "planner")]
+        let own_key = own_key || windowed;
         #[cfg(all(feature = "expr_index", feature = "window"))]
         let (keyed, merge_key, info_limit) = match win_key {
             Some(k) => (true, k, None),
@@ -6204,6 +6387,8 @@ impl<S: Storage> Connection<S> {
         let one = RExpr::Literal(OwnedValue::Integer(1));
         #[cfg(feature = "expr_index")]
         let info_limit = match (stmt.first_row, stmt.limit.as_deref()) {
+            // (A merged compound's LIMIT is not its members'.)
+            _ if !stmt.compound.is_empty() && !stmt.order_by.is_empty() => None,
             (0, _) => info_limit,
             (_, None | Some(Expr::Literal(Literal::Integer(1)))) => Some(&one),
             (_, Some(_)) => None,
@@ -6213,7 +6398,26 @@ impl<S: Storage> Connection<S> {
         // v0.17 (`planner`): a join of tables in the pin's order
         // (`session::join`), the core laid out in it.
         #[cfg(feature = "planner")]
-        let joined = !keyed
+        let mut join_key = if own_key {
+            merge_key.clone()
+        } else {
+            AVec::new()
+        };
+        // (A window query's own ORDER BY is read by its outer select, so
+        // it goes along as result columns.)
+        #[cfg(feature = "planner")]
+        let nitems = items.len();
+        #[cfg(feature = "planner")]
+        if own_key {
+            for (e, _) in order_by.iter() {
+                items.push(e.clone());
+            }
+        }
+        // (A merged compound member's join is planned for the merge
+        // key, and a window query's for its innermost sort, as the
+        // ORDER BY it is on the pin.)
+        #[cfg(feature = "planner")]
+        let joined = (!keyed || own_key && sources.len() > 1)
             && !raw
             && self.plan_join(
                 arena,
@@ -6224,13 +6428,24 @@ impl<S: Storage> Connection<S> {
                 &mut filter,
                 &mut group_by,
                 &mut having,
-                &mut order_by,
+                if own_key {
+                    &mut join_key
+                } else {
+                    &mut order_by
+                },
                 has_agg,
-                stmt.distinct && !exists,
+                stmt.distinct && !exists && !windowed,
                 info_limit,
                 // (The flattener simplified the LEFT JOINs.)
                 true,
             )?;
+        #[cfg(feature = "planner")]
+        while items.len() > nitems {
+            let Some(e) = items.pop() else { break };
+            if let Some(t) = order_by.as_mut_slice().get_mut(items.len() - nitems) {
+                t.0 = e;
+            }
+        }
         #[cfg(not(feature = "planner"))]
         let joined = false;
         // v0.17 (`planner`): the deferred xBestIndex calls, in the
@@ -6322,20 +6537,43 @@ impl<S: Storage> Connection<S> {
             } else {
                 // (Its WHERE's constant columns too: `sub_sat`; a part
                 // it delivers is EXPLAIN QUERY PLAN's to show.)
+                #[cfg(feature = "planner")]
+                let co = flatten::is_coroutine(sources.as_slice(), 0);
                 #[cfg(feature = "sql")]
-                if let Some(d) = sp.derived.as_deref() {
+                if let Some(SourcePlan {
+                    derived: Some(d),
+                    ncols,
+                    ..
+                }) = sources.as_mut_slice().first_mut()
+                {
                     let base = cur.offsets.as_slice().first().copied().unwrap_or(0);
                     let band = crate::query::RefRange {
-                        w: (base, base.saturating_add(sp.ncols)),
+                        w: (base, base.saturating_add(*ncols)),
                         s: (cur.first_src, cur.first_src.saturating_add(1)),
                     };
-                    let k = sub_sat(
-                        d,
-                        cur.offsets.as_slice(),
-                        order_by.as_slice(),
-                        filter.as_ref(),
-                        &band,
-                    );
+                    let sat = |d: &crate::query::SubPlan| {
+                        sub_sat(
+                            d,
+                            cur.offsets.as_slice(),
+                            order_by.as_slice(),
+                            filter.as_ref(),
+                            &band,
+                        )
+                    };
+                    let k = sat(d);
+                    // A materialization is read backwards when that
+                    // delivers more (`wherePathMatchSubqueryOB`).
+                    #[cfg(feature = "planner")]
+                    let k = {
+                        if !co {
+                            d.backwards = true;
+                            let r = sat(d);
+                            d.backwards = r > k;
+                            r.max(k)
+                        } else {
+                            k
+                        }
+                    };
                     if k >= order_by.len() {
                         order_by.clear();
                     }
@@ -6344,6 +6582,28 @@ impl<S: Storage> Connection<S> {
                         s.eqp.natural = s.eqp.natural.max(k);
                     }
                 }
+            }
+        }
+        // A materialization whose order is the ORDER BY's reversed is
+        // read backwards (`wherePathMatchSubqueryOB`).
+        #[cfg(feature = "planner")]
+        if plain
+            && !joined
+            && !keyed
+            && !group_by.is_empty()
+            && !order_by.is_empty()
+            && sources.len() == 1
+            && !flatten::is_coroutine(sources.as_slice(), 0)
+            && let Some(d) = sources
+                .as_mut_slice()
+                .first_mut()
+                .and_then(|s| s.derived.as_deref_mut())
+        {
+            let at = cur.offsets.as_slice();
+            let (o, g) = (order_by.as_slice(), group_by.as_slice());
+            if ob_grp(g, o) && sub_delivers(d, at, &[], g) && !sub_delivers(d, at, o, &[]) {
+                d.backwards = true;
+                d.backwards = sub_delivers(d, at, o, &[]);
             }
         }
         // The groups a lone FROM subquery's order delivers come in
@@ -6506,6 +6766,10 @@ impl<S: Storage> Connection<S> {
             dplan.is_cte = c.is_cte;
             dplan.lazy = c.lazy && dplan.mat != 0;
             dplan.grp = if dplan.uncorrelated { c.grp } else { 0 };
+        }
+        #[cfg(feature = "planner")]
+        if !s.flat && flatten::over_merged(d) {
+            dplan.written = Some(Box::new(s.clone()));
         }
         #[cfg(feature = "sql")]
         if s.cte.as_ref().is_some_and(|c| c.view) {
@@ -14074,6 +14338,8 @@ impl<'c, S: Storage> Statement<'c, S> {
                     // `need` bounds the first source only (the outer
                     // loop the reader stops early).
                     let need = if src_rows.is_empty() { need } else { None };
+                    #[cfg(feature = "planner")]
+                    let need = need.filter(|_| !d.backwards);
                     let inner = if d.mat != 0 {
                         self.shared_rows(d, outer, need).await?
                     } else {
@@ -14084,6 +14350,10 @@ impl<'c, S: Storage> Statement<'c, S> {
                         let mut r = r.clone();
                         crate::rules::real_row(r.as_mut_slice(), d.real_cols.as_slice());
                         rows.push((r, None));
+                    }
+                    #[cfg(feature = "planner")]
+                    if d.backwards {
+                        rows.as_mut_slice().reverse();
                     }
                     src_rows.push(rows);
                     continue;
@@ -17181,6 +17451,70 @@ fn count_of_view(stmt: &SelectStmt, arena: &Arena, depth: usize) -> bool {
     }
 }
 
+/// How often the loops around a SELECT core run it (v0.17, `planner`):
+/// the pin's `Parse.nQueryLoop`, to which each `sqlite3WhereBegin` adds
+/// its output row estimate while its loops' bodies are coded. A
+/// subquery coded there starts its own path solver at that many rows
+/// (at most 28), so its automatic indexes pay sooner.
+#[cfg(feature = "planner")]
+#[derive(Debug, Clone, Copy)]
+struct QLoop {
+    /// `nQueryLoop` where the core is coded (a LogEst), or `UNKNOWN`.
+    outer: i32,
+    /// `nQueryLoop` inside the core's own loops.
+    inner: i32,
+    /// The core is planned for its row estimate: the subqueries of its
+    /// expressions are planned once, their loops' count unknown.
+    probe: bool,
+    /// A core planned with `outer` unknown would have used it.
+    sens: bool,
+}
+
+#[cfg(feature = "planner")]
+impl QLoop {
+    const UNKNOWN: i32 = i32::MIN;
+    /// A statement's own core.
+    const NONE: QLoop = QLoop {
+        outer: 0,
+        inner: 0,
+        probe: false,
+        sens: false,
+    };
+
+    /// The path solver's first row estimate.
+    fn start(self) -> i32 {
+        if self.outer == Self::UNKNOWN {
+            0
+        } else {
+            self.outer.min(48)
+        }
+    }
+}
+
+/// Whether an expression of core `s`, or of a FROM subquery merged into
+/// it, holds a subquery.
+#[cfg(feature = "planner")]
+fn core_has_sub(s: &SelectStmt) -> bool {
+    let sub = |e: &Expr| {
+        crate::rules::expr_any(e, &mut |x| {
+            matches!(
+                x,
+                Expr::ScalarSubquery(_) | Expr::ExistsSubquery(_) | Expr::InSubquery(..)
+            )
+        })
+    };
+    s.items
+        .iter()
+        .any(|it| matches!(it, SelectItem::Expr(e, ..) if sub(e)))
+        || s.filter.iter().chain(s.having.iter()).any(sub)
+        || s.group_by.iter().any(sub)
+        || s.order_by.iter().any(|(e, _)| sub(e))
+        || s.from.iter().any(|f| {
+            f.on.as_ref().is_some_and(sub)
+                || (f.flat && f.derived.as_deref().is_some_and(core_has_sub))
+        })
+}
+
 /// `SubPlan::comp_sub` for `stmt`.
 #[cfg(feature = "sql")]
 fn comp_sub(stmt: &SelectStmt) -> bool {
@@ -17532,14 +17866,14 @@ pub(crate) fn run_compound(
 
 /// The merge key a compound member is read for (v0.16,
 /// `expr_index`; `Connection::merge_core`): `(result column, DESC,
-/// NULLS FIRST)` terms, then (when the flag says so) every other
+/// NULLS FIRST, its COLLATE)` terms, then (when the flag says so) every other
 /// column ascending; per column, the collation an earlier core gave
 /// it (the merge key's, the pin's `multiSelectCollSeq`; v0.17 fix:
 /// the member's own was used, so a BINARY index was read for a
 /// NOCASE key and UNION kept another row of a NOCASE-equal group).
 #[cfg(feature = "expr_index")]
 type MergeSpec = (
-    AVec<(usize, bool, bool)>,
+    AVec<(usize, bool, bool, Option<crate::record::Coll>)>,
     bool,
     AVec<Option<crate::record::Coll>>,
 );
@@ -17548,36 +17882,37 @@ type MergeSpec = (
 /// by (see `run_compound`), as the pin's `multiSelectOrderBy` keys
 /// its members: without an ORDER BY, every column of a core at or
 /// left of the last operator other than UNION ALL; under an ORDER BY
-/// of result-column numbers, those columns, then the others unless
-/// the last operator is UNION ALL. `None`: not merged, or an ORDER
+/// of result-column numbers, those columns, then the others for the
+/// same cores. `None`: not merged, or an ORDER
 /// BY by name or expression (planned without a key).
 #[cfg(feature = "expr_index")]
 fn merge_member(stmt: &SelectStmt, k: usize) -> Option<MergeSpec> {
     use crate::sql::CompoundOp::UnionAll;
-    if stmt.order_by.is_empty() {
+    // Whether core `k` is under an operator that compares every column.
+    let rest = stmt
+        .compound
+        .iter()
+        .rposition(|(op, _)| *op != UnionAll)
+        .is_some_and(|l| k <= l + 1);
+    // (A COLLATE sorts another compound than a UNION ALL afterwards.)
+    if stmt.order_by.is_empty() || comp_sub(stmt) {
         // (The LIMIT-1 shortcut's UNIONs are UNION ALL ones already:
         // the parser's `union_limit_one`.)
-        return stmt
-            .compound
-            .iter()
-            .rposition(|(op, _)| *op != UnionAll)
-            .filter(|l| k <= l + 1)
-            .map(|_| (AVec::new(), true, AVec::new()));
+        return rest.then(|| (AVec::new(), true, AVec::new()));
     }
     let mut terms = AVec::new();
     for (e, o) in stmt.order_by.iter() {
+        let (e, coll) = match e {
+            Expr::Collate(x, c) => (&**x, Some(*c)),
+            e => (e, None),
+        };
         match e {
             Expr::Literal(crate::sql::Literal::Integer(n)) if *n >= 1 => {
-                terms.push((usize::try_from(*n - 1).ok()?, o.desc, o.nulls_first));
+                terms.push((usize::try_from(*n - 1).ok()?, o.desc, o.nulls_first, coll));
             }
             _ => return None,
         }
     }
-    let rest = stmt
-        .compound
-        .as_slice()
-        .last()
-        .is_some_and(|(op, _)| *op != UnionAll);
     Some((terms, rest, AVec::new()))
 }
 
@@ -18248,7 +18583,7 @@ pub(crate) fn sub_spec(d: &crate::query::SubPlan) -> AVec<(Option<usize>, crate:
     // has none on the pin: `sqlite3WindowRewrite` drops it, the
     // window's subquery sorting (v0.17 review fix).
     #[cfg(feature = "window")]
-    if crate::window::class_keys(d.items.as_slice(), Some(0)).is_some_and(|k| {
+    if crate::window::class_keys(d.items.as_slice(), &[], Some(0)).is_some_and(|k| {
         d.order_by.len() <= k.len()
             && d.order_by.iter().zip(k.iter()).all(|((e, o), (x, ko))| {
                 same_expr(e, x) && o.desc == ko.desc && o.nulls_first == ko.nulls_first
@@ -18293,6 +18628,13 @@ pub(crate) fn sub_spec(d: &crate::query::SubPlan) -> AVec<(Option<usize>, crate:
                     ));
                 }
             }
+        }
+    }
+    #[cfg(feature = "planner")]
+    if d.backwards {
+        for (_, o) in spec.as_mut_slice() {
+            o.desc = !o.desc;
+            o.nulls_first = !o.nulls_first;
         }
     }
     spec
@@ -18349,10 +18691,16 @@ fn sub_sat(
     filter: Option<&RExpr>,
     band: &crate::query::RefRange,
 ) -> usize {
+    let base = offsets.first().copied().unwrap_or(0);
+    let aff = |slot: usize| {
+        let c = slot.checked_sub(base)?;
+        let a = d.result_affs.as_slice().get(c).copied().flatten();
+        crate::rules::compound_affinity(a, d, d.compound.as_slice(), c)
+    };
     let fixed = |k: usize| {
         order
             .get(k)
-            .is_some_and(|(e, _)| where_fixed(filter, e, band))
+            .is_some_and(|(e, _)| where_fixed(filter, e, band, &aff))
     };
     let mut k = (0..order.len()).take_while(|i| fixed(*i)).count();
     k += sub_match(d, offsets, order.get(k..).unwrap_or(&[]), &[]);
@@ -18367,18 +18715,27 @@ fn sub_sat(
 /// `wherePathSatisfiesOrderBy` first pass, v0.17): an AND term `col
 /// IS NULL`, or `col = x`, `col IS x` or `col IN (x)` whose `x` reads
 /// no column of the source (an outer query's or a subquery's value is
-/// fixed), compared under the term's collation.
+/// fixed), compared under the term's collation and without converting
+/// the column (`aff`: its affinity by slot, `holds_unconverted`).
 #[cfg(feature = "sql")]
-fn where_fixed(filter: Option<&RExpr>, e: &RExpr, band: &crate::query::RefRange) -> bool {
+fn where_fixed(
+    filter: Option<&RExpr>,
+    e: &RExpr,
+    band: &crate::query::RefRange,
+    aff: &dyn Fn(usize) -> Option<crate::record::Affinity>,
+) -> bool {
     let col = skip_coll(e);
-    let (RExpr::Column(..), Some(f)) = (col, filter) else {
+    let (RExpr::Column(slot, ..), Some(f)) = (col, filter) else {
         return false;
     };
     if !crate::query::expr_refs_range(col, band) {
         return false;
     }
     let coll = crate::query::expr_coll(e).unwrap_or_default();
-    let free = |x: &RExpr| !crate::query::expr_refs_range(x, band);
+    let aff = aff(*slot);
+    let free = |x: &RExpr| {
+        !crate::query::expr_refs_range(x, band) && crate::query::holds_unconverted(aff, x)
+    };
     let same = |x: &RExpr| crate::query::same_expr(x, col);
     let mut terms = AVec::new();
     crate::query::and_terms(f, &mut terms);

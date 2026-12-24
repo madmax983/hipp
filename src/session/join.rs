@@ -296,7 +296,12 @@ impl<'c, S: Storage> Statement<'c, S> {
         let mut rows = match sp.derived.as_deref() {
             Some(d) if sub_rows(sp).is_some() => {
                 let mut rows = AVec::new();
-                for mut r in self.exec_subplan_need(d, outer, None).await? {
+                let inner = if d.mat != 0 {
+                    self.shared_rows(d, outer, None).await?
+                } else {
+                    self.exec_subplan_need(d, outer, None).await?
+                };
+                for mut r in inner {
                     crate::rules::real_row(r.as_mut_slice(), d.real_cols.as_slice());
                     rows.push((r, None));
                 }
@@ -546,14 +551,27 @@ fn node(e: &RExpr, srcs: &[Src]) -> Option<usize> {
     }
 }
 
+/// `node`, a column or rowid of an enclosing query too (`outer`: their
+/// combined width and source count), which the pin's equivalence
+/// classes also hold.
+fn node_out(e: &RExpr, srcs: &[Src], outer: (usize, usize)) -> Option<usize> {
+    match e {
+        RExpr::Rowid(s) if *s < outer.1 => Some(ROWID_NODE.saturating_add(*s)),
+        RExpr::Column(slot, ..) if *slot < outer.0 => Some(*slot),
+        e => node(e, srcs),
+    }
+}
+
 /// The `x = y` terms between two columns that make them equivalent
 /// (`termIsEquivalence`): `=` or `IS`, no LEFT JOIN ON term, no
 /// explicit COLLATE, the same affinity (or both numeric) and
-/// collation. Each as `(node x, node y, x's expression, y's)`.
+/// collation. Each as `(node x, node y, x's expression, y's)`; one of
+/// the two may be an enclosing query's column.
 fn equivalences(
     conj: &[&RExpr],
     on_of: &[Option<usize>],
     srcs: &[Src],
+    outer: (usize, usize),
 ) -> AVec<(usize, usize, RExpr, RExpr)> {
     use crate::record::Affinity;
     let mut out = AVec::new();
@@ -564,10 +582,10 @@ fn equivalences(
         let RExpr::Binary(crate::sql::BinOp::Eq | crate::sql::BinOp::Is, l, r) = c else {
             continue;
         };
-        let (Some(a), Some(b)) = (node(l, srcs), node(r, srcs)) else {
+        let (Some(a), Some(b)) = (node_out(l, srcs, outer), node_out(r, srcs, outer)) else {
             continue;
         };
-        if a == b {
+        if a == b || (node(l, srcs).is_none() && node(r, srcs).is_none()) {
             continue;
         }
         // (A FROM subquery's column without affinity is the pin's
@@ -698,10 +716,21 @@ fn src_mask(e: &RExpr, bands: &[RefRange]) -> u64 {
     m
 }
 
+/// Whether the comparison `y = v` of an equivalence class's node `y`
+/// has no collation (`JSrc::nocoll`).
+fn uncollated(y: usize, v: &RExpr) -> bool {
+    y >= ROWID_NODE
+        && !matches!(crate::xplan::strip(v), RExpr::Column(..))
+        && crate::query::expr_coll(v).is_none()
+}
+
 /// The sources a term's value reads.
 fn term_mask(t: &Term, bands: &[RefRange]) -> u64 {
     match &t.op {
         TOp::In(items) => items.iter().fold(0, |m, e| m | src_mask(e, bands)),
+        // (Its left operand, the probed column, is not evaluated: a
+        // term taken through an equivalence reads the subquery alone.)
+        TOp::InSub(e @ RExpr::InSub(x, ..)) => src_mask(e, bands) & !src_mask(x, bands),
         TOp::InSub(e) => src_mask(e, bands),
         _ => src_mask(&t.val, bands),
     }
@@ -740,8 +769,7 @@ pub(super) fn join_source_ok(sp: &SourcePlan) -> bool {
 /// copies to the source's table before it plans the reader. A VALUES
 /// clause flattened into the reader keeps the pin's default 200, which
 /// `sqlite3ExpandSubquery` set. Not a recursive reference, a
-/// table-valued function, or a shared (CTE) materialization (the pin's
-/// reused CTE keeps its own estimate path).
+/// table-valued function.
 pub(super) fn sub_rows(sp: &SourcePlan) -> Option<i32> {
     if sp.vclause {
         return Some(crate::xplan::ROWS);
@@ -754,7 +782,7 @@ pub(super) fn sub_rows(sp: &SourcePlan) -> Option<i32> {
         return None;
     }
     let d = sp.derived.as_deref()?;
-    if d.mat != 0 || d.rec.is_some() {
+    if d.rec.is_some() {
         return None;
     }
     sel_rows(d)
@@ -770,9 +798,9 @@ fn lit_limit(e: Option<&RExpr>) -> Option<i64> {
 
 /// The pin's `nSelectRow` of a planned SELECT (`sqlite3Select`,
 /// `multiSelect`, `multiSelectByMerge`, `multiSelectValues`), a LogEst;
-/// `None` for a shape whose estimate hipp does not model (a window
-/// query, a DISTINCT with an ORDER BY, a core the planner gave no
-/// estimate, an INTERSECT / EXCEPT chain the merge splits).
+/// `None` for a shape whose estimate hipp does not model (a core
+/// the planner gave no estimate, an INTERSECT / EXCEPT chain the merge
+/// splits).
 fn sel_rows(d: &crate::query::SubPlan) -> Option<i32> {
     use crate::sql::CompoundOp as Op;
     let lim = lit_limit(d.limit.as_ref());
@@ -835,10 +863,16 @@ fn core_rows(c: &crate::query::SubPlan, lim: Option<i64>) -> Option<i32> {
             0
         });
     }
+    // (A window query's rows are its innermost subquery's, which holds
+    // the FROM, WHERE and GROUP BY: `sqlite3WindowRewrite`.)
     #[cfg(feature = "window")]
-    if c.items.iter().any(crate::window::has_win) {
-        return None;
-    }
+    let windowed = c
+        .items
+        .iter()
+        .chain(c.order_by.iter().map(|(e, _)| e))
+        .any(crate::window::has_win);
+    #[cfg(not(feature = "window"))]
+    let windowed = false;
     let mut start = 320;
     if let Some(n) = lim.filter(|n| *n > 0) {
         start = start.min(crate::xplan::log_est(n.unsigned_abs()));
@@ -859,9 +893,15 @@ fn core_rows(c: &crate::query::SubPlan, lim: Option<i64>) -> Option<i32> {
     let mut out = c.nrow;
     if c.distinct {
         // (A DISTINCT whose ORDER BY repeats its result list is the
-        // pin's GROUP BY: not modelled.)
-        if !c.order_by.is_empty() {
-            return None;
+        // pin's GROUP BY.)
+        if !windowed
+            && c.order_by.len() == c.items.len()
+            && c.order_by
+                .iter()
+                .zip(c.items.iter())
+                .all(|((e, o), it)| !o.desc && o.nulls_first && crate::query::same_expr(e, it))
+        {
+            return Some(start.min(66));
         }
         out -= 30;
     }
@@ -1196,8 +1236,25 @@ impl<S: Storage> Connection<S> {
     ) -> Result<bool, S::Error> {
         // (The planner's frame is large: a core that is no join, the
         // common case on the deep planning paths, does not pay it.)
-        if !join_eligible(sources.as_slice()) {
+        let q = self.qloop.get();
+        if let [sp] = sources.as_slice() {
+            // A lone source takes an automatic index too once the loops
+            // around the core run it often enough; a FROM subquery's
+            // output estimate is the solver's.
+            let sub = sp.derived.is_some();
+            if !join_source_ok(sp) || virtual_source(sp) || (!sub && filter.is_none()) {
+                return Ok(false);
+            }
+            if q.outer == QLoop::UNKNOWN && (filter.is_some() || has_agg || !order_by.is_empty()) {
+                self.qloop.set(QLoop { sens: true, ..q });
+            }
+            if !sub && q.start() < 3 {
+                return Ok(false);
+            }
+        } else if !join_eligible(sources.as_slice()) {
             return Ok(false);
+        } else if q.outer == QLoop::UNKNOWN {
+            self.qloop.set(QLoop { sens: true, ..q });
         }
         self.plan_join_body(
             arena, sources, cur, outer, items, filter, group_by, having, order_by, has_agg,
@@ -1476,7 +1533,9 @@ impl<S: Storage> Connection<S> {
                     && src_mask(e, bands.as_slice()) == 0,
             );
         }
-        let lim = match limit {
+        // (The pin plans an aggregate core or a GROUP BY without its
+        // LIMIT.)
+        let lim = match limit.filter(|_| !has_agg && group_by.is_empty()) {
             Some(RExpr::Literal(OwnedValue::Integer(k))) if *k > 0 => Some(log_est(*k as u64)),
             _ => None,
         };
@@ -1577,6 +1636,7 @@ impl<S: Storage> Connection<S> {
                     ts: AVec::new(),
                     tmask: AVec::new(),
                     derived: AVec::new(),
+                    nocoll: AVec::new(),
                     used: none.clone(),
                     good: none,
                     left: sp.kind == crate::sql::JoinKind::Left,
@@ -1590,6 +1650,7 @@ impl<S: Storage> Connection<S> {
                     ors: AVec::new(),
                     eph: false,
                     sub_ob: AVec::new(),
+                    sub_rev: false,
                 });
                 continue;
             }
@@ -1636,7 +1697,7 @@ impl<S: Storage> Connection<S> {
                 let nc = conj.len();
                 let key = |t: &Term| {
                     if t.virt {
-                        nc + nc.saturating_sub(t.parent + 1)
+                        nc + nc.saturating_sub(t.parent.saturating_add(1))
                     } else {
                         t.parent
                     }
@@ -1705,6 +1766,7 @@ impl<S: Storage> Connection<S> {
                 ts,
                 tmask,
                 derived: AVec::new(),
+                nocoll: AVec::new(),
                 used,
                 good,
                 left,
@@ -1725,6 +1787,7 @@ impl<S: Storage> Connection<S> {
                     Some(d) if ot.is_none() && !sp.vclause => super::sub_spec(d),
                     _ => AVec::new(),
                 },
+                sub_rev: !flatten::is_coroutine(sources.as_slice(), i),
             });
         }
         if jsrcs.len() != n {
@@ -1744,10 +1807,16 @@ impl<S: Storage> Connection<S> {
         }
         // Terms on columns a `x = y` term makes equivalent (the pin's
         // `whereScan` equivalence classes): `y op value` probes `x`.
-        let equiv = equivalences(conj.as_slice(), on_of.as_slice(), srcs_s.as_slice());
+        let equiv = equivalences(
+            conj.as_slice(),
+            on_of.as_slice(),
+            srcs_s.as_slice(),
+            outer,
+        );
         for (i, js) in jsrcs.as_mut_slice().iter_mut().enumerate() {
             for _ in js.ts.iter() {
                 js.derived.push(false);
+                js.nocoll.push(false);
             }
             if js.vt.is_some() {
                 continue;
@@ -1773,7 +1842,36 @@ impl<S: Storage> Connection<S> {
                                 .position(|s| nd >= s.base && nd < s.base + s.ncols)
                         }
                     };
-                    let Some(j) = owner_of(*y) else { continue };
+                    let Some(j) = owner_of(*y) else {
+                        // An enclosing query's column `y`: a term `z =
+                        // y` of the core, commuted, probes `x` with `z`.
+                        for (j, (dts, dmask)) in direct.iter().enumerate() {
+                            for (t, m) in dts.iter().zip(dmask.iter()) {
+                                if left
+                                    || j == i
+                                    || *m != 0
+                                    || !matches!(t.op, TOp::Eq | TOp::Is)
+                                    || on_of.as_slice().get(t.parent).copied().flatten().is_some()
+                                    || node_out(&t.val, ss, outer) != Some(*y)
+                                {
+                                    continue;
+                                }
+                                let Some(key) = equiv_key(equiv.as_slice(), x) else {
+                                    continue;
+                                };
+                                let mut d = t.clone();
+                                d.val = core::mem::replace(&mut d.key, key);
+                                d.virt = true;
+                                let nocoll = uncollated(*y, &d.val);
+                                d.lateral = true;
+                                js.ts.push(d);
+                                js.tmask.push(1u64 << j);
+                                js.derived.push(true);
+                                js.nocoll.push(nocoll);
+                            }
+                        }
+                        continue;
+                    };
                     let Some((dts, dmask)) = direct.as_slice().get(j) else {
                         continue;
                     };
@@ -1801,6 +1899,7 @@ impl<S: Storage> Connection<S> {
                         js.ts.push(d);
                         js.tmask.push(*m);
                         js.derived.push(true);
+                        js.nocoll.push(uncollated(*y, &t.val));
                     }
                 }
             }
@@ -1821,10 +1920,17 @@ impl<S: Storage> Connection<S> {
             limit: lim,
             omask: omask.as_slice(),
             oconst: oconst.as_slice(),
+            start: self.qloop.get().start(),
         };
         let Some(plan) = crate::xjoin::plan(jsrcs.as_slice(), &jq) else {
             return Ok(false);
         };
+        // (A lone source without an automatic index is
+        // `plan_accesses`'s.)
+        if n == 1 && !plan.loops.iter().any(|l| l.auto) {
+            self.plan_out.set(plan.nrow);
+            return Ok(false);
+        }
         // The ORDER BY terms the path delivers only because its rows
         // are distinct by then are never computed (v0.17 fix: `ORDER BY
         // a.rowid, b.rowid, abs(-9223372036854775808)` answers); the
@@ -1904,6 +2010,13 @@ impl<S: Storage> Connection<S> {
                 continue;
             };
             let reverse = plan.rev & (1u64 << pos) != 0;
+            if let Some(d) = sources
+                .as_mut_slice()
+                .get_mut(i)
+                .and_then(|s| s.derived.as_deref_mut())
+            {
+                d.backwards = reverse;
+            }
             // A MULTI-INDEX OR loop (v0.17, `planner`): each branch
             // planned on the table alone, the sources before it given.
             let or_acc = jl.l.or.and_then(|k| js.ors.as_slice().get(k)).map(|info| {
@@ -1950,6 +2063,8 @@ impl<S: Storage> Connection<S> {
                     #[cfg(feature = "explain")]
                     dset: &[],
                     jm: None,
+                    #[cfg(feature = "planner")]
+                    start: 0,
                 };
                 let o = crate::xmulti::or_access(&q, &js.s, &js.tab, info, &avail, &w_ok);
                 let lateral = o.subs.iter().any(|b| {
@@ -2281,6 +2396,7 @@ impl<S: Storage> Connection<S> {
             #[cfg(feature = "explain")]
             {
                 sp.eqp.base = nb;
+                sp.eqp.src_end = first_src + new_offsets.len() + 1;
                 sp.eqp.omit = omit.as_slice().get(*i).copied().unwrap_or(false);
                 if sp.eqp.from_pos == 0 {
                     sp.eqp.from_pos = u16::try_from(*i + 1).unwrap_or(u16::MAX);

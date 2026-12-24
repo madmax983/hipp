@@ -502,6 +502,12 @@ impl<S: Storage> Connection<S> {
             values: AVec::new(),
             comp_order: AVec::new(),
             comp_sub: false,
+            #[cfg(feature = "planner")]
+            nest: AVec::new(),
+            #[cfg(feature = "planner")]
+            written: None,
+            #[cfg(feature = "planner")]
+            backwards: false,
             result_names: names,
             result_affs,
             result_named,
@@ -1727,10 +1733,7 @@ impl<S: Storage> Statement<'_, S> {
             }
             return Ok(());
         }
-        let pages = btree::collect_index_pages(&mut self.conn.pager, root).await?;
-        for p in pages.iter() {
-            self.conn.pager.free_page(*p).await?;
-        }
+        btree::clear_tree(&mut self.conn.pager, root, true).await?;
         Ok(())
     }
 

@@ -63,6 +63,36 @@ All notable changes to hipp. Versions follow the milestones in
   failed the statement. SQLite does not look at it there, and neither does
   hipp now.
 
+### Fixed: files SQLite called malformed
+
+- A WITHOUT ROWID table with a single INTEGER PRIMARY KEY column and
+  UNIQUE constraints got other index names in `sqlite_schema` than SQLite
+  gives them when the key was written before a constraint, and SQLite then
+  refused the file ("database disk image is malformed"). New tables get
+  SQLite's names. hipp still reads the files written before; to make one
+  readable by SQLite, `.dump` it with hipp and load the dump into a new
+  file. In every build with `without_rowid`.
+
+### Subqueries are planned as SQLite plans them (issue #60, last part)
+
+- A UNION ALL subquery, view or CTE in FROM is flattened into the query
+  that reads it: the reader runs once per arm, each arm with its own index
+  and join order, and rows without an ORDER BY come in SQLite's order.
+- A compound whose ORDER BY names its columns, or carries a COLLATE, is
+  merged as SQLite merges it, and returns rows of equal keys in SQLite's
+  order.
+- A materialized subquery is read backwards when that serves the reader's
+  ORDER BY or GROUP BY, and an automatic index can be built on it.
+- A join inside a correlated subquery is planned for the number of times
+  the enclosing query runs it.
+- A WHERE term on a column another term fixes to a constant, and an inner
+  join's ON terms, are pushed into the subquery; into a window query, on
+  its PARTITION BY columns.
+- A sort after an ordered prefix sorts only the remaining terms in joins
+  and window queries.
+- EXPLAIN QUERY PLAN matches SQLite in each case, nested compounds and
+  several windows included. In `xl` (`planner`).
+
 ### SQLite's C interface (issue #67, ADR 0013)
 
 - New crate `hipp-capi`: a shared and a static `libsqlite3` whose

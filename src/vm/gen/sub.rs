@@ -563,6 +563,12 @@ fn placeholder(id: usize) -> SubPlan {
         values: AVec::new(),
         comp_order: AVec::new(),
         comp_sub: false,
+        #[cfg(feature = "planner")]
+        nest: AVec::new(),
+        #[cfg(feature = "planner")]
+        written: None,
+        #[cfg(feature = "planner")]
+        backwards: false,
         result_names: AVec::new(),
         result_affs: AVec::new(),
         result_named: AVec::new(),

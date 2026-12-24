@@ -209,6 +209,40 @@ sqlite> SELECT count(*) FROM big_orders WHERE customer = 9
 10
 ```
 
+A UNION ALL subquery, view or CTE is merged too: the query that reads it
+runs once per arm, each arm with its own access path (SQLite's flattening
+rule 17):
+
+```sql
+CREATE VIEW names AS SELECT id, name FROM customer UNION ALL SELECT id, name FROM product;
+```
+
+```text
+sqlite> EXPLAIN QUERY PLAN SELECT name FROM names WHERE id = 7
+`--COMPOUND QUERY
+`--LEFT-MOST SUBQUERY
+`--SEARCH customer USING INTEGER PRIMARY KEY (rowid=?)
+`--UNION ALL
+`--SEARCH product USING INTEGER PRIMARY KEY (rowid=?)
+sqlite> SELECT name FROM names WHERE id = 7
+c7
+p7
+```
+
+A materialized subquery is stored in its own ORDER BY, and is read
+backwards when the reader wants the reverse, with no sorter:
+
+```text
+sqlite> EXPLAIN QUERY PLAN WITH early AS MATERIALIZED (SELECT id, day FROM orders ORDER BY id LIMIT 3) SELECT id FROM early ORDER BY id DESC
+|--MATERIALIZE early
+|  `--SCAN orders
+`--SCAN early
+sqlite> WITH early AS MATERIALIZED (SELECT id, day FROM orders ORDER BY id LIMIT 3) SELECT id FROM early ORDER BY id DESC
+3
+2
+1
+```
+
 An aggregate subquery cannot be merged. The outer WHERE term is pushed down
 into it, ahead of its GROUP BY:
 

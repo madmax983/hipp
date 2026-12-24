@@ -326,16 +326,18 @@ fn visit<'x>(e: &'x RExpr, f: &mut dyn FnMut(&'x RExpr)) {
 }
 
 /// The sort keys of window class `class` (`None`: the last class)
-/// among `items` (v0.16): its PARTITION BY terms, ascending, then its
+/// among `items` and the ORDER BY `order` (v0.16): its PARTITION BY terms, ascending, then its
 /// ORDER BY terms — what the pin's window subquery for that class
 /// orders by. `None` when no call has that class.
-pub fn class_keys(items: &[RExpr], class: Option<usize>) -> Option<AVec<(RExpr, SortOrder)>> {
+pub fn class_keys(
+    items: &[RExpr],
+    order: &[(RExpr, SortOrder)],
+    class: Option<usize>,
+) -> Option<AVec<(RExpr, SortOrder)>> {
     let mut best: Option<&RExpr> = None;
-    for e in items.iter() {
+    for e in items.iter().chain(order.iter().map(|(e, _)| e)) {
         visit(e, &mut |w| {
-            if let (RExpr::Win(c, _), b) = (w, &mut best)
-                && !c.copy
-            {
+            if let (RExpr::Win(c, _), b) = (w, &mut best) {
                 let better = match (class, b.as_ref()) {
                     (Some(k), _) => c.class == k && b.is_none(),
                     (None, None) => true,
@@ -368,6 +370,31 @@ pub fn class_keys(items: &[RExpr], class: Option<usize>) -> Option<AVec<(RExpr, 
         out.push((k.clone(), o));
     }
     Some(out)
+}
+
+/// The PARTITION BY terms every window call among `items` and ORDER BY
+/// terms `order` has; empty when they differ or one has none (the pin's
+/// `SF_MultiPart` and `pushDownWindowCheck`).
+#[cfg(feature = "planner")]
+pub fn partition<'x>(items: &'x [RExpr], order: &'x [(RExpr, SortOrder)]) -> &'x [RExpr] {
+    let mut part: Option<&[RExpr]> = None;
+    let mut same = true;
+    for e in items.iter().chain(order.iter().map(|(e, _)| e)) {
+        visit(e, &mut |w| {
+            if let RExpr::Win(c, kids) = w {
+                let p = kids
+                    .as_slice()
+                    .get(c.part_at()..c.order_at())
+                    .unwrap_or(&[]);
+                let q = *part.get_or_insert(p);
+                same &= p.len() == q.len()
+                    && p.iter()
+                        .zip(q.iter())
+                        .all(|(a, b)| crate::query::same_expr(a, b));
+            }
+        });
+    }
+    part.filter(|_| same).unwrap_or(&[])
 }
 
 /// Whether `e` holds a window call outside its subqueries.

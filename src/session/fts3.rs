@@ -380,33 +380,11 @@ impl<S: Storage> Connection<S> {
 
     /// Delete every row of a table or index (`OP_Clear`).
     async fn ft3_clear(&mut self, root: u32, index: bool) -> Result<(), S::Error> {
-        let pages = if index {
-            btree::collect_index_pages(&mut self.pager, root).await?
-        } else {
-            let mut cur = ScanCursor::new(root);
-            let mut buf = AVec::new();
-            let mut n = 0;
-            while cur
-                .next_row_into(&mut self.pager, &mut buf)
-                .await?
-                .is_some()
-            {
-                n += 1;
-            }
+        let n = btree::clear_tree(&mut self.pager, root, false).await?;
+        if !index {
             self.env.nested(n);
-            btree::collect_table_pages(&mut self.pager, root).await?
-        };
-        for p in pages.iter().filter(|p| **p != root) {
-            self.pager.free_page(*p).await?;
         }
-        if index {
-            // (A live root: a rollback needs its old image, which
-            // `create_empty_index_root` does not keep.)
-            self.pager.dirty_page(root).await?;
-            btree::create_empty_index_root(&mut self.pager, root).await
-        } else {
-            btree::create_empty_root(&mut self.pager, root).await
-        }
+        Ok(())
     }
 
     /// `%_segments` block `n` (`sqlite3Fts3ReadBlock`).

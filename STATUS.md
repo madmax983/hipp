@@ -210,6 +210,85 @@ one definition per encoding are as ADR 0013 lists.
 `SQLITE_LIMIT_FUNCTION_ARG` is stored and not enforced, and "too many
 arguments on function" leaves out the name.
 
+### Fix: automatic index names of WITHOUT ROWID tables (2026-12-22)
+
+**Built** (`without_rowid`: max, xl). The pin makes the index of a
+WITHOUT ROWID table's single INTEGER PRIMARY KEY only when it converts
+the table, after every UNIQUE constraint's. hipp numbered it in place, so
+the constraints' `sqlite_autoindex_t_N` rows had other names and the pin
+refused the file as malformed. `dedupe_sets` now takes that key last,
+which also places it where a UNIQUE constraint repeats it.
+
+**Evidence.** `tests/without_rowid_v16.rs`
+(`integer_key_is_numbered_last`): nine table shapes, schema rows,
+`index_list`, conflicts and the pin's integrity check.
+
+**Size.** tiny +0 B, full +8 B, max +56 B, xl +64 B.
+
+**Honest gaps.** A file hipp wrote before stays unreadable to the pin
+(VACUUM keeps the stored names); `.dump` and a reload repair it.
+
+### Parity: subquery planning (2026-12-22, issue #60, last part)
+
+**Built (`planner`: xl).**
+- A UNION ALL FROM subquery is flattened into its reader
+  (`session::unfold`; `flattenSubquery`'s restriction 17): the reader is
+  copied once per arm before planning and the ordinary flattener merges
+  each copy. The view / CTE expansion marks the sources the restrictions
+  allow (`FromSource::uflat`). Arms must agree in affinity (17h) and, in
+  hipp only, in collation. A UNION read as UNION ALL for its LIMIT 1 is
+  not flattened (`SelectStmt::was_union`). `SELECT count(*)` over one is
+  the sum of its arms' counts (`countOfViewOptimization`). At most 1,000
+  cores.
+- A compound's ORDER BY by name is its column number before planning, so
+  each core can deliver it. In every profile, a core's merge key is the
+  ORDER BY terms (with their COLLATE), then the other columns for the
+  cores up to the last operator that is not UNION ALL.
+- A materialized subquery is read backwards when its order reversed
+  serves the reader's ORDER BY or GROUP BY (`SubPlan::backwards`), and
+  takes automatic indexes.
+- `nQueryLoop`: a correlated subquery's join starts the path solver at
+  the enclosing loops' estimate (`QLoop`), and the solver's second call
+  takes `nRowOut + 1`.
+- Push-down after constant propagation: a term's fixed columns carry the
+  constant with the column's affinity and collation (`EP_FixedCol`); ON
+  terms of every inner join are candidates; into a window subquery only
+  terms on PARTITION BY columns shared by all its windows. A subquery
+  whose reader leaves columns unread is planned again without them
+  (`replan_pruned`).
+- A window query over a join plans the join for its innermost window's
+  keys. EXPLAIN QUERY PLAN prints one co-routine per window class, with
+  `LAST n TERMS` where part of the keys arrive in order, and nested
+  compounds as the pin does (`explain`, so `max` too).
+
+**Evidence.** `hipp-cli/tests/cli_v17_unfold.rs`: 48 hand statements and
+400 generated readers of subqueries, rows and plans byte-for-byte the
+pin's. A larger random comparison outside the repository (six kinds of
+query, 2,880 in all) finds no difference in rows or row order; plans
+differ in 18 of them, mostly the shapes below. `examples/xl.rs` checks a
+flattened view and a reversed read.
+The workspace tests ran against the pin's own shell, built locally.
+
+**Size.** tiny +0 B, full +256 B, max +2,280 B, xl +17,112 B.
+
+**Honest gaps** (plans only; rows agree).
+- `x INTERSECT SELECT .. FROM (a UNION ALL b)` keeps the subquery.
+- A flattened body with its own ORDER BY over a UNION ALL stays as
+  written, and so do arms whose collations differ, and a UNION ALL on the
+  right of a LEFT JOIN that the WHERE makes an inner join.
+- A compound the pin turns into a subquery for an ORDER BY with COLLATE is
+  not merged into a reader around it.
+- A DISTINCT or GROUP BY term equal to a constant that needs an affinity
+  conversion is taken as fixed; the pin sorts by it.
+- `REUSE LIST SUBQUERY` is not shown for an IN subquery repeated across
+  arms.
+- A pushed term whose constant is not a literal, or whose fixed column has
+  BLOB affinity, is not pushed.
+- Correlated subqueries of UPDATE and DELETE are planned as if run once.
+- The terms of an EXISTS that became a join are not pushed into a
+  UNION ALL subquery (rows can differ with mixed affinities: #111).
+- The frozen `vm` feature falls back for these plan shapes.
+
 ### SQLite's C interface (2026-12-22, issue #67, first part)
 
 **Built** (ADR 0013, superseding decision D3). `hipp-capi`: a shared and a

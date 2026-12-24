@@ -1131,6 +1131,10 @@ pub struct EqpInfo {
     /// materialization, in FROM-clause order.
     #[cfg(feature = "planner")]
     pub from_pos: u16,
+    /// The number after its source index (`RExpr::Rowid`), once the
+    /// join planner placed it (`planner`; 0 before).
+    #[cfg(feature = "planner")]
+    pub src_end: usize,
 }
 
 /// A resolved `INDEXED BY` / `NOT INDEXED` clause (v0.16, `sql`):
@@ -1215,6 +1219,18 @@ pub struct SubPlan {
     /// LIMIT.
     #[cfg(feature = "sql")]
     pub comp_sub: bool,
+    /// The cores one flattened reader became (`SelectStmt::nest`).
+    #[cfg(feature = "planner")]
+    pub nest: AVec<(usize, usize)>,
+    /// The FROM subquery as written, when a core of it reads a merged
+    /// subquery: to plan it again once the columns its reader
+    /// leaves unread are known (`session::flatten`).
+    #[cfg(feature = "planner")]
+    pub written: Option<Box<crate::sql::FromSource>>,
+    /// Its rows are read last to first (`wherePathMatchSubqueryOB`): a
+    /// materialization whose own ORDER BY is the reader's reversed.
+    #[cfg(feature = "planner")]
+    pub backwards: bool,
     /// Result column names (v0.9), parallel to the core's
     /// output width: alias if written, else the column name
     /// for a direct column reference, else the expression's
@@ -1526,6 +1542,16 @@ pub(crate) fn raw_affinity(e: &RExpr) -> Option<Affinity> {
         RExpr::Column(_, a, _) | RExpr::AffLiteral(_, Some(a), _) => Some(*a),
         _ => item_result_affinity(e),
     }
+}
+
+/// Whether a `column = v` term over a column of affinity `col` (None:
+/// a FROM subquery's computed column) compares without converting the
+/// column, so the term holds it to one value (the pin's
+/// `wherePathSatisfiesOrderBy`: "an affinity conversion would be
+/// required").
+#[cfg(feature = "sql")]
+pub fn holds_unconverted(col: Option<Affinity>, v: &RExpr) -> bool {
+    item_result_affinity(v).is_none_or(|a| Some(a) == col)
 }
 
 /// A subquery node found in an expression, in substitution
@@ -2035,6 +2061,10 @@ pub(crate) fn remap_plan(p: &mut SubPlan, m: &dyn Fn(usize, bool) -> usize) {
         #[cfg(feature = "explain")]
         {
             s.eqp.base = m(s.eqp.base, false);
+            #[cfg(feature = "planner")]
+            if let Some(k) = s.eqp.src_end.checked_sub(1) {
+                s.eqp.src_end = m(k, true).saturating_add(1);
+            }
         }
         if let Some(on) = &mut s.on {
             remap_expr(on, m);
@@ -2339,7 +2369,7 @@ fn resolve_node<E>(
         }
         #[cfg(not(feature = "sql"))]
         Expr::Column { table, name } => resolve_col_ref::<E>(*table, *name, arena, cur, enclosing)?,
-        #[cfg(any(feature = "triggers", feature = "foreign_keys"))]
+        #[cfg(any(feature = "triggers", feature = "foreign_keys", feature = "planner"))]
         Expr::TrigValue(lit, aff, coll) => {
             RExpr::AffLiteral(literal_value(arena, *lit), *aff, *coll)
         }
@@ -8895,7 +8925,7 @@ pub fn constant_terms_hold<E>(filter: &RExpr, ctx: &Ctx<'_>) -> Result<bool, E> 
 /// what stands in for the column (the constant, with the column's
 /// affinity, as an `AffLiteral`; the constant itself when computing
 /// it failed) and the column's affinity.
-type ConstBind = (usize, usize, RExpr, Affinity);
+pub(crate) type ConstBind = (usize, usize, RExpr, Affinity);
 
 /// A column (or a table's rowid: the INTEGER PRIMARY KEY column
 /// resolves to it) as a constant-propagation key, with its affinity
@@ -9032,22 +9062,45 @@ fn prop_binds(
     binds
 }
 
-/// Whether the pin's constant propagation rewrites a column of term
-/// `i` of the AND terms `terms` (v0.17, `planner`): the WHERE
-/// push-down copies such a term with the column fixed to its constant
-/// and the column's affinity (`EP_FixedCol`, which `substExpr` leaves
-/// alone), so it does not push the arm's expression in its place.
+/// The columns the pin's constant propagation fixes over the AND terms
+/// `terms` (v0.17, `planner`), for `prop_value`.
 #[cfg(feature = "planner")]
-pub(crate) fn prop_rewrites(terms: &[&RExpr], i: usize) -> bool {
-    let binds = prop_binds(terms, &mut |_, _, _| {
-        RExpr::Raise(SchemaKind::UnknownColumn)
-    });
-    let Some(t) = terms.get(i) else {
-        return false;
+pub(crate) fn prop_columns(terms: &[&RExpr]) -> AVec<ConstBind> {
+    prop_binds(terms, &mut |v, aff, coll| match v {
+        RExpr::Literal(x) => RExpr::AffLiteral(
+            crate::record::apply_affinity(x.clone(), aff),
+            Some(aff),
+            coll,
+        ),
+        _ => RExpr::Raise(SchemaKind::UnknownColumn),
+    })
+}
+
+/// A fixed column's constant, with the column's affinity and collation.
+#[cfg(feature = "planner")]
+pub(crate) type FixedCol<'b> = (&'b OwnedValue, Affinity, Option<Coll>);
+
+/// What stands for column `e` in term `i` of the terms `binds` came
+/// from: its constant with its affinity (`EP_FixedCol`); `Err` when
+/// the term is not to be rewritten here (a constant other than a
+/// literal; a BLOB affinity column, which the pin fixes only as some
+/// operands: `propagateConstantExprRewrite`).
+#[cfg(feature = "planner")]
+pub(crate) fn prop_value<'b>(
+    binds: &'b [ConstBind],
+    i: usize,
+    e: &RExpr,
+) -> core::result::Result<Option<FixedCol<'b>>, ()> {
+    let Some((key, ..)) = prop_key(e) else {
+        return Ok(None);
     };
-    let mut t2 = (*t).clone();
-    propagate(&mut t2, binds.as_slice(), i, false);
-    has_raise(&t2) && !has_raise(t)
+    let Some((_, _, with, aff)) = binds.iter().find(|b| b.0 == key && b.1 != i) else {
+        return Ok(None);
+    };
+    match with {
+        RExpr::AffLiteral(v, _, c) if *aff != Affinity::Blob => Ok(Some((v, *aff, *c))),
+        _ => Err(()),
+    }
 }
 
 /// `join_constants_hold`'s rewrite of term `i` (`binds`), in place

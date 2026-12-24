@@ -107,7 +107,13 @@ fn union_limit_one(s: &mut SelectStmt, sub: u8, signed: bool) {
     }
     for (op, _) in s.compound.as_mut_slice().iter_mut().rev() {
         match op {
-            CompoundOp::Union => *op = CompoundOp::UnionAll,
+            CompoundOp::Union => {
+                *op = CompoundOp::UnionAll;
+                #[cfg(feature = "planner")]
+                {
+                    s.was_union = true;
+                }
+            }
             CompoundOp::UnionAll => {}
             _ => break,
         }
@@ -412,7 +418,7 @@ fn mark_ctx(e: &mut Expr, h: usize) {
             Expr::Literal(_) | Expr::Column { .. } | Expr::HexTooBig(_) => {}
             #[cfg(feature = "params")]
             Expr::Param(..) => {}
-            #[cfg(any(feature = "triggers", feature = "foreign_keys"))]
+            #[cfg(any(feature = "triggers", feature = "foreign_keys", feature = "planner"))]
             Expr::TrigValue(..) => {}
             #[cfg(feature = "triggers")]
             Expr::Raise(_, None, _) => {}
@@ -2174,7 +2180,11 @@ impl<'a> Parser<'a> {
     /// `a PRIMARY KEY UNIQUE` used to get two autoindexes, a
     /// schema the pin rejects as "orphan index"). A repeat of a
     /// UNIQUE set by the PRIMARY KEY makes the earlier set the
-    /// key's. The rowid-alias key (no index) never merges.
+    /// key's. The rowid-alias key (no index) never merges. In a WITHOUT
+    /// ROWID table such a key is numbered after every UNIQUE set: the
+    /// pin makes its index only once the table is converted
+    /// (`convertToWithoutRowidTable`; v0.17 fix: the other indexes were
+    /// misnumbered in `sqlite_schema`, a file the pin calls malformed).
     #[cfg(feature = "indexes")]
     fn dedupe_sets<E>(
         &self,
@@ -2185,8 +2195,7 @@ impl<'a> Parser<'a> {
     ) -> Result<AVec<ConstraintSet>, E> {
         let name = |h: ABytes| handle_bytes(self.arena, h);
         let col = |h: ABytes| columns.iter().find(|c| eq_ci(name(c.name), name(h)));
-        let alias = !without_rowid
-            && pk_columns.len() == 1
+        let integer_key = pk_columns.len() == 1
             && pk_columns
                 .as_slice()
                 .first()
@@ -2198,9 +2207,19 @@ impl<'a> Parser<'a> {
                             b"INTEGER",
                         )
                 });
+        let alias = integer_key && !without_rowid;
         let coll = |d: &IndexColumnDef| d.coll.or_else(|| col(d.name).and_then(|c| c.coll));
         let mut out: AVec<ConstraintSet> = AVec::new();
-        for s in sets.iter() {
+        // (Twice over a WITHOUT ROWID table's: the integer key last.)
+        let n = sets.len();
+        let key_last = integer_key && without_rowid;
+        for k in 0..if key_last { 2 * n } else { n } {
+            let Some(s) = sets.as_slice().get(k % n) else {
+                break;
+            };
+            if key_last && s.primary_key != (k >= n) {
+                continue;
+            }
             let indexed = |x: &ConstraintSet| !(x.primary_key && alias);
             let same = |k: &ConstraintSet| {
                 k.columns.len() == s.columns.len()
@@ -5159,6 +5178,12 @@ impl<'a> Parser<'a> {
             #[cfg(feature = "expr_index")]
             first_row: 0,
             vchain: false,
+            #[cfg(feature = "planner")]
+            nest: AVec::new(),
+            #[cfg(feature = "planner")]
+            was_union: false,
+            #[cfg(feature = "planner")]
+            unread: AVec::new(),
         }
     }
 
@@ -5191,6 +5216,8 @@ impl<'a> Parser<'a> {
             flat: false,
             #[cfg(feature = "planner")]
             vflat: false,
+            #[cfg(feature = "planner")]
+            uflat: false,
         });
         s
     }
@@ -5322,6 +5349,12 @@ impl<'a> Parser<'a> {
             first_row: 0,
             #[cfg(feature = "sql")]
             vchain: false,
+            #[cfg(feature = "planner")]
+            nest: AVec::new(),
+            #[cfg(feature = "planner")]
+            was_union: false,
+            #[cfg(feature = "planner")]
+            unread: AVec::new(),
         })
     }
 
@@ -5530,6 +5563,8 @@ impl<'a> Parser<'a> {
             flat: false,
             #[cfg(feature = "planner")]
             vflat: false,
+            #[cfg(feature = "planner")]
+            uflat: false,
         });
         SelectStmt {
             distinct: false,
@@ -5554,6 +5589,12 @@ impl<'a> Parser<'a> {
             first_row: 0,
             #[cfg(feature = "sql")]
             vchain: false,
+            #[cfg(feature = "planner")]
+            nest: AVec::new(),
+            #[cfg(feature = "planner")]
+            was_union: false,
+            #[cfg(feature = "planner")]
+            unread: AVec::new(),
         }
     }
 
@@ -5779,6 +5820,8 @@ impl<'a> Parser<'a> {
                     flat: false,
                     #[cfg(feature = "planner")]
                     vflat: false,
+                    #[cfg(feature = "planner")]
+                    uflat: false,
                 }));
             }
         }
@@ -5859,6 +5902,8 @@ impl<'a> Parser<'a> {
             flat: false,
             #[cfg(feature = "planner")]
             vflat: false,
+            #[cfg(feature = "planner")]
+            uflat: false,
         })
     }
 
