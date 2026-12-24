@@ -1526,7 +1526,9 @@ impl<'a> Parser<'a> {
             self.toks.as_slice().get(self.pos + 1).map(|t| t.tok),
             Some(Tok::Dot)
         );
-        let temp = qualified && self.cur_is_kw(b"temp");
+        // (Quoted or not: `"temp".t`.)
+        let temp = qualified
+            && matches!(self.cur().tok, Tok::Ident(h, _) if eq_ci(handle_bytes(self.arena, h), b"temp"));
         Ok((self.name::<E>()?, qualified, temp))
     }
 

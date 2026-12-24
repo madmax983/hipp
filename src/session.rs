@@ -1011,6 +1011,10 @@ enum Plan {
         /// statement runs, then inserted by `sql` (an INSERT whose
         /// VALUES row they replace; `temp::TempFeed`).
         feed: Option<Box<temp::TempFeed>>,
+        /// Another database's table a CREATE TEMP TRIGGER is on
+        /// (v0.17, #96; `TrigState::create_on`).
+        #[cfg(feature = "temp_triggers")]
+        on: Option<(u32, bool)>,
     },
     /// A statement routed to an attached database (v0.16, `attach`;
     /// `session::attach`).
@@ -1690,6 +1694,21 @@ pub struct Connection<S: Storage> {
     /// name (v0.16, `attach`).
     #[cfg(feature = "attach")]
     alias: Option<AVec<u8>>,
+    /// This database's number among those a TEMP trigger may be on
+    /// (v0.17, #96): 0 main (and the TEMP one), an attached one's its
+    /// own for good; and the last one given out.
+    #[cfg(feature = "temp_triggers")]
+    db_id: u32,
+    #[cfg(feature = "temp_triggers")]
+    last_db_id: u32,
+    /// This attached database runs a statement in main's place
+    /// (v0.17, #96; `trigger::xdb`).
+    #[cfg(feature = "temp_triggers")]
+    rot: Option<Box<trigger::xdb::Rot<S>>>,
+    /// Where this TEMP database, running a statement, reaches main
+    /// (v0.17, #96; `trigger::xdb`).
+    #[cfg(feature = "temp_triggers")]
+    host: Option<alloc::rc::Rc<trigger::xdb::Mailbox<S>>>,
     /// Where ATTACH gets storage (v0.16, `attach`;
     /// `Connection::set_attach_hook`).
     #[cfg(feature = "attach")]
@@ -1742,7 +1761,7 @@ impl<S: Storage> Connection<S> {
         let mut l = self.cfg.limits();
         #[cfg(feature = "temp_triggers")]
         {
-            l.temp_trigger = self.is_temp;
+            l.temp_trigger = self.is_temp || self.trig.scratch.is_some();
             l.in_trig = self.in_trigger();
         }
         l
@@ -1817,6 +1836,14 @@ impl<S: Storage> Connection<S> {
             attached: AVec::new(),
             #[cfg(feature = "attach")]
             alias: None,
+            #[cfg(feature = "temp_triggers")]
+            db_id: 0,
+            #[cfg(feature = "temp_triggers")]
+            last_db_id: 0,
+            #[cfg(feature = "temp_triggers")]
+            rot: None,
+            #[cfg(feature = "temp_triggers")]
+            host: None,
             #[cfg(feature = "attach")]
             attach_hook: None,
             #[cfg(feature = "attach")]
@@ -1889,7 +1916,8 @@ impl<S: Storage> Connection<S> {
         {
             self.colls_seen = changes;
         }
-        // The TEMP database's triggers on main tables (v0.17, #57).
+        // The TEMP database's triggers that reach other databases
+        // (v0.17, #57 / #96).
         #[cfg(feature = "temp_triggers")]
         if self.is_temp {
             self.mark_foreign();
@@ -2086,6 +2114,8 @@ impl<S: Storage> Connection<S> {
         let pre = crate::sql::parser::tokens::<S::Error>(text, &arena);
         #[cfg(all(feature = "sql", not(feature = "params")))]
         let pre_toks = pre.as_ref().ok().map(|t| t.as_slice());
+        #[cfg(feature = "temp_triggers")]
+        self.note_returning(pre_toks, &arena);
         // (A statement routed to another database runs there as a text
         // of its own; `text` places its names.)
         #[cfg(feature = "error_text")]
@@ -2186,7 +2216,10 @@ impl<S: Storage> Connection<S> {
             #[cfg(feature = "sql")]
             Some(p) => (Ast::Begin, p),
             _ => {
-                let ast = kept!(crate::sql::parse::<S::Error>(main_text, &arena, self.lim()))?;
+                #[cfg_attr(not(feature = "temp_triggers"), allow(unused_mut))]
+                let mut ast = kept!(crate::sql::parse::<S::Error>(main_text, &arena, self.lim()))?;
+                #[cfg(feature = "temp_triggers")]
+                kept!(self.bind_nested(&mut ast, &arena))?;
                 let plan = kept!(self.plan(&arena, &ast))?;
                 (ast, plan)
             }
@@ -2239,13 +2272,13 @@ impl<S: Storage> Connection<S> {
                 kept!(self.prepare_params(main_text, lexed, &arena))?
             }
         };
-        // The TEMP triggers a write of a main table may fire resolve
-        // when it is prepared, as on the pin (v0.17, #57).
+        // The programs across databases a write may run resolve when
+        // it is prepared, as on the pin (v0.17, #57).
         #[cfg(feature = "temp_triggers")]
-        if !nested && self.temp.is_some() && self.main_db() {
+        if !nested && self.main_db() {
             let v: core::pin::Pin<
                 Box<dyn core::future::Future<Output = Result<(), S::Error>> + '_>,
-            > = Box::pin(self.validate_foreign(&ast, &arena));
+            > = Box::pin(self.validate_nest(&ast, &plan, &arena));
             kept!(v.await)?;
         }
         let row_ckpt = arena.checkpoint();
@@ -2315,6 +2348,8 @@ impl<S: Storage> Connection<S> {
             fts_kept: false,
             #[cfg(feature = "sql")]
             fail_act: core::cell::Cell::new(None),
+            #[cfg(feature = "temp_triggers")]
+            ahead: core::cell::Cell::new(None),
             #[cfg(feature = "sql")]
             autoinc: None,
             #[cfg(feature = "triggers")]
@@ -2400,12 +2435,12 @@ impl<S: Storage> Connection<S> {
         // A TEMP trigger's statement is prepared as one there too
         // (v0.17, #57).
         #[cfg(feature = "temp_triggers")]
-        let nest = self.in_trigger().then(|| self.trig.stack.clone());
+        let (nest, on) = (self.xdb_nest(), self.trig.create_on.take());
         let c = self.temp_conn().await?;
         #[cfg(feature = "temp_triggers")]
-        if let Some(st) = &nest {
-            trigger::xdb_enter(c, st.as_slice(), None, true);
-        }
+        c.trig.create_on.set(on);
+        #[cfg(feature = "temp_triggers")]
+        let e = nest.map(|n| trigger::xdb::xdb_enter(c, n, None));
         let prep: core::pin::Pin<
             Box<
                 dyn core::future::Future<
@@ -2418,13 +2453,15 @@ impl<S: Storage> Connection<S> {
         > = Box::pin(c.prepare(t));
         let width = prep.await.map(|st| st.column_count());
         #[cfg(feature = "temp_triggers")]
-        if nest.is_some() {
-            trigger::xdb_leave(c);
+        if let Some(e) = e {
+            trigger::xdb::xdb_leave(c, e);
         }
         let width = width.map_err(temp::mem_err)?;
         Ok(Plan::Temp {
             sql: text,
             width,
+            #[cfg(feature = "temp_triggers")]
+            on,
             feed: None,
         })
     }
@@ -2448,12 +2485,15 @@ impl<S: Storage> Connection<S> {
         lexed: Option<Result<crate::sql::parser::Lexed, S::Error>>,
         arena: &Arena,
     ) -> Result<(Ast, Plan, Binds), S::Error> {
-        let (ast, table) = match lexed {
+        #[cfg_attr(not(feature = "temp_triggers"), allow(unused_mut))]
+        let (mut ast, table) = match lexed {
             Some(l) => {
                 crate::sql::parser::parse_params_lexed::<S::Error>(sql, l, arena, self.lim())?
             }
             None => crate::sql::parse_params::<S::Error>(sql, arena, self.lim())?,
         };
+        #[cfg(feature = "temp_triggers")]
+        self.bind_nested(&mut ast, arena)?;
         let plan_ckpt = arena.checkpoint();
         let mut binds = Binds {
             values: AVec::new(),
@@ -2505,7 +2545,13 @@ impl<S: Storage> Connection<S> {
             // (v0.16: or, without an OR clause, a constraint's own
             // ON CONFLICT REPLACE.)
             let replace = |c: &ConflictAction, t: &crate::arena::ABytes| {
-                self.table_replaces(handle_bytes(arena, *t), *c) && self.prag.recursive_triggers
+                let sets = match body {
+                    Ast::Update { assignments, .. } => Some(names(assignments)),
+                    _ => None,
+                };
+                let sets = sets.as_ref().map(|s| s.as_slice());
+                self.prag.recursive_triggers
+                    && self.table_replaces(handle_bytes(arena, *t), *c, sets)
             };
             match body {
                 Ast::Insert {
@@ -5613,25 +5659,52 @@ impl<S: Storage> Connection<S> {
         })
     }
 
-    /// Whether a write of `t` under the statement action `stmt` may
+    /// Whether a write of `name` under the statement action `stmt` may
     /// delete rows to resolve a conflict (v0.16, `sql`): OR REPLACE,
     /// or, without an OR clause, a rowid or UNIQUE / PRIMARY KEY
     /// constraint declared `ON CONFLICT REPLACE` (a NOT NULL one
-    /// substitutes its default and deletes nothing).
+    /// substitutes its default and deletes nothing). The write must
+    /// check such a constraint: an INSERT every one, an UPDATE those on
+    /// the columns it assigns (`sets`; v0.17: OR REPLACE alone counted).
     #[cfg(feature = "triggers")]
-    pub(super) fn table_replaces(&self, name: &[u8], stmt: ConflictAction) -> bool {
+    pub(super) fn table_replaces(
+        &self,
+        name: &[u8],
+        stmt: ConflictAction,
+        sets: Option<&[AVec<u8>]>,
+    ) -> bool {
         let r = Some(ConflictAction::Replace);
         let ca = &self.catalog_arena;
-        match stmt {
-            ConflictAction::Replace => true,
-            ConflictAction::Unset => {
-                self.catalog
-                    .find(ca, name)
-                    .is_some_and(|t| t.ipk_conflict == r)
-                    || self.catalog.indexes_for(ca, name).any(|i| i.conflict == r)
+        let (Some(t), ConflictAction::Replace | ConflictAction::Unset) =
+            (self.catalog.find(ca, name), stmt)
+        else {
+            return false;
+        };
+        let acts = |own: Option<ConflictAction>| stmt == ConflictAction::Replace || own == r;
+        let assigns = |c: Option<usize>| {
+            let (Some(sets), Some(c)) = (sets, c) else {
+                return true;
+            };
+            let n = t.columns.as_slice().get(c).map(|c| c.name);
+            n.is_none_or(|n| {
+                sets.iter()
+                    .any(|s| eq_ci(s.as_slice(), handle_bytes(ca, n)))
+            })
+        };
+        let rowid = match sets {
+            None => t.rowid_alias.is_some(),
+            Some(s) => {
+                (t.rowid_alias.is_some() && assigns(t.rowid_alias))
+                    || s.iter().any(|n| crate::query::is_rowid_name(n.as_slice()))
             }
-            _ => false,
-        }
+        };
+        (rowid && acts(t.ipk_conflict))
+            || self.catalog.indexes_for(ca, name).any(|i| {
+                // (An expression or partial index may read any column.)
+                i.unique
+                    && acts(i.conflict)
+                    && (!i.plain() || i.columns.iter().any(|c| assigns(c.col)))
+            })
     }
 
     /// Plan a DELETE (v0.5; RETURNING is v0.7).
@@ -7341,6 +7414,10 @@ impl<S: Storage> Connection<S> {
                 1
             };
         }
+        #[cfg(feature = "temp_triggers")]
+        if let Some(dbs) = &self.trig.scratch {
+            alter::texts::scratch_source(&mut desc, handle_bytes(arena, s.table), dbs.as_slice());
+        }
         // v0.16: a derived column compares by its
         // leftmost core's item collation (BINARY when
         // the item has none — still a column's).
@@ -7559,7 +7636,13 @@ impl<S: Storage> Connection<S> {
             };
             #[cfg(feature = "sql")]
             #[allow(unused_variables)]
-            let hint = self.index_hint(arena, t, s.indexed)?;
+            let hint = {
+                let by = s.indexed;
+                // (An ALTER TABLE's scratch copy has no index.)
+                #[cfg(feature = "temp_triggers")]
+                let by = by.filter(|_| self.trig.scratch.is_none());
+                self.index_hint(arena, t, by)?
+            };
             let mut cols = AVec::new();
             let mut affs = AVec::new();
             let mut defaults = AVec::new();
@@ -7593,6 +7676,10 @@ impl<S: Storage> Connection<S> {
             #[cfg(feature = "sql")]
             if self.is_temp && desc.schema_table {
                 desc.qualifier = copy_vec(b"sqlite_temp_master");
+            }
+            #[cfg(feature = "temp_triggers")]
+            if let Some(dbs) = &self.trig.scratch {
+                alter::texts::scratch_source(&mut desc, tname, dbs.as_slice());
             }
             // An ALTER TABLE tracing references to its table (v0.16).
             #[cfg(feature = "sql")]
@@ -8406,6 +8493,11 @@ pub struct Statement<'c, S: Storage> {
     /// action applies (a CHECK, or no constraint failed).
     #[cfg(feature = "sql")]
     fail_act: core::cell::Cell<Option<ConflictAction>>,
+    /// Which AFTER triggers the next `fire` runs (v0.17,
+    /// `Statement::fire_ahead`): the TEMP database's, the others, or
+    /// (`None`) all.
+    #[cfg(feature = "temp_triggers")]
+    ahead: core::cell::Cell<Option<bool>>,
     /// The running INSERT's AUTOINCREMENT state (v0.16, `sql`).
     #[cfg(feature = "sql")]
     autoinc: Option<Autoinc>,
@@ -9640,6 +9732,8 @@ impl<'c, S: Storage> Statement<'c, S> {
             fts_kept: false,
             #[cfg(feature = "sql")]
             fail_act: core::cell::Cell::new(None),
+            #[cfg(feature = "temp_triggers")]
+            ahead: core::cell::Cell::new(None),
             #[cfg(feature = "sql")]
             autoinc: None,
             #[cfg(feature = "triggers")]
@@ -10090,7 +10184,11 @@ impl<'c, S: Storage> Statement<'c, S> {
         let r = if self.conn.in_program() {
             r
         } else {
-            let keep = core::mem::take(&mut self.conn.trig.xdb_keep);
+            let keep = self.conn.trig.xdb_keep;
+            // (Elsewhere `trigger::xdb::xdb_leave` reads it, for main.)
+            if self.conn.main_db() {
+                self.conn.trig.xdb_keep = false;
+            }
             if self.conn.trig.xdb.is_empty() {
                 r
             } else {
@@ -10386,6 +10484,12 @@ impl<'c, S: Storage> Statement<'c, S> {
         // Another database's rows are read again (v0.16, `attach`).
         #[cfg(feature = "attach")]
         self.forget_ext_rows();
+        #[cfg(feature = "temp_triggers")]
+        self.ahead.set(None);
+        #[cfg(feature = "sql")]
+        {
+            self.deferred = None;
+        }
         self.cursor = None;
         self.row_buf.clear();
         self.current.clear();
@@ -11189,7 +11293,12 @@ impl<'c, S: Storage> Statement<'c, S> {
         let step = self.serve_returning();
         #[cfg(feature = "foreign_keys")]
         if step == Step::Done && core::mem::take(&mut self.conn.fk.late) {
-            self.conn.env.finish(false);
+            // (Its changes, counted when it ran, do not count.)
+            let env = &self.conn.env;
+            let n = env.changes.get();
+            env.total_changes
+                .set(env.total_changes.get().saturating_sub(n));
+            env.finish(false);
             let _ = self.conn.pager.rollback().await;
             self.conn.explicit_txn = false;
             return Err(Error::Schema {
@@ -12139,6 +12248,10 @@ impl<'c, S: Storage> Statement<'c, S> {
         self.conn.note_insert(root, rowid);
         #[cfg(all(feature = "sql", not(feature = "foreign_keys")))]
         self.conn.note_insert(*root, rowid);
+        #[cfg(feature = "temp_triggers")]
+        if !self.insert_ahead(row.as_slice(), rowid).await? {
+            return Ok(());
+        }
         #[cfg(feature = "sql")]
         self.push_insert_returning(row.as_slice(), rowid).await?;
         #[cfg(feature = "triggers")]
@@ -12169,6 +12282,24 @@ impl<'c, S: Storage> Statement<'c, S> {
         )
         .await?;
         Ok(())
+    }
+
+    /// `after_insert`'s part before the row's RETURNING values
+    /// (`fire_ahead`).
+    #[cfg(feature = "temp_triggers")]
+    async fn insert_ahead(&mut self, row: &[OwnedValue], rowid: i64) -> Result<bool, S::Error> {
+        use crate::sql::ast::{TrigEvent, TrigTime};
+        if !self.has_returning() || !self.fires(TrigTime::After, TrigEvent::Insert) {
+            return Ok(true);
+        }
+        let mut nrow = AVec::new();
+        nrow.extend_from_slice(row);
+        if let Some(g) = self.plan_rules().and_then(|r| r.gcols) {
+            g.fill::<S::Error>(nrow.as_mut_slice(), rowid, true)?;
+        }
+        let new = Some((nrow.as_slice(), rowid));
+        self.fire_ahead(TrigEvent::Insert, None, None, new, false)
+            .await
     }
 
     /// Buffer one inserted (or upsert-updated) row's RETURNING
@@ -12588,6 +12719,10 @@ impl<'c, S: Storage> Statement<'c, S> {
                 self.fk_new_row(lrow.as_slice(), rowid, None, None).await?;
             }
             self.insert_row_raw(row.as_slice(), rowid).await?;
+            #[cfg(feature = "temp_triggers")]
+            if !self.insert_ahead(row.as_slice(), rowid).await? {
+                return Ok(());
+            }
             self.push_insert_returning(row.as_slice(), rowid).await?;
             #[cfg(feature = "triggers")]
             self.after_insert(row.as_slice(), rowid).await?;
@@ -12726,6 +12861,10 @@ impl<'c, S: Storage> Statement<'c, S> {
                     self.fk_new_row(lrow.as_slice(), rowid, None, None).await?;
                 }
                 self.insert_row_raw(row.as_slice(), rowid).await?;
+                #[cfg(feature = "temp_triggers")]
+                if !self.insert_ahead(row.as_slice(), rowid).await? {
+                    return Ok(());
+                }
                 self.push_insert_returning(row.as_slice(), rowid).await?;
                 #[cfg(feature = "triggers")]
                 self.after_insert(row.as_slice(), rowid).await?;
@@ -13078,6 +13217,19 @@ impl<'c, S: Storage> Statement<'c, S> {
             self.count.0 -= 1;
         }
         self.conn.env.note_change();
+        #[cfg(feature = "temp_triggers")]
+        if !self
+            .fire_ahead(
+                crate::sql::ast::TrigEvent::Update,
+                Some((up_assigned.as_slice(), up_rowid_set)),
+                Some((orec.as_slice(), crowid)),
+                Some((new_rec.as_slice(), new_rowid)),
+                true,
+            )
+            .await?
+        {
+            return Ok(());
+        }
         self.push_insert_returning(new_rec.as_slice(), new_rowid)
             .await?;
         #[cfg(feature = "triggers")]
@@ -14044,6 +14196,13 @@ impl<'c, S: Storage> Statement<'c, S> {
                     (assigned.as_slice(), rowid_set),
                 )
                 .await?;
+                // (Counted before its AFTER triggers: a RAISE(FAIL) of
+                // theirs keeps the row, as on the pin.)
+                #[cfg(feature = "sql")]
+                if !applied {
+                    self.conn.env.note_change();
+                }
+                applied = true;
                 stale |= new_rowid != cur_rowid;
                 #[cfg(feature = "foreign_keys")]
                 if let Some((lold, lnew)) = &fk_rows {
@@ -14055,9 +14214,25 @@ impl<'c, S: Storage> Statement<'c, S> {
                     .await?;
                     stale = true;
                 }
-                // RETURNING reads the row before its AFTER triggers
-                // run (v0.16 review fix: the pin's RETURNING program
-                // is the first of them, as for INSERT and DELETE).
+                // RETURNING reads the row before the table's own AFTER
+                // triggers run (v0.16 review fix: the pin's RETURNING
+                // program comes before them, as for INSERT and
+                // DELETE), and after the TEMP database's.
+                #[cfg(feature = "temp_triggers")]
+                if !self
+                    .fire_ahead(
+                        crate::sql::ast::TrigEvent::Update,
+                        Some((assigned.as_slice(), rowid_set)),
+                        Some((wrow.rec.as_slice(), wrow.rowid)),
+                        Some((new_rec.as_slice(), new_rowid)),
+                        false,
+                    )
+                    .await?
+                {
+                    cur_rec = new_rec;
+                    cur_rowid = new_rowid;
+                    continue;
+                }
                 #[cfg(feature = "sql")]
                 if !returning.is_empty() {
                     let rd =
@@ -14082,11 +14257,6 @@ impl<'c, S: Storage> Statement<'c, S> {
                 }
                 cur_rec = new_rec;
                 cur_rowid = new_rowid;
-                applied = true;
-            }
-            #[cfg(feature = "sql")]
-            if applied {
-                self.conn.env.note_change();
             }
             let _ = applied;
         }
@@ -14327,6 +14497,20 @@ impl<'c, S: Storage> Statement<'c, S> {
             // subqueries the table with this row (and every
             // earlier one) gone — the pin evaluates it after the
             // row's delete (v0.16 review fix: it ran before).
+            // (The row the BEFORE triggers were given, whatever they
+            // did to it: the pin does not read it again.)
+            #[cfg(feature = "triggers")]
+            let wrow = old_row.as_ref().unwrap_or(wrow);
+            #[cfg(feature = "temp_triggers")]
+            if let Some(o) = &old_row {
+                let old = Some((o.rec.as_slice(), o.rowid));
+                if !self
+                    .fire_ahead(crate::sql::ast::TrigEvent::Delete, None, old, None, false)
+                    .await?
+                {
+                    continue;
+                }
+            }
             #[cfg(feature = "sql")]
             if !returning.is_empty() {
                 let rd = row_data_for(
@@ -17770,6 +17954,8 @@ impl<'c, S: Storage> Statement<'c, S> {
             }
         }
         self.conn.pager.bump_schema_cookie();
+        #[cfg(feature = "temp_triggers")]
+        self.conn.alter_rebind().await?;
         if !self.conn.explicit_txn {
             auto_commit!(self.conn)?;
         }
@@ -17896,6 +18082,9 @@ impl<'c, S: Storage> Statement<'c, S> {
             unreachable!()
         };
         let name_b = copy_vec(handle_bytes(&self.arena, *name));
+        // The TEMP triggers on it go with it too (v0.17, #96).
+        #[cfg(feature = "temp_triggers")]
+        self.conn.drop_foreign(name_b.as_slice()).await?;
         let mut cursor = ScanCursor::new(1);
         let mut buf = AVec::new();
         let mut found = None;
@@ -17907,6 +18096,11 @@ impl<'c, S: Storage> Statement<'c, S> {
                 && matches!(&values.as_slice()[0], Value::Text(t) if eq_ci(t, b"trigger"))
                 && matches!(&values.as_slice()[2], Value::Text(n) if eq_ci(n, name_b.as_slice()))
             {
+                #[cfg(feature = "temp_triggers")]
+                if matches!(&values.as_slice()[1], Value::Text(n) if self.conn.is_foreign_trigger(n))
+                {
+                    continue;
+                }
                 trigs.push(rowid);
             }
             if values.len() >= 2

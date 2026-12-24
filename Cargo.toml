@@ -372,18 +372,20 @@ fts5_delete = ["fts5"]
 # modules are "no such module". Shares the Unicode tables and the
 # session's full-text hooks with fts5, so it implies `fts5`.
 fts4 = ["fts5"]
-# TEMP triggers on main tables, as the pin runs them (issue #57; ADR
-# 0004: past `max`, in `xl`) -- `CREATE TEMP TRIGGER ... ON t` (or
-# `ON main.t`) binds to main's `t`, fires before main's own triggers in
-# creation order, and its body may write main, TEMP and attached tables
-# (schema-qualified targets, which only TEMP triggers may name). The
-# firing statement joins each database the body writes: a statement
+# TEMP triggers across databases, as the pin runs them (issues #57,
+# #96, #97, #98; ADR 0004: past `max`, in `xl`) -- a TEMP trigger may be
+# on a table or view of any database, fires before that table's own
+# triggers, and its body may read and write main, TEMP and attached
+# tables (schema-qualified targets, which only TEMP triggers may name).
+# The firing statement joins each database the body writes: a statement
 # savepoint on each inside a transaction, released or rolled back
 # together (RAISE(ABORT), a constraint error; OR FAIL keeps), and an
 # autocommit statement commits every file through one super-journal
-# (`session::trigger`'s cross-database frame). Without it such a
-# CREATE TEMP TRIGGER is refused (`Unsupported`). Implies `triggers`
-# and `attach`.
+# (`session::trigger::xdb`). ALTER TABLE rewrites the TEMP triggers and
+# views that name the table (`session::alter::texts`). Without it a TEMP
+# trigger that is on, or writes, another database's table is refused
+# (`Unsupported`), and so is an ALTER TABLE of a main table that a TEMP
+# view reads. Implies `triggers` and `attach`.
 temp_triggers = ["triggers", "attach"]
 # Constraints on the hidden columns of the JSON table-valued functions
 # (v0.17, in `xl` only: `max` has no room for it): `FROM json_each WHERE

@@ -139,8 +139,9 @@ Triggers fire in SQLite's order with its recursion rules
 (`PRAGMA recursive_triggers`, a depth limit set by
 `Config::max_trigger_depth`). `ALTER TABLE` rewrites trigger texts as SQLite
 does. Without `triggers`, writes to a table that has a trigger are refused,
-never run without it. A TEMP trigger on a main table needs the
-[xl](xl.md) leaf `temp_triggers`; max refuses it (`Error::Unsupported`).
+never run without it. A TEMP trigger on a main or attached table, or one
+that writes another database's table, needs the [xl](xl.md) leaf
+`temp_triggers`; max refuses it (`Error::Unsupported`).
 
 ## Foreign keys (`foreign_keys`)
 

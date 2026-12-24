@@ -23,7 +23,7 @@ xl is [max](max.md) plus the leaves that do not fit max's 1 MiB
 | `planner` | SQLite's query planner past single-table access paths: cost-based join order (`wherePathSolver`), automatic indexes and Bloom filters, `sqlite_stat1` estimates, MULTI-INDEX OR, the min() / max() lookup, skip-scans, the IN operator's statistics rules, the subquery flattener, WHERE push-down, unused-column removal, EXISTS-to-join |
 | `fts5_delete` | FTS5 deletes on `contentless_delete=1` tables (tombstone pages) and `secure-delete` |
 | `fts4` | FTS3 and FTS4 full-text search, with SQLite's shadow tables, plus the `fts4aux` and `fts3tokenize` modules |
-| `temp_triggers` | TEMP triggers on main tables: bodies that write main, TEMP and attached tables, undone together, committed through one super-journal |
+| `temp_triggers` | TEMP triggers on tables and views of any database: bodies that write main, TEMP and attached tables, undone together, committed through one super-journal; `ALTER TABLE` rewrites TEMP triggers and views |
 | `attach_index` | index and rowid access into other databases from a write of an attached or TEMP table |
 | `pragma_tables` | the `pragma_*` functions as table sources: joined to other tables, `arg` and `schema` as hidden columns, `pragma_foreign_key_check` and `temp.pragma_*` |
 | `pragma_settings` | the settings pragmas max refuses: `trusted_schema`, `count_changes`, `reverse_unordered_selects`, `automatic_index`, `legacy_alter_table`, `full_column_names` / `short_column_names`, `default_cache_size` and the stored-only ones |
@@ -390,9 +390,11 @@ in TEMP or attached databases (`Error::Unsupported`, as for every virtual
 table). Without `fts4`, a file holding such a table opens, and statements
 that touch the table are refused ("no such module").
 
-## TEMP triggers on main tables (`temp_triggers`)
+## TEMP triggers across databases (`temp_triggers`)
 
-A TEMP trigger on a main table may write an attached file (here
+A TEMP trigger may be on a table or view of any database, and its body may
+read and write every database. This one is on a main table and writes an
+attached file (here
 `archive`, attached as in [max](max.md#attach--detach-attach)), main, or a
 TEMP table. It runs inside the statement that fires it, so a failing
 statement is undone in every file it wrote:
@@ -418,17 +420,46 @@ sqlite> SELECT (SELECT count(*) FROM todo), (SELECT count(*) FROM archive.gone)
 1|2
 ```
 
-Such a trigger fires before the table's own triggers, in creation order,
-and only TEMP triggers may name a schema-qualified write target, as in
-SQLite. An autocommit statement whose trigger writes several files commits
-them through one super-journal.
+`ALTER TABLE` rewrites the TEMP triggers and TEMP views that name the
+table, in whichever database it is, as SQLite does. A trigger on the
+attached table fires there too:
 
-Still refused (`Error::Unsupported`), where SQLite answers: a TEMP trigger
-on an attached table or on a main view, a TEMP trigger on a TEMP table
-whose body writes another database, and `ALTER TABLE` RENAME, RENAME
-COLUMN or DROP COLUMN of a main table that has TEMP triggers (ADD COLUMN
-works). Without `temp_triggers` (in max) any TEMP trigger on a main table
-is refused.
+```sql
+ALTER TABLE todo RENAME TO tasks;
+ALTER TABLE archive.gone RENAME COLUMN item TO label;
+CREATE TEMP TRIGGER put_back AFTER DELETE ON archive.gone BEGIN
+  INSERT INTO main.tasks (item) VALUES (OLD.label); END;
+DELETE FROM archive.gone WHERE label = 'ink';
+DELETE FROM tasks WHERE item = 'pen';
+```
+
+```text
+sqlite> SELECT item FROM tasks
+map
+ink
+sqlite> SELECT label FROM archive.gone
+pen
+sqlite> SELECT tbl_name FROM sqlite_temp_master
+tasks
+gone
+```
+
+The rules are SQLite's:
+
+- TEMP triggers fire before the table's own triggers. With a few of them
+  that is creation order; from the fifth on it follows SQLite's hash
+  table.
+- A `RETURNING` clause is computed after the TEMP triggers and before the
+  table's own.
+- Only TEMP triggers may name a schema-qualified write target.
+- An autocommit statement whose trigger writes several files commits them
+  through one super-journal.
+- `ALTER TABLE ... RENAME` fails when a TEMP trigger's statement writes a
+  table of the same name in another database, and most renames of a TEMP
+  table's column fail while a TEMP trigger reads it.
+
+Without `temp_triggers` (in max), a TEMP trigger that is on, or writes,
+another database's table is refused (`Error::Unsupported`).
 
 ## Hidden columns of `json_each` (`json_constraints`)
 

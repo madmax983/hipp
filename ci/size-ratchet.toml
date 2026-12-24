@@ -232,6 +232,10 @@ justify_over = 4096
 # +104 B (v0.17, #67): layout (`query::resolve_agg` is its own function
 # so that `functions`, in xl, can share it).
 # +8 B (v0.17, JSON parity): layout only.
+# +352 B (v0.17, #98): RETURNING rows served before a deferred
+# foreign-key failure of a TEMP write, its counts seen by the
+# connection's functions, ALTER's quoting rule, the schema walk
+# order's incremental hash.
 # -264 B (v0.17, #67): `Storage::read_only` (a write to such a database
 # is refused before it starts) and no result columns for a PRAGMA that
 # sets a value. The step's write check, regrouped, is smaller. STATUS.md.
@@ -257,7 +261,7 @@ justify_over = 4096
 # compile out without `error_text`.
 # +112 B (v0.17, #65): parameters in a table-valued function's arguments
 # are bound (they read as NULL).
-ratchet = 508424
+ratchet = 509184
 budget = 524288
 statics_budget = 8192
 justify_over = 16384
@@ -490,6 +494,10 @@ justify_over = 16384
 # +4 B (v0.17, #67): layout (`query::resolve_agg` is its own function).
 # Merged with main (#67, PR #119): measured 1,047,084 (+4,808 B over
 # its figure).
+# +2,264 B (v0.17, #96 / #98): fixes past the xl leaf, in every
+# build with `triggers` or `attach`: what a statement stopped by the
+# trigger depth limit keeps (`AbortWalk`, `table_may_abort`), TEMP
+# views read beside attached tables, REPLACE's reach (`table_replaces`).
 # +184 B (v0.17, #67): `Storage::read_only` (a write to such a database
 # is refused before it starts) and no result columns for a PRAGMA that
 # sets a value. STATUS.md.
@@ -524,7 +532,7 @@ justify_over = 16384
 # string is an error; codegen around the compiled-out texts.
 # +168 B (v0.17, #65): parameters in a table-valued function's arguments
 # are bound (they read as NULL); a failed ATTACH names the file.
-ratchet = 1033536
+ratchet = 1035832
 budget = 1048576
 statics_budget = 8192
 justify_over = 32768
@@ -737,6 +745,13 @@ justify_over = 32768
 # and MATCH operators, flags, errors; ADR 0010). STATUS.md.
 # Merged with main (#67, PR #119): measured 1,203,652 (+6,872 B over
 # its figure).
+# +38,940 B (v0.17, #96 / #97 / #98): `temp_triggers` across every
+# database (`trigger::xdb`: programs on TEMP and attached tables and
+# views reaching main, the frame that ends all databases together,
+# prepare-time validation, the pin's firing order) and ALTER TABLE's
+# edits of the TEMP schema (`alter::texts`). STATUS.md.
+# Merged: TEMP triggers and ALTER know the functions (+3,476 B past
+# both figures).
 # +128 B (v0.17, #67): `Storage::read_only` (a write to such a database
 # is refused before it starts) and no result columns for a PRAGMA that
 # sets a value. STATUS.md.
@@ -778,7 +793,7 @@ justify_over = 32768
 # Justified in STATUS.md.
 # +208 B (v0.17, #65): parameters in a table-valued function's arguments
 # are bound (they read as NULL); a failed ATTACH names the file.
-ratchet = 1434276
+ratchet = 1474852
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768

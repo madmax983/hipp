@@ -43,6 +43,14 @@
 //! the table (planned as SELECTs with the trace). Every trigger must
 //! plan before and after the change ("error in trigger t"). Without
 //! `triggers` a file holding triggers is refused (`Unsupported`).
+//!
+//! The TEMP schema's triggers and views are edited with any
+//! database's table (v0.17, `temp_triggers`: `texts`). When the
+//! altered table is itself a TEMP one, the pin reads those texts a
+//! second time against the old columns (`Second`).
+
+#[cfg(feature = "temp_triggers")]
+pub(super) mod texts;
 
 use super::*;
 use crate::arena::ABytes;
@@ -157,8 +165,7 @@ pub(super) fn quoted(name: &[u8]) -> AVec<u8> {
 /// docs for the bare / quoted choice).
 fn edit_for(sql: &[u8], at: usize, new: &[u8], force_quote: bool) -> Ed {
     let end = tok_end(sql, at);
-    let bare = !force_quote && sql.get(at).is_some_and(|c| is_id_char(*c));
-    let text = if bare {
+    let text = if !edits_quoted(sql, at, force_quote) {
         copy_vec(new)
     } else {
         let mut q = quoted(new);
@@ -168,6 +175,12 @@ fn edit_for(sql: &[u8], at: usize, new: &[u8], force_quote: bool) -> Ed {
         q
     };
     Ed { at, end, text }
+}
+
+/// Whether `edit_for` writes the new name in double quotes at `at`:
+/// asked for, or the old one was quoted there.
+fn edits_quoted(sql: &[u8], at: usize, force_quote: bool) -> bool {
+    force_quote || !sql.get(at).is_some_and(|c| is_id_char(*c))
 }
 
 /// Apply edits (deduplicated by position) to `sql`.
@@ -726,6 +739,37 @@ impl<S: Storage> Connection<S> {
         })
     }
 
+    /// Every view and trigger must plan.
+    fn check_texts(
+        &mut self,
+        arena: &Arena,
+        #[cfg(feature = "error_text")] after: &str,
+    ) -> Result<(), S::Error> {
+        for v in self.catalog.views.iter() {
+            let ckpt = arena.checkpoint();
+            macro_rules! named {
+                ($r:expr) => {
+                    on_err!($r, e => {
+                        let n = Nm(handle_bytes(&self.catalog_arena, v.name));
+                        self.env
+                            .notes
+                            .within(e, format_args!("error in view {n} after {after}: "));
+                    })?
+                };
+            }
+            let (select, _) = named!(self.expand_view(arena, v));
+            named!(self.plan_uncoded(&select, arena, true));
+            arena.rewind(ckpt);
+        }
+        #[cfg(feature = "triggers")]
+        self.check_triggers(
+            arena,
+            #[cfg(feature = "error_text")]
+            after,
+        )?;
+        Ok(())
+    }
+
     /// Plan a view's stored text `sql` against the current schema
     /// (the TEMP database's second RENAME COLUMN pass, above).
     fn plan_view_text(&self, arena: &Arena, name: &[u8], sql: &[u8]) -> Result<(), S::Error> {
@@ -884,8 +928,25 @@ impl<S: Storage> Connection<S> {
         Ok(())
     }
 
+    /// The pin edits the TEMP schema twice when a TEMP table's column
+    /// is renamed (`reads_twice`): the trigger text `sql`, already
+    /// edited, is read again over the old columns.
+    fn read_twice(&mut self, arena: &Arena, sql: &[u8], second: Second) -> Result<(), S::Error> {
+        match second {
+            Second::Fine => Ok(()),
+            Second::Resolves => {
+                let op = AlterOp::Drop {
+                    col: usize::MAX,
+                    name: AVec::new(),
+                };
+                self.trace_trigger(arena, sql, &[], &op, false).map(|_| ())
+            }
+            Second::Fails => Err(err(SchemaKind::UnknownColumn)),
+        }
+    }
+
     /// The edits of one trigger's text for `op` on `table` (see the
-    /// module docs).
+    /// module docs), and what a second pass finds in it.
     fn trace_trigger(
         &mut self,
         arena: &Arena,
@@ -893,13 +954,14 @@ impl<S: Storage> Connection<S> {
         table: &[u8],
         op: &AlterOp,
         bare: bool,
-    ) -> Result<AVec<Ed>, S::Error> {
+    ) -> Result<(AVec<Ed>, Second), S::Error> {
         let lim = self.lim();
         let (ast, toks) = crate::sql::parser::parse_with_tokens::<S::Error>(sql, arena, lim)?;
         let Ast::CreateTrigger(ct) = ast else {
             return Err(Error::Unsupported);
         };
         let mut eds = AVec::new();
+        let mut second = Second::Fine;
         let on = handle_bytes(arena, ct.table);
         let on_it = eq_ci(on, table);
         let tk = toks.as_slice();
@@ -925,11 +987,16 @@ impl<S: Storage> Connection<S> {
             }
         }
         if bare {
-            return Ok(eds);
+            return Ok((eds, second));
         }
         // The NEW / OLD rows bind to NULLs for planning.
-        let Ok((names, colls, alias, view)) = self.trigger_columns_of(on, arena) else {
-            return Ok(eds);
+        let (names, colls, alias, view) = match self.trigger_columns_of(on, arena) {
+            Ok(x) => x,
+            // A TEMP trigger's table is gone (its database was
+            // detached): the pin fails here.
+            #[cfg(feature = "temp_triggers")]
+            Err(e) if self.trig.scratch.is_some() => return Err(e),
+            Err(_) => return Ok((eds, second)),
         };
         let mut nulls = AVec::new();
         for _ in names.iter() {
@@ -979,13 +1046,18 @@ impl<S: Storage> Connection<S> {
             {
                 for (_, n) in crate::sql::trig::trigger_refs::<S::Error>(&step, arena)?.iter() {
                     let nb = handle_bytes(arena, *n);
-                    let hit = names.iter().position(|c| eq_ci(c.as_slice(), nb)) == Some(*col);
+                    let hit = match names.iter().position(|c| eq_ci(c.as_slice(), nb)) {
+                        Some(i) => i == *col,
+                        // `NEW.rowid` is the INTEGER PRIMARY KEY.
+                        None => alias == Some(*col) && crate::query::is_rowid_name(nb),
+                    };
                     if hit && let Some(o) = off(*n) {
+                        second = second.max(Second::Resolves);
                         eds.push(edit_for(sql, o, new.as_slice(), *quoted));
                     }
                 }
             }
-            target_edits(&step, arena, table, op, &off, sql, &mut eds);
+            second = second.max(target_edits(&step, arena, table, op, &off, sql, &mut eds));
             // An INSERT's target must exist (the pin resolves it).
             if let Ast::Insert { table: t, .. } = &step {
                 let n = handle_bytes(arena, *t);
@@ -1056,6 +1128,9 @@ impl<S: Storage> Connection<S> {
                         if h.col == *col
                             && let Some(o) = h.name.and_then(at)
                         {
+                            if !edits_quoted(sql, o, *quoted) || h.qual.is_some() {
+                                second = second.max(Second::Resolves);
+                            }
                             eds.push(edit_for(sql, o, new.as_slice(), *quoted));
                         }
                     }
@@ -1063,7 +1138,7 @@ impl<S: Storage> Connection<S> {
                 AlterOp::Drop { .. } => {}
             }
         }
-        Ok(eds)
+        Ok((eds, second))
     }
 
     /// `trigger_columns` for a trigger's table or view.
@@ -1156,7 +1231,8 @@ fn as_select(step: &Ast, arena: &Arena) -> Option<SelectStmt> {
 
 /// A trigger statement's edits that name resolution does not find:
 /// its INSERT target, the column lists and SET targets of a write of
-/// the table, and an upsert's references.
+/// the table, and an upsert's references. What the pin's second pass
+/// does with those (`Second`).
 #[cfg(feature = "triggers")]
 fn target_edits(
     step: &Ast,
@@ -1166,13 +1242,42 @@ fn target_edits(
     off: &dyn Fn(ABytes) -> Option<usize>,
     sql: &[u8],
     eds: &mut AVec<Ed>,
-) {
+) -> Second {
+    let mut second = Second::Fine;
     let is_t = |h: ABytes| eq_ci(handle_bytes(arena, h), table);
+    // A column's qualifier is the table's own name.
+    #[cfg(feature = "temp_triggers")]
+    let own = texts::own_name(table);
+    #[cfg(not(feature = "temp_triggers"))]
+    let own = table;
+    let is_q = |h: ABytes| {
+        let q = handle_bytes(arena, h);
+        eq_ci(q, own) || eq_ci(q, b"excluded")
+    };
     let mut push = |h: ABytes, new: &[u8], q: bool| {
         if let Some(o) = off(h) {
             eds.push(edit_for(sql, o, new, q));
         }
     };
+    // RENAME TO renames what a statement writes (and an UPDATE's FROM
+    // tables) by name alone, whichever database it is in, as on the
+    // pin.
+    #[cfg(feature = "temp_triggers")]
+    if let AlterOp::Rename { new } = op {
+        let same = |h: ABytes| {
+            let n = handle_bytes(arena, h);
+            n != texts::own_name(n) && eq_ci(texts::own_name(n), texts::own_name(table))
+        };
+        let (t, from) = match step {
+            Ast::Insert { table, .. } | Ast::Delete { table, .. } => (Some(*table), None),
+            Ast::Update { table, from, .. } => (Some(*table), Some(from)),
+            _ => (None, None),
+        };
+        let from = from.into_iter().flat_map(|f| f.iter().map(|s| s.table));
+        for h in t.into_iter().chain(from).filter(|h| same(*h)) {
+            push(h, new.as_slice(), true);
+        }
+    }
     let (target, cols, sets, upsert) = match step {
         Ast::Insert {
             table: t,
@@ -1185,10 +1290,10 @@ fn target_edits(
             assignments,
             ..
         } => (*t, None, Some(assignments), None),
-        _ => return,
+        _ => return second,
     };
     if !is_t(target) {
-        return;
+        return second;
     }
     match op {
         AlterOp::Rename { new } => {
@@ -1201,7 +1306,7 @@ fn target_edits(
                 upsert_refs(u, &mut refs);
                 for (q, _) in refs.iter() {
                     if let Some(q) = q
-                        && (is_t(*q) || eq_ci(handle_bytes(arena, *q), b"excluded"))
+                        && is_q(*q)
                     {
                         push(*q, new.as_slice(), true);
                     }
@@ -1226,6 +1331,9 @@ fn target_edits(
                 for c in u.target.iter() {
                     if is_old(*c) {
                         push(*c, new.as_slice(), *quoted);
+                        if off(*c).is_some_and(|o| !edits_quoted(sql, o, *quoted)) {
+                            second = Second::Fails;
+                        }
                     }
                 }
                 if let crate::sql::UpsertAction::Update { assignments, .. } = &u.action {
@@ -1238,16 +1346,19 @@ fn target_edits(
                 let mut refs = AVec::new();
                 upsert_refs(u, &mut refs);
                 for (q, n) in refs.iter() {
-                    let own =
-                        q.is_none_or(|q| is_t(q) || eq_ci(handle_bytes(arena, q), b"excluded"));
-                    if own && is_old(*n) {
+                    if q.is_none_or(is_q) && is_old(*n) {
                         push(*n, new.as_slice(), *quoted);
+                        let dq = off(*n).is_some_and(|o| edits_quoted(sql, o, *quoted));
+                        if !dq || q.is_some() {
+                            second = Second::Fails;
+                        }
                     }
                 }
             }
         }
         AlterOp::Drop { .. } => {}
     }
+    second
 }
 
 /// The column references of an upsert's DO UPDATE clause.
@@ -1265,6 +1376,146 @@ fn upsert_refs(u: &crate::sql::Upsert, out: &mut AVec<(Option<ABytes>, ABytes)>)
             walk_cols(f, out);
         }
     }
+}
+
+/// The database's `sqlite_schema` rows.
+async fn schema_rows<S: Storage>(c: &mut Connection<S>) -> Result<AVec<Row>, S::Error> {
+    let mut rows = AVec::new();
+    let mut cursor = ScanCursor::new(1);
+    let mut buf = AVec::new();
+    while let Some(rowid) = cursor.next_row_into(&mut c.pager, &mut buf).await? {
+        let v = crate::record::decode_record::<S::Error>(buf.as_slice(), 5)?;
+        let text = |i: usize| match v.as_slice().get(i) {
+            Some(Value::Text(t)) => copy_vec(t),
+            _ => AVec::new(),
+        };
+        rows.push(Row {
+            rowid,
+            ty: text(0),
+            name: text(1),
+            tbl: text(2),
+            root: match v.as_slice().get(3) {
+                Some(Value::Integer(i)) => *i,
+                _ => 0,
+            },
+            sql: match v.as_slice().get(4) {
+                Some(Value::Text(t)) => Some(copy_vec(t)),
+                _ => None,
+            },
+        });
+    }
+    Ok(rows)
+}
+
+/// Write the schema rows in place, by the UPDATEs the pin runs for `by`
+/// (an ALTER TABLE and its table; `None`: only the changed rows, once).
+/// RENAME COLUMN is one over every row that may name the column, changed
+/// or not, and its records hold 0 and 1 as plain integers (its program
+/// writes the TEMP schema too, whose file format is the old one). RENAME
+/// sets the texts first, then the names.
+async fn write_rows<S: Storage>(
+    c: &mut Connection<S>,
+    rows: &[Row],
+    changed: &[Change],
+    by: Option<(&AlterOp, &[u8])>,
+) -> Result<(), S::Error> {
+    let col = by.filter(|b| matches!(b.0, AlterOp::RenameCol { .. }));
+    let passes: &[bool] = match by {
+        Some((AlterOp::Rename { .. }, _)) => &[false, true],
+        _ => &[true],
+    };
+    for named in passes {
+        for (i, row) in rows.iter().enumerate() {
+            let new = changed.iter().find(|c| c.0 == i);
+            let own = row.name.as_slice().get(..7);
+            let all = col.is_some_and(|(_, tn)| {
+                !own.is_some_and(|n| eq_ci(n, b"sqlite_"))
+                    && (!eq_ci(row.ty.as_slice(), b"index") || eq_ci(row.tbl.as_slice(), tn))
+            });
+            let (name, tbl, sql) = match new {
+                Some((_, name, tbl, sql)) if *named => (name, tbl, sql),
+                Some((_, _, _, sql)) => (&row.name, &row.tbl, sql),
+                None if all => (&row.name, &row.tbl, &row.sql),
+                None => continue,
+            };
+            let vals = [
+                Value::Text(row.ty.as_slice()),
+                Value::Text(name.as_slice()),
+                Value::Text(tbl.as_slice()),
+                Value::Integer(row.root),
+                sql.as_ref()
+                    .or(row.sql.as_ref())
+                    .map_or(Value::Null, |s| Value::Text(s.as_slice())),
+            ];
+            let mut rec = AVec::new();
+            if col.is_some() {
+                crate::record::encode_record_plain(&vals, &mut rec);
+            } else {
+                encode_record(&vals, &mut rec);
+            }
+            btree::btree_replace(&mut c.pager, 1, row.rowid, rec.as_slice()).await?;
+        }
+    }
+    c.pager.bump_schema_cookie();
+    Ok(())
+}
+
+/// The pin edits a TEMP view twice when the column is a TEMP table's:
+/// its second pass reads the already-edited text against the old
+/// columns, and fails when that no longer plans ("error in view v: no
+/// such column: z"), unless every edited name is an unqualified
+/// `"new"`, which
+/// then reads as a string there (the double-quoted-string fallback
+/// hipp's planner does not have). Whether the second pass reads it.
+fn reads_twice(sql: &[u8], hits: &[(Option<usize>, usize, Option<usize>)], op: &AlterOp) -> bool {
+    match op {
+        AlterOp::RenameCol { col, quoted, .. } => !hits.iter().any(|(n, c, q)| {
+            n.is_some_and(|o| c == col && (q.is_some() || !edits_quoted(sql, o, *quoted)))
+        }),
+        _ => true,
+    }
+}
+
+/// What the pin's second pass over a TEMP trigger's text does with the
+/// references its first one renamed (`reads_twice` tells a view's).
+#[cfg(feature = "triggers")]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Second {
+    /// It doesn't look the new names up.
+    Fine,
+    /// It resolves them as references.
+    Resolves,
+    /// It finds none of the new name (in an upsert's clauses, which
+    /// see only the table).
+    Fails,
+}
+
+/// The edits of a view's text for `op`, from its trace.
+fn view_edits(
+    sql: &[u8],
+    from: &[usize],
+    hits: &[(Option<usize>, usize, Option<usize>)],
+    op: &AlterOp,
+) -> AVec<Ed> {
+    let mut eds = AVec::new();
+    match op {
+        AlterOp::Rename { new } => {
+            for &o in from.iter().chain(hits.iter().filter_map(|h| h.2.as_ref())) {
+                eds.push(edit_for(sql, o, new.as_slice(), true));
+            }
+        }
+        AlterOp::RenameCol {
+            col, new, quoted, ..
+        } => {
+            for (n, c, _) in hits {
+                if let (Some(o), true) = (n, c == col) {
+                    eds.push(edit_for(sql, *o, new.as_slice(), *quoted));
+                }
+            }
+        }
+        AlterOp::Drop { .. } => {}
+    }
+    eds
 }
 
 impl<'c, S: Storage> Statement<'c, S> {
@@ -1289,41 +1540,13 @@ impl<'c, S: Storage> Statement<'c, S> {
         }
     }
 
-    async fn alter_schema_rows(&mut self) -> Result<AVec<Row>, S::Error> {
-        let mut rows = AVec::new();
-        let mut cursor = ScanCursor::new(1);
-        let mut buf = AVec::new();
-        while let Some(rowid) = cursor.next_row_into(&mut self.conn.pager, &mut buf).await? {
-            let v = crate::record::decode_record::<S::Error>(buf.as_slice(), 5)?;
-            let text = |i: usize| match v.as_slice().get(i) {
-                Some(Value::Text(t)) => copy_vec(t),
-                _ => AVec::new(),
-            };
-            rows.push(Row {
-                rowid,
-                ty: text(0),
-                name: text(1),
-                tbl: text(2),
-                root: match v.as_slice().get(3) {
-                    Some(Value::Integer(i)) => *i,
-                    _ => 0,
-                },
-                sql: match v.as_slice().get(4) {
-                    Some(Value::Text(t)) => Some(copy_vec(t)),
-                    _ => None,
-                },
-            });
-        }
-        Ok(rows)
-    }
-
     async fn exec_alter16(&mut self) -> Result<(), S::Error> {
         let Plan::Alter16 { table, op } = &self.plan else {
             return Err(Error::Unsupported);
         };
         let (table, op) = (table.clone(), op.clone());
         let tn = table.as_slice();
-        let rows = self.alter_schema_rows().await?;
+        let rows = schema_rows(self.conn).await?;
         #[cfg(not(feature = "triggers"))]
         if rows.iter().any(|r| eq_ci(r.ty.as_slice(), b"trigger")) {
             return Err(Error::Unsupported);
@@ -1341,24 +1564,24 @@ impl<'c, S: Storage> Statement<'c, S> {
         #[cfg(not(feature = "pragma_settings"))]
         let legacy = false;
         let bare = legacy && matches!(op, AlterOp::Rename { .. });
+        // ... nor does DROP COLUMN, which edits none, look at them.
+        let quiet = legacy && !matches!(op, AlterOp::RenameCol { .. });
         // TEMP views reading this main table (`temp_views_read`).
+        #[cfg(not(feature = "temp_triggers"))]
         if !bare && self.conn.temp_views_read(tn, &arena) {
             return Err(Error::Unsupported);
         }
-        // TEMP triggers on this main table, or (in the TEMP database)
-        // on a main table of this name (v0.17, #57): the pin edits
-        // their text too; hipp refuses (`Unsupported`).
+        // (The pin resolves each view and trigger with any function
+        // allowed: `sqlite3ExprFunctionUnsafe` is not asked.)
+        #[cfg(any(feature = "functions", feature = "pragma_settings"))]
+        let any_fn = self.conn.env.notes.allow_any();
+        // TEMP views and triggers may name any database's tables
+        // (v0.17, #97; `texts`).
         #[cfg(feature = "temp_triggers")]
-        if self.conn.has_foreign(tn)
-            || self
-                .conn
-                .catalog
-                .foreign_on(&self.conn.catalog_arena, tn)
-                .next()
-                .is_some()
-        {
-            return Err(Error::Unsupported);
-        }
+        let (mut own, side) = (
+            self.conn.own_texts(legacy).await?,
+            self.conn.alter_temp(tn, &op, legacy).await?,
+        );
         // The dropped column's record layout, read before the schema
         // changes: (stored, default) per column, and its position.
         let mut layout: AVec<(bool, OwnedValue)> = AVec::new();
@@ -1375,10 +1598,6 @@ impl<'c, S: Storage> Statement<'c, S> {
                 layout.push((stored, d));
             }
         }
-        // (The pin resolves each view and trigger with any function
-        // allowed: `sqlite3ExprFunctionUnsafe` is not asked.)
-        #[cfg(any(feature = "functions", feature = "pragma_settings"))]
-        let any_fn = self.conn.env.notes.allow_any();
         // Phase 1: the new texts (and the pin's checks on them).
         let mut changed: AVec<Change> = AVec::new();
         for (i, row) in rows.iter().enumerate() {
@@ -1397,6 +1616,14 @@ impl<'c, S: Storage> Statement<'c, S> {
                 }
                 continue;
             };
+            #[cfg(feature = "temp_triggers")]
+            if let Some(t) = own.as_mut().filter(|_| texts::is_text(row)) {
+                let (tbl, new) = t.edit(row, tn, &op).await?;
+                if new.as_slice() != sql.as_slice() || tbl.as_slice() != row.tbl.as_slice() {
+                    changed.push((i, row.name.clone(), tbl, Some(new)));
+                }
+                continue;
+            }
             let sql = sql.as_slice();
             let ckpt = arena.checkpoint();
             let new_sql = if eq_ci(row.ty.as_slice(), b"table") {
@@ -1416,7 +1643,7 @@ impl<'c, S: Storage> Statement<'c, S> {
             } else if cfg!(feature = "triggers") && eq_ci(row.ty.as_slice(), b"trigger") {
                 #[cfg(feature = "triggers")]
                 {
-                    let eds = on_err!(self.conn.trace_trigger(&arena, sql, tn, &op, bare), e => {
+                    let (eds, second) = on_err!(self.conn.trace_trigger(&arena, sql, tn, &op, quiet), e => {
                         let n = Nm(row.name.as_slice());
                         let notes = &self.conn.env.notes;
                         notes.within(e, format_args!("error in trigger {n}: "));
@@ -1424,61 +1651,27 @@ impl<'c, S: Storage> Statement<'c, S> {
                     if eds.is_empty() {
                         None
                     } else {
-                        Some(apply(sql, eds))
+                        let out = apply(sql, eds);
+                        if self.conn.is_temp {
+                            self.conn.read_twice(&arena, out.as_slice(), second)?;
+                        }
+                        Some(out)
                     }
                 }
                 #[cfg(not(feature = "triggers"))]
                 None
-            } else if !bare && eq_ci(row.ty.as_slice(), b"view") {
+            } else if !quiet && eq_ci(row.ty.as_slice(), b"view") {
                 let vn = row.name.as_slice();
                 let (from, hits) = on_err!(self.conn.trace_view(&arena, vn, sql, tn), e => {
                     let notes = &self.conn.env.notes;
                     notes.within(e, format_args!("error in view {}: ", Nm(vn)));
                 })?;
-                let mut eds = AVec::new();
-                match &op {
-                    AlterOp::Rename { new } => {
-                        for &o in from.iter() {
-                            eds.push(edit_for(sql, o, new.as_slice(), true));
-                        }
-                        for (_, _, q) in hits.iter() {
-                            if let Some(o) = q {
-                                eds.push(edit_for(sql, *o, new.as_slice(), true));
-                            }
-                        }
-                    }
-                    AlterOp::RenameCol {
-                        col, new, quoted, ..
-                    } => {
-                        for (n, c, _) in hits.iter() {
-                            if let (Some(o), true) = (n, c == col) {
-                                eds.push(edit_for(sql, *o, new.as_slice(), *quoted));
-                            }
-                        }
-                    }
-                    AlterOp::Drop { .. } => {}
-                }
+                let eds = view_edits(sql, from.as_slice(), hits.as_slice(), &op);
                 if eds.is_empty() {
                     None
                 } else {
                     let out = apply(sql, eds);
-                    // The pin edits a TEMP view twice when the column
-                    // is a TEMP table's: its second pass reads the
-                    // already-edited text against the old columns,
-                    // and fails when that no longer plans ("error in
-                    // view v: no such column: z") — unless every
-                    // edited name is a bare `"new"`, which then reads
-                    // as a string there (the double-quoted-string
-                    // fallback hipp's planner does not have).
-                    let lenient = match &op {
-                        AlterOp::RenameCol { col, quoted, .. } => {
-                            *quoted
-                                && !hits
-                                    .iter()
-                                    .any(|(n, c, q)| n.is_some() && c == col && q.is_some())
-                        }
-                        _ => true,
-                    };
+                    let lenient = reads_twice(sql, hits.as_slice(), &op);
                     if self.conn.is_temp && !lenient {
                         self.conn
                             .plan_view_text(&arena, row.name.as_slice(), out.as_slice())?;
@@ -1511,47 +1704,14 @@ impl<'c, S: Storage> Statement<'c, S> {
         }
         #[cfg(any(feature = "functions", feature = "pragma_settings"))]
         drop(any_fn);
-        // Phase 2: write the rows in place, by the UPDATEs the pin runs.
-        // RENAME COLUMN is one over every row that may name the column,
-        // changed or not, and its records hold 0 and 1 as plain integers
-        // (its program writes the TEMP schema too, whose file format is
-        // the old one). RENAME sets the texts first, then the names.
-        let col = matches!(&op, AlterOp::RenameCol { .. });
-        let passes: &[bool] = match &op {
-            AlterOp::Rename { .. } => &[false, true],
-            _ => &[true],
-        };
-        for named in passes {
-            for (i, row) in rows.iter().enumerate() {
-                let new = changed.iter().find(|c| c.0 == i);
-                let own = row.name.as_slice().get(..7);
-                let all = col
-                    && !own.is_some_and(|n| eq_ci(n, b"sqlite_"))
-                    && (!eq_ci(row.ty.as_slice(), b"index") || eq_ci(row.tbl.as_slice(), tn));
-                let (name, tbl, sql) = match new {
-                    Some((_, name, tbl, sql)) if *named => (name, tbl, sql),
-                    Some((_, _, _, sql)) => (&row.name, &row.tbl, sql),
-                    None if all => (&row.name, &row.tbl, &row.sql),
-                    None => continue,
-                };
-                let vals = [
-                    Value::Text(row.ty.as_slice()),
-                    Value::Text(name.as_slice()),
-                    Value::Text(tbl.as_slice()),
-                    Value::Integer(row.root),
-                    sql.as_ref()
-                        .or(row.sql.as_ref())
-                        .map_or(Value::Null, |s| Value::Text(s.as_slice())),
-                ];
-                let mut rec = AVec::new();
-                if col {
-                    crate::record::encode_record_plain(&vals, &mut rec);
-                } else {
-                    encode_record(&vals, &mut rec);
-                }
-                btree::btree_replace(&mut self.conn.pager, 1, row.rowid, rec.as_slice()).await?;
-            }
-        }
+        // Phase 2: write the changed rows in place.
+        write_rows(
+            self.conn,
+            rows.as_slice(),
+            changed.as_slice(),
+            Some((&op, tn)),
+        )
+        .await?;
         // The AUTOINCREMENT counter follows the table's name.
         if let AlterOp::Rename { new } = &op
             && let Some(sq) = self
@@ -1583,58 +1743,42 @@ impl<'c, S: Storage> Statement<'c, S> {
                 btree::btree_replace(&mut self.conn.pager, sroot, *rowid, rec.as_slice()).await?;
             }
         }
-        self.conn.pager.bump_schema_cookie();
         self.conn.rebuild_catalog().await?;
-        // Phase 3: every view must still plan ("error in view v
-        // after rename").
+        // Phase 3: every view and trigger must still plan ("error in
+        // view v after rename").
         #[cfg(any(feature = "functions", feature = "pragma_settings"))]
         let any_fn = self.conn.env.notes.allow_any();
-        let mut views = AVec::new();
-        for v in self.conn.catalog.views.iter().filter(|_| !legacy) {
-            views.push(copy_vec(handle_bytes(&self.conn.catalog_arena, v.name)));
-        }
-        for vn in views.iter() {
-            let ckpt = arena.checkpoint();
-            if let Some(v) = self
-                .conn
-                .catalog
-                .find_view(&self.conn.catalog_arena, vn.as_slice())
-            {
-                let v = v.clone();
-                macro_rules! named {
-                    ($r:expr) => {
-                        on_err!($r, e => {
-                            let (n, after) = (Nm(vn.as_slice()), op.after());
-                            let notes = &self.conn.env.notes;
-                            notes.within(e, format_args!("error in view {n} after {after}: "));
-                        })?
-                    };
-                }
-                let (select, _) = named!(self.conn.expand_view(&arena, &v));
-                named!(self.conn.plan_uncoded(&select, &arena, true));
+        #[cfg(feature = "temp_triggers")]
+        let own = match own {
+            Some(t) => {
+                self.conn.own_texts_end(t, &op).await?;
+                true
             }
-            arena.rewind(ckpt);
-        }
-        // Every trigger must still plan ("error in trigger t after
-        // rename", v0.16, `triggers`).
-        #[cfg(feature = "triggers")]
-        if !legacy {
-            self.conn.check_triggers(
+            None => false,
+        };
+        #[cfg(not(feature = "temp_triggers"))]
+        let own = false;
+        if !own && !legacy {
+            self.conn.check_texts(
                 &arena,
                 #[cfg(feature = "error_text")]
                 op.after(),
             )?;
         }
-        #[cfg(any(feature = "functions", feature = "pragma_settings"))]
-        drop(any_fn);
         // Phase 4: DROP COLUMN rewrites every row without it.
         if let AlterOp::Drop { col, .. } = &op
             && layout.as_slice().get(*col).is_some_and(|l| l.0)
         {
             self.drop_rewrite(troot, layout.as_slice(), *col).await?;
         }
+        #[cfg(feature = "temp_triggers")]
+        if let Some(t) = side {
+            self.conn.alter_temp_end(t, &op).await?;
+        }
+        #[cfg(any(feature = "functions", feature = "pragma_settings"))]
+        drop(any_fn);
         if !self.conn.explicit_txn {
-            auto_commit!(self.conn)?;
+            auto_commit_all!(self.conn)?;
         }
         Ok(())
     }

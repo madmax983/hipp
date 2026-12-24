@@ -21,6 +21,10 @@
 //! current until it ends. Dropping the future part-way leaves nothing
 //! to undo in the lending databases.
 //!
+//! A statement whose triggers write other databases (`temp_triggers`)
+//! is lent only the tables' names (`lend_names`) and reads each one's
+//! rows whole.
+//!
 //! Without the leaf the tables' rows are read whole before the
 //! statement runs and handed over (`ExtTab::rows`).
 
@@ -258,6 +262,23 @@ impl<S: Storage> Host<'_, S> {
 #[cfg(feature = "attach_index")]
 /// A boxed future (the databases are `Connection`s too).
 type Boxed<'x, T> = core::pin::Pin<Box<dyn Future<Output = T> + 'x>>;
+
+#[cfg(feature = "temp_triggers")]
+impl<S: Storage> Connection<S> {
+    /// What a routed statement whose triggers reach other databases
+    /// gets: the names of the tables `reqs`, whose rows it reads whole
+    /// when it scans them (`read_ext`), since its triggers' programs
+    /// may write them meanwhile.
+    pub(super) fn lend_names(&self, reqs: &[ExtReq]) -> Result<Lent, S::Error> {
+        Ok(Lent {
+            tabs: self.ext_tabs(reqs)?,
+            #[cfg(feature = "attach_index")]
+            far: AVec::new(),
+            #[cfg(feature = "attach_index")]
+            link: Rc::default(),
+        })
+    }
+}
 
 #[cfg(not(feature = "attach_index"))]
 impl<S: Storage> Connection<S> {

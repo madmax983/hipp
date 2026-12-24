@@ -275,3 +275,43 @@ INSERT INTO q VALUES('zz', 'yy')
 PRAGMA foreign_key_check
 PRAGMA foreign_key_check(c)
 DROP TABLE p
+# TEMP triggers across databases
+< fold fold
+< len len
+< rev rev
+PRAGMA foreign_keys = ON
+ATTACH ':memory:' AS aux
+CREATE TABLE t(a COLLATE fold, b)
+CREATE TABLE log(m)
+CREATE TABLE aux.u(a COLLATE len, b)
+CREATE TEMP TABLE w(a COLLATE fold, b COLLATE rev)
+CREATE TEMP TRIGGER r1 AFTER INSERT ON aux.u WHEN new.a = 'xyz' BEGIN INSERT INTO main.log VALUES(new.a = 'abc'); INSERT INTO main.log SELECT a FROM main.t WHERE a = 'K'; END
+CREATE TEMP TRIGGER r2 AFTER INSERT ON w BEGIN INSERT INTO main.log VALUES((new.a = 'W') || (new.b < 'b')); INSERT INTO aux.u SELECT new.a || 'zz', 1 WHERE new.a = 'W'; END
+CREATE TEMP TRIGGER r3 AFTER UPDATE ON t WHEN old.a = new.a BEGIN DELETE FROM aux.u WHERE a = 'QQQ'; INSERT INTO w VALUES(new.a, 'x'); END
+INSERT INTO t VALUES('k', 1)
+INSERT INTO aux.u VALUES('pqr', 1)
+SELECT m FROM log
+INSERT INTO w VALUES('w', 'c')
+SELECT m FROM log
+SELECT a FROM aux.u
+UPDATE t SET a = 'K'
+SELECT m FROM log
+SELECT a FROM aux.u
+SELECT a, b FROM w
+CREATE TEMP VIEW v AS SELECT a, b FROM main.t WHERE a = 'k' COLLATE fold ORDER BY b COLLATE rev
+ALTER TABLE t RENAME COLUMN a TO c
+ALTER TABLE aux.u RENAME TO u2
+ALTER TABLE w RENAME COLUMN b TO d
+SELECT sql FROM sqlite_temp_schema
+SELECT * FROM v
+INSERT INTO w VALUES('W', 'a')
+SELECT m FROM log
+SELECT a FROM aux.u2
+CREATE TABLE p(k COLLATE fold PRIMARY KEY)
+CREATE TABLE q(k COLLATE rev REFERENCES p ON DELETE CASCADE)
+CREATE TEMP TRIGGER r4 AFTER DELETE ON q BEGIN INSERT INTO main.log VALUES('q' || old.k); END
+INSERT INTO p VALUES('One'), ('Two')
+INSERT INTO q VALUES('ONE'), ('two')
+DELETE FROM p WHERE k = 'one'
+SELECT * FROM q
+SELECT m FROM log WHERE m LIKE 'q%'

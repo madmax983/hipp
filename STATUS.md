@@ -710,6 +710,80 @@ makes a UTF-8 database, `sqlite3_db_status()` counters read 0,
 is always 0. `hipp-capi` is outside the coverage gate (its probes run in
 other processes). The install layout is made for Linux only.
 
+### Parity: TEMP triggers across every database (2026-12-22, issues #96, #97, #98)
+
+**Built** (leaf `temp_triggers`, `xl`). What the first part (below)
+refused now runs, and what it approximated is exact.
+
+- *Every database* (#96; `session/trigger/xdb.rs`). A TEMP trigger may be
+  on a table or view of main, TEMP or an attached database, and its
+  program may read and write all of them. The firing statement may run on
+  the TEMP or an attached connection, which main owns: an attached one
+  trades places with main for the statement (`rotate_in` / `rotate_out`),
+  and the TEMP one, whose storage type differs, runs as a future main
+  polls and hands itself over through a mailbox (`on_temp`, `host_temp`).
+  Every database a statement writes joins one frame and ends with it.
+- *ALTER TABLE* (#97; `session/alter/texts.rs`). RENAME TO, RENAME COLUMN,
+  DROP COLUMN and ADD COLUMN rewrite the TEMP triggers and TEMP views that
+  name the table, whichever database it is in. A text is planned on a
+  scratch connection with an empty copy of each table it reaches, under a
+  name that says its database, and the edits are mapped back.
+- *Fidelity* (#98). NEW / OLD are bound values, not literals (NUL bytes,
+  invalid UTF-8, stacked COLLATE). Firing order follows the pin's schema
+  hash. Programs are validated at prepare at any depth, through foreign
+  key actions too. RETURNING is computed after the TEMP triggers and
+  before the table's own.
+- *Fixes in every build with the code*: what a statement stopped by the
+  trigger depth limit keeps, and its `changes()`; a TEMP view over
+  `aux.t` when TEMP has a `t`; TEMP views read beside attached tables;
+  RETURNING rows of a TEMP write served before its deferred foreign-key
+  failure.
+
+**Pin facts** (probed on 3.54.1). RENAME TO renames a trigger step's
+target by its bare name, whichever database it is in, and RENAME of a TEMP
+table fails while a TEMP trigger is on a same-named table elsewhere.
+RENAME COLUMN of a TEMP table reads the edited TEMP texts again against
+the old columns, so it passes only where the edited name is unqualified
+and double-quoted. Setting an INTEGER PRIMARY KEY is an abort point under
+every conflict action.
+
+**Evidence.** Local runs use the pin itself: 3.54.1 built from the GitHub
+`version-3.54.1` tag with `xtask/src/oracle.rs`'s defines, source id equal
+to the amalgamation's. `tests/temp_triggers_v17.rs`: about 160 written
+cases (`tests/fixtures/temp_triggers/{cross_db,alter}.txt`), 200 generated
+trigger scripts and 200 generated ALTER scripts, each compared with the
+live pin, and a failed write that changes no file. Outside the repository,
+random programs over two main, two attached and two TEMP tables with
+views and foreign keys: 1,198 of 1,200 trigger programs and 799 of 800
+ALTER programs answer as the pin (rows, errors, `changes()`, and table
+contents); the 3 others are the two gaps marked (*) below.
+`examples/xl.rs` checks the documented output.
+
+**Size.** tiny +0, full +352 B, max +2,264 B, xl +38,940 B. The xl growth
+passes `justify_over` (32 KiB). It is two capabilities of one leaf:
+running programs on three kinds of connection and ending them together,
+and ALTER's edits of the TEMP schema (the functions named for them are
+9,922 B and 7,542 B; the rest is inlined in the statements that use
+them). Neither reaches `max`, whose 1 MiB budget has 3,708 B left; xl keeps 66,236 B
+of its 1.25 MiB. The full and max growth is wrong answers fixed (ADR
+0001).
+
+**Honest gaps.**
+- From the fifth TEMP trigger on, the pin's place for RETURNING depends on
+  a memory address. hipp always puts it after all TEMP triggers.
+- After a rollback that makes the pin reload its schema, the firing order
+  and the binding of TEMP triggers may differ.
+- ALTER refuses a TEMP text that uses `SELECT *` or MATCH on a virtual
+  table when the scratch copy cannot plan it.
+- A column of an upsert's DO UPDATE is not followed into foreign key
+  actions at prepare; it fails when it runs.
+- (*) DROP COLUMN fails where a TEMP text would read the dropped name in
+  double quotes: the pin takes it for a string (hipp has no such fallback).
+- (*) Older, and not only TEMP: a write whose own (not TEMP) trigger program
+  writes a table with a mismatched foreign key fails when the program
+  runs; the pin fails it at prepare, even when no row matches.
+- ALTER's errors do not carry the pin's "error in trigger ..." text.
+
 ### Parity: application-defined SQL functions (2026-12-22, issue #67, one part)
 
 **Built** (new `xl` leaf `functions` = `sql`; ADR 0010). `src/function.rs`
@@ -931,7 +1005,7 @@ xl +14,304 B (the leaf). Justification for xl: it is the issue's
 feature, ~1.1% of xl's code, inside its 1.25 MiB budget; in `max` it
 measured +17,736 B, past the 1 MiB hard budget, so it is an xl leaf.
 
-**Honest gaps** (follow-up issues).
+**Honest gaps** (closed by the unit above).
 - TEMP triggers on attached tables, and TEMP triggers on TEMP tables
   whose bodies write another database, are refused (`Unsupported`).
 - TEMP INSTEAD OF triggers on main views are refused.
@@ -3663,7 +3737,7 @@ out-of-line `att_source` and one boxed future per database measured no
 smaller and were not kept.
 
 **Honest gaps.**
-- (on main tables: closed in v0.17 temp_triggers, `xl`; the rest still open) TEMP triggers on main or attached tables, and
+- (closed in v0.17, `temp_triggers`, `xl`) TEMP triggers on main or attached tables, and
   TEMP triggers writing another database's table (qualified or not),
   are refused (`Unsupported`) or fail when they fire; see "Not closed"
   above. Non-TEMP triggers' qualified writes are the pin's error

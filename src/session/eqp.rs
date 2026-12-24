@@ -2973,6 +2973,17 @@ impl<S: Storage> Statement<'_, S> {
         #[cfg(feature = "attach")]
         if let Plan::Att(p) = &self.plan {
             let (db, t) = (p.db, text(p.sql.as_slice()));
+            // One whose table has TEMP triggers runs in main's place, and
+            // is explained there (v0.17, #96).
+            #[cfg(feature = "temp_triggers")]
+            if self.conn.att_crosses(db, p.sql.as_slice()).0 {
+                let mut lent = self.conn.lend_names(p.ext.as_slice())?;
+                let g = super::trigger::xdb::RotIn::new(self.conn, db);
+                let fut: core::pin::Pin<
+                    Box<dyn core::future::Future<Output = Result<EqpRows, S::Error>> + '_>,
+                > = Box::pin(collect_lent(&mut *g.0, &mut lent, t.as_slice()));
+                return fut.await;
+            }
             let mut lent = self.conn.lend_tabs(p.ext.as_slice(), false).await?;
             let Some((target, mut host)) = self.conn.apart(db, &lent) else {
                 return Err(Error::Schema {

@@ -12,8 +12,9 @@
 //!   (tombstones) and `secure-delete`.
 //! - `fts4`: FTS3 and FTS4 full-text search, `fts4aux` and
 //!   `fts3tokenize`.
-//! - `temp_triggers`: TEMP triggers on main tables, whose bodies may
-//!   write main, TEMP and attached tables, undone together.
+//! - `temp_triggers`: TEMP triggers on tables of any database, whose
+//!   bodies may write main, TEMP and attached tables, undone together,
+//!   and which ALTER TABLE rewrites.
 //! - `json_constraints`: `FROM json_each WHERE json = ...`, the call's
 //!   arguments given by constraints on its hidden columns.
 //! - `nested_from`: parenthesised joins in a FROM clause.
@@ -580,7 +581,7 @@ async fn nested_joins(db: &mut Db) {
 }
 
 async fn temp_triggers(db: &mut Db) {
-    section("TEMP triggers on main tables (feature `temp_triggers`)");
+    section("TEMP triggers across databases (feature `temp_triggers`)");
     // Without std there is no file system: the attach hook maps the
     // names ATTACH gives to storage. Here, shared in-memory "files".
     let files: Rc<RefCell<HashMap<Vec<u8>, MemStorage>>> = Rc::default();
@@ -620,13 +621,35 @@ async fn temp_triggers(db: &mut Db) {
         &["1|2"],
     )
     .await;
+    // ALTER TABLE rewrites it, and one on the attached table writes main.
+    exec_all(
+        db,
+        &[
+            "ALTER TABLE todo RENAME TO tasks",
+            "ALTER TABLE archive.gone RENAME COLUMN item TO label",
+            "CREATE TEMP TRIGGER put_back AFTER DELETE ON archive.gone BEGIN
+                INSERT INTO main.tasks (item) VALUES (OLD.label); END",
+            "DELETE FROM archive.gone WHERE label = 'ink'",
+            "DELETE FROM tasks WHERE item = 'pen'",
+        ],
+    )
+    .await;
+    check(db, "SELECT item FROM tasks", &["map", "ink"]).await;
+    check(db, "SELECT label FROM archive.gone", &["pen"]).await;
+    check(
+        db,
+        "SELECT tbl_name FROM sqlite_temp_master",
+        &["tasks", "gone"],
+    )
+    .await;
+    exec(db, "DROP TRIGGER put_back").await;
     exec(db, "DETACH archive").await;
     // The attached file holds what the trigger wrote.
     let image = files.borrow()[&b"archive.db"[..]].snapshot();
     let mut other = Connection::open(MemStorage::from_bytes(image), Config::default())
         .await
         .expect("open archive");
-    check(&mut other, "SELECT item FROM gone", &["pen", "ink"]).await;
+    check(&mut other, "SELECT label FROM gone", &["pen"]).await;
 }
 
 async fn json_constraints(db: &mut Db) {
