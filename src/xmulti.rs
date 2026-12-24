@@ -475,6 +475,8 @@ pub(crate) fn or_costs(
             me: j.me,
             pre: j.pre,
             pconj: conj.as_slice(),
+            written: &[],
+            same: &[],
         });
         let qb = Query {
             conj: conj.as_slice(),
@@ -590,6 +592,7 @@ fn insert_all(
             sort_idx: sort_class(q, s, tab, l.ix),
             idx_only: covers(m, q),
             vt: false,
+            scan: false,
         };
         crate::xjoin::insert(&mut list, ts, jl);
     }
@@ -661,6 +664,7 @@ pub fn choose(
                 sort_idx: 0,
                 idx_only: false,
                 vt: false,
+                scan: false,
             };
             crate::xjoin::insert(&mut list, ts, jl);
         }

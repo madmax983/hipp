@@ -798,7 +798,10 @@ justify_over = 32768
 # are bound (they read as NULL); a failed ATTACH names the file.
 # Merged (13 parity PRs, #109 to #125): measured 1,473,944,
 # +270,036 B on main. Justified in STATUS.md.
-ratchet = 1473944
+# +9,944 B (v0.17): index paths, join order and subquery merging for
+# RIGHT / FULL joins (`join::lone_access`, `SubSource::unmatched`,
+# `JoinState::keys`, the per-source outer-join simplification). STATUS.md.
+ratchet = 1483888
 # (1.5 MiB since 2026-12-23, 1.25 MiB before: ADR 0004.)
 budget = 1572864
 statics_budget = 8192

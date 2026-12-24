@@ -622,6 +622,10 @@ impl<S: Storage> Connection<S> {
             exists: false,
             #[cfg(feature = "planner")]
             vclause: false,
+            #[cfg(feature = "planner")]
+            unmatched: None,
+            #[cfg(feature = "planner")]
+            nullable: false,
         });
         Ok(Some(w))
     }

@@ -87,6 +87,33 @@ LEFT JOINs that cannot produce NULL rows are simplified to inner joins.
 Virtual tables and JSON table-valued functions join by their `xBestIndex`
 costs.
 
+## RIGHT and FULL joins
+
+Their tables are ordered and indexed too, under SQLite's rules: a table
+left of the join, or on its right side, is searched by its own ON terms.
+The rows of the right side that matched nothing are read last, in a loop
+of their own that uses the WHERE clause's index:
+
+```text
+sqlite> EXPLAIN QUERY PLAN SELECT c.name, o.id FROM orders o RIGHT JOIN customer c ON o.customer = c.id AND o.qty > 4 WHERE c.country = 'no'
+`--SCAN o
+`--SEARCH c USING INTEGER PRIMARY KEY (rowid=?)
+`--RIGHT-JOIN customer
+   `--SEARCH c USING INDEX customer_country (country=?)
+```
+
+A WHERE term that rejects the NULL rows makes the join an inner one (a
+FULL JOIN a LEFT, RIGHT or inner one), which frees its order:
+
+```text
+sqlite> EXPLAIN QUERY PLAN SELECT o.id, c.name FROM orders o RIGHT JOIN customer c ON o.customer = c.id WHERE o.day = '2026-01-05'
+`--SEARCH o USING INDEX orders_day (day=?)
+`--SEARCH c USING INTEGER PRIMARY KEY (rowid=?)
+```
+
+A FROM subquery or view left of the join, or after it, is merged as below;
+one that is the right side is materialized.
+
 ## Automatic indexes and Bloom filters
 
 `CROSS JOIN` pins `product` first. With no index on `orders.product`, the

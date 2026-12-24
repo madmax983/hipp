@@ -178,9 +178,11 @@ fn may(c: &SelectStmt, i: usize, compound: bool, lim: bool, arena: &Arena) -> bo
     !c.distinct
         && !cte::core_is_agg(c, arena)
         && !cte::core_win(c)
-        && c.from
+        && !c
+            .from
             .iter()
-            .all(|f| !matches!(f.kind, JoinKind::Right | JoinKind::Full))
+            .skip(i)
+            .any(|f| matches!(f.kind, JoinKind::Right | JoinKind::Full))
         && c.from
             .as_slice()
             .get(i)

@@ -1193,6 +1193,17 @@ pub struct SubSource {
     /// the pin's default estimate of 1,048,576 rows.
     #[cfg(feature = "planner")]
     pub vclause: bool,
+    /// A RIGHT / FULL JOIN's right side (v0.17, `planner`): the access
+    /// path its no-match rows are read through once the join is done
+    /// (the pin's `sqlite3WhereRightJoinLoop`, a loop of its own over
+    /// the WHERE clause's terms; its probes read the sources before it
+    /// as NULL rows). `None` scans the table.
+    #[cfg(feature = "planner")]
+    pub unmatched: Option<Box<crate::xplan::IdxAccess>>,
+    /// Its rows may be NULL ones by the joins as written, whatever the
+    /// WHERE clause made of them (the pin's `EP_CanBeNull`).
+    #[cfg(feature = "planner")]
+    pub nullable: bool,
 }
 
 /// What EXPLAIN QUERY PLAN says of a FROM source (v0.16, `explain`;
@@ -2189,6 +2200,10 @@ pub(crate) fn remap_plan(p: &mut SubPlan, m: &dyn Fn(usize, bool) -> usize) {
         }
         #[cfg(feature = "expr_index")]
         if let Some(a) = &mut s.access {
+            remap_access(a, m);
+        }
+        #[cfg(feature = "planner")]
+        if let Some(a) = &mut s.unmatched {
             remap_access(a, m);
         }
         #[cfg(feature = "fts5")]
@@ -5435,6 +5450,10 @@ fn walk_plan_aggs_mut(
         // `MisusedAggregate`.)
         #[cfg(feature = "expr_index")]
         if let Some(a) = &mut s.access {
+            walk_access_aggs_mut(a, d, fold)?;
+        }
+        #[cfg(feature = "planner")]
+        if let Some(a) = &mut s.unmatched {
             walk_access_aggs_mut(a, d, fold)?;
         }
         #[cfg(feature = "fts5")]

@@ -241,6 +241,21 @@ Statements that were refused and now run:
   failed the statement. SQLite does not look at it there, and neither does
   hipp now.
 
+### RIGHT and FULL joins use indexes and SQLite's join order
+
+- The tables of a RIGHT or FULL join are searched through their indexes
+  and put in SQLite's order. Before, each was read whole, in FROM order.
+- The rows of the right side that matched nothing are read through the
+  WHERE clause's own index, as SQLite reads them.
+- A WHERE term that rejects a join's NULL rows turns RIGHT into an inner
+  join, and FULL into a LEFT, RIGHT or inner one.
+- A FROM subquery or view beside a RIGHT or FULL join is merged into the
+  query where SQLite merges it.
+- Several plans of other joins now match SQLite too: joins on a column the
+  WHERE fixes to a constant, Bloom filters on rowid lookups, joins of
+  WITHOUT ROWID tables, and the order of equal rows under ORDER BY ...
+  DESC. In `xl` (`planner`).
+
 ### Fixed: files SQLite called malformed
 
 - A WITHOUT ROWID table with a single INTEGER PRIMARY KEY column and
