@@ -638,7 +638,7 @@ justify_over = 32768
 # (+14,336 B over #9's figure).
 # -24 B (Bolt): table interior pages measure and write divider
 # varints without a per-cell allocation (bolt_overflow).
-# +15,500 B (v0.17, #55): the `pragma_tables` leaf (the pragma functions
+# +15,508 B (v0.17, #55): the `pragma_tables` leaf (the pragma functions
 # as virtual tables running nested PRAGMAs) and the `pragma_settings` leaf
 # (18 pragmas: the reversed access plans, legacy ALTER, column naming,
 # counted writes, trusted_schema). STATUS.md.
@@ -648,7 +648,9 @@ justify_over = 32768
 # +128 B (v0.17, #67): `Storage::read_only` (a write to such a database
 # is refused before it starts) and no result columns for a PRAGMA that
 # sets a value. STATUS.md.
-ratchet = 1212408
+# -64 B (v0.17, #67): a window aggregate's `finish` cannot fail the
+# statement.
+ratchet = 1212352
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768

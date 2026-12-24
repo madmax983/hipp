@@ -11,8 +11,10 @@ use std::sync::atomic::{AtomicI32, Ordering::SeqCst};
 use hipp_sqlite3::abi::*;
 use hipp_sqlite3::db::*;
 use hipp_sqlite3::exec::*;
+use hipp_sqlite3::function::*;
 use hipp_sqlite3::stmt::*;
 use hipp_sqlite3::unsupported::*;
+use hipp_sqlite3::value::*;
 
 /// A connection, closed when dropped.
 struct Db(*mut sqlite3);
@@ -103,11 +105,7 @@ fn what_the_engine_lacks_is_refused_with_a_message() {
     let some = destroyed as *mut c_void;
     // SAFETY: valid pointers; the callbacks are never called.
     unsafe {
-        let calls: [(c_int, &str); 9] = [
-            (
-                sqlite3_create_function(db.0, n, 1, 1, null, some, null, null),
-                "functions",
-            ),
+        let calls: [(c_int, &str); 7] = [
             (
                 sqlite3_create_collation(db.0, n, 1, null, some),
                 "collations",
@@ -119,7 +117,6 @@ fn what_the_engine_lacks_is_refused_with_a_message() {
                 sqlite3_rtree_geometry_callback(db.0, n, some, null),
                 "R*Tree",
             ),
-            (sqlite3_overload_function(db.0, n, 1), "functions"),
             (sqlite3_collation_needed(db.0, null, some), "collations"),
             (
                 sqlite3_autovacuum_pages(db.0, some, null, None),
@@ -129,7 +126,7 @@ fn what_the_engine_lacks_is_refused_with_a_message() {
         for (rc, _) in calls {
             assert_eq!(rc, SQLITE_ERROR);
         }
-        assert!(db.message().contains(calls[8].1), "{}", db.message());
+        assert!(db.message().contains(calls[6].1), "{}", db.message());
 
         let mut blob = some;
         let rc = sqlite3_blob_open(db.0, n, n, n, 1, 0, &raw mut blob);
@@ -145,15 +142,13 @@ fn what_the_engine_lacks_is_refused_with_a_message() {
         assert_eq!(sqlite3_backup_finish(null), SQLITE_OK);
         assert!(sqlite3_vfs_find(ptr::null()).is_null());
 
-        // The destructor runs when a function or module is refused, and
+        // The destructor runs when a module is refused, and
         // not for a collation, as `sqlite3.h` says.
         let del = Some(destroyed as unsafe extern "C" fn(*mut c_void));
-        sqlite3_create_function_v2(db.0, n, 1, 1, null, some, null, null, del);
-        sqlite3_create_window_function(db.0, n, 1, 1, null, some, some, some, some, del);
         sqlite3_create_module_v2(db.0, n, ptr::null(), null, del);
-        assert_eq!(DESTROYED.load(SeqCst), 3);
+        assert_eq!(DESTROYED.load(SeqCst), 1);
         sqlite3_create_collation_v2(db.0, n, 1, null, some, del);
-        assert_eq!(DESTROYED.load(SeqCst), 3);
+        assert_eq!(DESTROYED.load(SeqCst), 1);
     }
     assert_eq!(db.int("SELECT 1"), 1);
 }
@@ -473,4 +468,91 @@ fn deeply_nested_sql_is_an_error_and_not_a_crash() {
     let sql = format!("SELECT {}1{}", "(".repeat(5000), ")".repeat(5000));
     assert_eq!(db.exec(&sql), SQLITE_ERROR);
     assert_eq!(db.int("SELECT 1"), 1);
+}
+
+/// Uses its connection every way it should not, and returns how many of
+/// the calls were refused; its data is a statement of the connection.
+unsafe extern "C" fn meddle(ctx: *mut sqlite3_context, _: c_int, _: *mut *mut sqlite3_value) {
+    let null = ptr::null_mut();
+    // SAFETY: called by the engine; the pointers are live.
+    unsafe {
+        let db = sqlite3_context_db_handle(ctx);
+        let other = sqlite3_user_data(ctx).cast::<sqlite3_stmt>();
+        let sql = c"DELETE FROM t".as_ptr();
+        let mut s = ptr::null_mut();
+        let calls = [
+            sqlite3_exec(db, sql, None, null, ptr::null_mut()),
+            sqlite3_prepare_v2(db, sql, -1, &raw mut s, ptr::null_mut()),
+            sqlite3_step(other),
+            sqlite3_reset(other),
+            sqlite3_finalize(other),
+            sqlite3_bind_int(other, 1, 1),
+            sqlite3_close(db),
+            sqlite3_close_v2(db),
+            sqlite3_create_function(db, c"g".as_ptr(), 0, 1, null, Some(meddle), None, None),
+        ];
+        let refused = calls.iter().filter(|&&rc| rc == SQLITE_MISUSE).count();
+        assert!(s.is_null());
+        assert_eq!(sqlite3_errcode(db), SQLITE_MISUSE);
+        let m = CStr::from_ptr(sqlite3_errmsg(db)).to_string_lossy();
+        assert!(m.contains("inside an SQL function"), "{m}");
+        sqlite3_result_int(ctx, c_int::try_from(refused).unwrap_or(-1));
+    }
+}
+
+#[test]
+fn a_function_cannot_run_sql_on_its_connection() {
+    let db = Db::open(":memory:");
+    db.exec("CREATE TABLE t(a); INSERT INTO t VALUES(1), (2)");
+    let other = db.prepare("SELECT a FROM t WHERE a > ?");
+    // SAFETY: valid pointers.
+    unsafe {
+        let rc = sqlite3_create_function(
+            db.0,
+            c"meddle".as_ptr(),
+            0,
+            1,
+            other.cast(),
+            Some(meddle),
+            None,
+            None,
+        );
+        assert_eq!(rc, SQLITE_OK);
+        assert_eq!(db.int("SELECT meddle() + a FROM t"), 10);
+        // Everything still works, the other statement too.
+        assert_eq!(db.int("SELECT count(*) FROM t"), 2);
+        assert_eq!(sqlite3_bind_int(other, 1, 1), SQLITE_OK);
+        assert_eq!(sqlite3_step(other), SQLITE_ROW);
+        assert_eq!(sqlite3_column_int(other, 0), 2);
+        assert_eq!(sqlite3_finalize(other), SQLITE_OK);
+    }
+}
+
+unsafe extern "C" fn seven(ctx: *mut sqlite3_context, _: c_int, _: *mut *mut sqlite3_value) {
+    // SAFETY: called by the engine.
+    unsafe { sqlite3_result_int(ctx, 7) }
+}
+
+#[test]
+fn functions_outlive_the_database_they_were_registered_on() {
+    let db = Db::open(":memory:");
+    let null = ptr::null_mut();
+    // SAFETY: valid pointers.
+    unsafe {
+        // (Before the engine has opened anything, and after.)
+        for name in [c"early", c"late"] {
+            let rc =
+                sqlite3_create_function(db.0, name.as_ptr(), 0, 1, null, Some(seven), None, None);
+            assert_eq!(rc, SQLITE_OK);
+            assert_eq!(db.int("SELECT early()"), 7);
+        }
+        let rc = sqlite3_deserialize(db.0, ptr::null(), ptr::null_mut(), 0, 0, 0);
+        assert_eq!(rc, SQLITE_OK);
+        assert_eq!(db.int("SELECT early() + late()"), 14);
+        // A name that is not UTF-8 is refused, with a message.
+        let bad = c"\xff".as_ptr();
+        let rc = sqlite3_create_function(db.0, bad, 0, 1, null, Some(seven), None, None);
+        assert_eq!(rc, SQLITE_ERROR);
+        assert_eq!(db.message(), "the name is not valid UTF-8");
+    }
 }

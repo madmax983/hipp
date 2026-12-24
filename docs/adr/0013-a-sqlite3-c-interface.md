@@ -65,6 +65,12 @@ flowchart LR
   cannot be defined in stable Rust. One C file (`csrc/variadic.c`) reads
   their arguments into an array. It needs a C compiler and the `cc` build
   dependency, in this crate only.
+- **Functions** are kept with the C connection and given to the engine each
+  time it opens its own, so registering one does not read the file. While the
+  engine runs, a flag outside the connection's state turns away every call
+  that would touch that state: the engine has it, and a second reference
+  would be undefined behaviour. What a function may read (the counters, the
+  limits) is copied out before the engine starts.
 - **Opening is lazy**, as in SQLite: the file is created at once and read
   on first use, so a file that is not a database fails in the first
   statement.
@@ -75,7 +81,8 @@ flowchart LR
 
 | Missing | What a program sees |
 |---|---|
-| Application-defined functions, collations | `sqlite3_create_function*()`, `sqlite3_create_collation*()` fail (the engine has functions since ADR 0010: connecting them is the next step) |
+| Application-defined collations | `sqlite3_create_collation*()` fail (to be connected when the engine has them) |
+| SQL on a connection from inside a function it runs | the call returns `SQLITE_MISUSE`; reading counters, limits and client data works |
 | Update, commit, rollback and WAL hooks | not exported |
 | Online backup, incremental blob I/O | `sqlite3_backup_init()` returns null, `sqlite3_blob_open()` fails |
 | Virtual tables in C, extensions, authorizers, VFSes, custom allocators | registering one fails |
@@ -94,11 +101,21 @@ Smaller differences:
   something does so when stepped.
 - Alternating between statements prepares each again: a loop over two
   statements costs more than it does in SQLite.
+- Of a function's arguments, `sqlite3_value_frombind()` is always 0, and one
+  bound with `sqlite3_bind_pointer()` is a plain NULL.
+  `sqlite3_result_pointer()` returns NULL too.
+- `sqlite3_set_auxdata()` keeps its data until the call ends, not for the
+  next row.
+- A function is registered for every text encoding at once, the last
+  registration winning; SQLite keeps one for each encoding.
+- When clean-up runs (`xFinal` of a statement that failed, destructors) can
+  differ. SQLite does not promise it.
 - SQL text that is not valid UTF-8 is refused.
 - `sqlite3_limit()` enforces the length, SQL length and variable number
   limits. The others are kept and reported only.
 - `sqlite3_db_config()` accepts the settings hipp already has, and turns
-  foreign keys, legacy ALTER TABLE and a trusted schema on or off; changing another is an error.
+  foreign keys, legacy ALTER TABLE and a trusted schema on or off; changing
+  another is an error.
 - Memory counters cover `sqlite3_malloc()`, not the engine's own memory.
 - After a failed prepare, the tail pointer is past the statement rather than
   at the token that failed.
@@ -118,9 +135,9 @@ Smaller differences:
 
 - hipp can stand in for `libsqlite3` in programs that stay within the table
   above. Ubuntu's own Python runs on it unchanged: of the 466 tests of
-  Python 3.12's `sqlite3` module, 330 pass and 3 are skipped. Of the 133 that
-  fail, 131 need a feature in the table, one needed `PRAGMA count_changes`
-  (the engine has it since), and one needs FTS4 (it fails on the compared
-  SQLite build too).
+  Python 3.12's `sqlite3` module, 384 pass and 5 are skipped. Of the 77 that
+  fail, 74 need a feature in the table, one needed `PRAGMA count_changes`
+  (the engine has it since), one sets `SQLITE_LIMIT_FUNCTION_ARG`, and one
+  needs FTS4 (it fails on the compared SQLite build too).
 - Each engine feature that SQLite exposes through C now has a second half: its
   entry points here and a probe.
