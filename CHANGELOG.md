@@ -87,6 +87,19 @@ All notable changes to hipp. Versions follow the milestones in
   order.
 - New `ResultCode::from_raw`.
 
+### Application-defined collations (issue #67, ADR 0014)
+
+- With `functions`: `Connection::create_collation` defines a collating
+  sequence as a Rust closure over two UTF-8 strings, and
+  `remove_collation` removes it. Columns, indexes, `COLLATE`, ORDER BY,
+  GROUP BY, DISTINCT, compounds, `REINDEX name` and `PRAGMA collation_list`
+  use it as SQLite does, in main, TEMP and attached databases.
+- A file whose tables name an application's collation can now be read and
+  written once the collation is defined. Without it such a table is still
+  refused.
+- With `functions`, "no such collation sequence" names the collation where
+  the statement does.
+
 ### Performance: table interior pages are written without a per-cell allocation
 
 - Rewriting a table B-tree interior page (on every leaf split) used to

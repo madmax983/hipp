@@ -233,7 +233,7 @@ impl<S: Storage> Connection<S> {
             }
             Some(_) => {}
             None => {
-                if let Some(c) = Coll::named(n) {
+                if let Some(c) = Coll::lookup(n, arena) {
                     return Ok(Reindex::Coll(c));
                 }
             }

@@ -99,6 +99,9 @@ pub(crate) struct Notes {
     /// the same way.
     #[cfg(feature = "functions")]
     pub(crate) functions: crate::function::Registry,
+    /// The application-defined collations, likewise.
+    #[cfg(feature = "functions")]
+    pub(crate) collations: crate::collation::Collations,
 }
 
 #[derive(Default)]
@@ -302,12 +305,14 @@ impl Notes {
         }
     }
 
-    /// The names resolved from here on are a schema object's, though
-    /// they lie in the text being prepared (`Notes::in_schema`).
+    /// `text`, when it lies in the text being prepared, is a schema
+    /// object's: so are the names resolved from here on, though they lie
+    /// there (`Notes::in_schema`).
     #[cfg(all(feature = "functions", feature = "error_text"))]
-    pub(crate) fn set_rule(&self) {
+    pub(crate) fn set_rule(&self, text: &[u8]) {
+        let within = self.text_before(text).is_some();
         if let Ok(mut i) = self.inner.try_borrow_mut() {
-            i.rule = true;
+            i.rule |= within;
         }
     }
 

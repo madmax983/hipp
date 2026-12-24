@@ -1308,17 +1308,17 @@ impl<'a> Parser<'a> {
             .map(|t| t.tok);
         match t {
             Some(Tok::Ident(h, _)) | Some(Tok::Text(h)) => {
-                let n = handle_bytes(self.arena, h);
                 // (An expression's keeps this note for where its unknown
                 // collation is looked up: `Coll::Unknown`.)
-                Coll::named(n).ok_or_else(|| {
-                    crate::error::says!(
-                        self.arena,
-                        UnknownCollation,
-                        "no such collation sequence: {}",
-                        crate::error::Nm(n)
-                    )
-                })
+                let name = handle_bytes(self.arena, h);
+                let c = Coll::lookup(name, self.arena);
+                let kind = crate::error::SchemaKind::UnknownCollation;
+                #[cfg(any(feature = "functions", feature = "error_text"))]
+                if c.is_none() {
+                    self.arena
+                        .note(kind, &[b"no such collation sequence: ", name]);
+                }
+                c.ok_or(Error::Schema { kind })
             }
             _ => Err(perr(self.cur().offset, ParseKind::UnexpectedToken)),
         }

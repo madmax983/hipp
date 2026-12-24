@@ -1,0 +1,277 @@
+# operators
+< rev rev
+< len len
+SELECT 'a' COLLATE nosuch
+SELECT 'a' = 'b' COLLATE nosuch
+SELECT x FROM (SELECT 'a' x) ORDER BY x COLLATE nosuch
+SELECT 'a' < 'b' COLLATE rev, 'a' < 'b' COLLATE REV, 'a' < 'b' COLLATE "rev"
+SELECT 'ab' = 'cd' COLLATE len, 'ab' IS 'cd' COLLATE len, 'ab' <> 'cd' COLLATE len
+SELECT max('a', 'b' COLLATE rev), min('a' COLLATE rev, 'b')
+SELECT nullif('ab', 'cd' COLLATE len)
+SELECT 'ab' COLLATE len IN ('cd', 'x'), 'ab' COLLATE len BETWEEN 'x' AND 'yy'
+SELECT CASE 'ab' COLLATE len WHEN 'c' THEN 1 WHEN 'cd' THEN 2 END
+SELECT 1 < 2 COLLATE rev, x'01' < x'02' COLLATE rev, 1 < 'a' COLLATE rev, NULL = 'a' COLLATE rev
+SELECT 'é' = 'xy' COLLATE len, 'é' = 'x' COLLATE len
+SELECT 'abc' COLLATE rev LIKE 'ABC'
+# columns
+< rev rev
+< len len
+CREATE TABLE t(a TEXT COLLATE rev, b TEXT COLLATE len, c)
+INSERT INTO t VALUES('a', 'xx', 'p'), ('b', 'y', 'q'), ('c', 'zz', 'r'), (5, NULL, 1), (NULL, x'00', 'q')
+SELECT a FROM t ORDER BY a
+SELECT a FROM t ORDER BY a DESC
+SELECT a FROM t ORDER BY a COLLATE binary
+SELECT count(*), b FROM t GROUP BY b
+SELECT DISTINCT b FROM t
+SELECT max(a), min(a) FROM t
+SELECT count(DISTINCT b), group_concat(a ORDER BY a) FROM t
+SELECT a FROM t WHERE a < 'b'
+SELECT a FROM t WHERE 'b' > a
+SELECT a FROM t WHERE b = 'qq'
+SELECT a FROM t WHERE a IN ('a', 'c') ORDER BY a
+SELECT a FROM t WHERE a BETWEEN 'c' AND 'b'
+SELECT a FROM t WHERE a LIKE 'A%'
+SELECT a FROM t UNION SELECT 'z' ORDER BY 1
+SELECT b FROM t INTERSECT SELECT 'qq'
+SELECT b FROM t EXCEPT SELECT 'qq'
+SELECT group_concat(a) OVER (ORDER BY a) FROM t
+SELECT b, row_number() OVER (PARTITION BY b ORDER BY a) FROM t
+SELECT x.a, y.a FROM t x JOIN t y ON x.b = y.b ORDER BY x.a, y.a
+SELECT a FROM t WHERE b IN (SELECT 'qq') ORDER BY a
+SELECT a FROM (SELECT a, b FROM t) WHERE a > 'b'
+SELECT upper(a) FROM t WHERE (a COLLATE len) = 'z' ORDER BY a
+WITH q AS (SELECT a FROM t) SELECT * FROM q ORDER BY a LIMIT 2
+PRAGMA index_list(t)
+# indexes
+< rev rev
+< len len
+CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT COLLATE rev, b TEXT COLLATE len, c)
+INSERT INTO t(a, b, c) VALUES('a', 'xx', 'p'), ('b', 'y', 'q'), ('c', 'zzz', 'r')
+CREATE INDEX ta ON t(a)
+CREATE UNIQUE INDEX tb ON t(b)
+CREATE INDEX tc ON t(c COLLATE rev DESC)
+CREATE INDEX te ON t(lower(c) COLLATE len) WHERE a < 'a'
+SELECT a FROM t WHERE a < 'b'
+SELECT a FROM t WHERE a >= 'b' ORDER BY a
+SELECT a FROM t WHERE a = 'b'
+SELECT a FROM t WHERE a = 'b' COLLATE binary
+EXPLAIN QUERY PLAN SELECT a FROM t WHERE a < 'b'
+EXPLAIN QUERY PLAN SELECT a FROM t WHERE a < 'b' COLLATE binary
+EXPLAIN QUERY PLAN SELECT c FROM t ORDER BY c COLLATE rev
+EXPLAIN QUERY PLAN SELECT c FROM t ORDER BY c
+SELECT c FROM t ORDER BY c COLLATE rev
+SELECT id FROM t WHERE b = 'q'
+INSERT INTO t(b) VALUES('qqq')
+INSERT OR REPLACE INTO t(a, b) VALUES('d', 'www')
+INSERT INTO t(a, b) VALUES('e', 'mm') ON CONFLICT(b) DO UPDATE SET a = 'f'
+SELECT * FROM t ORDER BY id
+UPDATE t SET a = a || '1' WHERE a < 'd'
+DELETE FROM t WHERE a = 'd'
+SELECT a FROM t ORDER BY a
+PRAGMA integrity_check
+PRAGMA index_xinfo(tc)
+REINDEX rev
+REINDEX
+VACUUM
+ANALYZE
+PRAGMA integrity_check
+SELECT min(a), max(a) FROM t
+CREATE TABLE w(k TEXT COLLATE rev PRIMARY KEY, v) WITHOUT ROWID
+INSERT INTO w VALUES('a', 1), ('c', 2), ('b', 3)
+SELECT * FROM w
+SELECT * FROM w WHERE k > 'b'
+INSERT OR IGNORE INTO w VALUES('b', 4)
+SELECT count(*) FROM w
+CREATE TABLE p(k TEXT COLLATE len PRIMARY KEY)
+INSERT INTO p VALUES('aa')
+INSERT OR IGNORE INTO p VALUES('bb')
+SELECT * FROM p
+CREATE TABLE ck(x COLLATE len CHECK (x <> 'ab'))
+INSERT INTO ck VALUES('cd')
+INSERT INTO ck VALUES('cde')
+CREATE TABLE g(x COLLATE len, y AS (x = 'ab'))
+INSERT INTO g(x) VALUES('cd'), ('c')
+SELECT * FROM g
+ALTER TABLE t RENAME COLUMN a TO aa
+ALTER TABLE t ADD COLUMN d TEXT COLLATE rev
+SELECT aa FROM t ORDER BY aa
+ALTER TABLE t ADD COLUMN e TEXT COLLATE nosuch
+# not defined
+< rev rev
+CREATE TABLE t(a TEXT COLLATE rev, c)
+CREATE INDEX ta ON t(a)
+INSERT INTO t VALUES('a', 1), ('b', 2)
+CREATE TABLE o(x)
+INSERT INTO o VALUES(1)
+~
+SELECT x FROM o
+SELECT a FROM t ORDER BY a
+SELECT a FROM t WHERE a < 'b'
+INSERT INTO t VALUES('d', 1)
+DELETE FROM t WHERE rowid = 1
+SELECT max(a) FROM t
+CREATE INDEX q ON t(a)
+CREATE TABLE z(a COLLATE foo)
+CREATE INDEX oi ON o(x COLLATE foo)
+< rev rev
+SELECT a, c FROM t ORDER BY a
+INSERT INTO t VALUES('d', 2)
+SELECT a, c FROM t WHERE a < 'b'
+PRAGMA integrity_check
+> rev
+SELECT a FROM t ORDER BY a
+INSERT INTO t VALUES('e', 1)
+> rev
+> never
+< rev rev
+DROP TABLE t
+SELECT 'a' < 'b' COLLATE rev
+# replaced
+< mine rev
+CREATE TABLE t(a COLLATE mine)
+INSERT INTO t VALUES('a'), ('b'), ('cc')
+CREATE INDEX ta ON t(a)
+SELECT a FROM t ORDER BY a
+< mine len
+PRAGMA integrity_check
+REINDEX mine
+PRAGMA integrity_check
+SELECT a FROM t WHERE a = 'zz'
+# NOCASE replaced
+CREATE TABLE t(a COLLATE nocase)
+INSERT INTO t VALUES('a'), ('b'), ('A')
+SELECT * FROM t ORDER BY a
+< nocase rev
+SELECT * FROM t ORDER BY a
+SELECT 'a' = 'A' COLLATE nocase
+SELECT 'abc' LIKE 'ABC'
+# other databases
+< len len
+< rev rev
+ATTACH ':memory:' AS aux
+CREATE TABLE aux.t(a COLLATE rev, b COLLATE len UNIQUE)
+INSERT INTO aux.t VALUES('a', 'x'), ('b', 'xx')
+INSERT INTO aux.t VALUES('a', 'y')
+SELECT a FROM aux.t ORDER BY a
+CREATE TEMP TABLE s(a COLLATE rev)
+INSERT INTO s SELECT a FROM aux.t
+SELECT a FROM s ORDER BY a
+SELECT s.a, t.a FROM s JOIN aux.t t ON s.a < t.a
+< rev fold
+SELECT a FROM aux.t ORDER BY a DESC
+SELECT a FROM s WHERE a = 'A'
+CREATE TABLE m(x COLLATE len)
+INSERT INTO m VALUES('q')
+SELECT x FROM m WHERE x IN (SELECT b FROM aux.t)
+# triggers, views, foreign keys
+< fold fold
+< len len
+PRAGMA foreign_keys = ON
+CREATE TABLE p(k TEXT COLLATE fold PRIMARY KEY)
+CREATE TABLE c(k REFERENCES p ON UPDATE CASCADE)
+INSERT INTO p VALUES('Ab')
+INSERT INTO c VALUES('aB')
+INSERT INTO c VALUES('zz')
+UPDATE p SET k = 'Cd'
+SELECT * FROM c
+DELETE FROM p
+CREATE TABLE log(m)
+CREATE TRIGGER tr AFTER INSERT ON p WHEN new.k = 'NEW' BEGIN INSERT INTO log VALUES(new.k = 'nEw'); END
+INSERT INTO p VALUES('new')
+SELECT * FROM log
+CREATE TEMP TRIGGER tt AFTER INSERT ON p BEGIN INSERT INTO log VALUES('t' || (new.k = 'OTHER')); END
+INSERT INTO p VALUES('other')
+SELECT * FROM log
+CREATE VIEW v AS SELECT k FROM p ORDER BY k COLLATE len, k
+SELECT * FROM v
+SELECT * FROM v WHERE k = 'OTHER'
+CREATE TABLE n AS SELECT k FROM p
+SELECT k FROM n WHERE k = 'OTHER'
+# UTF-16
+PRAGMA encoding = 'UTF-16le'
+< len len
+< num num
+CREATE TABLE t(a TEXT COLLATE len, n TEXT COLLATE num)
+CREATE INDEX tn ON t(n)
+INSERT INTO t VALUES('é', 'v10'), ('xy', 'v9'), ('zzz', 'v100')
+SELECT n FROM t ORDER BY n
+SELECT a FROM t WHERE a = 'q'
+SELECT n FROM t WHERE n > 'w9'
+PRAGMA integrity_check
+# stored schemas read again
+< rev rev
+CREATE TABLE t(a TEXT COLLATE rev PRIMARY KEY, b, c DEFAULT 7, UNIQUE(b COLLATE rev))
+INSERT INTO t VALUES('a', 1, 'x'), ('b', 2, 'y')
+CREATE TABLE w(a TEXT COLLATE rev PRIMARY KEY, b REFERENCES t, UNIQUE(b COLLATE rev)) WITHOUT ROWID
+CREATE INDEX ti ON t(c COLLATE rev, a || 'x' COLLATE rev) WHERE a > 'x' COLLATE rev
+CREATE TABLE g(a COLLATE rev CHECK(a < 'x'), b AS (a < 'm') STORED, c AS (a < 'm'), n COLLATE rev NOT NULL DEFAULT 'q')
+INSERT INTO g(a) VALUES('y'), ('z')
+SELECT * FROM g
+PRAGMA table_info(t)
+PRAGMA table_xinfo(g)
+PRAGMA index_list(t)
+PRAGMA index_list(w)
+PRAGMA index_xinfo(ti)
+PRAGMA foreign_key_list(w)
+PRAGMA foreign_key_check
+PRAGMA integrity_check
+PRAGMA quick_check
+ALTER TABLE t ADD COLUMN d COLLATE rev DEFAULT 'dd'
+ALTER TABLE t ADD COLUMN e COLLATE rev CHECK(e < 'x')
+ALTER TABLE t RENAME COLUMN b TO bb
+ALTER TABLE g RENAME COLUMN a TO aa
+ALTER TABLE t RENAME TO tt
+ALTER TABLE tt DROP COLUMN d
+SELECT sql FROM sqlite_schema
+PRAGMA table_info(tt)
+VACUUM
+SELECT * FROM tt ORDER BY a
+ANALYZE
+REINDEX rev
+CREATE TEMP TABLE tm(a COLLATE rev PRIMARY KEY, b)
+PRAGMA table_info(tm)
+ALTER TABLE tm RENAME COLUMN b TO c
+CREATE TEMP TRIGGER tg AFTER INSERT ON tt WHEN new.a < 'm' BEGIN INSERT INTO tm VALUES(new.a, 1); END
+INSERT INTO tt(a, bb) VALUES('p', 7)
+SELECT * FROM tm
+ATTACH ':memory:' AS x
+CREATE TABLE x.y(a COLLATE rev PRIMARY KEY, b)
+INSERT INTO x.y SELECT a, bb FROM tt
+SELECT * FROM x.y ORDER BY a
+PRAGMA x.table_info(y)
+ALTER TABLE x.y ADD COLUMN c COLLATE rev
+PRAGMA x.integrity_check
+CREATE TABLE cc AS SELECT a FROM tt
+SELECT sql FROM sqlite_schema WHERE name = 'cc'
+# foreign keys on such tables
+< rev rev
+< fold fold
+PRAGMA foreign_keys = ON
+CREATE TABLE p(k TEXT PRIMARY KEY, n COLLATE rev)
+CREATE TABLE c(k TEXT COLLATE fold REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, m COLLATE rev)
+CREATE TABLE d(k COLLATE rev REFERENCES p ON DELETE SET NULL)
+CREATE TABLE q(x COLLATE rev PRIMARY KEY, y COLLATE fold REFERENCES q)
+INSERT INTO p VALUES('a', 1), ('b', 2), ('c', 3), ('e', 5)
+INSERT INTO c VALUES('a', 1), ('b', 2)
+INSERT INTO c VALUES('A', 1)
+INSERT INTO c VALUES('z', 1)
+INSERT INTO d VALUES('c'), ('e')
+INSERT INTO d VALUES('z')
+INSERT INTO q VALUES('r', 'r'), ('s', 'r')
+INSERT INTO q VALUES('t', 'u')
+UPDATE q SET y = 'n'
+DELETE FROM p WHERE k = 'a'
+DELETE FROM p WHERE k = 'c'
+UPDATE p SET k = 'bb' WHERE k = 'b'
+SELECT * FROM c
+SELECT * FROM d
+DELETE FROM q WHERE x = 'r'
+PRAGMA foreign_key_list(c)
+PRAGMA foreign_key_list(q)
+PRAGMA foreign_key_check
+PRAGMA foreign_keys = OFF
+INSERT INTO c VALUES('zz', 1)
+INSERT INTO q VALUES('zz', 'yy')
+PRAGMA foreign_key_check
+PRAGMA foreign_key_check(c)
+DROP TABLE p

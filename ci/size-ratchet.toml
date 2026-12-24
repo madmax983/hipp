@@ -227,6 +227,7 @@ justify_over = 4096
 # -264 B (v0.17, #67): `Storage::read_only` (a write to such a database
 # is refused before it starts) and no result columns for a PRAGMA that
 # sets a value. The step's write check, regrouped, is smaller. STATUS.md.
+# +48 B (v0.17, #67 collations): layout.
 # +176 B (v0.17, rest of #54): `REINDEX nosuch.x` names the unknown
 # database's error; the rest is codegen around sites whose texts
 # compile out without `error_text`.
@@ -446,6 +447,7 @@ justify_over = 16384
 # +184 B (v0.17, #67): `Storage::read_only` (a write to such a database
 # is refused before it starts) and no result columns for a PRAGMA that
 # sets a value. STATUS.md.
+# +112 B (v0.17, #67 collations): layout.
 # +580 B (v0.17, rest of #54): a trigger ON a table of an unknown
 # database is refused rather than stored (the ATTACH router now tells
 # which database a statement names), an FTS5 NEAR distance given as a
@@ -649,6 +651,8 @@ justify_over = 32768
 # sets a value. STATUS.md.
 # -64 B (v0.17, #67): a window aggregate's `finish` cannot fail the
 # statement.
+# +7,064 B (v0.17, #67): application-defined collations (`Coll::User`,
+# the closure slots, the schema read again after a change; ADR 0014).
 # +48,652 B (v0.17, rest of #54): the `error_text` leaf, the pin's text
 # and offset for every error (over 200 format strings and their calls,
 # the FTS5 and ALTER wordings, offsets in routed statements).

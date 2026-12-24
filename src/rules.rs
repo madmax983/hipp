@@ -661,7 +661,7 @@ pub(crate) fn parse_rule<E>(text: &[u8], arena: &Arena, lim: Limits) -> Result<E
     if arena.holds(text) {
         #[cfg(feature = "functions")]
         if let Some(n) = arena.functions() {
-            n.set_rule();
+            n.set_rule(text);
         }
         return parse_expr_text::<E>(text, arena, lim);
     }
