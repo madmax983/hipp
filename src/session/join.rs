@@ -128,6 +128,26 @@ pub(crate) fn auto_sort(
     enc: crate::record::TextEnc,
 ) {
     crate::arena::sort_by(rows, &mut |a, b| auto_cmp(a, b, ai, enc));
+    // (Read backwards, `PRAGMA reverse_unordered_selects`: each key's
+    // rows are, and the keys are only ever looked up.)
+    #[cfg(feature = "pragma_settings")]
+    if ai.reverse {
+        let same = |a: &(AVec<OwnedValue>, Option<i64>), b: &(AVec<OwnedValue>, Option<i64>)| {
+            ai.keys.iter().all(|k| {
+                let at = |r: &(AVec<OwnedValue>, Option<i64>)| {
+                    r.0.as_slice()
+                        .get(k.col)
+                        .cloned()
+                        .unwrap_or(OwnedValue::Null)
+                };
+                crate::record::compare_coll_in(&at(a).as_value(), &at(b).as_value(), k.coll, enc)
+                    == core::cmp::Ordering::Equal
+            })
+        };
+        for run in rows.chunk_by_mut(same) {
+            run.reverse();
+        }
+    }
 }
 
 /// The span of `rows` (in automatic-index order) whose key equals
@@ -1255,6 +1275,15 @@ impl<S: Storage> Connection<S> {
         out
     }
 
+    /// `PRAGMA automatic_index` (leaf `pragma_settings`; on without
+    /// it).
+    fn auto_index_on(&self) -> bool {
+        #[cfg(feature = "pragma_settings")]
+        return self.setting(settings::Flag::AutomaticIndex);
+        #[cfg(not(feature = "pragma_settings"))]
+        true
+    }
+
     /// Plan a SELECT core's join in the pin's order (v0.17,
     /// `planner`; see the module comment). False when the core is
     /// not such a join: the caller plans its sources one by one in
@@ -1817,6 +1846,7 @@ impl<S: Storage> Connection<S> {
                 semi: sp.exists,
                 // (Not over a correlated subquery: `isCorrelated`.)
                 auto_ok: sp.hint == crate::query::Hint::Any
+                    && self.auto_index_on()
                     && sp.derived.as_deref().is_none_or(|d| d.uncorrelated),
                 // (Each subquery is a table of its own to the star-query
                 // test.)
@@ -2054,6 +2084,19 @@ impl<S: Storage> Connection<S> {
             {
                 d.backwards = reverse;
             }
+            // `PRAGMA reverse_unordered_selects`.
+            #[cfg(feature = "pragma_settings")]
+            let flip = order.is_empty() && !mm && self.setting(settings::Flag::ReverseUnordered);
+            // (A subquery's own turn: `reverse_subqueries`.)
+            #[cfg(feature = "pragma_settings")]
+            let flip = flip
+                && (jl.auto
+                    || sources
+                        .as_slice()
+                        .get(i)
+                        .is_some_and(|s| s.derived.is_none()));
+            #[cfg(feature = "pragma_settings")]
+            let reverse = reverse || flip;
             // A MULTI-INDEX OR loop (v0.17, `planner`): each branch
             // planned on the table alone, the sources before it given.
             let or_acc = jl.l.or.and_then(|k| js.ors.as_slice().get(k)).map(|info| {
@@ -2225,6 +2268,13 @@ impl<S: Storage> Connection<S> {
                 #[cfg(feature = "explain")]
                 {
                     a.eqp.1 = false;
+                }
+            }
+            #[cfg(feature = "pragma_settings")]
+            if flip && let Some(a) = acc.as_mut() {
+                xindex::reverse_all(a);
+                if let Some(ai) = a.auto.as_deref_mut() {
+                    ai.reverse = true;
                 }
             }
             if pos == 0
@@ -2425,7 +2475,11 @@ impl<S: Storage> Connection<S> {
                     }
                 }
             }
-            sp.access = accs.as_mut_slice().get_mut(*i).and_then(Option::take);
+            let acc = accs.as_mut_slice().get_mut(*i).and_then(Option::take);
+            // (A subquery keeps the turn `reverse_subqueries` gave it.)
+            if acc.is_some() || sp.derived.is_none() {
+                sp.access = acc;
+            }
             if let Some(a) = sp.access.as_mut() {
                 remap_access(a, &map);
             }

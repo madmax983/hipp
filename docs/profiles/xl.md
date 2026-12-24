@@ -23,6 +23,8 @@ xl is [max](max.md) plus the five leaves that do not fit max's 1 MiB
 | `fts5_delete` | FTS5 deletes on `contentless_delete=1` tables (tombstone pages) and `secure-delete` |
 | `fts4` | FTS3 and FTS4 full-text search, with SQLite's shadow tables, plus the `fts4aux` and `fts3tokenize` modules |
 | `temp_triggers` | TEMP triggers on main tables: bodies that write main, TEMP and attached tables, undone together, committed through one super-journal |
+| `pragma_tables` | the `pragma_*` functions as table sources: joined to other tables, `arg` and `schema` as hidden columns, `pragma_foreign_key_check` and `temp.pragma_*` |
+| `pragma_settings` | the settings pragmas max refuses: `trusted_schema`, `count_changes`, `reverse_unordered_selects`, `automatic_index`, `legacy_alter_table`, `full_column_names` / `short_column_names`, `default_cache_size` and the stored-only ones |
 | `nested_from` | parenthesised joins in a FROM clause: `a LEFT JOIN (b JOIN c USING (id)) ON ...`, `(a, b)`, `(t) AS x`, nested to any depth |
 | `json_constraints` | `FROM json_each WHERE json = X`: the JSON table-valued functions take their arguments from constraints on their hidden columns |
 | `functions` | SQL functions the application defines: scalar, aggregate and window ones, in place of a built-in one if it likes, the REGEXP operator, and collating sequences |
@@ -479,6 +481,79 @@ alias after the parentheses when there is one (`q.carrier`, though not
 `q.*`, which SQLite refuses too). `*` shows their columns, and a USING or NATURAL column once, as without the
 parentheses. Without `nested_from` (in max) a parenthesis in a FROM clause
 may hold only a SELECT, VALUES or WITH; a join in one is a parse error.
+
+## Pragma functions as tables (`pragma_tables`)
+
+A `pragma_*` function reads its argument from another table of the query,
+from a call argument, or from a term on its hidden `arg` column:
+
+```sql
+CREATE TABLE writer (id INTEGER PRIMARY KEY, name TEXT);
+CREATE TABLE book (id INTEGER PRIMARY KEY, title TEXT, writer REFERENCES writer);
+INSERT INTO book VALUES (1, 'Dune', 9);
+```
+
+```text
+sqlite> SELECT m.name, group_concat(c.name) FROM sqlite_schema m JOIN pragma_table_info(m.name) c WHERE m.name IN ('writer', 'book') GROUP BY m.name
+book|id,title,writer
+writer|id,name
+sqlite> SELECT name FROM pragma_table_info WHERE arg = 'writer'
+id
+name
+sqlite> SELECT "table", parent FROM pragma_foreign_key_check
+book|writer
+```
+
+Without `pragma_tables` (in max) a pragma function takes constant arguments
+only.
+
+## Settings pragmas (`pragma_settings`)
+
+`trusted_schema` off refuses a view, trigger, CHECK or DEFAULT that uses a
+function or virtual table SQLite does not mark innocuous, or an
+application's function registered without `INNOCUOUS`. `dbstat` is
+refused there whatever the setting. The library starts with it on and the
+CLI with it off, as SQLite's do:
+
+```sql
+CREATE VIEW writer_columns AS SELECT name FROM pragma_table_info('writer');
+```
+
+```text
+sqlite> SELECT * FROM writer_columns
+id
+name
+sqlite> PRAGMA trusted_schema = OFF
+sqlite> SELECT * FROM writer_columns
+Error: Schema { kind: UnsafeVirtualTable }
+```
+
+`count_changes` makes a top-level INSERT, UPDATE or DELETE return its row
+count, and `reverse_unordered_selects` turns every loop round that no ORDER
+BY fixes, to find queries that rely on an order they never asked for:
+
+```text
+sqlite> PRAGMA count_changes = ON
+sqlite> INSERT INTO writer VALUES (1, 'Ann'), (2, 'Bob')
+2
+sqlite> PRAGMA count_changes = OFF
+sqlite> PRAGMA reverse_unordered_selects = ON
+sqlite> SELECT name FROM writer
+Bob
+Ann
+```
+
+`automatic_index` off plans no automatic index. `legacy_alter_table` leaves
+other objects' text alone when a table is renamed. `full_column_names` and
+`short_column_names` name result columns. `default_cache_size` is stored in
+the file header.
+
+These are stored and reported as SQLite reports them, but change nothing in
+hipp: `cache_spill`, `checkpoint_fullfsync`, `empty_result_callbacks`,
+`fullfsync`, `hard_heap_limit`, `read_uncommitted`, `soft_heap_limit`,
+`temp_store_directory` (TEMP databases are in memory) and `threads`
+(always 0). The heap limits do not limit the heap: use the limits in
+`Config`. They are per connection here, and per process in SQLite.
 
 ## Application-defined functions (`functions`)
 

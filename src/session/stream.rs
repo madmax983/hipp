@@ -1015,7 +1015,12 @@ impl<S: Storage> Statement<'_, S> {
         if lv.cache.is_none() {
             let rows = if let Some(dp) = sp.derived.as_deref() {
                 #[cfg(feature = "planner")]
-                let need = need.filter(|_| !dp.backwards);
+                let back = dp.backwards;
+                #[cfg(not(feature = "planner"))]
+                let back = false;
+                #[cfg(feature = "pragma_settings")]
+                let back = back || super::xindex::flipped(sp);
+                let need = if back { None } else { need };
                 let inner = if dp.mat != 0 {
                     self.shared_rows(dp, &RowData::empty(), need).await?
                 } else {
@@ -1026,8 +1031,7 @@ impl<S: Storage> Statement<'_, S> {
                     crate::rules::real_row(r.as_mut_slice(), dp.real_cols.as_slice());
                     rows.push((r, None));
                 }
-                #[cfg(feature = "planner")]
-                if dp.backwards {
+                if back {
                     rows.as_mut_slice().reverse();
                 }
                 Some(rows)

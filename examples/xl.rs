@@ -17,6 +17,10 @@
 //! - `json_constraints`: `FROM json_each WHERE json = ...`, the call's
 //!   arguments given by constraints on its hidden columns.
 //! - `nested_from`: parenthesised joins in a FROM clause.
+//! - `pragma_tables`: the `pragma_*` functions as table sources, joined
+//!   to other tables.
+//! - `pragma_settings`: `trusted_schema`, `count_changes`,
+//!   `reverse_unordered_selects` and the other settings pragmas.
 //! - `functions`: SQL functions the application defines: scalar,
 //!   aggregate and window ones, the REGEXP operator, collations.
 //!
@@ -64,6 +68,7 @@ fn main() {
         fts4(&mut db).await;
         temp_triggers(&mut db).await;
         json_constraints(&mut db).await;
+        pragmas(&mut db).await;
         functions(&mut db).await;
     });
     println!("\nxl: ok");
@@ -763,4 +768,57 @@ async fn functions(db: &mut Db) {
         &["v10", "v100"],
     )
     .await;
+}
+
+async fn pragmas(db: &mut Db) {
+    section("Pragma functions as tables (feature `pragma_tables`)");
+    exec_all(
+        db,
+        &[
+            "CREATE TABLE writer (id INTEGER PRIMARY KEY, name TEXT)",
+            "CREATE TABLE book (id INTEGER PRIMARY KEY, title TEXT, writer REFERENCES writer)",
+            "INSERT INTO book VALUES (1, 'Dune', 9)",
+        ],
+    )
+    .await;
+    check(
+        db,
+        "SELECT m.name, group_concat(c.name) FROM sqlite_schema m JOIN pragma_table_info(m.name) c
+          WHERE m.name IN ('writer', 'book') GROUP BY m.name",
+        &["book|id,title,writer", "writer|id,name"],
+    )
+    .await;
+    check(
+        db,
+        "SELECT name FROM pragma_table_info WHERE arg = 'writer'",
+        &["id", "name"],
+    )
+    .await;
+    check(
+        db,
+        "SELECT \"table\", parent FROM pragma_foreign_key_check",
+        &["book|writer"],
+    )
+    .await;
+    section("Settings pragmas (feature `pragma_settings`)");
+    exec(
+        db,
+        "CREATE VIEW writer_columns AS SELECT name FROM pragma_table_info('writer')",
+    )
+    .await;
+    check(db, "SELECT * FROM writer_columns", &["id", "name"]).await;
+    exec(db, "PRAGMA trusted_schema = OFF").await;
+    fails(db, "SELECT * FROM writer_columns").await;
+    exec(db, "PRAGMA trusted_schema = ON").await;
+    exec(db, "PRAGMA count_changes = ON").await;
+    check(
+        db,
+        "INSERT INTO writer VALUES (1, 'Ann'), (2, 'Bob')",
+        &["2"],
+    )
+    .await;
+    exec(db, "PRAGMA count_changes = OFF").await;
+    exec(db, "PRAGMA reverse_unordered_selects = ON").await;
+    check(db, "SELECT name FROM writer", &["Bob", "Ann"]).await;
+    exec(db, "PRAGMA reverse_unordered_selects = OFF").await;
 }

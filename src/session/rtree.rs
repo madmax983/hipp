@@ -44,6 +44,19 @@ pub(super) struct RtWrite {
     kind: RtKind,
 }
 
+impl RtWrite {
+    /// The column `PRAGMA count_changes` gives this write: none for
+    /// an UPDATE, which the pin does not count in a virtual table.
+    #[cfg(feature = "pragma_settings")]
+    pub(super) fn count_label(&self) -> Option<&'static str> {
+        match &self.kind {
+            RtKind::Insert { .. } => Some("rows inserted"),
+            RtKind::Change { sets: Some(_), .. } => None,
+            RtKind::Change { .. } => Some("rows deleted"),
+        }
+    }
+}
+
 /// The roots of an R*Tree's shadow tables and its geometry.
 #[cfg_attr(feature = "vm", derive(Clone))]
 struct Shadow {

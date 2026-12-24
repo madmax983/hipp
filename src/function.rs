@@ -56,7 +56,9 @@ impl FunctionFlags {
     /// database file should not reach.
     pub const DIRECT_ONLY: Self = Self(2);
     /// The function has no side effects and reveals nothing but what
-    /// its arguments hold.
+    /// its arguments hold. With `PRAGMA trusted_schema` off
+    /// (`pragma_settings`), the database file's schema may call only
+    /// functions with this flag.
     pub const INNOCUOUS: Self = Self(4);
 
     /// Whether every flag of `other` is set.

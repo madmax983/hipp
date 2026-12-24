@@ -718,7 +718,27 @@ let temp = db.temp_db();               // the TEMP database, once created (featu
 From SQL (feature `sql`): `sqlite_schema`, `PRAGMA table_info / index_list /
 index_info / index_xinfo / foreign_key_list / database_list / ...` and their
 table-valued forms (`SELECT * FROM pragma_table_info('t')`),
-`PRAGMA integrity_check`, and with `vtab` the `dbstat` table.
+`PRAGMA integrity_check`, and with `vtab` the `dbstat` table. With
+`pragma_tables` (in xl) those forms are ordinary table sources: `SELECT
+m.name, c.name FROM sqlite_schema m JOIN pragma_table_info(m.name) c`.
+
+### Files from an untrusted source
+
+A database file carries views, triggers, CHECKs and DEFAULTs that run when
+you use its tables. With `pragma_settings` (in xl), turn off trust in them
+before reading such a file:
+
+```rust
+db.set_trusted_schema(false);          // or PRAGMA trusted_schema = OFF
+```
+
+A schema object that then uses a function or virtual table SQLite does not
+mark innocuous fails with `SchemaKind::UnsafeFunction` ("unsafe use of
+median()") or `SchemaKind::UnsafeVirtualTable`. A function you define
+counts as innocuous when it is registered with
+`FunctionFlags::INNOCUOUS`. Your own statements and TEMP
+objects are not affected. The default is on, as in SQLite's library. The CLI
+turns it off, as SQLite's does.
 
 ## 14. Interoperating with SQLite
 

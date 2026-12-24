@@ -109,6 +109,41 @@ Statements that were refused and now run:
 - `new.k` by name out of a trigger's `(VALUES (new.k), ...)`.
 - `SELECT 1 offset` (an alias), and a FROM subquery that would fail but is
   never read (`... WHERE 0`, `LIMIT 0`).
+### The last pragmas (issue #55)
+
+- New leaf feature `pragma_settings` (in `xl`, the default profile): the 18
+  pragmas hipp still refused. `trusted_schema`, `count_changes`,
+  `reverse_unordered_selects`, `automatic_index`, `legacy_alter_table`,
+  `full_column_names`, `short_column_names` and `default_cache_size` work as
+  SQLite's; `shrink_memory` runs. `cache_spill`, `checkpoint_fullfsync`,
+  `empty_result_callbacks`, `fullfsync`, `hard_heap_limit`,
+  `read_uncommitted`, `soft_heap_limit`, `temp_store_directory` and `threads`
+  are stored and reported as SQLite does, but change nothing in hipp.
+- `trusted_schema` off refuses a view, trigger, CHECK or DEFAULT that uses a
+  function or virtual table SQLite does not mark innocuous
+  (`SchemaKind::UnsafeFunction`, `SchemaKind::UnsafeVirtualTable`), and
+  `dbstat` there is refused whatever the setting. `Connection::
+  set_trusted_schema` sets it without a statement. **The CLI now starts with
+  it off**, as `sqlite3` does, so it refuses such views; the library's
+  default stays on, as SQLite's.
+  An application's function needs `FunctionFlags::INNOCUOUS` to be used
+  there.
+- Fixed: a TEMP view over main tables may call a `DIRECT_ONLY` function, and
+  ALTER TABLE works beside a view or trigger that names one.
+- New leaf feature `pragma_tables` (in `xl`): the `pragma_*` functions are
+  ordinary table sources. Their argument may come from another table
+  (`sqlite_schema m JOIN pragma_table_info(m.name)`) or from a term on the
+  hidden `arg` / `schema` columns; `pragma_foreign_key_check`,
+  `pragma_optimize` and `temp.pragma_*` work. `PRAGMA table_info` describes a
+  TEMP view over main tables, and `PRAGMA index_xinfo` spells a collation as
+  the schema does (`COLLATE nocase` was printed as `NOCASE`).
+- The C interface's `sqlite3_db_config()` turns `SQLITE_DBCONFIG_TRUSTED_SCHEMA`
+  and `SQLITE_DBCONFIG_LEGACY_ALTER_TABLE` on and off.
+- `REINDEX EXPRESSIONS` rebuilds every expression index (with `expr_index`).
+- Fixed: `PRAGMA busy_timeout` names its column `timeout`, as SQLite's.
+- Fixed: `rtreenode()`, `rtreedepth()`, `highlight()`, `snippet()`, `bm25()`
+  and `MATCH` are refused in generated columns and indexes, as in SQLite.
+  They were accepted.
 
 ### Custom SQL functions from C (issue #67, ADR 0013)
 

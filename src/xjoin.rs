@@ -1504,6 +1504,8 @@ pub fn auto_index(js: &JSrc<'_>, jq: &JQuery<'_>, i: usize, ready: u64) -> crate
         m & !me == 0 && pure && owns(js, jq, i, ci) && !crate::query::has_sub(c)
     });
     crate::xplan::AutoIdx {
+        #[cfg(feature = "pragma_settings")]
+        reverse: false,
         keys,
         extra,
         partial,

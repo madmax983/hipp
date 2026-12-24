@@ -1478,7 +1478,7 @@ pub(super) fn is_coroutine(sources: &[SourcePlan], i: usize) -> bool {
 /// `fromClauseTermCanBeCoroutine` allows a co-routine: no RIGHT /
 /// FULL join, and the first source, or one after plain tables of
 /// inner joins only (no LEFT or CROSS JOIN up to it: v0.17 fix).
-fn coroutine_at(sources: &[SourcePlan], i: usize) -> bool {
+pub(super) fn coroutine_at(sources: &[SourcePlan], i: usize) -> bool {
     !sources.iter().any(|s| s.kind.pads_left())
         && (i == 0
             || sources.iter().take(i + 1).enumerate().all(|(j, s)| {

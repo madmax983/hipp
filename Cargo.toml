@@ -33,7 +33,7 @@ default = ["std", "xl"]
 # `max`'s 1 MiB budget (ADR 0003 closed it to leaves that do not
 # fit). Std builds (the CLI, the differential tests) use it; CI
 # ratchets its size separately (budget 1.25 MiB).
-xl = ["max", "fts5_delete", "fts4", "planner", "temp_triggers", "functions", "json_constraints", "nested_from"]
+xl = ["max", "fts5_delete", "fts4", "planner", "temp_triggers", "pragma_tables", "pragma_settings", "functions", "json_constraints", "nested_from"]
 # Everything (ADR 0002): `full` plus the heavyweight leaves (window
 # functions, triggers, foreign keys, JSON, ...) that do not fit
 # `full`'s 512 KiB embedded budget. Std builds (the CLI, the
@@ -511,6 +511,27 @@ journal_modes = ["sql"]
 # implies `sql`. Without it they are refused (Error::Unsupported).
 # The tiny profile excludes it per Sec. 2.
 pragma_lists = ["sql"]
+# The `pragma_*` table-valued functions as virtual tables (v0.17,
+# the pin's own form): their arguments may read other tables of the
+# query (`FROM sqlite_schema m JOIN pragma_table_info(m.name)`), or be
+# given as `=` / IN terms on the hidden `arg` and `schema` columns, and
+# pragma_foreign_key_check, pragma_optimize and temp.pragma_* work.
+# Implies `vtab` (the framework) and `attach` (the `schema` argument).
+# Without it a pragma function takes constant arguments only, and the
+# rest is refused. The tiny profile excludes it per Sec. 2.
+pragma_tables = ["vtab", "attach"]
+# The last settings pragmas (v0.17): full_column_names /
+# short_column_names, count_changes, reverse_unordered_selects,
+# automatic_index, legacy_alter_table and trusted_schema with their
+# effects; cache_spill, default_cache_size, empty_result_callbacks,
+# fullfsync, checkpoint_fullfsync, read_uncommitted, threads and the
+# heap limits read and written as the pin's (hipp has nothing for them
+# to change); shrink_memory; temp_store_directory. Implies `sql` (the
+# PRAGMA statement), `planner` (whose loops the settings turn round or
+# do without), `attach` and `vtab` (what trusted_schema covers).
+# Without it they are refused (Error::Unsupported). The tiny profile
+# excludes it per Sec. 2.
+pragma_settings = ["sql", "attach", "vtab", "planner"]
 
 [dependencies]
 

@@ -1702,6 +1702,10 @@ pub struct AutoIdx {
     /// A Bloom filter of the keys is checked before each probe (every
     /// key collation BINARY, as on the pin).
     pub bloom: bool,
+    /// Each key's rows are read backwards (`PRAGMA
+    /// reverse_unordered_selects`).
+    #[cfg(feature = "pragma_settings")]
+    pub reverse: bool,
 }
 
 /// The pin's `whereSortingCost`.

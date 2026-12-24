@@ -176,6 +176,16 @@ fn hipp_refuses(tag: &str, script: &str) {
     assert!(matches!(he, Some(Error::Unsupported)), "{script}: {he:?}");
 }
 
+/// `hipp_refuses` in a build without the leaf that runs it (`leaf`:
+/// it is on); with it, both run it alike.
+fn refused_without(leaf: bool, tag: &str, script: &str) {
+    if leaf {
+        assert!(same(tag, script).is_none(), "{script}");
+    } else {
+        hipp_refuses(tag, script);
+    }
+}
+
 struct Rng(u64);
 
 impl Rng {
@@ -249,10 +259,19 @@ fn known_but_unimplemented_pragmas_are_refused() {
     // mmap_size, query_only and optimize are implemented since
     // v0.17 (tests/pragmas_v17.rs); locking_mode and the list
     // pragmas with their leaves.
-    for (i, name) in [
+    let names: &[&str] = &[
+        // Implemented by the `pragma_settings` leaf (v0.17,
+        // tests/pragma_settings_v17.rs).
+        #[cfg(not(feature = "pragma_settings"))]
         "default_cache_size",
+        #[cfg(not(feature = "pragma_settings"))]
         "read_uncommitted",
+        #[cfg(not(feature = "pragma_settings"))]
         "trusted_schema",
+        #[cfg(not(feature = "pragma_settings"))]
+        "cache_spill",
+        #[cfg(not(feature = "pragma_settings"))]
+        "threads",
         #[cfg(not(feature = "journal_modes"))]
         "locking_mode",
         #[cfg(not(feature = "pragma_lists"))]
@@ -265,21 +284,13 @@ fn known_but_unimplemented_pragmas_are_refused() {
         #[cfg(not(feature = "foreign_keys"))]
         "foreign_key_check",
         // Implemented by the `wal` leaf.
-        if cfg!(feature = "wal") {
-            "cache_spill"
-        } else {
-            "wal_checkpoint"
-        },
+        #[cfg(not(feature = "wal"))]
+        "wal_checkpoint",
         // Implemented by the `vtab` leaf (a `.dump` replay).
-        if cfg!(feature = "vtab") {
-            "threads"
-        } else {
-            "writable_schema"
-        },
-    ]
-    .iter()
-    .enumerate()
-    {
+        #[cfg(not(feature = "vtab"))]
+        "writable_schema",
+    ];
+    for (i, name) in names.iter().enumerate() {
         hipp_refuses(&format!("ref{i}"), &format!("PRAGMA {name}"));
     }
     // The TEMP database (v0.16, tests/temp_v16.rs): a known pragma
@@ -1322,8 +1333,9 @@ fn table_valued_pragma_functions() {
         "CREATE TABLE t(a); SELECT * FROM pragma_table_info('t', 'main', 3)",
         SchemaKind::WrongArgumentCount,
     );
-    // A correlated argument (the pin runs it per row) is refused.
-    hipp_refuses(
+    // A correlated argument (the pin runs it per row).
+    refused_without(
+        cfg!(feature = "pragma_tables"),
         "tvfcorr",
         "CREATE TABLE t(a); SELECT m.name, p.name FROM sqlite_schema m JOIN pragma_table_info(m.name) p",
     );
@@ -1577,8 +1589,12 @@ fn regression_table_valued_pragma_arities() {
         )
         .is_none()
     );
-    // The temp database's header values are not hipp's to report.
-    hipp_refuses("ar-temp", "SELECT * FROM pragma_page_size('temp')");
+    // The temp database's header values.
+    refused_without(
+        cfg!(feature = "pragma_tables"),
+        "ar-temp",
+        "SELECT * FROM pragma_page_size('temp')",
+    );
 }
 
 /// The first write transaction fixes an empty database's page

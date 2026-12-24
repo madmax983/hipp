@@ -225,6 +225,8 @@ justify_over = 4096
 # varints without a per-cell allocation (bolt_overflow).
 # +12 B (v0.17, #89): a wrong answer fixed ungated: a computed
 # subquery column has no affinity (`Affinity::None`).
+# +212 B (v0.17, #55, ungated answers): `busy_timeout` names its column `timeout`, and MATCH
+# keeps its spelling in errors.
 # +104 B (v0.17, #67): layout (`query::resolve_agg` is its own function
 # so that `functions`, in xl, can share it).
 # +8 B (v0.17, JSON parity): layout only.
@@ -248,7 +250,7 @@ justify_over = 4096
 # SELECT writing row by row, CREATE TABLE AS's placeholder row, NUL text
 # as a number, compound ORDER BY expressions, `IN ((SELECT ..) + 0, ..)`,
 # aggregates over a subquery owned further out, unread FROM subqueries.
-ratchet = 507972
+ratchet = 508184
 budget = 524288
 statics_budget = 8192
 justify_over = 16384
@@ -468,6 +470,10 @@ justify_over = 16384
 # (`jsub`), lost by a GROUP BY's sorter and windows; `subtype()`; the
 # refusal of hidden-column constraints, which are the `xl` leaf
 # `json_constraints`.
+# +348 B (v0.17, #55): `full`'s, REINDEX EXPRESSIONS, and generated
+# columns and indexes refusing the functions the pin registers
+# non-deterministic (rtreenode, highlight, ...). The pragmas themselves
+# are the `xl` leaves `pragma_tables` and `pragma_settings`.
 # +4 B (v0.17, #67): layout (`query::resolve_agg` is its own function).
 # Merged with main (#67, PR #119): measured 1,047,084 (+4,808 B over
 # its figure).
@@ -497,7 +503,7 @@ justify_over = 16384
 # ... FROM / WITH on a view, NEW / OLD names out of a trigger's VALUES, a
 # subquery's aggregate beside a window call, and an alias's subquery
 # moving with its access paths (`remap_expr` for `shift_expr`).
-ratchet = 1030440
+ratchet = 1030788
 budget = 1048576
 statics_budget = 8192
 justify_over = 32768
@@ -694,6 +700,10 @@ justify_over = 32768
 # CAST column's affinity.
 # +7,216 B (v0.17, JSON parity): most of max's +4,688 B, and the leaf
 # `json_constraints` (`json_tvf::plan_json_cons`, the IN calls).
+# +15,508 B (v0.17, #55): the `pragma_tables` leaf (the pragma functions
+# as virtual tables running nested PRAGMAs) and the `pragma_settings` leaf
+# (18 pragmas: the reversed access plans, legacy ALTER, column naming,
+# counted writes, trusted_schema). STATUS.md.
 # +32,504 B (v0.17, #67): the `functions` leaf (application-defined
 # scalar, aggregate and window functions: registry, lookup, the REGEXP
 # and MATCH operators, flags, errors; ADR 0010). STATUS.md.
@@ -731,7 +741,7 @@ justify_over = 32768
 # +7,712 B (v0.17 small SQL gaps; STATUS.md): max's +1,388 B and the
 # `nested_from` leaf (parenthesised joins: the source list in
 # parentheses, the columns' origins, `*` and name lookup through them).
-ratchet = 1325072
+ratchet = 1340580
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768

@@ -266,6 +266,14 @@ int main(void) {
   run(db, "CREATE VIEW v AS SELECT direct(a) FROM t; SELECT * FROM v");
   run(db, "SELECT direct(1)");
   run(db, "SELECT a FROM t WHERE det(a) = 'd/1' ORDER BY a");
+  RC(sqlite3_create_function(db, "safe", 1, SQLITE_UTF8 | SQLITE_INNOCUOUS, "s", user, 0, 0));
+  run(db, "CREATE VIEW vs AS SELECT safe(a) FROM t; CREATE VIEW vw AS SELECT who(a) FROM t");
+  RC(sqlite3_db_config(db, SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0, 0));
+  run(db, "SELECT * FROM vs");
+  run(db, "SELECT * FROM vw");
+  run(db, "SELECT who(1)");
+  RC(sqlite3_db_config(db, SQLITE_DBCONFIG_TRUSTED_SCHEMA, 1, 0));
+  run(db, "DROP VIEW vs; DROP VIEW vw");
 
   /* Reading the connection. */
   RC(sqlite3_set_clientdata(db, "mine", (void *)"client data", 0));

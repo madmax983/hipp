@@ -31,6 +31,26 @@ pub(crate) struct Notes {
     /// The application-defined collations, likewise.
     #[cfg(feature = "functions")]
     pub(crate) collations: crate::collation::Collations,
+    /// `PRAGMA trusted_schema` is off: the schema may call only the
+    /// functions registered `INNOCUOUS`.
+    #[cfg(all(feature = "functions", feature = "pragma_settings"))]
+    pub(crate) untrusted: core::cell::Cell<bool>,
+    /// ALTER TABLE is resolving a view or trigger to edit its text,
+    /// where any function may stand (the pin's `IN_RENAME_OBJECT`).
+    #[cfg(any(feature = "functions", feature = "pragma_settings"))]
+    any_fn: core::cell::Cell<bool>,
+}
+
+/// What `Notes::set_base` and `Notes::set_temp` say of the text being
+/// prepared.
+#[cfg(feature = "pragma_tables")]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Place {
+    base: (usize, usize),
+    #[cfg(feature = "functions")]
+    temp: bool,
+    #[cfg(feature = "functions")]
+    own: (usize, usize),
 }
 
 #[derive(Default)]
@@ -47,6 +67,11 @@ struct Inner {
     /// application made itself (`Notes::in_schema`).
     #[cfg(feature = "functions")]
     temp: bool,
+    /// The address range of that text with TEMP views written in, when
+    /// it reads any (`temp::Route::MainAs`): they are the
+    /// application's own too.
+    #[cfg(feature = "functions")]
+    own: (usize, usize),
     /// What the last call failed with (`None`: it succeeded).
     last: Option<Error<()>>,
     /// That call's SQL text (a parse error's message quotes it).
@@ -62,6 +87,17 @@ fn joined(parts: &[&[u8]]) -> Option<AVec<u8>> {
         v.extend_from_slice(p);
     }
     Some(v)
+}
+
+/// `Notes::allow_any`, until dropped.
+#[cfg(any(feature = "functions", feature = "pragma_settings"))]
+pub(crate) struct AnyFn(alloc::rc::Rc<Notes>);
+
+#[cfg(any(feature = "functions", feature = "pragma_settings"))]
+impl Drop for AnyFn {
+    fn drop(&mut self) {
+        self.0.any_fn.set(false);
+    }
 }
 
 impl Notes {
@@ -115,6 +151,34 @@ impl Notes {
         }
     }
 
+    /// The text being prepared, for `set_place` once a statement
+    /// nested in its run is done.
+    #[cfg(feature = "pragma_tables")]
+    pub(crate) fn place(&self) -> Place {
+        self.inner.try_borrow().map_or_else(
+            |_| Place::default(),
+            |i| Place {
+                base: i.base,
+                #[cfg(feature = "functions")]
+                temp: i.temp,
+                #[cfg(feature = "functions")]
+                own: i.own,
+            },
+        )
+    }
+
+    #[cfg(feature = "pragma_tables")]
+    pub(crate) fn set_place(&self, p: Place) {
+        if let Ok(mut i) = self.inner.try_borrow_mut() {
+            i.base = p.base;
+            #[cfg(feature = "functions")]
+            {
+                i.temp = p.temp;
+                i.own = p.own;
+            }
+        }
+    }
+
     /// Whether the text being prepared runs on the TEMP database
     /// (after `set_base`).
     #[cfg(feature = "functions")]
@@ -124,15 +188,41 @@ impl Notes {
         }
     }
 
+    /// Main runs the statement as `text`, its TEMP views written in;
+    /// empty when it reads none.
+    #[cfg(feature = "functions")]
+    pub(crate) fn set_own(&self, text: &[u8]) {
+        if let Ok(mut i) = self.inner.try_borrow_mut() {
+            i.own = (text.as_ptr() as usize, text.len());
+        }
+    }
+
+    /// While the answer lives, a call in a stored view or trigger may
+    /// be of any function: ALTER TABLE is editing its text.
+    #[cfg(any(feature = "functions", feature = "pragma_settings"))]
+    pub(crate) fn allow_any(self: &alloc::rc::Rc<Self>) -> AnyFn {
+        self.any_fn.set(true);
+        AnyFn(self.clone())
+    }
+
+    /// Whether `allow_any` holds.
+    #[cfg(feature = "pragma_settings")]
+    pub(crate) fn any_allowed(&self) -> bool {
+        self.any_fn.get()
+    }
+
     /// Whether `name`, a function name being resolved, was read from a
     /// database file's schema (the pin's `EP_FromDDL`): it is not part
     /// of the text being prepared, nor of a TEMP object's.
     #[cfg(feature = "functions")]
     pub(crate) fn in_schema(&self, name: &[u8]) -> bool {
-        self.inner.try_borrow().map_or(true, |i| {
-            let (start, len) = i.base;
-            !i.temp && (name.as_ptr() as usize).wrapping_sub(start) >= len
-        })
+        let out =
+            |(start, len): (usize, usize)| (name.as_ptr() as usize).wrapping_sub(start) >= len;
+        !self.any_fn.get()
+            && self
+                .inner
+                .try_borrow()
+                .map_or(true, |i| !i.temp && out(i.base) && out(i.own))
     }
 
     /// A call starts: forget the last one.
