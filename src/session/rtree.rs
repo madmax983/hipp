@@ -14,7 +14,8 @@
 
 use super::vtab::VtPlan;
 use super::*;
-use crate::rtree::{Fail, Found, Geom, Miss, NewRow, Search, Store, Tree};
+use crate::error::{Nm, says};
+use crate::rtree::{Fail, Found, Geom, Miss, NewRow, Put, Search, Store, Tree};
 use crate::vtab::{Module, VTab, VtSrc};
 
 /// The shape of a write (`RtWrite::kind`).
@@ -42,6 +43,19 @@ pub(super) struct RtWrite {
     name: AVec<u8>,
     tab: VTab,
     kind: RtKind,
+}
+
+impl RtWrite {
+    /// The column `PRAGMA count_changes` gives this write: none for
+    /// an UPDATE, which the pin does not count in a virtual table.
+    #[cfg(feature = "pragma_settings")]
+    pub(super) fn count_label(&self) -> Option<&'static str> {
+        match &self.kind {
+            RtKind::Insert { .. } => Some("rows inserted"),
+            RtKind::Change { sets: Some(_), .. } => None,
+            RtKind::Change { .. } => Some("rows deleted"),
+        }
+    }
 }
 
 /// The roots of an R*Tree's shadow tables and its geometry.
@@ -109,7 +123,7 @@ impl<S: Storage> Connection<S> {
             if eq_ci(n, b"rowid") || eq_ci(n, b"oid") || eq_ci(n, b"_rowid_") {
                 return Ok(None);
             }
-            Err(rt_err(SchemaKind::UnknownColumn))
+            Err(no_such_col(arena, ast, name, n))
         };
         let (conflict, kind) = match ast {
             Ast::Insert {
@@ -142,13 +156,20 @@ impl<S: Storage> Connection<S> {
                 let mut planner = self.sub_planner(arena);
                 for row in rows.iter() {
                     if row.len() != targets.len() && !(row.is_empty() && columns.is_none()) {
-                        return Err(rt_err(SchemaKind::ColumnCountMismatch));
+                        return Err(width_err!(
+                            arena,
+                            columns.is_some(),
+                            Qn(None, name),
+                            targets.len(),
+                            row.len(),
+                            rows.as_slice(),
+                        ));
                     }
                     let mut out = AVec::new();
                     for e in row.iter() {
                         let r = resolve_scoped::<S::Error>(e, arena, &cur, &[], &mut planner)?;
                         if has_agg(&r) {
-                            return Err(rt_err(SchemaKind::MisusedAggregate));
+                            return Err(agg_unsupported(arena, e, &[], false));
                         }
                         out.push(r);
                     }
@@ -158,7 +179,14 @@ impl<S: Storage> Connection<S> {
                     Some(s) => {
                         let p = self.plan_subquery(s, arena, &[])?;
                         if p.result_names.len() != targets.len() {
-                            return Err(rt_err(SchemaKind::ColumnCountMismatch));
+                            return Err(width_err!(
+                                arena,
+                                columns.is_some(),
+                                Qn(None, name),
+                                targets.len(),
+                                p.result_names.len(),
+                                &[] as &[AVec<crate::sql::Expr>],
+                            ));
                         }
                         Some(Box::new(p))
                     }
@@ -344,6 +372,8 @@ impl<S: Storage> Statement<'_, S> {
                 Some(sql.as_slice()),
             )
             .await?;
+            // A CREATE TABLE statement of its own on the pin.
+            self.conn.pager.bump_schema_cookie();
             if sfx == b"_node" {
                 node_root = root;
             }
@@ -426,8 +456,7 @@ impl<S: Storage> Statement<'_, S> {
     async fn rt_put(&mut self, root: u32, k: i64, vals: &[Value<'_>]) -> Result<(), S::Error> {
         let mut rec = AVec::new();
         encode_record(vals, &mut rec);
-        btree::btree_delete(&mut self.conn.pager, root, k).await?;
-        btree::btree_insert(&mut self.conn.pager, root, k, rec.as_slice()).await
+        btree::btree_replace(&mut self.conn.pager, root, k, rec.as_slice()).await
     }
 
     /// One `xUpdate`: delete `old`, insert `new` (REPLACE deleting a
@@ -459,56 +488,48 @@ impl<S: Storage> Statement<'_, S> {
                 Err(Fail::Unique) => return Err(rt_err(SchemaKind::UniqueViolation)),
             }
         };
-        for (k, v) in writes.nodes.iter() {
-            match v {
-                Some(b) => {
-                    self.rt_put(sh.node, *k, &[Value::Null, Value::Blob(b.as_slice())])
-                        .await?
-                }
-                None => {
-                    btree::btree_delete(&mut self.conn.pager, sh.node, *k).await?;
-                }
-            }
-        }
-        for (k, v) in writes.parents.iter() {
-            match v {
-                Some(p) => {
-                    self.rt_put(sh.parent, *k, &[Value::Null, Value::Integer(*p)])
-                        .await?
-                }
-                None => {
-                    btree::btree_delete(&mut self.conn.pager, sh.parent, *k).await?;
-                }
-            }
-        }
-        for (k, v) in writes.rowids.iter() {
-            let Some(nodeno) = v else {
-                btree::btree_delete(&mut self.conn.pager, sh.rowid, *k).await?;
-                continue;
+        for w in writes.log.iter() {
+            let (root, k) = match w {
+                Put::Node(k, _) => (sh.node, *k),
+                Put::Parent(k, _) => (sh.parent, *k),
+                Put::Rowid(k, _) | Put::Fresh(k) | Put::Aux(k, _) => (sh.rowid, *k),
             };
-            // A moved entry keeps its auxiliary values (the pin's
-            // upsert); the inserted row takes its own.
-            let mut aux: AVec<OwnedValue> = AVec::new();
-            match writes.aux.as_ref() {
-                Some((r, a)) if r == k => aux = a.clone(),
-                _ if sh.naux > 0 => {
-                    if let Some(p) = btree::seek_rowid(&mut self.conn.pager, sh.rowid, *k).await? {
-                        let vals =
-                            crate::record::decode_record::<S::Error>(p.as_slice(), 2 + sh.naux)?;
-                        for v in vals.iter().skip(2) {
-                            aux.push(OwnedValue::from_value(*v));
-                        }
-                    }
+            let vals = match w {
+                Put::Node(_, None) | Put::Parent(_, None) | Put::Rowid(_, None) => {
+                    btree::btree_delete(&mut self.conn.pager, root, k).await?;
+                    continue;
                 }
-                _ => {}
-            }
-            let mut vals = AVec::new();
-            vals.push(Value::Null);
-            vals.push(Value::Integer(*nodeno));
-            for i in 0..sh.naux {
-                vals.push(aux.as_slice().get(i).map_or(Value::Null, |v| v.as_value()));
-            }
-            self.rt_put(sh.rowid, *k, vals.as_slice()).await?;
+                Put::Node(_, Some(b)) => &[Value::Null, Value::Blob(b.as_slice())][..],
+                Put::Parent(_, Some(p)) => &[Value::Null, Value::Integer(*p)],
+                Put::Rowid(_, Some(n)) if sh.naux == 0 => &[Value::Null, Value::Integer(*n)],
+                // A `%_rowid` row with auxiliary columns: what is not
+                // set keeps its value (the pin's upsert and UPDATE).
+                Put::Rowid(..) | Put::Fresh(_) | Put::Aux(..) => {
+                    let old = btree::seek_rowid(&mut self.conn.pager, root, k).await?;
+                    let mut vals = match &old {
+                        Some(p) => {
+                            crate::record::decode_record::<S::Error>(p.as_slice(), 2 + sh.naux)?
+                        }
+                        None => AVec::new(),
+                    };
+                    while vals.len() < 2 + sh.naux {
+                        vals.push(Value::Null);
+                    }
+                    let vs = vals.as_mut_slice();
+                    match w {
+                        Put::Rowid(_, Some(n)) => vs[1] = Value::Integer(*n),
+                        Put::Aux(_, aux) => {
+                            for (v, a) in vs.iter_mut().skip(2).zip(aux.iter()) {
+                                *v = a.as_value();
+                            }
+                        }
+                        _ => {}
+                    }
+                    self.rt_put(root, k, vs).await?;
+                    continue;
+                }
+            };
+            self.rt_put(root, k, vals).await?;
         }
         st.absorb(&writes);
         // The shadow rows' own changes count in `total_changes()`
@@ -618,8 +639,22 @@ impl<S: Storage> Statement<'_, S> {
                     ) {
                         Ok(c) => c,
                         Err(_) if conflict == ConflictAction::Ignore => continue,
-                        Err(_) => {
-                            result = Err(rt_err(SchemaKind::RtreeConstraint));
+                        Err(k) => {
+                            let col = |i: usize| {
+                                Nm(tab
+                                    .cols
+                                    .as_slice()
+                                    .get(i)
+                                    .map_or(&[][..], |c| c.name.as_slice()))
+                            };
+                            result = Err(says!(
+                                self.conn.env.notes,
+                                RtreeConstraint,
+                                "rtree constraint failed: {}.({}<={})",
+                                Nm(name.as_slice()),
+                                col(2 * k + 1),
+                                col(2 * k + 2)
+                            ));
                             break;
                         }
                     };
@@ -657,6 +692,22 @@ impl<S: Storage> Statement<'_, S> {
                     kind: SchemaKind::UniqueViolation,
                 }) if conflict == ConflictAction::Ignore => {}
                 Err(e) => {
+                    if let Error::Schema {
+                        kind: SchemaKind::UniqueViolation,
+                    } = e
+                    {
+                        let _: Error<S::Error> = says!(
+                            self.conn.env.notes,
+                            UniqueViolation,
+                            "UNIQUE constraint failed: {}.{}",
+                            Nm(name.as_slice()),
+                            Nm(tab
+                                .cols
+                                .as_slice()
+                                .first()
+                                .map_or(&[][..], |c| c.name.as_slice()))
+                        );
+                    }
                     result = Err(e);
                     break;
                 }

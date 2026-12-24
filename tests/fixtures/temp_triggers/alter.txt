@@ -1,0 +1,491 @@
+-- ALTER TABLE with TEMP triggers and views (#97). Each `==` case runs in its own directory, one
+-- statement a line, on hipp and on the oracle (`tests/temp_triggers_v17.rs`).
+
+== ren basic
+CREATE TABLE t(a,b)
+CREATE TABLE log(x)
+CREATE TEMP TRIGGER r AFTER INSERT ON t BEGIN INSERT INTO log SELECT NEW.a+t.b FROM t; END
+ALTER TABLE t RENAME TO t2
+SELECT type,name,tbl_name,sql FROM sqlite_temp_master
+INSERT INTO t2 VALUES(1,2)
+SELECT * FROM log
+ALTER TABLE t2 RENAME COLUMN a TO z
+SELECT type,name,tbl_name,sql FROM sqlite_temp_master
+INSERT INTO t2 VALUES(3,4)
+SELECT * FROM log
+ALTER TABLE t2 DROP COLUMN b
+SELECT type,name,tbl_name,sql FROM sqlite_temp_master
+INSERT INTO t2 VALUES(3,4)
+ALTER TABLE log RENAME TO log2
+SELECT type,name,tbl_name,sql FROM sqlite_temp_master
+ALTER TABLE log2 RENAME x TO "x y"
+SELECT type,name,tbl_name,sql FROM sqlite_temp_master
+
+== temp table own triggers rename col
+CREATE TEMP TABLE t(a,b)
+CREATE TEMP TABLE log(x)
+CREATE TEMP TRIGGER r AFTER INSERT ON t BEGIN INSERT INTO log SELECT NEW.a+t.b FROM t; END
+ALTER TABLE t RENAME COLUMN a TO z
+SELECT type,name,tbl_name,sql FROM sqlite_temp_master
+INSERT INTO t VALUES(1,2)
+SELECT * FROM log
+ALTER TABLE t RENAME COLUMN b TO "w"
+SELECT type,name,tbl_name,sql FROM sqlite_temp_master
+ALTER TABLE t RENAME TO q
+SELECT type,name,tbl_name,sql FROM sqlite_temp_master
+
+== temp log rename col
+CREATE TEMP TABLE t(a,b)
+CREATE TEMP TABLE log(x)
+CREATE TEMP TRIGGER r AFTER INSERT ON t BEGIN INSERT INTO log(x) SELECT 1; END
+ALTER TABLE log RENAME COLUMN x TO z
+SELECT type,name,tbl_name,sql FROM sqlite_temp_master
+ALTER TABLE log RENAME COLUMN z TO "y"
+SELECT type,name,tbl_name,sql FROM sqlite_temp_master
+
+== temp upd of
+CREATE TEMP TABLE t(a,b)
+CREATE TEMP TRIGGER r AFTER UPDATE OF a ON t BEGIN SELECT 1; END
+ALTER TABLE t RENAME COLUMN a TO z
+SELECT type,name,tbl_name,sql FROM sqlite_temp_master
+
+== temp upd set
+CREATE TEMP TABLE t(a,b)
+CREATE TEMP TRIGGER r AFTER UPDATE ON t BEGIN UPDATE t SET a=1; END
+ALTER TABLE t RENAME COLUMN a TO z
+SELECT type,name,tbl_name,sql FROM sqlite_temp_master
+
+== temp upd where
+CREATE TEMP TABLE t(a,b)
+CREATE TEMP TRIGGER r AFTER UPDATE ON t BEGIN UPDATE t SET b=1 WHERE a=1; END
+ALTER TABLE t RENAME COLUMN a TO z
+SELECT type,name,tbl_name,sql FROM sqlite_temp_master
+
+== detach then alter
+CREATE TABLE m(a)
+ATTACH ':memory:' AS aux
+CREATE TABLE aux.t(a)
+CREATE TEMP TRIGGER r AFTER INSERT ON aux.t BEGIN SELECT 1; END
+DETACH aux
+ALTER TABLE m RENAME TO m2
+ALTER TABLE m ADD COLUMN b
+ALTER TABLE m RENAME a TO z
+ALTER TABLE m DROP COLUMN b
+
+== broken body then alter
+CREATE TABLE m(a,b)
+CREATE TABLE t(a)
+CREATE TEMP TRIGGER r AFTER INSERT ON t BEGIN INSERT INTO nope VALUES(1); END
+ALTER TABLE m RENAME TO m2
+ALTER TABLE m RENAME a TO z
+ALTER TABLE m DROP COLUMN b
+
+== broken col body then alter
+CREATE TABLE m(a,b)
+CREATE TABLE t(a)
+CREATE TEMP TRIGGER r AFTER INSERT ON t BEGIN INSERT INTO m(q) VALUES(1); UPDATE m SET q=1; END
+ALTER TABLE m RENAME TO m2
+SELECT sql FROM sqlite_temp_master
+ALTER TABLE m2 RENAME a TO z
+ALTER TABLE m2 DROP COLUMN b
+
+== same name other db
+CREATE TABLE t(a,b)
+ATTACH ':memory:' AS aux
+CREATE TABLE aux.t(a)
+CREATE TEMP TRIGGER r AFTER INSERT ON main.t BEGIN INSERT INTO aux.t VALUES(NEW.a); END
+ALTER TABLE t RENAME TO t2
+SELECT tbl_name,sql FROM sqlite_temp_master
+ALTER TABLE t RENAME a TO z
+SELECT tbl_name,sql FROM sqlite_temp_master
+ALTER TABLE aux.t RENAME a TO zz
+SELECT tbl_name,sql FROM sqlite_temp_master
+ALTER TABLE aux.t RENAME TO t3
+SELECT tbl_name,sql FROM sqlite_temp_master
+ALTER TABLE t RENAME TO t2
+SELECT tbl_name,sql FROM sqlite_temp_master
+
+== qualified refs
+CREATE TABLE t(a,b)
+CREATE TABLE log(x)
+CREATE TEMP TRIGGER r AFTER INSERT ON main.t WHEN NEW.a>0 BEGIN INSERT INTO main.log SELECT main.t.a FROM main.t WHERE t.b IS NULL; UPDATE main.log SET x=x+1 WHERE x IN (SELECT a FROM main.t); DELETE FROM main.t WHERE a=9; END
+ALTER TABLE t RENAME TO t2
+SELECT tbl_name,sql FROM sqlite_temp_master
+ALTER TABLE t2 RENAME a TO z
+SELECT tbl_name,sql FROM sqlite_temp_master
+ALTER TABLE log RENAME x TO xx
+SELECT tbl_name,sql FROM sqlite_temp_master
+ALTER TABLE log RENAME TO log2
+SELECT tbl_name,sql FROM sqlite_temp_master
+INSERT INTO t2 VALUES(1,NULL)
+SELECT * FROM log2
+
+== shadow by temp then add column rebinds
+CREATE TABLE t(a,b)
+CREATE TABLE log(x)
+CREATE TEMP TRIGGER r AFTER INSERT ON t BEGIN INSERT INTO log VALUES(NEW.a); END
+CREATE TEMP TABLE t(a)
+INSERT INTO main.t VALUES(1,1)
+INSERT INTO temp.t VALUES(2)
+SELECT * FROM log
+ALTER TABLE main.log ADD COLUMN y DEFAULT 5
+INSERT INTO main.t VALUES(3,1)
+INSERT INTO temp.t VALUES(4)
+SELECT * FROM log
+
+== shadow by temp then rename
+CREATE TABLE t(a,b)
+CREATE TABLE log(x)
+CREATE TEMP TRIGGER r AFTER INSERT ON t BEGIN INSERT INTO log VALUES(NEW.a); END
+CREATE TEMP TABLE t(a)
+ALTER TABLE main.t RENAME TO t2
+SELECT tbl_name,sql FROM sqlite_temp_master
+INSERT INTO main.t2 VALUES(3,1)
+INSERT INTO temp.t VALUES(4)
+SELECT * FROM log
+
+== temp view over main
+CREATE TABLE t(a,b)
+CREATE TABLE log(x)
+CREATE VIEW mv AS SELECT a AS k, b FROM t
+CREATE TEMP VIEW v AS SELECT a, t.b FROM t
+CREATE TEMP VIEW w(q) AS SELECT k FROM mv JOIN main.t USING(b)
+CREATE TEMP TRIGGER r INSTEAD OF INSERT ON v BEGIN INSERT INTO t VALUES(NEW.a, NEW.b); INSERT INTO log SELECT k FROM mv; END
+INSERT INTO v VALUES(1,2)
+ALTER TABLE t RENAME TO t2
+SELECT name,tbl_name,sql FROM sqlite_temp_master
+INSERT INTO v VALUES(3,4)
+SELECT * FROM w
+ALTER TABLE t2 RENAME a TO z
+SELECT name,tbl_name,sql FROM sqlite_temp_master
+ALTER TABLE t2 RENAME b TO bb
+SELECT name,tbl_name,sql FROM sqlite_temp_master
+SELECT * FROM log
+
+== attached rename all
+ATTACH ':memory:' AS aux
+CREATE TABLE aux.t(a,b)
+CREATE TABLE log(x)
+CREATE TEMP TRIGGER r AFTER INSERT ON aux.t BEGIN INSERT INTO log SELECT NEW.a+t.b FROM t; UPDATE aux.t SET b=5 WHERE a=NEW.a; END
+ALTER TABLE aux.t RENAME TO t2
+SELECT type,name,tbl_name,sql FROM sqlite_temp_master
+INSERT INTO t2 VALUES(1,2)
+SELECT * FROM log
+ALTER TABLE t2 RENAME COLUMN a TO z
+ALTER TABLE aux.t2 RENAME COLUMN b TO "b b"
+SELECT type,name,tbl_name,sql FROM sqlite_temp_master
+INSERT INTO t2 VALUES(3,4)
+SELECT * FROM t2
+SELECT * FROM log
+ALTER TABLE t2 DROP COLUMN "b b"
+SELECT sql FROM aux.sqlite_master
+ALTER TABLE t2 ADD COLUMN c
+ALTER TABLE t2 DROP COLUMN c
+SELECT sql FROM aux.sqlite_master
+
+== in a transaction
+CREATE TABLE t(a,b)
+CREATE TABLE log(x)
+CREATE TEMP TRIGGER r AFTER INSERT ON t BEGIN INSERT INTO log VALUES(NEW.a); END
+BEGIN
+ALTER TABLE t RENAME TO t2
+INSERT INTO t2 VALUES(1,2)
+SELECT sql FROM sqlite_temp_master
+ROLLBACK
+SELECT sql FROM sqlite_temp_master
+INSERT INTO t VALUES(3,4)
+SELECT * FROM log
+SAVEPOINT s
+ALTER TABLE t RENAME a TO z
+INSERT INTO t VALUES(5,4)
+SELECT sql FROM sqlite_temp_master
+ROLLBACK TO s
+RELEASE s
+SELECT sql FROM sqlite_temp_master
+INSERT INTO t VALUES(7,4)
+SELECT * FROM log
+BEGIN
+ALTER TABLE t RENAME a TO z
+COMMIT
+INSERT INTO t VALUES(9,4)
+SELECT sql FROM sqlite_temp_master
+SELECT * FROM log
+
+== failed alter leaves all
+CREATE TABLE t(a,b)
+CREATE TABLE log(x)
+CREATE TEMP TRIGGER r AFTER INSERT ON t BEGIN INSERT INTO log VALUES(NEW.b); END
+CREATE TEMP TRIGGER r2 AFTER INSERT ON log BEGIN SELECT b FROM t; END
+ALTER TABLE t DROP COLUMN b
+SELECT sql FROM sqlite_temp_master
+SELECT sql FROM sqlite_master
+INSERT INTO t VALUES(3,4)
+SELECT * FROM log
+DROP TRIGGER r
+ALTER TABLE t DROP COLUMN b
+DROP TRIGGER r2
+ALTER TABLE t DROP COLUMN b
+SELECT sql FROM sqlite_master
+
+== subqueries aliases ctes
+CREATE TABLE t(a,b)
+CREATE TABLE u(a,c)
+CREATE TABLE log(x,y)
+CREATE TEMP TABLE tt(a,d)
+CREATE TEMP TRIGGER r AFTER UPDATE OF a, b ON t WHEN OLD.a IS NOT NEW.a AND EXISTS (SELECT 1 FROM t AS q WHERE q.a=NEW.a) BEGIN INSERT INTO log(x,y) SELECT x.a, t.a FROM t AS x, t WHERE x.b IN (SELECT a FROM u) OR t.a=(SELECT max(a) FROM tt); UPDATE u SET c=t.a FROM t WHERE t.b=u.a; DELETE FROM tt WHERE a IN (SELECT t.a FROM t JOIN u USING(a)); INSERT INTO u SELECT a,b FROM (SELECT a, b FROM t); SELECT CASE WHEN NEW.a THEN RAISE(IGNORE) END; END
+ALTER TABLE t RENAME a TO z
+SELECT sql FROM sqlite_temp_master
+ALTER TABLE t RENAME TO "t 2"
+SELECT sql FROM sqlite_temp_master
+ALTER TABLE u RENAME c TO cc
+SELECT sql FROM sqlite_temp_master
+ALTER TABLE temp.tt RENAME a TO ta
+SELECT sql FROM sqlite_temp_master
+ALTER TABLE tt RENAME TO tu
+SELECT sql FROM sqlite_temp_master
+INSERT INTO "t 2" VALUES(1,2),(3,4)
+UPDATE "t 2" SET z=z+10
+SELECT * FROM log
+SELECT * FROM u
+
+== upserts
+CREATE TABLE t(a PRIMARY KEY,b)
+CREATE TABLE s(q)
+CREATE TEMP TRIGGER r AFTER INSERT ON s BEGIN INSERT INTO t(a,b) VALUES(NEW.q,1) ON CONFLICT(a) DO UPDATE SET b=excluded.b+t.b WHERE t.a>0; REPLACE INTO main.t VALUES(1,2); END
+ALTER TABLE t RENAME a TO z
+SELECT sql FROM sqlite_temp_master
+ALTER TABLE t RENAME b TO "y"
+SELECT sql FROM sqlite_temp_master
+ALTER TABLE t RENAME TO t9
+SELECT sql FROM sqlite_temp_master
+INSERT INTO s VALUES(1)
+INSERT INTO s VALUES(1)
+SELECT * FROM t9
+
+== same name step in other db
+CREATE TABLE t(a)
+CREATE TABLE s(a)
+CREATE TEMP TABLE t(a)
+CREATE TEMP TRIGGER r AFTER INSERT ON s BEGIN INSERT INTO main.t VALUES(1); INSERT INTO temp.t VALUES(2); DELETE FROM t WHERE a=1; UPDATE main.t SET a=5; END
+ALTER TABLE main.t RENAME TO t2
+SELECT sql FROM sqlite_temp_master
+ALTER TABLE temp.t RENAME TO t3
+SELECT sql FROM sqlite_temp_master
+ALTER TABLE main.t RENAME a TO z
+SELECT sql FROM sqlite_temp_master
+ALTER TABLE temp.t RENAME a TO y
+SELECT sql FROM sqlite_temp_master
+
+== instead of on views
+CREATE TABLE t(a,b)
+CREATE TABLE log(x)
+CREATE VIEW v AS SELECT a,b FROM t
+CREATE TEMP TRIGGER r INSTEAD OF UPDATE OF a ON v BEGIN UPDATE t SET a=NEW.a WHERE a=OLD.a; INSERT INTO log SELECT v.b FROM v; END
+INSERT INTO t VALUES(1,2)
+ALTER TABLE t RENAME TO t2
+SELECT sql FROM sqlite_temp_master
+ALTER TABLE t2 RENAME b TO bb
+SELECT sql FROM sqlite_temp_master
+SELECT sql FROM sqlite_master
+ALTER TABLE t2 RENAME a TO aa
+UPDATE v SET a=7
+SELECT * FROM t2
+ALTER TABLE v RENAME TO v2
+
+== temp views chain
+CREATE TABLE t(a,b)
+ATTACH ':memory:' AS aux
+CREATE TABLE aux.u(a,c)
+CREATE VIEW aux.av AS SELECT a, c FROM u
+CREATE TEMP TABLE tt(k,a)
+CREATE TEMP VIEW v1 AS SELECT t.a, u.c FROM t LEFT JOIN u ON t.a=u.a
+CREATE TEMP VIEW v2(p,q) AS WITH x AS (SELECT a FROM v1) SELECT x.a, tt.k FROM x, tt UNION SELECT a, c FROM aux.av ORDER BY 1
+INSERT INTO t VALUES(1,2)
+INSERT INTO u VALUES(1,9)
+INSERT INTO tt VALUES('k',1)
+SELECT * FROM v2
+ALTER TABLE t RENAME TO t5
+ALTER TABLE u RENAME TO u5
+SELECT name,sql FROM sqlite_temp_master
+ALTER TABLE u5 RENAME c TO cx
+SELECT name,sql FROM sqlite_temp_master
+SELECT * FROM v2
+ALTER TABLE tt RENAME k TO kk
+ALTER TABLE t5 DROP COLUMN b
+SELECT name,sql FROM sqlite_temp_master
+SELECT * FROM v2
+ALTER TABLE t5 RENAME a TO aa
+SELECT name,sql FROM sqlite_temp_master
+SELECT * FROM v2
+
+== without rowid ipk
+CREATE TABLE t(a INTEGER PRIMARY KEY, b)
+CREATE TABLE w(x,y,PRIMARY KEY(y)) WITHOUT ROWID
+CREATE TEMP TRIGGER r AFTER INSERT ON t BEGIN INSERT INTO w SELECT rowid, a FROM t WHERE t.rowid=NEW.rowid AND NEW.a=NEW._rowid_; END
+CREATE TEMP TRIGGER r2 AFTER INSERT ON w BEGIN UPDATE w SET x=NEW.x WHERE y=NEW.y; END
+ALTER TABLE t RENAME a TO z
+SELECT sql FROM sqlite_temp_master
+ALTER TABLE w RENAME x TO xx
+ALTER TABLE w RENAME y TO yy
+SELECT sql FROM sqlite_temp_master
+INSERT INTO t VALUES(5,6)
+SELECT * FROM w
+
+== comments case quotes
+CREATE TABLE t(a,b)
+CREATE TEMP TRIGGER r /* t a */ after insert ON [t] for each row when new."a">0 BEGIN select [a], `t`.'b', "T".A FROM 'main'."T"; END
+ALTER TABLE t RENAME a TO z
+SELECT sql FROM sqlite_temp_master
+ALTER TABLE t RENAME z TO "z z"
+SELECT sql FROM sqlite_temp_master
+ALTER TABLE T RENAME TO t2
+SELECT sql,tbl_name FROM sqlite_temp_master
+
+== functions and schema tables
+CREATE TABLE t(a,b)
+CREATE TEMP TRIGGER r AFTER INSERT ON t BEGIN SELECT name FROM sqlite_master; SELECT name FROM temp.sqlite_master, sqlite_temp_schema; SELECT value FROM json_each('[1]'), t; SELECT * FROM pragma_table_info('t'); SELECT main.sqlite_schema.sql, abs(t.a) FROM main.sqlite_schema, t; END
+ALTER TABLE t RENAME a TO z
+SELECT sql FROM sqlite_temp_master
+ALTER TABLE t RENAME TO t2
+SELECT sql FROM sqlite_temp_master
+INSERT INTO t2 VALUES(1,2)
+
+== autoinc temp seq
+CREATE TABLE t(a INTEGER PRIMARY KEY AUTOINCREMENT, b UNIQUE)
+CREATE TABLE log(x)
+CREATE TEMP TRIGGER r AFTER INSERT ON t BEGIN INSERT INTO log SELECT seq FROM sqlite_sequence WHERE name='t'; END
+INSERT INTO t VALUES(5,1)
+ALTER TABLE t RENAME TO t2
+INSERT INTO t2 VALUES(NULL,2)
+SELECT * FROM log
+SELECT * FROM sqlite_sequence
+SELECT sql,tbl_name FROM sqlite_temp_master
+
+== rename col to existing uses
+CREATE TABLE t(a,b)
+CREATE TABLE u(a,c)
+CREATE TEMP TRIGGER r AFTER INSERT ON t BEGIN SELECT a, c, b FROM t JOIN u ON t.a=u.a; END
+ALTER TABLE t RENAME b TO c
+CREATE TEMP TRIGGER r3 AFTER INSERT ON t BEGIN SELECT c, b FROM t, u; END
+ALTER TABLE t RENAME b TO q
+ALTER TABLE t RENAME q TO c
+SELECT sql FROM sqlite_temp_master
+
+== regression v1
+CREATE TABLE t(a,b)
+CREATE TEMP VIEW v AS SELECT a FROM t
+ALTER TABLE t RENAME TO t2
+SELECT sql FROM sqlite_temp_master
+
+== regression v2
+CREATE TABLE t(a,b)
+CREATE TEMP VIEW v AS SELECT t.b FROM t
+ALTER TABLE t RENAME TO t2
+
+== regression v3
+CREATE TABLE t(a,b)
+CREATE VIEW mv AS SELECT a AS k, b FROM t
+CREATE TEMP VIEW v AS SELECT k FROM mv
+ALTER TABLE t RENAME TO t2
+
+== regression v4
+CREATE TABLE t(a,b)
+CREATE TEMP VIEW v AS SELECT a FROM t
+CREATE TEMP VIEW w AS SELECT a FROM v
+ALTER TABLE t RENAME TO t2
+
+== regression v5
+CREATE TABLE t(a,b)
+CREATE TEMP VIEW v AS SELECT a FROM t
+CREATE TEMP TRIGGER r INSTEAD OF INSERT ON v BEGIN SELECT 1; END
+ALTER TABLE t RENAME TO t2
+
+== a TEMP table renamed under a trigger on a namesake
+ATTACH '{d}/aux.db' AS aux
+CREATE TABLE temp.ta(a,b)
+CREATE TABLE aux.ta(a,c)
+CREATE TABLE s(q)
+CREATE TEMP TRIGGER r AFTER INSERT ON aux.ta BEGIN SELECT 1; END
+ALTER TABLE temp.ta RENAME TO n1
+SELECT name,tbl_name,sql FROM sqlite_temp_master
+DROP TRIGGER r
+CREATE TEMP TRIGGER r AFTER INSERT ON s BEGIN INSERT INTO ta(a) VALUES(1); END
+ALTER TABLE temp.ta RENAME TO n1
+SELECT name,tbl_name,sql FROM sqlite_temp_master
+
+== second pass over [e]
+CREATE TEMP TABLE tc(e,b,a)
+CREATE TABLE s(e)
+CREATE TEMP TRIGGER r AFTER INSERT ON s BEGIN DELETE FROM tc WHERE [e]=1; END
+ALTER TABLE tc RENAME COLUMN e TO k1
+SELECT sql FROM sqlite_temp_master
+DROP TRIGGER r
+CREATE TEMP VIEW v AS SELECT [e] FROM tc
+ALTER TABLE tc RENAME COLUMN e TO k2
+SELECT sql FROM sqlite_temp_master
+
+== second pass over `e`
+CREATE TEMP TABLE tc(e,b,a)
+CREATE TABLE s(e)
+CREATE TEMP TRIGGER r AFTER INSERT ON s BEGIN DELETE FROM tc WHERE `e`=1; END
+ALTER TABLE tc RENAME COLUMN e TO k1
+SELECT sql FROM sqlite_temp_master
+DROP TRIGGER r
+CREATE TEMP VIEW v AS SELECT `e` FROM tc
+ALTER TABLE tc RENAME COLUMN e TO k2
+SELECT sql FROM sqlite_temp_master
+
+== second pass over "e"
+CREATE TEMP TABLE tc(e,b,a)
+CREATE TABLE s(e)
+CREATE TEMP TRIGGER r AFTER INSERT ON s BEGIN DELETE FROM tc WHERE "e"=1; END
+ALTER TABLE tc RENAME COLUMN e TO k1
+SELECT sql FROM sqlite_temp_master
+DROP TRIGGER r
+CREATE TEMP VIEW v AS SELECT "e" FROM tc
+ALTER TABLE tc RENAME COLUMN e TO k2
+SELECT sql FROM sqlite_temp_master
+
+== second pass over e
+CREATE TEMP TABLE tc(e,b,a)
+CREATE TABLE s(e)
+CREATE TEMP TRIGGER r AFTER INSERT ON s BEGIN DELETE FROM tc WHERE e=1; END
+ALTER TABLE tc RENAME COLUMN e TO k1
+SELECT sql FROM sqlite_temp_master
+DROP TRIGGER r
+CREATE TEMP VIEW v AS SELECT e FROM tc
+ALTER TABLE tc RENAME COLUMN e TO k2
+SELECT sql FROM sqlite_temp_master
+
+== second pass over tc.[e]
+CREATE TEMP TABLE tc(e,b,a)
+CREATE TABLE s(e)
+CREATE TEMP TRIGGER r AFTER INSERT ON s BEGIN DELETE FROM tc WHERE tc.[e]=1; END
+ALTER TABLE tc RENAME COLUMN e TO k1
+SELECT sql FROM sqlite_temp_master
+DROP TRIGGER r
+CREATE TEMP VIEW v AS SELECT tc.[e] FROM tc
+ALTER TABLE tc RENAME COLUMN e TO k2
+SELECT sql FROM sqlite_temp_master
+
+== second pass over tc."e"
+CREATE TEMP TABLE tc(e,b,a)
+CREATE TABLE s(e)
+CREATE TEMP TRIGGER r AFTER INSERT ON s BEGIN DELETE FROM tc WHERE tc."e"=1; END
+ALTER TABLE tc RENAME COLUMN e TO k1
+SELECT sql FROM sqlite_temp_master
+DROP TRIGGER r
+CREATE TEMP VIEW v AS SELECT tc."e" FROM tc
+ALTER TABLE tc RENAME COLUMN e TO k2
+SELECT sql FROM sqlite_temp_master
+
+== second pass over new.[e]
+CREATE TEMP TABLE tc(e,b,a)
+CREATE TABLE s(e)
+CREATE TEMP TRIGGER r AFTER INSERT ON s BEGIN DELETE FROM tc WHERE new.[e]=1; END
+ALTER TABLE tc RENAME COLUMN e TO k1
+SELECT sql FROM sqlite_temp_master
+DROP TRIGGER r
+CREATE TEMP VIEW v AS SELECT b FROM tc
+ALTER TABLE tc RENAME COLUMN b TO k2
+SELECT sql FROM sqlite_temp_master

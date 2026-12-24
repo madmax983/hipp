@@ -6,7 +6,7 @@ hipp = { git = "https://github.com/madmax983/hipp" }   # default features: std +
 hipp = { git = "https://github.com/madmax983/hipp", default-features = false, features = ["xl"] }
 ```
 
-**Budget:** 1.25 MiB of code on thumbv7em (ratchet 1,203,476 B). `no_std`.
+**Budget:** 1.5 MiB of code on thumbv7em (ratchet 1,473,944 B). `no_std`.
 It is the default profile.
 **Example:** [`examples/xl.rs`](../../examples/xl.rs).
 
@@ -14,15 +14,23 @@ It is the default profile.
 cargo run --example xl --no-default-features --features xl
 ```
 
-xl is [max](max.md) plus the four leaves that do not fit max's 1 MiB
+xl is [max](max.md) plus the leaves that do not fit max's 1 MiB
 (ADR 0004):
 
 | feature | adds |
 |---|---|
 | `planner` | SQLite's query planner past single-table access paths: cost-based join order (`wherePathSolver`), automatic indexes and Bloom filters, `sqlite_stat1` estimates, MULTI-INDEX OR, the min() / max() lookup, skip-scans, the IN operator's statistics rules, the subquery flattener, WHERE push-down, unused-column removal, EXISTS-to-join |
 | `fts5_delete` | FTS5 deletes on `contentless_delete=1` tables (tombstone pages) and `secure-delete` |
-| `temp_triggers` | TEMP triggers on main tables: bodies that write main, TEMP and attached tables, undone together, committed through one super-journal |
+| `fts4` | FTS3 and FTS4 full-text search, with SQLite's shadow tables, plus the `fts4aux` and `fts3tokenize` modules |
+| `temp_triggers` | TEMP triggers on tables and views of any database: bodies that write main, TEMP and attached tables, undone together, committed through one super-journal; `ALTER TABLE` rewrites TEMP triggers and views |
+| `attach_index` | index and rowid access into other databases from a write of an attached or TEMP table |
+| `pragma_tables` | the `pragma_*` functions as table sources: joined to other tables, `arg` and `schema` as hidden columns, `pragma_foreign_key_check` and `temp.pragma_*` |
+| `pragma_settings` | the settings pragmas max refuses: `trusted_schema`, `count_changes`, `reverse_unordered_selects`, `automatic_index`, `legacy_alter_table`, `full_column_names` / `short_column_names`, `default_cache_size` and the stored-only ones |
+| `nested_from` | parenthesised joins in a FROM clause: `a LEFT JOIN (b JOIN c USING (id)) ON ...`, `(a, b)`, `(t) AS x`, nested to any depth |
+| `json_constraints` | `FROM json_each WHERE json = X`: the JSON table-valued functions take their arguments from constraints on their hidden columns |
+| `error_text` | SQLite's full error messages and error offsets, for every error (max names only missing and duplicate objects and failed constraints) |
 | `functions` | SQL functions the application defines: scalar, aggregate and window ones, in place of a built-in one if it likes, the REGEXP operator, and collating sequences |
+| `locking` | several connections on one database file at once, in one process or many, SQLite's included: its file locks, its shared `-shm` wal-index, busy timeout and handler |
 
 **The planner changes speed, never results.** Without it (in full and max)
 joins run in FROM order, each table read by its own best access path. OR
@@ -208,6 +216,40 @@ sqlite> SELECT count(*) FROM big_orders WHERE customer = 9
 10
 ```
 
+A UNION ALL subquery, view or CTE is merged too: the query that reads it
+runs once per arm, each arm with its own access path (SQLite's flattening
+rule 17):
+
+```sql
+CREATE VIEW names AS SELECT id, name FROM customer UNION ALL SELECT id, name FROM product;
+```
+
+```text
+sqlite> EXPLAIN QUERY PLAN SELECT name FROM names WHERE id = 7
+`--COMPOUND QUERY
+`--LEFT-MOST SUBQUERY
+`--SEARCH customer USING INTEGER PRIMARY KEY (rowid=?)
+`--UNION ALL
+`--SEARCH product USING INTEGER PRIMARY KEY (rowid=?)
+sqlite> SELECT name FROM names WHERE id = 7
+c7
+p7
+```
+
+A materialized subquery is stored in its own ORDER BY, and is read
+backwards when the reader wants the reverse, with no sorter:
+
+```text
+sqlite> EXPLAIN QUERY PLAN WITH early AS MATERIALIZED (SELECT id, day FROM orders ORDER BY id LIMIT 3) SELECT id FROM early ORDER BY id DESC
+|--MATERIALIZE early
+|  `--SCAN orders
+`--SCAN early
+sqlite> WITH early AS MATERIALIZED (SELECT id, day FROM orders ORDER BY id LIMIT 3) SELECT id FROM early ORDER BY id DESC
+3
+2
+1
+```
+
 An aggregate subquery cannot be merged. The outer WHERE term is pushed down
 into it, ahead of its GROUP BY:
 
@@ -294,9 +336,63 @@ ok
 
 Without `fts5_delete`, those writes are refused.
 
-## TEMP triggers on main tables (`temp_triggers`)
+## FTS3 and FTS4 full-text search (`fts4`)
 
-A TEMP trigger on a main table may write an attached file (here
+The older full-text modules, for files that already use them (new tables
+are better served by [FTS5](max.md#fts5-full-text-search-fts5)):
+
+```sql
+CREATE VIRTUAL TABLE mail USING fts4(subject, body, tokenize=porter);
+INSERT INTO mail (docid, subject, body) VALUES
+  (1, 'database software', 'installing the new database'),
+  (2, 'lunch', 'the database people are eating'),
+  (3, 'release notes', 'a new release of the software');
+```
+
+```text
+sqlite> SELECT docid, subject FROM mail WHERE mail MATCH 'install* OR subject:lunch'
+1|database software
+2|lunch
+sqlite> SELECT docid, snippet(mail, '[', ']', '...') FROM mail WHERE mail MATCH 'new NEAR/2 releases'
+3|a [new] [release] of the software
+sqlite> SELECT docid, offsets(mail), hex(matchinfo(mail, 'pcn')) FROM mail WHERE mail MATCH 'lunch'
+2|0 0 0 5|010000000200000003000000
+```
+
+`docid` is the rowid. The table options are `tokenize=` (`simple`,
+`porter`, `unicode61`), `prefix=`, `order=`, `content=` (an external table,
+or empty for none), `languageid=`, `notindexed=`, `matchinfo=fts3` and
+`compress=` / `uncompress=`. Queries take the enhanced syntax (phrases,
+`prefix*`, `^`, `column:`, `NEAR/n`, AND / OR / NOT, parentheses).
+`snippet()`, `offsets()`, `matchinfo()` and `optimize()` work, and so do the
+special INSERT commands (`'optimize'`, `'rebuild'`, `'integrity-check'`,
+`'merge=X,Y'`, `'automerge=N'`).
+
+`fts4aux` lists an index's terms, and `fts3tokenize` runs a tokenizer:
+
+```text
+sqlite> CREATE VIRTUAL TABLE terms USING fts4aux(mail)
+sqlite> SELECT term, documents, occurrences FROM terms WHERE col = '*' AND term BETWEEN 'd' AND 'l'
+databas|2|3
+eat|1|1
+instal|1|1
+sqlite> SELECT token, start, end FROM fts3tokenize WHERE input = 'Full text'
+full|0|4
+text|5|9
+```
+
+The shadow tables are byte-compatible with SQLite's, so either engine can
+write the same file in turn. Not built: the `icu` tokenizer (the pinned
+SQLite lacks it too), custom tokenizers registered from C, and FTS tables
+in TEMP or attached databases (`Error::Unsupported`, as for every virtual
+table). Without `fts4`, a file holding such a table opens, and statements
+that touch the table are refused ("no such module").
+
+## TEMP triggers across databases (`temp_triggers`)
+
+A TEMP trigger may be on a table or view of any database, and its body may
+read and write every database. This one is on a main table and writes an
+attached file (here
 `archive`, attached as in [max](max.md#attach--detach-attach)), main, or a
 TEMP table. It runs inside the statement that fires it, so a failing
 statement is undone in every file it wrote:
@@ -322,17 +418,210 @@ sqlite> SELECT (SELECT count(*) FROM todo), (SELECT count(*) FROM archive.gone)
 1|2
 ```
 
-Such a trigger fires before the table's own triggers, in creation order,
-and only TEMP triggers may name a schema-qualified write target, as in
-SQLite. An autocommit statement whose trigger writes several files commits
-them through one super-journal.
+`ALTER TABLE` rewrites the TEMP triggers and TEMP views that name the
+table, in whichever database it is, as SQLite does. A trigger on the
+attached table fires there too:
 
-Still refused (`Error::Unsupported`), where SQLite answers: a TEMP trigger
-on an attached table or on a main view, a TEMP trigger on a TEMP table
-whose body writes another database, and `ALTER TABLE` RENAME, RENAME
-COLUMN or DROP COLUMN of a main table that has TEMP triggers (ADD COLUMN
-works). Without `temp_triggers` (in max) any TEMP trigger on a main table
-is refused.
+```sql
+ALTER TABLE todo RENAME TO tasks;
+ALTER TABLE archive.gone RENAME COLUMN item TO label;
+CREATE TEMP TRIGGER put_back AFTER DELETE ON archive.gone BEGIN
+  INSERT INTO main.tasks (item) VALUES (OLD.label); END;
+DELETE FROM archive.gone WHERE label = 'ink';
+DELETE FROM tasks WHERE item = 'pen';
+```
+
+```text
+sqlite> SELECT item FROM tasks
+map
+ink
+sqlite> SELECT label FROM archive.gone
+pen
+sqlite> SELECT tbl_name FROM sqlite_temp_master
+tasks
+gone
+```
+
+The rules are SQLite's:
+
+- TEMP triggers fire before the table's own triggers. With a few of them
+  that is creation order; from the fifth on it follows SQLite's hash
+  table.
+- A `RETURNING` clause is computed after the TEMP triggers and before the
+  table's own.
+- Only TEMP triggers may name a schema-qualified write target.
+- An autocommit statement whose trigger writes several files commits them
+  through one super-journal.
+- `ALTER TABLE ... RENAME` fails when a TEMP trigger's statement writes a
+  table of the same name in another database, and most renames of a TEMP
+  table's column fail while a TEMP trigger reads it.
+
+Without `temp_triggers` (in max), a TEMP trigger that is on, or writes,
+another database's table is refused (`Error::Unsupported`).
+
+## Hidden columns of `json_each` (`json_constraints`)
+
+`json_each`, `json_tree` and their `jsonb_` forms have two hidden columns,
+`json` and `root`. An equality (or `IN` list) on one of them in WHERE, ON or
+USING gives the call the argument it left out:
+
+```sql
+CREATE TABLE note (id INTEGER PRIMARY KEY, tags TEXT);
+INSERT INTO note (tags) VALUES ('["red","big"]'), ('["blue"]');
+```
+
+```text
+sqlite> SELECT note.id, value FROM note JOIN json_each ON json = tags
+1|red
+1|big
+2|blue
+sqlite> SELECT fullkey, value FROM json_each WHERE json = '{"a":[5,6]}' AND root = '$.a'
+$.a[0]|5
+$.a[1]|6
+```
+
+Without a constraint on `json` there are no rows, as on SQLite. Still
+refused (`Error::Unsupported`), where SQLite answers: a constraint on the
+hidden columns of a FROM subquery or view that shows them (`SELECT value
+FROM (SELECT json, value FROM json_each) WHERE json = X`), and a `root`
+constraint in the ON clause of a RIGHT or FULL join whose call has its JSON
+argument. Without `json_constraints` (in max) all of them are refused.
+
+## Parenthesised joins (`nested_from`)
+
+Parentheses in a FROM clause join what is inside them first. Here the
+LEFT JOIN keeps a customer without a shipped order, which `customer LEFT
+JOIN orders ... JOIN shipment ...` would drop:
+
+```sql
+CREATE TABLE shipment (order_id INTEGER PRIMARY KEY, carrier TEXT);
+INSERT INTO shipment VALUES (199, 'post'), (399, 'rail'), (1, 'post');
+```
+
+```text
+sqlite> SELECT c.name, o.id, s.carrier FROM customer c
+         LEFT JOIN (orders o JOIN shipment s ON s.order_id = o.id) ON o.customer = c.id
+         WHERE c.id IN (2, 3, 200) ORDER BY c.id, o.id
+c2|1|post
+c3||
+c200|199|post
+c200|399|rail
+sqlite> SELECT * FROM (shipment s JOIN orders o ON o.id = s.order_id) AS q WHERE q.carrier = 'rail'
+399|rail|399|200|50|5|2026-01-08
+```
+
+The tables inside stay reachable by their own names (`o.id`), and by the
+alias after the parentheses when there is one (`q.carrier`, though not
+`q.*`, which SQLite refuses too). `*` shows their columns, and a USING or NATURAL column once, as without the
+parentheses. Without `nested_from` (in max) a parenthesis in a FROM clause
+may hold only a SELECT, VALUES or WITH; a join in one is a parse error.
+
+## Pragma functions as tables (`pragma_tables`)
+
+A `pragma_*` function reads its argument from another table of the query,
+from a call argument, or from a term on its hidden `arg` column:
+
+```sql
+CREATE TABLE writer (id INTEGER PRIMARY KEY, name TEXT);
+CREATE TABLE book (id INTEGER PRIMARY KEY, title TEXT, writer REFERENCES writer);
+INSERT INTO book VALUES (1, 'Dune', 9);
+```
+
+```text
+sqlite> SELECT m.name, group_concat(c.name) FROM sqlite_schema m JOIN pragma_table_info(m.name) c WHERE m.name IN ('writer', 'book') GROUP BY m.name
+book|id,title,writer
+writer|id,name
+sqlite> SELECT name FROM pragma_table_info WHERE arg = 'writer'
+id
+name
+sqlite> SELECT "table", parent FROM pragma_foreign_key_check
+book|writer
+```
+
+Without `pragma_tables` (in max) a pragma function takes constant arguments
+only.
+
+## Settings pragmas (`pragma_settings`)
+
+`trusted_schema` off refuses a view, trigger, CHECK or DEFAULT that uses a
+function or virtual table SQLite does not mark innocuous, or an
+application's function registered without `INNOCUOUS`. `dbstat` is
+refused there whatever the setting. The library starts with it on and the
+CLI with it off, as SQLite's do:
+
+```sql
+CREATE VIEW writer_columns AS SELECT name FROM pragma_table_info('writer');
+```
+
+```text
+sqlite> SELECT * FROM writer_columns
+id
+name
+sqlite> PRAGMA trusted_schema = OFF
+sqlite> SELECT * FROM writer_columns
+Error: Schema { kind: UnsafeVirtualTable }
+```
+
+`count_changes` makes a top-level INSERT, UPDATE or DELETE return its row
+count, and `reverse_unordered_selects` turns every loop round that no ORDER
+BY fixes, to find queries that rely on an order they never asked for:
+
+```text
+sqlite> PRAGMA count_changes = ON
+sqlite> INSERT INTO writer VALUES (1, 'Ann'), (2, 'Bob')
+2
+sqlite> PRAGMA count_changes = OFF
+sqlite> PRAGMA reverse_unordered_selects = ON
+sqlite> SELECT name FROM writer
+Bob
+Ann
+```
+
+`automatic_index` off plans no automatic index. `legacy_alter_table` leaves
+other objects' text alone when a table is renamed. `full_column_names` and
+`short_column_names` name result columns. `default_cache_size` is stored in
+the file header.
+
+These are stored and reported as SQLite reports them, but change nothing in
+hipp: `cache_spill`, `checkpoint_fullfsync`, `empty_result_callbacks`,
+`fullfsync`, `hard_heap_limit`, `read_uncommitted`, `soft_heap_limit`,
+`temp_store_directory` (TEMP databases are in memory) and `threads`
+(always 0). The heap limits do not limit the heap: use the limits in
+`Config`. They are per connection here, and per process in SQLite.
+
+## Index access across databases (`attach_index`)
+
+A write of an attached or TEMP table may read main (or any other attached
+database). xl plans that read with the indexes, rowids and statistics of
+the database it is in, as SQLite does, and reads only the pages the plan
+visits:
+
+```sql
+CREATE TABLE price (sku INTEGER PRIMARY KEY, name TEXT, cents INT);
+CREATE INDEX price_name ON price(name);
+INSERT INTO price VALUES (1, 'pen', 120), (2, 'ink', 450), (3, 'map', 900);
+ATTACH DATABASE 'orders.db' AS sales;
+CREATE TABLE sales.line (id INTEGER PRIMARY KEY, item TEXT, cents INT);
+INSERT INTO sales.line (item) VALUES ('map'), ('pen');
+```
+
+```text
+sqlite> EXPLAIN QUERY PLAN UPDATE sales.line SET cents = (SELECT cents FROM price WHERE name = line.item)
+|--SCAN sales.line
+`--CORRELATED SCALAR SUBQUERY 1
+   `--SEARCH price USING INDEX price_name (name=?)
+sqlite> UPDATE sales.line SET cents = (SELECT cents FROM price WHERE name = line.item)
+sqlite> SELECT item, cents FROM sales.line
+map|900
+pen|120
+```
+
+Without `attach_index` (in max) each such table is read whole, in rowid or
+key order, before the write runs. The values are the same, but an
+`INSERT ... SELECT` without ORDER BY can give its rows rowids in another
+order than SQLite, and `EXPLAIN QUERY PLAN` shows a SCAN. Queries that only
+read (`SELECT ... FROM sales.line`) seek into other databases in both
+profiles.
 
 ## Application-defined functions (`functions`)
 
@@ -401,12 +690,110 @@ Lookup, argument counts, flags and error messages follow SQLite. Without
 `functions` (in max) only the built-in functions exist, and REGEXP is a
 syntax error.
 
+## Several connections on one database (`locking`)
+
+Any number of connections may have one database open: in this process, in
+others, and SQLite's own (the `sqlite3` shell, Python, an application). They
+take the same locks at the same bytes SQLite does
+([ADR 0012](../adr/0012-sqlite-file-locks.md)). One writes at a time, and
+the others go on reading:
+
+```text
+b> SELECT n FROM stock
+5
+a> BEGIN IMMEDIATE
+a> UPDATE stock SET n = 4
+b> SELECT n FROM stock
+5
+b> UPDATE stock SET n = 0
+Error: DatabaseBusy
+a> COMMIT
+b> SELECT n FROM stock
+4
+```
+
+In rollback mode a commit waits until nobody reads. In WAL mode it does not,
+and a reader inside a transaction keeps its snapshot:
+
+```text
+a> PRAGMA journal_mode = WAL
+wal
+b> BEGIN
+b> SELECT n FROM stock
+4
+a> UPDATE stock SET n = 3
+b> SELECT n FROM stock
+4
+b> COMMIT
+b> SELECT n FROM stock
+3
+```
+
+- **Waiting.** A held lock fails at once with `DatabaseBusy`, unless
+  `PRAGMA busy_timeout = ms`, `Connection::set_busy_timeout` or
+  `Connection::set_busy_handler` says otherwise. The waits are SQLite's (1,
+  2, 5, 10 ... 100 ms). See [the guide](../GUIDE.md#sharing-a-database-feature-locking).
+- **Changes elsewhere** are seen at the next statement: rows, schema, journal
+  mode. `PRAGMA data_version` counts them.
+- **Crashes.** A killed process loses its locks. The next connection rolls
+  its journal back or recovers its log.
+- **ATTACH** may name one file twice, or the main file. Each name is a
+  connection of its own, as in SQLite.
+- **`locking_mode = EXCLUSIVE`** really keeps the others out, and in WAL mode
+  runs without a `-shm`.
+- `PRAGMA wal_checkpoint` reports in its first column that somebody was in
+  the way.
+
+The storage has to offer locks (`Storage::locks`). `FileStorage` does on
+Linux, Android, macOS and Windows, and `MemStorage::connect` does in memory.
+Other storage, and builds without `locking`, allow one connection per file,
+as in [max](max.md#write-ahead-logging-wal).
+
+## Error messages (`error_text`)
+
+`Connection::error_message()` and `error_offset()` answer as
+`sqlite3_errmsg()` and `sqlite3_error_offset()` do. max gives the full text
+for missing and duplicate names and for UNIQUE, NOT NULL and CHECK failures;
+xl gives it for the rest too, and names an object's database as SQLite does.
+
+```text
+sqlite> INSERT INTO pair VALUES (1)
+Error: table pair has 2 columns but 1 values were supplied (1 SQLITE_ERROR)
+sqlite> INSERT INTO pair VALUES ('x', 2)
+Error: cannot store TEXT value in INT column pair.a (3091 SQLITE_CONSTRAINT_DATATYPE)
+sqlite> SELECT * FROM main.missing
+Error: no such table: main.missing (1 SQLITE_ERROR)
+sqlite> SELECT a, b FROM pair ORDER BY 3
+Error: 1st ORDER BY term out of range - should be between 1 and 2 (1 SQLITE_ERROR)
+sqlite> SELECT sum(count(*)) FROM pair
+Error: misuse of aggregate function count() (1 SQLITE_ERROR)
+sqlite> ALTER TABLE pair DROP COLUMN a
+Error: error in view pairs after drop column: no such column: a (1 SQLITE_ERROR)
+```
+
+Without the feature the same errors have the same kind and result code, and
+a shorter message that names nothing (`ORDER BY term out of range`).
+
 ## Known differences
+
+With `locking`, `PRAGMA journal_mode` reads the file, so it answers the mode
+another connection has just set, where SQLite may answer the one it last saw.
+A read transaction that cannot become a write one because its snapshot is old
+fails with plain `DatabaseBusy` (`SQLITE_BUSY`, not the extended
+`SQLITE_BUSY_SNAPSHOT`). If another connection changes an *attached*
+database's schema between `prepare` and the first `step`, the step fails with
+`Schema { kind: SchemaChanged }` and the statement must be prepared again.
+SQLite prepares it again by itself, as hipp does for main.
 
 A deterministic function called with constants runs once per row, where
 SQLite runs it once per statement. A GROUP BY term, or the argument of a
 min() / max(), may be computed twice for a row. Only a function that counts
 its calls can tell.
+
+A few messages still differ: see "Parity: the rest of the error messages" in
+[`STATUS.md`](../../STATUS.md). hipp has no double-quoted strings, so an
+unknown `"name"` is an error with SQLite's hint (`should this be a string
+literal in single-quotes?`), where SQLite's default build reads a string.
 
 xl's plans follow SQLite 3.54.1's planner. Remaining differences are listed
 in [`STATUS.md`](../../STATUS.md) under each unit's "Still open".

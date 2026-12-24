@@ -94,16 +94,15 @@ impl<S: Storage> Connection<S> {
             srcs.push(src);
             ScopeGroup::new(srcs, offsets.clone(), 0)
         };
-        let check = |r: &RExpr, part: &str| -> Result<(), S::Error> {
+        #[cfg_attr(not(feature = "error_text"), allow(unused_variables))]
+        let check = |e: &crate::sql::Expr, r: &RExpr, part: &str| -> Result<(), S::Error> {
             if crate::query::has_sub(r) {
                 return Err(Error::Schema {
                     kind: SchemaKind::SubqueryInIndex,
                 });
             }
             if crate::query::has_agg(r) {
-                return Err(Error::Schema {
-                    kind: SchemaKind::MisusedAggregate,
-                });
+                return Err(crate::query::agg_misuse(arena, e, &[], false));
             }
             #[cfg(feature = "window")]
             if crate::window::has_win(r) {
@@ -111,7 +110,15 @@ impl<S: Storage> Connection<S> {
                     kind: SchemaKind::MisusedWindow,
                 });
             }
-            if crate::query::any_scalar(r, &crate::query::ScalarFn::nondeterministic) {
+            if crate::query::any_scalar(r, &crate::query::ScalarFn::varies_in_schema) {
+                #[cfg(feature = "error_text")]
+                {
+                    crate::rules::note_nondet(e, arena, part);
+                    return Err(Error::Schema {
+                        kind: SchemaKind::NonDeterministic,
+                    });
+                }
+                #[cfg(not(feature = "error_text"))]
                 return Err(crate::error::named(
                     arena,
                     SchemaKind::NonDeterministic,
@@ -136,12 +143,17 @@ impl<S: Storage> Connection<S> {
         let pred = match filter {
             None => None,
             Some(text) => {
-                let owned = copy_vec(text);
-                let e =
-                    crate::sql::parser::parse_expr_text::<S::Error>(owned.as_slice(), arena, lim)?;
+                let e = crate::rules::parse_rule::<S::Error>(text, arena, lim)?;
+                #[cfg(feature = "error_text")]
+                crate::rules::note_subquery(
+                    &e,
+                    arena,
+                    SchemaKind::SubqueryInIndex,
+                    "partial index WHERE clauses",
+                );
                 let cur = scope(handle_bytes(ca, t.name), t.has_rowid());
                 let r = resolve_scoped::<S::Error>(&e, arena, &cur, &[], &mut refuse)?;
-                check(&r, "partial index WHERE clauses")?;
+                check(&e, &r, "partial index WHERE clauses")?;
                 Some(r)
             }
         };
@@ -151,16 +163,29 @@ impl<S: Storage> Connection<S> {
                 out.push(None);
                 continue;
             };
-            let owned = copy_vec(text);
-            let e = crate::sql::parser::parse_expr_text::<S::Error>(owned.as_slice(), arena, lim)?;
+            let e = crate::rules::parse_rule::<S::Error>(text, arena, lim)?;
+            #[cfg(feature = "error_text")]
+            crate::rules::note_subquery(
+                &e,
+                arena,
+                SchemaKind::SubqueryInIndex,
+                "index expressions",
+            );
             if qualified(&e) {
+                #[cfg(feature = "error_text")]
+                crate::rules::note_dot(
+                    &e,
+                    arena,
+                    SchemaKind::QualifiedIndexColumn,
+                    "index expressions",
+                );
                 return Err(Error::Schema {
                     kind: SchemaKind::QualifiedIndexColumn,
                 });
             }
             let cur = scope(b"", false);
             let mut r = resolve_scoped::<S::Error>(&e, arena, &cur, &[], &mut refuse)?;
-            check(&r, "index expressions")?;
+            check(&e, &r, "index expressions")?;
             if let RExpr::Collate(inner, _) = r {
                 r = *inner;
             }
@@ -217,15 +242,25 @@ pub(super) fn ext_key<E>(
     // Index expressions are "pure" for the date and time functions.
     #[cfg(feature = "datetime")]
     let ctx = ctx.pure();
+    let note = |e: Error<E>| {
+        #[cfg(all(feature = "error_text", feature = "datetime"))]
+        crate::rules::note_impure(
+            &e,
+            env,
+            x.pred.iter().chain(x.exprs.iter().flatten()),
+            "an index",
+        );
+        e
+    };
     if let Some(p) = &x.pred
-        && !crate::query::cond::<E>(p, &ctx)?
+        && !crate::query::cond::<E>(p, &ctx).map_err(note)?
     {
         return Ok(None);
     }
     let mut key = AVec::new();
     for (i, c) in cols.iter().enumerate() {
         key.push(match x.exprs.as_slice().get(i) {
-            Some(Some(e)) => crate::query::eval::<E>(e, &ctx)?,
+            Some(Some(e)) => crate::query::eval::<E>(e, &ctx).map_err(note)?,
             _ => match c.col {
                 Some(i) if Some(i) != x.rowid_alias => {
                     rec.get(i).cloned().unwrap_or(OwnedValue::Null)
@@ -1576,6 +1611,10 @@ impl<S: Storage> Connection<S> {
         // RIGHT / FULL joins emit each right row's no-match: every
         // source keeps its whole table.
         if sources.iter().any(|s| s.kind.pads_left()) {
+            #[cfg(feature = "pragma_settings")]
+            if self.reads_reversed(info, sources.len()) {
+                self.reverse_whole(arena, sources, offsets, first_src);
+            }
             return Ok(());
         }
         self.plan_accesses_from(
@@ -1671,6 +1710,30 @@ impl<S: Storage> Connection<S> {
             let Some(sp) = sources.get(i) else { break };
             // (A table of another database is planned with its own
             // catalog: `owner`, v0.17.)
+            // `PRAGMA reverse_unordered_selects` reads the schema table
+            // backwards too.
+            #[cfg(feature = "pragma_settings")]
+            if sp.root == 1 && sp.derived.is_none() && sp.tvf == 0 && !sp.temp {
+                if self.reads_reversed(info, n) {
+                    let s = Src {
+                        base: 0,
+                        ncols: sp.ncols,
+                        src: 0,
+                        rowid_alias: None,
+                    };
+                    let tab = Table {
+                        width: 0,
+                        indexes: &[],
+                        wr: false,
+                        hint: sp.hint,
+                        notnull: &[],
+                        #[cfg(feature = "planner")]
+                        rows: 0,
+                    };
+                    plans.push((i, reversed(None, &s, &tab)));
+                }
+                continue;
+            }
             if sp.derived.is_some() || sp.root <= 1 || sp.rec != 0 {
                 continue;
             }
@@ -1814,7 +1877,11 @@ impl<S: Storage> Connection<S> {
                 needed.push(core_reads(info, sources, base + c));
             }
             gen_reads(t, needed.as_mut_slice());
-            let limit = match info.limit {
+            // (An aggregate core or a GROUP BY is planned without its LIMIT.)
+            let limit = match info
+                .limit
+                .filter(|_| !info.has_agg && info.group_by.is_empty())
+            {
                 Some(RExpr::Literal(OwnedValue::Integer(k))) if *k > 0 => Some(log_est(*k as u64)),
                 _ => None,
             };
@@ -1849,6 +1916,8 @@ impl<S: Storage> Connection<S> {
                 dset: dset.as_slice(),
                 #[cfg(feature = "planner")]
                 jm: None,
+                #[cfg(feature = "planner")]
+                start: if n == 1 { self.qloop.get().start() } else { 0 },
             };
             #[cfg_attr(not(feature = "planner"), allow(unused_mut))]
             let (width, mut models) = o.table_models(arena, t, &s);
@@ -1993,13 +2062,23 @@ impl<S: Storage> Connection<S> {
                 }
                 a
             };
+            // `PRAGMA reverse_unordered_selects`.
+            #[cfg(feature = "pragma_settings")]
+            let chosen = if order.is_empty() && self.reads_reversed(info, n) {
+                Some(reversed(chosen, &s, &tab))
+            } else {
+                chosen
+            };
             // (A lone source's output estimate, for a FROM subquery's
             // `nSelectRow`: `whereShortCut`'s 1, else the best loop's.)
             #[cfg(feature = "planner")]
             if n == 1 {
                 self.plan_out.set(match &sc {
                     Some(_) => 1,
-                    None => crate::xplan::where_out(&q, &s, &tab, ts.as_slice()),
+                    None => {
+                        self.qloop.get().start()
+                            + crate::xplan::where_out(&q, &s, &tab, ts.as_slice())
+                    }
                 });
             }
             #[cfg(feature = "explain")]
@@ -2118,12 +2197,27 @@ impl<S: Storage> Connection<S> {
 }
 
 impl<S: Storage> Connection<S> {
+    /// Whether a DELETE from `t` runs triggers or foreign-key work,
+    /// which make it collect its rows first (the pin's `bComplex`).
+    pub(super) fn delete_programs(&self, arena: &Arena, t: &crate::schema::TableDef) -> bool {
+        #[cfg(feature = "triggers")]
+        {
+            let (ca, ev) = (&self.catalog_arena, crate::sql::ast::TrigEvent::Delete);
+            let n = handle_bytes(ca, t.name);
+            if self.catalog.triggers_on(ca, n).any(|tr| tr.event == ev)
+                || super::trigger::foreign_fires(self, n, ev)
+            {
+                return true;
+            }
+        }
+        self.fk_required(arena, t, None)
+    }
+
     /// Whether a DELETE (`update` None) or UPDATE of `t` checks
     /// foreign keys, as the pin's `sqlite3FkRequired` decides
     /// (v0.16, `explain`): `PRAGMA foreign_keys` is on and a key
     /// refers to or from the table — for an UPDATE, one whose
     /// columns the SET changes.
-    #[cfg(feature = "explain")]
     pub(super) fn fk_required(
         &self,
         arena: &Arena,
@@ -2254,7 +2348,11 @@ impl<S: Storage> Connection<S> {
         let no_or = ors.is_empty();
         #[cfg(not(feature = "planner"))]
         let no_or = true;
-        if ts.is_empty() && no_or && !wr && !forced {
+        #[cfg(feature = "pragma_settings")]
+        let flip = update.is_some() && self.setting(settings::Flag::ReverseUnordered);
+        #[cfg(not(feature = "pragma_settings"))]
+        let flip = false;
+        if ts.is_empty() && no_or && !wr && !forced && !flip {
             return Ok(None);
         }
         // The pin's one-pass UPDATE (`WHERE_ONEPASS_MULTIROW`), with
@@ -2333,6 +2431,8 @@ impl<S: Storage> Connection<S> {
             dset: &[],
             #[cfg(feature = "planner")]
             jm: None,
+            #[cfg(feature = "planner")]
+            start: 0,
         };
         #[cfg(not(feature = "planner"))]
         let (width, models) = self.table_models(arena, t, &s);
@@ -2364,6 +2464,12 @@ impl<S: Storage> Connection<S> {
                 .cloned()
                 .collect();
             crate::xmulti::choose(&q, &s, &tab, ts.as_slice(), ors.as_slice(), false, &avail)
+        };
+        #[cfg(feature = "pragma_settings")]
+        let chosen = if flip {
+            Some(reversed(chosen, &s, &tab))
+        } else {
+            chosen
         };
         let Some(mut acc) = chosen else {
             return Ok(None);
@@ -2791,4 +2897,159 @@ fn like_passes(
     let at = acc.eq.len();
     let desc = acc.desc.as_slice().get(at).is_some_and(|o| o.desc);
     Some((text, Some(blob), acc.reverse != desc))
+}
+
+/// Turn access path `a` around for `PRAGMA
+/// reverse_unordered_selects`: every loop of it backwards, the branches
+/// of a MULTI-INDEX OR loop each in its turn.
+#[cfg(feature = "pragma_settings")]
+pub(super) fn reverse_all(a: &mut crate::xplan::IdxAccess) {
+    a.reverse = true;
+    #[cfg(feature = "planner")]
+    if let Some(o) = a.or.as_deref_mut() {
+        for b in o.subs.as_mut_slice() {
+            if let Some(x) = b.acc.as_mut() {
+                x.reverse = true;
+            }
+        }
+    }
+}
+
+/// Whether subquery source `sp` is read backwards
+/// (`Connection::reverse_subqueries`).
+#[cfg(feature = "pragma_settings")]
+pub(super) fn flipped(sp: &SourcePlan) -> bool {
+    sp.access
+        .as_deref()
+        .is_some_and(|a| a.reverse && a.auto.is_none())
+}
+
+/// `chosen` read backwards, or the whole table in its own order
+/// backwards when no path was chosen (`PRAGMA
+/// reverse_unordered_selects`).
+#[cfg(feature = "pragma_settings")]
+fn reversed(
+    chosen: Option<crate::xplan::IdxAccess>,
+    s: &crate::xplan::Src,
+    tab: &crate::xplan::Table<'_>,
+) -> crate::xplan::IdxAccess {
+    let mut a = chosen.unwrap_or_else(|| {
+        let l = crate::xplan::Loop {
+            ix: if tab.wr {
+                tab.indexes.iter().position(|m| m.covers_all)
+            } else {
+                None
+            },
+            eq: AVec::new(),
+            lo: None,
+            hi: None,
+            run: 0,
+            out: 0,
+            sorted: 0,
+            reverse: false,
+            bignull: None,
+            or: None,
+            skip: 0,
+        };
+        crate::xplan::lower(s, tab, &[], &l, false)
+    });
+    reverse_all(&mut a);
+    a
+}
+
+#[cfg(feature = "pragma_settings")]
+impl<S: Storage> Connection<S> {
+    /// `PRAGMA reverse_unordered_selects` turns this core's loops: it
+    /// is on, and no order is asked of them (an ORDER BY, a GROUP BY,
+    /// a DISTINCT; an aggregate's ORDER BY is dropped).
+    fn reads_reversed(&self, info: &CoreInfo<'_>, n: usize) -> bool {
+        self.setting(settings::Flag::ReverseUnordered)
+            && (info.has_agg || info.order_by.is_empty())
+            && info.group_by.is_empty()
+            && (n == 1 || info.has_agg || !info.distinct)
+    }
+
+    /// Turn the subqueries this core reads from a table they fill
+    /// (`PRAGMA reverse_unordered_selects`): not a co-routine, whose
+    /// rows come as it yields them, nor, as the pin has it, a CTE
+    /// `AS MATERIALIZED` with an ORDER BY of its own.
+    pub(super) fn reverse_subqueries(&self, sources: &mut [SourcePlan], info: &CoreInfo<'_>) {
+        if !self.reads_reversed(info, sources.len())
+            || info.has_agg
+                && info.having.is_none()
+                && crate::xmulti::minmax(info.items, info.order_by, false, &|_| true).is_some()
+        {
+            return;
+        }
+        for i in 0..sources.len() {
+            let turn = sources
+                .get(i)
+                .and_then(|s| s.derived.as_deref().map(|d| (s, d)))
+                .is_some_and(|(s, d)| {
+                    let uses = |m: u32| {
+                        sources
+                            .iter()
+                            .filter(|s| s.derived.as_deref().is_some_and(|d| d.mat == m))
+                            .count()
+                    };
+                    s.tvf == 0
+                        && s.rec == 0
+                        && (d.mat != 0 || !super::flatten::coroutine_at(sources, i))
+                        && (d.mat == 0 || super::sub_spec(d).is_empty() || uses(d.mat) > 1)
+                });
+            if turn && let Some(sp) = sources.get_mut(i) {
+                let s = crate::xplan::Src {
+                    base: 0,
+                    ncols: sp.ncols,
+                    src: 0,
+                    rowid_alias: None,
+                };
+                let tab = crate::xplan::Table {
+                    width: 0,
+                    indexes: &[],
+                    wr: false,
+                    hint: crate::query::Hint::Any,
+                    notnull: &[],
+                    #[cfg(feature = "planner")]
+                    rows: 0,
+                };
+                sp.access = Some(Box::new(reversed(None, &s, &tab)));
+            }
+        }
+    }
+
+    /// Every table of a core that reads its tables whole (a RIGHT or
+    /// FULL JOIN), backwards.
+    fn reverse_whole(
+        &self,
+        arena: &Arena,
+        sources: &mut [SourcePlan],
+        offsets: &[usize],
+        first_src: usize,
+    ) {
+        for (i, sp) in sources.iter_mut().enumerate() {
+            if sp.derived.is_some() || sp.root <= 1 || sp.rec != 0 || sp.tvf != 0 {
+                continue;
+            }
+            let Some(o) = self.owner(sp) else { continue };
+            let Some(t) = o.table(sp.root) else { continue };
+            let s = crate::xplan::Src {
+                base: offsets.get(i).copied().unwrap_or(0),
+                ncols: sp.ncols,
+                src: first_src + i,
+                rowid_alias: sp.rowid_alias,
+            };
+            let (width, models) = o.table_models(arena, t, &s);
+            let tab = crate::xplan::Table {
+                width,
+                indexes: models.as_slice(),
+                wr: !t.has_rowid(),
+                hint: sp.hint,
+                notnull: &[],
+                #[cfg(feature = "planner")]
+                rows: 0,
+            };
+            sp.access = Some(Box::new(reversed(None, &s, &tab)));
+        }
+    }
 }

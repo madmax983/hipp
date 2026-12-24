@@ -47,6 +47,9 @@ impl ResultCode {
     pub const FULL: Self = Self(13);
     /// `SQLITE_CANTOPEN`: a database file could not be opened.
     pub const CANTOPEN: Self = Self(14);
+    /// `SQLITE_SCHEMA`: another connection changed the schema.
+    #[cfg(feature = "locking")]
+    pub const SCHEMA: Self = Self(17);
     /// `SQLITE_TOOBIG`: a string or blob past the length limit.
     pub const TOOBIG: Self = Self(18);
     /// `SQLITE_CONSTRAINT`: a constraint was violated.
@@ -110,6 +113,8 @@ impl ResultCode {
             11 => "SQLITE_CORRUPT",
             13 => "SQLITE_FULL",
             14 => "SQLITE_CANTOPEN",
+            #[cfg(feature = "locking")]
+            17 => "SQLITE_SCHEMA",
             18 => "SQLITE_TOOBIG",
             19 => "SQLITE_CONSTRAINT",
             20 => "SQLITE_MISMATCH",
@@ -243,7 +248,7 @@ impl SchemaKind {
             ),
             #[cfg(feature = "functions")]
             Self::Function { code } => (code, code.description()),
-            #[cfg(feature = "functions")]
+            #[cfg(any(feature = "functions", feature = "pragma_settings"))]
             Self::UnsafeFunction => (C::ERROR, "unsafe use of"),
             #[cfg(feature = "functions")]
             Self::FunctionDefinition => (C::MISUSE, "bad parameter or other API misuse"),
@@ -400,6 +405,10 @@ impl SchemaKind {
                 C::ERROR,
                 "temporary storage cannot be changed from within a transaction",
             ),
+            #[cfg(feature = "pragma_settings")]
+            Self::NotWritableDirectory => (C::ERROR, "not a writable directory"),
+            #[cfg(feature = "pragma_settings")]
+            Self::UnsafeVirtualTable => (C::ERROR, "unsafe use of virtual table"),
             Self::TableHasTriggers => (C::ERROR, "table has triggers this build cannot run"),
             #[cfg(feature = "triggers")]
             Self::DuplicateTrigger => (C::ERROR, "trigger already exists"),
@@ -481,6 +490,8 @@ impl SchemaKind {
             Self::NoSuchDatabase => (C::ERROR, "no such database"),
             #[cfg(feature = "attach")]
             Self::DatabaseLocked => (C::ERROR, "database is locked"),
+            #[cfg(feature = "locking")]
+            Self::SchemaChanged => (C::SCHEMA, "database schema has changed"),
             #[cfg(feature = "attach")]
             Self::AttachEncoding => (
                 C::ERROR,
@@ -552,6 +563,14 @@ impl SchemaKind {
                 C::ERROR,
                 "cannot UPDATE a subset of columns on fts5 contentless-delete table",
             ),
+            #[cfg(feature = "fts4")]
+            Self::Fts4Definition => (C::ERROR, "malformed fts4 table definition"),
+            #[cfg(feature = "fts4")]
+            Self::Fts4Query => (C::ERROR, "malformed MATCH expression"),
+            #[cfg(feature = "fts4")]
+            Self::Fts4Function => (C::ERROR, "illegal argument to an fts4 function"),
+            #[cfg(feature = "fts4")]
+            Self::Fts4Constraint => (C::CONSTRAINT, "constraint failed"),
         }
     }
 }

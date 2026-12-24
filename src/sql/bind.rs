@@ -174,7 +174,7 @@ impl Binder<'_> {
             Expr::Literal(_) | Expr::Column { .. } => {}
             #[cfg(feature = "query")]
             Expr::HexTooBig(_) => {}
-            #[cfg(any(feature = "triggers", feature = "foreign_keys"))]
+            #[cfg(any(feature = "triggers", feature = "foreign_keys", feature = "planner"))]
             Expr::TrigValue(..) => {}
             #[cfg(feature = "triggers")]
             Expr::Raise(_, None, _) => {}
@@ -334,6 +334,12 @@ impl Binder<'_> {
             if let Some(on) = &mut f.on {
                 self.expr::<E>(on)?;
             }
+            // A table-valued function's arguments (v0.17 fix: they
+            // stayed unbound, NULL).
+            #[cfg(feature = "sql")]
+            for x in f.args.iter_mut().flat_map(|a| a.as_mut_slice()) {
+                self.expr::<E>(x)?;
+            }
             if let Some(d) = &mut f.derived {
                 self.select::<E>(d)?;
             }
@@ -447,7 +453,7 @@ fn constant(e: &Expr) -> bool {
         Expr::Literal(_) | Expr::Column { .. } | Expr::Param(..) => true,
         #[cfg(feature = "query")]
         Expr::HexTooBig(_) => true,
-        #[cfg(any(feature = "triggers", feature = "foreign_keys"))]
+        #[cfg(any(feature = "triggers", feature = "foreign_keys", feature = "planner"))]
         Expr::TrigValue(..) => true,
         #[cfg(feature = "triggers")]
         Expr::Raise(_, None, _) => true,

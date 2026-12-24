@@ -13,6 +13,8 @@ mod sqlite;
 pub use sqlite::{MessageIn, ResultCode};
 #[cfg(feature = "sql")]
 mod note;
+#[cfg(feature = "error_text")]
+pub(crate) use note::Key;
 #[cfg(feature = "sql")]
 pub(crate) use note::Notes;
 
@@ -208,9 +210,11 @@ pub enum SchemaKind {
     },
     /// The database file's schema (a view, trigger, CHECK, DEFAULT,
     /// generated column or index) calls a function registered
-    /// `FunctionFlags::DIRECT_ONLY` (`functions`; the pin's "unsafe
-    /// use of f()"). Call it from the statement itself.
-    #[cfg(feature = "functions")]
+    /// `FunctionFlags::DIRECT_ONLY`, or, with `PRAGMA trusted_schema`
+    /// off, any function that is not known to be innocuous
+    /// (`functions`, `pragma_settings`; the pin's "unsafe use of
+    /// f()"). Call it from the statement itself.
+    #[cfg(any(feature = "functions", feature = "pragma_settings"))]
     UnsafeFunction,
     /// A function name longer than 255 bytes, or an argument count
     /// outside -1 ..= 1000 (`functions`; the pin's `SQLITE_MISUSE`).
@@ -562,6 +566,17 @@ pub enum SchemaKind {
     /// discards the TEMP database. Change it outside the transaction.
     #[cfg(feature = "sql")]
     TempStoreInTransaction,
+    /// `PRAGMA temp_store_directory` named a path that is not there or
+    /// cannot be written (v0.17, `pragma_settings`; the pin's "not a
+    /// writable directory"). Without `std` every path is refused.
+    #[cfg(feature = "pragma_settings")]
+    NotWritableDirectory,
+    /// A view or trigger reads a virtual table the schema is not
+    /// trusted with: `dbstat` always, the pragma functions and
+    /// `fts5vocab` while `PRAGMA trusted_schema` is off (v0.17,
+    /// `pragma_settings`; "unsafe use of virtual table "X"").
+    #[cfg(feature = "pragma_settings")]
+    UnsafeVirtualTable,
     /// A write to a table (or view) that has triggers, in a build
     /// without the `triggers` feature (v0.16, every profile): the
     /// triggers would not fire, so the write is refused rather
@@ -738,6 +753,10 @@ pub enum SchemaKind {
     /// COMMIT or ROLLBACK first.
     #[cfg(feature = "attach")]
     DatabaseLocked,
+    /// Another connection changed an attached database's schema after
+    /// the statement was prepared (`locking`): prepare it again.
+    #[cfg(feature = "locking")]
+    SchemaChanged,
     /// ATTACH of a database whose text encoding differs from the
     /// main database's (v0.16, `attach`; the pin's "attached
     /// databases must use the same text encoding as main
@@ -897,6 +916,27 @@ pub enum SchemaKind {
     /// the table keeps no content to fill the rest from.
     #[cfg(feature = "fts5_delete")]
     Fts5ContentlessSubset,
+    /// Module arguments `fts3`, `fts4`, `fts4aux` or `fts3tokenize`
+    /// refuses (v0.17, `fts4`; "unknown tokenizer: x", "unrecognized
+    /// parameter: x=1", "error parsing prefix parameter: x", ...; the
+    /// connection's message has the pin's words). Fix the CREATE
+    /// VIRTUAL TABLE arguments.
+    #[cfg(feature = "fts4")]
+    Fts4Definition,
+    /// A MATCH expression of an fts3 / fts4 table that does not parse,
+    /// or nests too deeply (v0.17, `fts4`; "malformed MATCH
+    /// expression: [...]").
+    #[cfg(feature = "fts4")]
+    Fts4Query,
+    /// An fts3 / fts4 auxiliary function called with the wrong
+    /// arguments (v0.17, `fts4`; "illegal first argument to
+    /// offsets", "unrecognized matchinfo request: q").
+    #[cfg(feature = "fts4")]
+    Fts4Function,
+    /// An fts3 / fts4 row whose docid is taken or missing, or whose
+    /// language id is negative (v0.17, `fts4`; "constraint failed").
+    #[cfg(feature = "fts4")]
+    Fts4Constraint,
 }
 
 /// Sub-kind for `Error::Parse` — no strings, just the class of failure.
@@ -1082,12 +1122,13 @@ pub enum Error<E> {
     /// at any time and never returns it.)
     #[cfg(feature = "params")]
     ResetRequired,
-    /// Another connection holds the database in WAL mode (v0.16,
-    /// `wal`): a live SQLite connection, which shares its wal-index
-    /// through the `-shm` hipp cannot take part in, or another hipp
-    /// connection (this process's too), whose heap wal-index this one
-    /// would not see. Close the other connection first
-    /// (`Storage::claim_wal` reports it).
+    /// Another connection, SQLite's or hipp's, is in the way (v0.16,
+    /// `wal`; the pin's `SQLITE_BUSY`). With `locking` it holds a lock
+    /// this statement needs: try again, or wait with
+    /// `Connection::set_busy_timeout`. Without it (or on storage that
+    /// has no locks) it holds a WAL-mode database, whose log one
+    /// connection owns: close it first (`Storage::claim_wal` reports
+    /// it).
     #[cfg(feature = "wal")]
     DatabaseBusy,
     /// A SELECT the bytecode VM does not cover yet, prepared under
@@ -1321,6 +1362,129 @@ macro_rules! named_err {
     }};
 }
 pub(crate) use named_err;
+
+/// Bytes of a name, shown in a message (`says!`).
+#[derive(Clone, Copy)]
+pub(crate) struct Nm<'a>(pub(crate) &'a [u8]);
+
+impl core::fmt::Display for Nm<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        for c in self.0.utf8_chunks() {
+            f.write_str(c.valid())?;
+            if !c.invalid().is_empty() {
+                f.write_str("\u{fffd}")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `[db.]name`, shown in a message.
+#[derive(Clone, Copy)]
+pub(crate) struct Qn<'a>(pub(crate) Option<&'a [u8]>, pub(crate) &'a [u8]);
+
+impl core::fmt::Display for Qn<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        if let Some(d) = self.0 {
+            write!(f, "{}.", Nm(d))?;
+        }
+        Nm(self.1).fmt(f)
+    }
+}
+
+/// `1st`, `2nd`, `3rd`, `11th`: the pin's `%r`.
+#[cfg_attr(not(feature = "error_text"), allow(dead_code))]
+pub(crate) struct Nth(pub(crate) usize);
+
+impl core::fmt::Display for Nth {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let sfx = match (self.0 / 10 % 10, self.0 % 10) {
+            (1, _) => "th",
+            (_, 1) => "st",
+            (_, 2) => "nd",
+            (_, 3) => "rd",
+            _ => "th",
+        };
+        write!(f, "{}{sfx}", self.0)
+    }
+}
+
+/// `Error::Schema { kind: SchemaKind::$kind }`, whose full message is
+/// the format string's (v0.17, #54, `error_text`): noted in `$arena`
+/// (an `Arena` or `error::Notes`), placed at `$at` when given. `=> $e`
+/// gives another error than a schema one. Without `error_text` the
+/// arguments are type-checked and never evaluated, so the smaller
+/// profiles compile the plain error.
+macro_rules! says {
+    (@at $at:expr; $arena:expr, $kind:ident, $($f:tt)+) => {{
+        #[cfg(feature = "error_text")]
+        $arena.say(
+            $crate::error::Key::Schema($crate::error::SchemaKind::$kind),
+            Some($at),
+            format_args!($($f)+),
+        );
+        #[cfg(not(feature = "error_text"))]
+        if false {
+            let _ = (&$arena, &$at, format_args!($($f)+));
+        }
+        $crate::error::Error::Schema {
+            kind: $crate::error::SchemaKind::$kind,
+        }
+    }};
+    (@key $key:ident $(($k:expr))?, $e:expr; $arena:expr, $($f:tt)+) => {{
+        #[cfg(feature = "error_text")]
+        $arena.say($crate::error::Key::$key $(($k))?, None, format_args!($($f)+));
+        #[cfg(not(feature = "error_text"))]
+        if false {
+            let _ = (&$arena, format_args!($($f)+));
+        }
+        $e
+    }};
+    ($arena:expr, $kind:ident, $($f:tt)+) => {
+        $crate::error::says!(@key Schema($crate::error::SchemaKind::$kind),
+            $crate::error::Error::Schema { kind: $crate::error::SchemaKind::$kind };
+            $arena, $($f)+)
+    };
+}
+pub(crate) use says;
+
+/// `$r`, a `Result`: with `error_text`, `$note` runs first when it is an
+/// error matching `$p`. Without the feature it is `$r` alone, which
+/// costs a build nothing.
+#[cfg(feature = "error_text")]
+macro_rules! on_err {
+    ($r:expr, $p:pat => $note:expr) => {{
+        let r = $r;
+        if let Err($p) = &r {
+            $note;
+        }
+        r
+    }};
+}
+#[cfg(all(feature = "sql", not(feature = "error_text")))]
+macro_rules! on_err {
+    ($r:expr, $p:pat => $note:expr) => {
+        $r
+    };
+}
+#[cfg(feature = "sql")]
+pub(crate) use on_err;
+
+/// `named_err!` with the message `$what` and name `$n` (handle `$h`),
+/// which `error_text` qualifies with its database (`Connection::qn`).
+macro_rules! named_q {
+    ($arena:expr, $kind:ident, $what:literal, $conn:expr, $h:expr, $n:expr $(,)?) => {{
+        #[cfg(feature = "error_text")]
+        let e = {
+            let _ = &$n;
+            $crate::error::says!($arena, $kind, concat!($what, "{}"), $conn.qn($arena, $h))
+        };
+        #[cfg(not(feature = "error_text"))]
+        let e = $crate::error::named_err!($arena, $kind, $what.as_bytes(), $n);
+        e
+    }};
+}
+pub(crate) use named_q;
 
 /// Arena exhaustion in isolation (arena.rs returns this; it converts
 /// into `Error::ArenaExhausted` for any storage error type).

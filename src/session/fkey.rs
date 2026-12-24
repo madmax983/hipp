@@ -49,6 +49,7 @@
 //!   before dropping when that leaves immediate violations.
 
 use super::*;
+use crate::error::{Nm, Qn, says};
 use crate::record::{Affinity, Coll, KeyOrder};
 use crate::sql::ast::{BinOp, Expr, Literal};
 use alloc::rc::Rc;
@@ -147,6 +148,32 @@ impl FkState {
         self.deferred.saturating_add(self.deferred_imm) != 0
     }
 
+    /// The database joins another one's statement (v0.17, #96;
+    /// `trigger::xdb`): its transaction counters then.
+    #[cfg(feature = "temp_triggers")]
+    pub(super) fn frame_start(&mut self) -> (i64, i64) {
+        self.stmt = 0;
+        (self.deferred, self.deferred_imm)
+    }
+
+    /// That statement ended (`ok`: its changes stay; `auto`: and the
+    /// transaction with it).
+    #[cfg(feature = "temp_triggers")]
+    pub(super) fn frame_end(&mut self, start: (i64, i64), ok: bool, auto: bool) {
+        self.stmt = 0;
+        if auto {
+            self.end_txn();
+        } else if !ok {
+            (self.deferred, self.deferred_imm) = start;
+        }
+    }
+
+    /// Whether its violations fail that statement.
+    #[cfg(feature = "temp_triggers")]
+    pub(super) fn frame_bad(&self, auto: bool) -> bool {
+        self.stmt != 0 || (auto && self.pending())
+    }
+
     /// The transaction ended: every counter goes.
     fn end_txn(&mut self) {
         self.stmt = 0;
@@ -189,10 +216,16 @@ fn violation<E>() -> Error<E> {
     }
 }
 
-fn mismatch<E>() -> Error<E> {
-    Error::Schema {
-        kind: SchemaKind::ForeignKeyMismatch,
-    }
+/// Table `child`'s key does not fit table `parent`.
+#[inline(always)]
+fn mismatch<E>(env: &crate::query::Env, child: &[u8], parent: &[u8]) -> Error<E> {
+    says!(
+        env.notes,
+        ForeignKeyMismatch,
+        "foreign key mismatch - \"{}\" referencing \"{}\"",
+        Nm(child),
+        Nm(parent)
+    )
 }
 
 /// A table's columns as the checks read its rows.
@@ -568,17 +601,21 @@ impl<S: Storage> Connection<S> {
                     continue;
                 }
                 if self.catalog.find_view(ca, ptab).is_some() {
-                    return Err(mismatch());
+                    return Err(mismatch(&self.env, handle_bytes(ca, t.name), ptab));
                 }
-                return Err(Error::Schema {
-                    kind: SchemaKind::UnknownTable,
-                });
+                let db = if self.is_temp { &b"temp"[..] } else { b"main" };
+                return Err(says!(
+                    self.env.notes,
+                    UnknownTable,
+                    "no such table: {}",
+                    Qn(Some(db), ptab)
+                ));
             };
             let Some((index, ccols, pcols)) = self.fk_locate(t, p, f, &sc) else {
                 if ignore {
                     continue;
                 }
-                return Err(mismatch());
+                return Err(mismatch(&self.env, handle_bytes(ca, t.name), ptab));
             };
             key_colls::<S::Error>(index.as_ref())?;
             out.child.push(Fk {
@@ -622,6 +659,13 @@ impl<S: Storage> Connection<S> {
                             }
                         }
                         if !modified(named.as_slice(), assigned, rowid_set, t.rowid_alias) {
+                            // (Noted now: the check after the loop
+                            // knows no names.)
+                            let _: Error<S::Error> = mismatch(
+                                &self.env,
+                                handle_bytes(ca, c.name),
+                                handle_bytes(&sc, f.table),
+                            );
                             unusable = true;
                             continue;
                         }
@@ -630,7 +674,11 @@ impl<S: Storage> Connection<S> {
                     {
                         continue;
                     }
-                    return Err(mismatch());
+                    return Err(mismatch(
+                        &self.env,
+                        handle_bytes(ca, c.name),
+                        handle_bytes(&sc, f.table),
+                    ));
                 };
                 if let Event::Update(assigned, rowid_set) = ev {
                     if !modified(pcols.as_slice(), assigned, rowid_set, t.rowid_alias) {
@@ -683,7 +731,9 @@ impl<S: Storage> Connection<S> {
             }
         }
         if unusable && required {
-            return Err(mismatch());
+            return Err(Error::Schema {
+                kind: SchemaKind::ForeignKeyMismatch,
+            });
         }
         // An UPDATE that changes no key checks none — not even a
         // self-referencing key (the pin's `sqlite3FkRequired`; v0.16
@@ -882,7 +932,7 @@ impl<S: Storage> Connection<S> {
                 match self.catalog.find(ca, ptab) {
                     None => {
                         if self.catalog.find_view(ca, ptab).is_some() {
-                            return Err(mismatch());
+                            return Err(mismatch(&self.env, name.as_slice(), ptab));
                         }
                         let mut ccols = AVec::new();
                         for h in f.from.iter() {
@@ -898,8 +948,9 @@ impl<S: Storage> Connection<S> {
                         keys.push((parent, ccols, None));
                     }
                     Some(p) => {
-                        let (index, ccols, pcols) =
-                            self.fk_locate(t, p, f, &sc).ok_or_else(mismatch)?;
+                        let (index, ccols, pcols) = self
+                            .fk_locate(t, p, f, &sc)
+                            .ok_or_else(|| mismatch(&self.env, name.as_slice(), ptab))?;
                         key_colls::<S::Error>(index.as_ref())?;
                         keys.push((
                             parent,
@@ -1075,16 +1126,13 @@ fn insert_plan_multi(plan: &Plan) -> bool {
             rows_v,
             rows_r,
             select,
-            ipk_act,
-            indexes,
             returning,
             ..
         } => {
             select.is_some()
                 || rows_v.len() > 1
                 || rows_r.as_ref().is_some_and(|r| r.len() > 1)
-                || *ipk_act == ConflictAction::Replace
-                || indexes.iter().any(|ix| ix.act == ConflictAction::Replace)
+                || insert_replaces(plan)
                 || !returning.is_empty()
         }
         _ => true,
@@ -1205,6 +1253,13 @@ impl<S: Storage> Connection<S> {
                     .catalog
                     .triggers_on(&self.catalog_arena, name.as_slice())
                     .any(|t| t.event == crate::sql::ast::TrigEvent::Insert);
+                #[cfg(feature = "temp_triggers")]
+                let trig = trig
+                    || trigger::foreign_fires(
+                        self,
+                        name.as_slice(),
+                        crate::sql::ast::TrigEvent::Insert,
+                    );
                 #[cfg(not(feature = "triggers"))]
                 let trig = false;
                 let multi = trig
@@ -1948,6 +2003,71 @@ impl<S: Storage> Connection<S> {
     }
 }
 
+/// A write of a foreign-key action: child table, event, an UPDATE's
+/// columns.
+#[cfg(feature = "temp_triggers")]
+pub(super) type ActionWrite = (AVec<u8>, crate::sql::ast::TrigEvent, Option<AVec<AVec<u8>>>);
+
+#[cfg(feature = "temp_triggers")]
+impl<S: Storage> Connection<S> {
+    /// The writes the foreign-key actions of a DELETE of `table`
+    /// (`assigned`: of an UPDATE that sets these columns) run. The pin compiles these
+    /// programs, and the child's triggers, with the statement.
+    pub(super) fn fk_action_writes(
+        &self,
+        table: &[u8],
+        assigned: Option<&[AVec<u8>]>,
+    ) -> AVec<ActionWrite> {
+        use crate::sql::ast::TrigEvent;
+        let mut out = AVec::new();
+        let ca = &self.catalog_arena;
+        let Some(t) = self.catalog.find(ca, table) else {
+            return out;
+        };
+        let sc = Arena::new(Scope::Statement, 0, 1 << 20).with_functions(&self.env.notes);
+        let sets = |n: &[u8]| assigned.is_none_or(|a| a.iter().any(|x| eq_ci(x.as_slice(), n)));
+        for c in self.catalog.tables.iter() {
+            let Ok(fks) = self.fk_clauses(c, &sc) else {
+                continue;
+            };
+            for f in fks.iter() {
+                if !eq_ci(handle_bytes(&sc, f.table), table) {
+                    continue;
+                }
+                // An UPDATE runs the action when it sets a parent key
+                // column: as written, else the PRIMARY KEY.
+                let hit = if f.to.is_empty() {
+                    t.columns.iter().enumerate().any(|(i, c)| {
+                        (Some(i) == t.rowid_alias
+                            || t.auto_sets.iter().any(|s| {
+                                s.primary_key && s.columns.iter().any(|k| k.col == Some(i))
+                            }))
+                            && sets(handle_bytes(ca, c.name))
+                    })
+                } else {
+                    f.to.iter().any(|h| sets(handle_bytes(&sc, *h)))
+                };
+                let act = match assigned {
+                    Some(_) if !hit => continue,
+                    Some(_) => f.on_update,
+                    None => f.on_delete,
+                };
+                let child = copy_vec(handle_bytes(ca, c.name));
+                if act == CASCADE && assigned.is_none() {
+                    out.push((child, TrigEvent::Delete, None));
+                } else if act == CASCADE || act == SET_NULL || act == SET_DEFAULT {
+                    let mut cols = AVec::new();
+                    for h in f.from.iter() {
+                        cols.push(copy_vec(handle_bytes(&sc, *h)));
+                    }
+                    out.push((child, TrigEvent::Update, Some(cols)));
+                }
+            }
+        }
+        out
+    }
+}
+
 /// An `OLD.` / `NEW.` value of an action program: no comparison
 /// affinity and the parent column's collation; the INTEGER PRIMARY
 /// KEY reads as the rowid (INTEGER affinity, no collation).
@@ -1960,9 +2080,9 @@ fn trig_value<E>(v: &OwnedValue, ipk: bool, coll: Coll, arena: &Arena) -> Result
         OwnedValue::Blob(t) => Literal::Blob(arena.alloc_copy_handle(t.as_slice())?),
     };
     Ok(if ipk {
-        Expr::TrigValue(lit, Some(Affinity::Integer), None)
+        Expr::TrigValue(lit, Some(Affinity::Integer), None, None)
     } else {
-        Expr::TrigValue(lit, None, Some(coll))
+        Expr::TrigValue(lit, None, Some(coll), None)
     })
 }
 
@@ -2553,6 +2673,11 @@ impl<'c, S: Storage> Statement<'c, S> {
     pub(super) fn fk_end(&self) -> Result<(), S::Error> {
         if self.conn.in_program() {
             return Ok(());
+        }
+        // (v0.17, #96: the databases its TEMP triggers wrote count.)
+        #[cfg(feature = "temp_triggers")]
+        if self.conn.xdb_fk_bad() {
+            return Err(violation());
         }
         // Not zero, as `pending` (the pin's
         // `sqlite3VdbeCheckFkImmediate`).

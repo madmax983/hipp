@@ -51,7 +51,7 @@ which. The list, and the smaller differences, are in
 
 - A connection that may write has the file to itself. A second connection in
   the same process gets `SQLITE_BUSY`, and **another process is not kept
-  out**: hipp does not lock files yet.
+  out**: this interface does not use the engine's file locks yet.
 - A function registered with `sqlite3_create_function()` cannot run SQL on the
   connection that is calling it.
 - The update, commit, rollback and WAL hooks are not exported, so a program

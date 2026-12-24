@@ -14,9 +14,12 @@
 //! page number is 0), and of those, the ones up to the last commit
 //! frame.
 //!
-//! hipp is single-process, as the pin is in `locking_mode=EXCLUSIVE`:
-//! the wal-index (page → newest committed frame) lives in heap
-//! memory, rebuilt from the file at open; no `-shm` is written.
+//! The wal-index (page → newest committed frame) lives in heap
+//! memory. On storage with file locks (`locking`) it is kept up to
+//! date from the `-shm` file every connection shares ([`shm`]);
+//! otherwise one connection owns the log, as the pin does in
+//! `locking_mode=EXCLUSIVE`: the index is rebuilt from the file at
+//! open and no `-shm` is written.
 //! Writers append after the last committed frame, or — once every
 //! frame has been checkpointed — restart the log from frame 1 under
 //! a new header (checkpoint sequence + 1, first salt + 1, a fresh
@@ -26,6 +29,9 @@
 use crate::arena::AVec;
 use crate::error::{Error, Result};
 use crate::storage::SidecarFile;
+
+#[cfg(feature = "locking")]
+pub mod shm;
 
 /// The header magic for little-endian checksums (what hipp writes,
 /// as the pin does on little-endian hosts); `| 1` is big-endian.
@@ -149,6 +155,9 @@ pub struct Wal<F> {
     /// truncated it to `journal_size_limit` yet (the pin's
     /// `truncateOnCommit`).
     truncate_on_commit: bool,
+    /// The wal-index shared with other connections, if it is.
+    #[cfg(feature = "locking")]
+    shm: Option<shm::Shm<F>>,
 }
 
 impl<F: SidecarFile> Wal<F> {
@@ -165,7 +174,17 @@ impl<F: SidecarFile> Wal<F> {
     /// are ignored. `page_size` is used when the header does not
     /// hold a valid one.
     pub async fn recover(file: F, page_size: u32) -> Result<Wal<F>, F::Error> {
-        let mut w = Wal {
+        let mut w = Wal::new(file, page_size);
+        w.scan(
+            #[cfg(feature = "locking")]
+            None,
+        )
+        .await?;
+        Ok(w)
+    }
+
+    fn new(file: F, page_size: u32) -> Wal<F> {
+        Wal {
             file,
             page_size,
             big_endian: false,
@@ -183,10 +202,29 @@ impl<F: SidecarFile> Wal<F> {
             tx_ck: [0, 0],
             re_ck: None,
             truncate_on_commit: false,
-        };
+            #[cfg(feature = "locking")]
+            shm: None,
+        }
+    }
+
+    /// Read the whole log into a cleared index (`recover`), noting
+    /// each valid frame's page in `pages`.
+    async fn scan(
+        &mut self,
+        #[cfg(feature = "locking")] mut pages: Option<&mut AVec<u32>>,
+    ) -> Result<(), F::Error> {
+        let w = self;
+        #[cfg(feature = "locking")]
+        {
+            w.committed.clear();
+            w.pending.clear();
+            (w.salt, w.mx_ck, w.tx_ck) = ([0, 0], [0, 0], [0, 0]);
+            (w.seq, w.mx_frame, w.n_page, w.backfill, w.tx_end) = (0, 0, 0, 0, 0);
+            w.hdr_ok = false;
+        }
         let len = w.file.len().await.map_err(Error::Storage)?;
         if len < WAL_HDR {
-            return Ok(w);
+            return Ok(());
         }
         let mut hdr = [0u8; WAL_HDR as usize];
         w.file.read_at(0, &mut hdr).await.map_err(Error::Storage)?;
@@ -200,7 +238,7 @@ impl<F: SidecarFile> Wal<F> {
             || !ps.is_power_of_two()
             || ck != [get_u32(&hdr, 24), get_u32(&hdr, 28)]
         {
-            return Ok(w);
+            return Ok(());
         }
         w.page_size = ps;
         w.big_endian = be;
@@ -237,6 +275,10 @@ impl<F: SidecarFile> Wal<F> {
                 break;
             }
             run = c;
+            #[cfg(feature = "locking")]
+            if let Some(v) = &mut pages {
+                v.push(page);
+            }
             pend.set(page, frame);
             let commit = get_u32(&fh, 4);
             if commit != 0 {
@@ -255,7 +297,7 @@ impl<F: SidecarFile> Wal<F> {
         }
         w.tx_end = w.mx_frame;
         w.tx_ck = w.mx_ck;
-        Ok(w)
+        Ok(())
     }
 
     /// The page size the log's frames hold.
@@ -275,6 +317,10 @@ impl<F: SidecarFile> Wal<F> {
     /// newest, else the newest committed one (else the database
     /// file holds it).
     pub fn lookup(&self, page: u32) -> Option<u32> {
+        #[cfg(feature = "locking")]
+        if self.bypassed() {
+            return self.pending.get(page);
+        }
         self.pending.get(page).or_else(|| self.committed.get(page))
     }
 
@@ -294,6 +340,10 @@ impl<F: SidecarFile> Wal<F> {
     async fn start(&mut self, rand: u64, sync: bool) -> Result<(), F::Error> {
         if self.tx_started {
             return Ok(());
+        }
+        #[cfg(feature = "locking")]
+        if self.shm.is_some() {
+            return crate::pager::share::boxed(self.start_shared(rand, sync)).await;
         }
         if self.mx_frame > 0 && self.backfill < self.mx_frame {
             self.tx_started = true;
@@ -381,6 +431,10 @@ impl<F: SidecarFile> Wal<F> {
             .map_err(Error::Storage)?;
         self.tx_end = frame;
         self.pending.set(page, frame);
+        #[cfg(feature = "locking")]
+        if let Some(s) = &mut self.shm {
+            s.tx_pages.push(page);
+        }
         let from = match self.re_ck {
             Some(r) if commit != 0 => r,
             _ => frame,
@@ -493,6 +547,10 @@ impl<F: SidecarFile> Wal<F> {
         self.tx_ck = self.mx_ck;
         self.tx_started = false;
         self.re_ck = None;
+        #[cfg(feature = "locking")]
+        if let Some(s) = &mut self.shm {
+            s.tx_pages.clear();
+        }
     }
 
     /// The committed index, page order (the checkpoint's copy list).

@@ -888,7 +888,7 @@ fn a_live_pin_connection_is_refused() {
             .expect("ready");
     }
     let r = block_on(async {
-        Connection::open(FileStorage::open(&o).expect("fs"), Config::default())
+        Connection::open(Solo(FileStorage::open(&o).expect("fs")), Config::default())
             .await
             .map(|_| ())
     });
@@ -912,9 +912,9 @@ fn a_second_hipp_connection_is_refused() {
     let h = common::temp_db("wal-two");
     block_on(async {
         let open = || async {
-            Connection::open(FileStorage::open(&h).expect("fs"), Config::default()).await
+            Connection::open(Solo(FileStorage::open(&h).expect("fs")), Config::default()).await
         };
-        let exec = |db: &mut Connection<FileStorage>, sql: &'static str| {
+        let exec = |db: &mut Connection<Solo>, sql: &'static str| {
             let fut = async move {
                 let mut q = db.prepare(sql).await?;
                 while q.step().await? == Step::Row {}
@@ -1217,5 +1217,47 @@ fn generated_logs_cross_read() {
             hipp_query(&h, q),
             "x{i}: hipp reading the pin's log\n{s}"
         );
+    }
+}
+
+/// A file whose storage offers no locks (`Storage::locks`), as in a
+/// build without `locking`: one connection owns it.
+struct Solo(FileStorage);
+
+impl hipp::Storage for Solo {
+    type Error = FsError;
+    type Sidecar = hipp::storage::FileSidecar;
+    async fn len(&self) -> Result<u64, FsError> {
+        self.0.len().await
+    }
+    async fn read_at(&self, off: u64, buf: &mut [u8]) -> Result<(), FsError> {
+        self.0.read_at(off, buf).await
+    }
+    async fn write_at(&mut self, off: u64, buf: &[u8]) -> Result<(), FsError> {
+        self.0.write_at(off, buf).await
+    }
+    async fn set_len(&mut self, len: u64) -> Result<(), FsError> {
+        self.0.set_len(len).await
+    }
+    async fn sync(&mut self) -> Result<(), FsError> {
+        self.0.sync().await
+    }
+    async fn sidecar(
+        &mut self,
+        kind: hipp::storage::Sidecar,
+    ) -> Result<hipp::storage::FileSidecar, FsError> {
+        self.0.sidecar(kind).await
+    }
+    fn file_name(&self) -> &[u8] {
+        self.0.file_name()
+    }
+    fn log_beside(&self) -> bool {
+        self.0.log_beside()
+    }
+    fn claim_wal(&mut self) -> bool {
+        self.0.claim_wal()
+    }
+    fn release_wal(&mut self) {
+        self.0.release_wal();
     }
 }

@@ -695,15 +695,27 @@ impl Store {
     }
 }
 
+/// One statement the pin runs on a shadow table. Their order decides
+/// where the rows land in the file.
+#[derive(Debug, Clone)]
+pub enum Put {
+    Node(i64, Option<AVec<u8>>),
+    Parent(i64, Option<i64>),
+    Rowid(i64, Option<i64>),
+    /// `rtreeNewRowid`: a `%_rowid` row of NULLs for the new key.
+    Fresh(i64),
+    /// The auxiliary columns of a `%_rowid` row.
+    Aux(i64, AVec<OwnedValue>),
+}
+
 /// What one write changes, by key (`None`: the row is deleted).
 #[derive(Debug, Clone, Default)]
 pub struct Writes {
+    /// Every change, in order.
+    pub log: AVec<Put>,
     pub nodes: AVec<(i64, Option<AVec<u8>>)>,
     pub parents: AVec<(i64, Option<i64>)>,
     pub rowids: AVec<(i64, Option<i64>)>,
-    /// The inserted row's auxiliary values (its `%_rowid` row then
-    /// takes them).
-    pub aux: Option<(i64, AVec<OwnedValue>)>,
     /// The key of the last shadow row written: the pin writes them
     /// with INSERT statements, which leave it as the connection's
     /// `last_insert_rowid()` after an UPDATE or DELETE.
@@ -755,6 +767,19 @@ impl<'s> Tree<'s> {
             deleted: AVec::new(),
             w: Writes::default(),
         }
+    }
+
+    fn set_node(&mut self, no: i64, data: Option<AVec<u8>>) {
+        self.w.log.push(Put::Node(no, data.clone()));
+        put(&mut self.w.nodes, no, data);
+    }
+    fn set_parent(&mut self, no: i64, parent: Option<i64>) {
+        self.w.log.push(Put::Parent(no, parent));
+        put(&mut self.w.parents, no, parent);
+    }
+    fn set_rowid(&mut self, rowid: i64, node: Option<i64>) {
+        self.w.log.push(Put::Rowid(rowid, node));
+        put(&mut self.w.rowids, rowid, node);
     }
 
     fn node(&self, i: usize) -> R<&Node> {
@@ -930,7 +955,7 @@ impl<'s> Tree<'s> {
             no = self.next_node_no()?;
         }
         let data = self.node(i)?.data.clone();
-        put(&mut self.w.nodes, no, Some(data));
+        self.set_node(no, Some(data));
         self.w.last_insert = Some(no);
         self.w.count += 1;
         let n = self.node_mut(i)?;
@@ -962,13 +987,13 @@ impl<'s> Tree<'s> {
     }
 
     fn rowid_write(&mut self, rowid: i64, node: i64) {
-        put(&mut self.w.rowids, rowid, Some(node));
+        self.set_rowid(rowid, Some(node));
         self.w.last_insert = Some(rowid);
         self.w.count += 1;
     }
 
     fn parent_write(&mut self, child: i64, parent: i64) {
-        put(&mut self.w.parents, child, Some(parent));
+        self.set_parent(child, Some(parent));
         self.w.last_insert = Some(child);
         self.w.count += 1;
     }
@@ -1314,8 +1339,8 @@ impl<'s> Tree<'s> {
         self.node_mut(node)?.parent = None;
         self.delete_cell(parent, ic, height + 1)?;
         let no = self.no(node);
-        put(&mut self.w.nodes, no, None);
-        put(&mut self.w.parents, no, None);
+        self.set_node(no, None);
+        self.set_parent(no, None);
         self.w.count += 2;
         self.node_mut(node)?.live = false;
         self.deleted.push((node, height));
@@ -1359,7 +1384,7 @@ impl<'s> Tree<'s> {
             // pin's repeated node writes count in `total_changes()`).
             self.release_but_root()?;
         }
-        put(&mut self.w.rowids, rowid, None);
+        self.set_rowid(rowid, None);
         if self.depth > 0 && self.ncell(root) == 1 {
             let child_no = self.cell(root, 0).rowid;
             let child = self.acquire(child_no, Some(root))?;
@@ -1417,18 +1442,22 @@ impl<'s> Tree<'s> {
             // change.
             None => {
                 self.w.count += 1;
-                self.next_rowid()?
+                let r = self.next_rowid()?;
+                self.w.log.push(Put::Fresh(r));
+                r
             }
         };
         let cell = Cell { rowid, c: nr.c };
         let leaf = self.choose_leaf(&cell, 0)?;
         self.insert_cell(leaf, &cell, 0)?;
+        // The insert's nodes are released before its auxiliary columns
+        // are set.
+        self.flush()?;
         if !nr.aux.is_empty() {
-            self.w.aux = Some((rowid, nr.aux.clone()));
+            self.w.log.push(Put::Aux(rowid, nr.aux.clone()));
             // The pin's separate UPDATE of the auxiliary columns.
             self.w.count += 1;
         }
-        self.flush()?;
         Ok(Some(rowid))
     }
 

@@ -110,12 +110,12 @@ Smaller differences:
   registration winning; SQLite keeps one for each encoding.
 - When clean-up runs (`xFinal` of a statement that failed, destructors) can
   differ. SQLite does not promise it.
-- `PRAGMA count_changes`, which SQLite deprecates, is an error.
 - SQL text that is not valid UTF-8 is refused.
 - `sqlite3_limit()` enforces the length, SQL length and variable number
   limits. The others are kept and reported only.
-- `sqlite3_db_config()` accepts the settings hipp already has, and foreign
-  keys on or off; changing another is an error.
+- `sqlite3_db_config()` accepts the settings hipp already has, and turns
+  foreign keys, legacy ALTER TABLE and a trusted schema on or off; changing
+  another is an error.
 - Memory counters cover `sqlite3_malloc()`, not the engine's own memory.
 - After a failed prepare, the tail pointer is past the statement rather than
   at the token that failed.
@@ -136,8 +136,8 @@ Smaller differences:
 - hipp can stand in for `libsqlite3` in programs that stay within the table
   above. Ubuntu's own Python runs on it unchanged: of the 466 tests of
   Python 3.12's `sqlite3` module, 384 pass and 5 are skipped. Of the 77 that
-  fail, 74 need a feature in the table, one needs `PRAGMA count_changes`,
-  one sets `SQLITE_LIMIT_FUNCTION_ARG`, and one needs FTS4 (it fails on the
-  compared SQLite build too).
+  fail, 74 need a feature in the table, one needed `PRAGMA count_changes`
+  (the engine has it since), one sets `SQLITE_LIMIT_FUNCTION_ARG`, and one
+  needs FTS4 (it fails on the compared SQLite build too).
 - Each engine feature that SQLite exposes through C now has a second half: its
   entry points here and a probe.

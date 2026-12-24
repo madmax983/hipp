@@ -52,6 +52,20 @@ pub struct RowData {
 }
 
 impl RowData {
+    /// The row with NULLs up to `end` (`RExpr::Agg::end`).
+    #[cfg(feature = "sql")]
+    pub fn extended(&self, end: (u32, u32)) -> RowData {
+        let (w, s) = to_slots(end);
+        let mut r = self.clone();
+        while r.vals.len() < w {
+            r.vals.push(OwnedValue::Null);
+        }
+        while r.rowids.len() < s {
+            r.rowids.push(None);
+        }
+        r
+    }
+
     pub fn empty() -> RowData {
         RowData {
             vals: AVec::new(),
@@ -137,6 +151,9 @@ pub struct AggParts<'a> {
     pub filter: Option<&'a RExpr>,
     pub order: &'a [SortOrder],
     pub unique: bool,
+    /// `RExpr::Agg::end`.
+    #[cfg(feature = "sql")]
+    pub end: (u32, u32),
 }
 
 impl<'a> AggParts<'a> {
@@ -145,6 +162,18 @@ impl<'a> AggParts<'a> {
     pub fn inputs(&self) -> &'a [RExpr] {
         self.inputs
     }
+}
+
+/// Column slots and rowid sources as `RExpr::Agg::end` keeps them.
+#[cfg(feature = "sql")]
+fn slot_pair(w: usize, s: usize) -> Option<(u32, u32)> {
+    Some((u32::try_from(w).ok()?, u32::try_from(s).ok()?))
+}
+
+/// `slot_pair` back.
+#[cfg(feature = "sql")]
+fn to_slots((w, s): (u32, u32)) -> (usize, usize) {
+    (w as usize, s as usize)
 }
 
 /// Take an aggregate node apart (None for any other node).
@@ -156,6 +185,8 @@ pub fn agg_parts(e: &RExpr) -> Option<AggParts<'_>> {
         args,
         #[cfg(feature = "sql")]
         ext,
+        #[cfg(feature = "sql")]
+        end,
         ..
     } = e
     else {
@@ -175,6 +206,7 @@ pub fn agg_parts(e: &RExpr) -> Option<AggParts<'_>> {
             filter: if x.filter { all.get(k) } else { None },
             order: x.order.as_slice(),
             unique: x.unique,
+            end: *end,
         });
     }
     Some(AggParts {
@@ -186,6 +218,8 @@ pub fn agg_parts(e: &RExpr) -> Option<AggParts<'_>> {
         filter: None,
         order: &[],
         unique: false,
+        #[cfg(feature = "sql")]
+        end: *end,
     })
 }
 
@@ -220,6 +254,14 @@ pub enum ScalarFn {
     /// first argument is a full-text table's hidden column.
     #[cfg(feature = "fts5")]
     Fts5(crate::fts5::aux::AuxFn),
+    /// `snippet()`, `offsets()`, `matchinfo()` and `optimize()` of an
+    /// fts3 / fts4 table (leaf `fts4`).
+    #[cfg(feature = "fts4")]
+    Fts3(crate::fts3::aux::AuxFn),
+    /// `fts3_tokenizer()`, as the pin answers it while
+    /// `SQLITE_DBCONFIG_ENABLE_FTS3_TOKENIZER` is off (leaf `fts4`).
+    #[cfg(feature = "fts4")]
+    Fts3Tokenizer,
     /// `rtreenode(ndim, blob)` / `rtreedepth(blob)` (v0.16,
     /// `rtree`): the pin's R*Tree test functions.
     #[cfg(feature = "rtree")]
@@ -398,6 +440,23 @@ impl ScalarFn {
             false
         }
     }
+
+    /// Whether a generated column or index may not call it: also the
+    /// extension functions the pin registers without
+    /// `SQLITE_DETERMINISTIC` though they always answer the same
+    /// (v0.17, #55; they were accepted).
+    #[cfg(feature = "sql")]
+    pub fn varies_in_schema(self) -> bool {
+        #[cfg(feature = "fts5")]
+        if matches!(self, ScalarFn::Match | ScalarFn::Fts5(_)) {
+            return true;
+        }
+        #[cfg(feature = "rtree")]
+        if matches!(self, ScalarFn::RtreeNode | ScalarFn::RtreeDepth) {
+            return true;
+        }
+        self.nondeterministic()
+    }
 }
 
 /// Whether any function call in `e` (outside subquery plans)
@@ -557,6 +616,13 @@ pub enum RExpr {
         /// None when the call had neither clause.
         #[cfg(feature = "sql")]
         ext: Option<Box<AggExt>>,
+        /// Where the rows of a subquery in the arguments start: the
+        /// column slots and rowid sources of every query in scope where
+        /// the aggregate was written (v0.17, `sql`). Its owner, fewer
+        /// levels in, evaluates the arguments against a row made this
+        /// long (`RowData::extended`).
+        #[cfg(feature = "sql")]
+        end: (u32, u32),
     },
     /// A subquery whose execution failed with an evaluation error
     /// (v0.16 review fix): `substitute` puts it where the
@@ -646,6 +712,10 @@ pub struct SourceDesc {
     /// object (`json::Op::EachValue`).
     #[cfg(feature = "json")]
     pub json_tvf: u8,
+    /// A FROM subquery's columns that hold `json::Op::Mark` values
+    /// (v0.17, `json`; `jsub::mark_derived`): read through `Unmark`.
+    #[cfg(feature = "json")]
+    pub marked: AVec<usize>,
     /// A virtual table's columns `*` shows (v0.16, `vtab`): the
     /// rest are HIDDEN. 0: all.
     #[cfg(feature = "vtab")]
@@ -654,6 +724,14 @@ pub struct SourceDesc {
     /// the only argument its auxiliary functions take first.
     #[cfg(feature = "fts5")]
     pub fts_col: Option<usize>,
+    /// It is an fts3 / fts4 table (leaf `fts4`).
+    #[cfg(feature = "fts4")]
+    pub fts3: bool,
+    /// A parenthesised join's columns (v0.17, `nested_from`), parallel
+    /// to `columns`: which source inside each came from. Empty for
+    /// every other source.
+    #[cfg(feature = "nested_from")]
+    pub nest: AVec<crate::nested::Nest>,
 }
 
 /// What an ALTER TABLE learns from planning a view (v0.16, `sql`):
@@ -776,11 +854,29 @@ impl SourceDesc {
             dbname: AVec::new(),
             #[cfg(feature = "json")]
             json_tvf: 0,
+            #[cfg(feature = "json")]
+            marked: AVec::new(),
             #[cfg(feature = "vtab")]
             vt_visible: 0,
             #[cfg(feature = "fts5")]
             fts_col: None,
+            #[cfg(feature = "fts4")]
+            fts3: false,
+            #[cfg(feature = "nested_from")]
+            nest: AVec::new(),
         }
+    }
+
+    /// The name a parenthesised join's column keeps of this source
+    /// (`nested::Nest::table`): the schema table by its real name.
+    #[cfg(feature = "nested_from")]
+    pub fn table_name(&self) -> AVec<u8> {
+        if self.schema_table && self.db != 2 {
+            let mut n = AVec::new();
+            n.extend_from_slice(b"sqlite_master");
+            return n;
+        }
+        self.qualifier.clone()
     }
 
     /// Whether a three-part name of database `db` (0: none
@@ -867,6 +963,10 @@ impl SourceDesc {
                 a,
             );
         }
+        #[cfg(feature = "json")]
+        if self.marked.iter().any(|m| *m == ci) {
+            return crate::jsub::wrap(crate::json::Op::Unmark, false, r);
+        }
         // A register reads as `+value`: no comparison affinity.
         if self.registers {
             RExpr::Pos(Box::new(r))
@@ -880,6 +980,25 @@ impl SourceDesc {
         self.columns
             .iter()
             .position(|(c, _)| eq_ci(c.as_slice(), name))
+    }
+
+    /// Whether column `ci` is a table-valued function's or virtual
+    /// table's hidden one, which `*` and NATURAL leave out (v0.16).
+    #[cfg_attr(
+        not(any(feature = "json", feature = "vtab")),
+        allow(unused_variables, clippy::unused_self)
+    )]
+    #[inline]
+    pub fn is_hidden(&self, ci: usize) -> bool {
+        #[cfg(feature = "json")]
+        if self.json_tvf != 0 && ci >= crate::json::TVF_VISIBLE {
+            return true;
+        }
+        #[cfg(feature = "vtab")]
+        if self.vt_visible != 0 && ci >= self.vt_visible {
+            return true;
+        }
+        false
     }
 }
 
@@ -1118,6 +1237,10 @@ pub struct EqpInfo {
     /// materialization, in FROM-clause order.
     #[cfg(feature = "planner")]
     pub from_pos: u16,
+    /// The number after its source index (`RExpr::Rowid`), once the
+    /// join planner placed it (`planner`; 0 before).
+    #[cfg(feature = "planner")]
+    pub src_end: usize,
 }
 
 /// A resolved `INDEXED BY` / `NOT INDEXED` clause (v0.16, `sql`):
@@ -1136,6 +1259,12 @@ pub enum Hint {
 /// so the rows are computed per row of the sources before it.
 #[cfg(any(feature = "json", feature = "vtab"))]
 pub const TVF_LATERAL: u8 = 0x80;
+
+/// `SubSource::tvf` of a JSON table-valued source (v0.17, `json`): its
+/// JSON argument is an IN constraint's values (`json_tvf_in`); shifted
+/// by one, its root argument.
+#[cfg(feature = "json_constraints")]
+pub const TVF_IN: u8 = 0x10;
 
 /// `SubSource::tvf` of a virtual-table source (v0.16, `vtab`).
 #[cfg(feature = "vtab")]
@@ -1202,6 +1331,18 @@ pub struct SubPlan {
     /// LIMIT.
     #[cfg(feature = "sql")]
     pub comp_sub: bool,
+    /// The cores one flattened reader became (`SelectStmt::nest`).
+    #[cfg(feature = "planner")]
+    pub nest: AVec<(usize, usize)>,
+    /// The FROM subquery as written, when a core of it reads a merged
+    /// subquery: to plan it again once the columns its reader
+    /// leaves unread are known (`session::flatten`).
+    #[cfg(feature = "planner")]
+    pub written: Option<Box<crate::sql::FromSource>>,
+    /// Its rows are read last to first (`wherePathMatchSubqueryOB`): a
+    /// materialization whose own ORDER BY is the reader's reversed.
+    #[cfg(feature = "planner")]
+    pub backwards: bool,
     /// Result column names (v0.9), parallel to the core's
     /// output width: alias if written, else the column name
     /// for a direct column reference, else the expression's
@@ -1272,6 +1413,10 @@ pub struct SubPlan {
     /// `wherePathMatchSubqueryOB` (`ORDER BY 1 COLLATE BINARY`).
     #[cfg(feature = "sql")]
     pub ob_refs: AVec<usize>,
+    /// What a parenthesised join's columns stand for (v0.17,
+    /// `nested_from`; `SourceDesc::nest`).
+    #[cfg(feature = "nested_from")]
+    pub cols_in: AVec<crate::nested::Nest>,
     /// The pin's select number of this core (v0.16, `explain`;
     /// `SelectStmt::sel`), what EXPLAIN QUERY PLAN prints.
     #[cfg(feature = "explain")]
@@ -1487,6 +1632,8 @@ pub fn item_result_affinity(r: &RExpr) -> Option<Affinity> {
     match r {
         // (A trigger's `new.rowid` keeps its INTEGER affinity: v0.17
         // review fix.)
+        #[cfg(feature = "sql")]
+        RExpr::Column(_, Affinity::None, _) | RExpr::AffLiteral(_, Some(Affinity::None), _) => None,
         RExpr::Column(_, aff, _) | RExpr::Cast(_, aff) | RExpr::AffLiteral(_, Some(aff), _) => {
             Some(*aff)
         }
@@ -1496,8 +1643,35 @@ pub fn item_result_affinity(r: &RExpr) -> Option<Affinity> {
         // (v0.16 review fix: `(SELECT (SELECT i FROM c)) = '1'`
         // over INTEGER i was 0).
         RExpr::SubScalar(p) => result_affinity(p),
+        #[cfg(feature = "json")]
+        RExpr::Scalar(ScalarFn::Json(f), a) if f.op.is_wrapper() => {
+            a.as_slice().first().and_then(item_result_affinity)
+        }
+        #[cfg(feature = "json")]
+        RExpr::Scalar(ScalarFn::Json(f), _) => f.op.each_affinity(),
         _ => None,
     }
+}
+
+/// `item_result_affinity`, telling a FROM subquery's affinity-less
+/// column (`Affinity::None`, the pin's `SQLITE_AFF_NONE`) from an
+/// expression with none at all (its 0), as `okToChngToIN` does.
+#[cfg(feature = "expr_index")]
+pub(crate) fn raw_affinity(e: &RExpr) -> Option<Affinity> {
+    match e {
+        RExpr::Column(_, a, _) | RExpr::AffLiteral(_, Some(a), _) => Some(*a),
+        _ => item_result_affinity(e),
+    }
+}
+
+/// Whether a `column = v` term over a column of affinity `col` (None:
+/// a FROM subquery's computed column) compares without converting the
+/// column, so the term holds it to one value (the pin's
+/// `wherePathSatisfiesOrderBy`: "an affinity conversion would be
+/// required").
+#[cfg(feature = "sql")]
+pub fn holds_unconverted(col: Option<Affinity>, v: &RExpr) -> bool {
+    item_result_affinity(v).is_none_or(|a| Some(a) == col)
 }
 
 /// A subquery node found in an expression, in substitution
@@ -1548,7 +1722,7 @@ pub(crate) fn resolve_column_in_group<E>(
 /// `resolve_column_in_group`, counting (v0.16, `sql`) only the
 /// sources of database `db` when it is not 0 — a three-part name
 /// `main.t.col` / `temp.t.col` (`SourceDesc::in_db`).
-fn group_column<E>(
+pub(crate) fn group_column<E>(
     group: &ScopeGroup,
     table: Option<&[u8]>,
     name: &[u8],
@@ -1574,7 +1748,47 @@ fn group_column<E>(
     let mut cnt = 0usize;
     let mut found: Option<RExpr> = None;
     let mut full: AVec<RExpr> = AVec::new();
+    // The rowid columns of parenthesised joins the name matches (v0.17,
+    // `nested_from`), and the source the last match is in.
+    #[cfg(feature = "nested_from")]
+    let (mut inner_rowids, mut last): (AVec<RExpr>, Option<usize>) = (AVec::new(), None);
     for (si, src) in group.sources.iter().enumerate() {
+        #[cfg(feature = "nested_from")]
+        if !src.nest.is_empty() {
+            let mut hit = false;
+            for (ci, c) in src.nest.iter().enumerate() {
+                if !c.matches(table, name, db) {
+                    continue;
+                }
+                let e = src.column_ref(group, si, ci);
+                if c.kind == crate::nested::NestKind::Rowid {
+                    inner_rowids.push(e);
+                    continue;
+                }
+                if cnt > 0 {
+                    if !src.uses(name) || last == Some(si) {
+                        full.clear();
+                    } else if !src.kind.pads_left() {
+                        continue;
+                    } else if !src.kind.pads_right() {
+                        cnt = 0;
+                        full.clear();
+                    } else if let Some(prev) = found.take() {
+                        full.push(prev);
+                    }
+                }
+                cnt += 1;
+                hit = true;
+                found = Some(e);
+                last = Some(si);
+                if c.kind == crate::nested::NestKind::Using {
+                    break;
+                }
+            }
+            if hit || table.is_none() {
+                continue;
+            }
+        }
         if let Some(q) = table
             && !named(src, q)
         {
@@ -1602,6 +1816,26 @@ fn group_column<E>(
         }
         cnt += 1;
         found = Some(src.column_ref(group, si, ci));
+        #[cfg(feature = "nested_from")]
+        {
+            last = Some(si);
+        }
+    }
+    #[cfg(feature = "nested_from")]
+    if cnt == 0
+        && let Some(e) = inner_rowids.pop()
+    {
+        let tables = group
+            .sources
+            .iter()
+            .any(|s| s.has_rowid && table.is_none_or(|q| named(s, q)));
+        return Some(if tables || !inner_rowids.is_empty() {
+            Err(Error::Schema {
+                kind: SchemaKind::AmbiguousColumn,
+            })
+        } else {
+            Ok(e)
+        });
     }
     if let Some(q) = table
         && cnt == 0
@@ -1726,7 +1960,9 @@ fn resolve_column<E>(
 /// over `sum(a) AS s` (v0.16 review fix: refused, and before
 /// that the subquery re-aggregated its own rows). Where the
 /// owner cannot aggregate (WHERE, GROUP BY) the planner then
-/// reports the pin's misuse.
+/// reports the pin's misuse. An aggregate inside a subquery of the
+/// item is that misuse anywhere (v0.17 fix): the pin does not raise
+/// its level (`incrAggFunctionDepth` stops at a subquery).
 #[cfg(feature = "sql")]
 fn alias_from_outer<E>(
     e: &RExpr,
@@ -1744,115 +1980,45 @@ fn alias_from_outer<E>(
     let mut out = e.clone();
     shift_expr(&mut out, home, by);
     let up = u8::try_from(depth).map_err(|_| Error::Unsupported)?;
+    let mut misused = false;
     walk_aggs_mut(&mut out, 0, &mut |a, dd| {
-        if let RExpr::Agg { lvl, alias, .. } = a
-            && *lvl >= dd
+        if let RExpr::Agg {
+            lvl,
+            alias,
+            inert,
+            end,
+            ..
+        } = a
         {
-            *lvl = lvl.checked_add(up).ok_or(())?;
-            *alias = true;
+            misused |= dd > 0 && *lvl >= dd && !*inert;
+            // The subqueries in its arguments moved with the rest.
+            let (w, s) = if *lvl == 0 { home } else { to_slots(*end) };
+            *end = slot_pair(w.saturating_add(by.0), s.saturating_add(by.1)).ok_or(())?;
+            if *lvl >= dd {
+                *lvl = lvl.checked_add(up).ok_or(())?;
+                *alias = true;
+            }
         }
         Ok(false)
     })
     .map_err(|()| Error::Unsupported)?;
+    if misused {
+        return late::<E>(SchemaKind::MisusedAggregate, cur, enclosing);
+    }
     Ok(out)
 }
 
 /// Move every column slot at or past `at.0` by `by.0` and every
 /// rowid source at or past `at.1` by `by.1`, through nested
-/// subquery plans (v0.16, `alias_from_outer`).
+/// subquery plans (v0.16, `alias_from_outer`). (v0.17 fix, ungated: a
+/// plan's access paths move too, so an alias of a joining subquery
+/// read from another subquery no longer probes the wrong row.)
 #[cfg(feature = "sql")]
 pub(crate) fn shift_expr(e: &mut RExpr, at: (usize, usize), by: (usize, usize)) {
-    match e {
-        RExpr::Column(slot, ..) => {
-            if *slot >= at.0 {
-                *slot = slot.saturating_add(by.0);
-            }
-        }
-        RExpr::Rowid(src) => {
-            if *src >= at.1 {
-                *src = src.saturating_add(by.1);
-            }
-        }
-        RExpr::SubScalar(p) | RExpr::SubExists(p) => shift_plan(p, at, by),
-        RExpr::InSub(x, p, _) => {
-            shift_expr(x, at, by);
-            shift_plan(p, at, by);
-        }
-        RExpr::Literal(_) | RExpr::AffLiteral(..) | RExpr::Raise(_) => {}
-        RExpr::Binary(_, a, b) | RExpr::Like(a, b, _) => {
-            shift_expr(a, at, by);
-            shift_expr(b, at, by);
-        }
-        RExpr::Neg(a)
-        | RExpr::Pos(a)
-        | RExpr::Not(a)
-        | RExpr::IsNull(a, _)
-        | RExpr::Cast(a, _)
-        | RExpr::Collate(a, _) => shift_expr(a, at, by),
-        RExpr::InList(x, l, ..) => {
-            shift_expr(x, at, by);
-            for i in l.as_mut_slice() {
-                shift_expr(i, at, by);
-            }
-        }
-        RExpr::Between(x, a, b, _) => {
-            shift_expr(x, at, by);
-            shift_expr(a, at, by);
-            shift_expr(b, at, by);
-        }
-        RExpr::Case {
-            base,
-            whens,
-            otherwise,
-        } => {
-            for b in base.iter_mut().chain(otherwise.iter_mut()) {
-                shift_expr(b, at, by);
-            }
-            for (w, t) in whens.as_mut_slice() {
-                shift_expr(w, at, by);
-                shift_expr(t, at, by);
-            }
-        }
-        RExpr::Scalar(_, args) | RExpr::Agg { args, .. } | RExpr::Win(_, args) => {
-            for a in args.as_mut_slice() {
-                shift_expr(a, at, by);
-            }
-        }
-    }
-}
-
-/// `shift_expr` over every part of a plan that indexes the
-/// combined row (LIMIT / OFFSET run against an empty row of
-/// their own and are left alone).
-#[cfg(feature = "sql")]
-fn shift_plan(p: &mut SubPlan, at: (usize, usize), by: (usize, usize)) {
-    for s in p.sources.as_mut_slice() {
-        if let Some(on) = &mut s.on {
-            shift_expr(on, at, by);
-        }
-        if let Some(d) = &mut s.derived {
-            shift_plan(d, at, by);
-        }
-    }
-    let exprs = p
-        .items
-        .as_mut_slice()
-        .iter_mut()
-        .chain(p.filter.iter_mut())
-        .chain(p.group_by.as_mut_slice().iter_mut())
-        .chain(p.having.iter_mut())
-        .chain(p.order_by.as_mut_slice().iter_mut().map(|(e, _)| e));
-    for e in exprs {
-        shift_expr(e, at, by);
-    }
-    for row in p.values.as_mut_slice() {
-        for e in row.as_mut_slice() {
-            shift_expr(e, at, by);
-        }
-    }
-    for (_, t) in p.compound.as_mut_slice() {
-        shift_plan(t, at, by);
-    }
+    remap_expr(e, &|i, rowid| {
+        let (at, by) = if rowid { (at.1, by.1) } else { (at.0, by.0) };
+        if i >= at { i.saturating_add(by) } else { i }
+    });
 }
 
 /// Renumber every column slot and rowid source through `m` (v0.17,
@@ -1863,7 +2029,7 @@ fn shift_plan(p: &mut SubPlan, at: (usize, usize), by: (usize, usize)) {
 /// arguments — reads the new positions. `m` maps a slot (`false`) or
 /// a rowid source (`true`) and leaves anything outside the core as it
 /// is.
-#[cfg(feature = "planner")]
+#[cfg(feature = "sql")]
 pub(crate) fn remap_expr(e: &mut RExpr, m: &dyn Fn(usize, bool) -> usize) {
     match e {
         RExpr::Column(slot, ..) => *slot = m(*slot, false),
@@ -1959,7 +2125,7 @@ pub(crate) fn any_access_expr(
 }
 
 /// `remap_expr` over an access path's probes and bounds (v0.17).
-#[cfg(feature = "planner")]
+#[cfg(feature = "expr_index")]
 pub(crate) fn remap_access(a: &mut crate::xplan::IdxAccess, m: &dyn Fn(usize, bool) -> usize) {
     for p in a.eq.as_mut_slice() {
         for v in p.vals.as_mut_slice() {
@@ -1972,25 +2138,28 @@ pub(crate) fn remap_access(a: &mut crate::xplan::IdxAccess, m: &dyn Fn(usize, bo
     for b in a.lo.iter_mut().chain(a.hi.iter_mut()) {
         remap_expr(&mut b.e, m);
     }
-    if let Some(x) = &mut a.auto {
-        for k in x.keys.as_mut_slice() {
-            remap_expr(&mut k.val, m);
-        }
-    }
-    if let Some(o) = &mut a.or {
-        for sub in o.subs.as_mut_slice() {
-            remap_expr(&mut sub.cond, m);
-            if let Some(x) = &mut sub.acc {
-                remap_access(x, m);
+    #[cfg(feature = "planner")]
+    {
+        if let Some(x) = &mut a.auto {
+            for k in x.keys.as_mut_slice() {
+                remap_expr(&mut k.val, m);
             }
         }
-        o.base = m(o.base, false);
-        o.src = m(o.src, true);
-    }
-    if let Some(f) = &mut a.first {
-        remap_expr(&mut f.0, m);
-        f.1 = m(f.1, false);
-        f.2 = m(f.2, true);
+        if let Some(o) = &mut a.or {
+            for sub in o.subs.as_mut_slice() {
+                remap_expr(&mut sub.cond, m);
+                if let Some(x) = &mut sub.acc {
+                    remap_access(x, m);
+                }
+            }
+            o.base = m(o.base, false);
+            o.src = m(o.src, true);
+        }
+        if let Some(f) = &mut a.first {
+            remap_expr(&mut f.0, m);
+            f.1 = m(f.1, false);
+            f.2 = m(f.2, true);
+        }
     }
 }
 
@@ -1998,7 +2167,7 @@ pub(crate) fn remap_access(a: &mut crate::xplan::IdxAccess, m: &dyn Fn(usize, bo
 /// row (v0.17): its sources' ON clauses, derived plans, access paths
 /// and virtual-table OR branches, its expressions, VALUES rows and
 /// compound tails.
-#[cfg(feature = "planner")]
+#[cfg(feature = "sql")]
 pub(crate) fn remap_plan(p: &mut SubPlan, m: &dyn Fn(usize, bool) -> usize) {
     for s in p.sources.as_mut_slice() {
         // (Where EXPLAIN QUERY PLAN finds the source's columns moves
@@ -2007,6 +2176,10 @@ pub(crate) fn remap_plan(p: &mut SubPlan, m: &dyn Fn(usize, bool) -> usize) {
         #[cfg(feature = "explain")]
         {
             s.eqp.base = m(s.eqp.base, false);
+            #[cfg(feature = "planner")]
+            if let Some(k) = s.eqp.src_end.checked_sub(1) {
+                s.eqp.src_end = m(k, true).saturating_add(1);
+            }
         }
         if let Some(on) = &mut s.on {
             remap_expr(on, m);
@@ -2014,6 +2187,7 @@ pub(crate) fn remap_plan(p: &mut SubPlan, m: &dyn Fn(usize, bool) -> usize) {
         if let Some(d) = &mut s.derived {
             remap_plan(d, m);
         }
+        #[cfg(feature = "expr_index")]
         if let Some(a) = &mut s.access {
             remap_access(a, m);
         }
@@ -2047,6 +2221,42 @@ pub(crate) fn remap_plan(p: &mut SubPlan, m: &dyn Fn(usize, bool) -> usize) {
     }
 }
 
+/// Source `si`'s column `ci` as `*` names it. With `several` sources
+/// the pin expands `*` to `q.col` references, looked up like any other
+/// (v0.16 fix, ungated): two sources of one name that share a column
+/// make it ambiguous (`SELECT * FROM t, t`), or read the joined one
+/// under USING (v0.17 fix: `SELECT t.* FROM t NATURAL LEFT JOIN t`
+/// showed the right side's NULLs). The pin writes `schema.q.col` for a
+/// table, so a main and a temp table of one name are told apart (v0.16
+/// review fix).
+pub(crate) fn own_column<E>(
+    cur: &ScopeGroup,
+    si: usize,
+    ci: usize,
+    several: bool,
+) -> Result<RExpr, E> {
+    let unknown = Error::Schema {
+        kind: SchemaKind::UnknownColumn,
+    };
+    let Some(src) = cur.sources.as_slice().get(si) else {
+        return Err(unknown);
+    };
+    if several
+        && !src.qualifier.is_empty()
+        && let Some((n, _)) = src.columns.as_slice().get(ci)
+    {
+        let q = Some(src.qualifier.as_slice());
+        #[cfg(feature = "sql")]
+        let r = group_column::<E>(cur, q, n.as_slice(), src.db);
+        #[cfg(not(feature = "sql"))]
+        let r = group_column::<E>(cur, q, n.as_slice());
+        if let Some(r) = r {
+            return r;
+        }
+    }
+    Ok(src.column_ref(cur, si, ci))
+}
+
 /// Expand `*` (`qual` None) or `q.*` over a scope group (v0.4;
 /// USING-aware since v0.16, the pin's `selectExpander`) into
 /// `(item, result name)` pairs; returns
@@ -2072,25 +2282,42 @@ pub fn expand_star<E>(
     let last_right = srcs.iter().rposition(|s| s.kind.pads_left());
     let mut hit = false;
     for (si, src) in srcs.iter().enumerate() {
-        if let Some(q) = qual
-            && !src.named(q)
-        {
-            continue;
+        #[cfg(feature = "nested_from")]
+        let nested = !src.nest.is_empty();
+        #[cfg(not(feature = "nested_from"))]
+        let nested = false;
+        if !nested {
+            if let Some(q) = qual
+                && !src.named(q)
+            {
+                continue;
+            }
+            hit = true;
         }
-        hit = true;
         for (ci, (cname, _)) in src.columns.iter().enumerate() {
             let n = cname.as_slice();
             if qual.is_none() && si > 0 && src.uses(n) {
                 continue;
             }
-            // A table-valued function's hidden columns (v0.16).
-            #[cfg(feature = "json")]
-            if src.json_tvf != 0 && ci >= crate::json::TVF_VISIBLE {
+            if src.is_hidden(ci) {
                 continue;
             }
-            #[cfg(feature = "vtab")]
-            if src.vt_visible != 0 && ci >= src.vt_visible {
-                continue;
+            // A parenthesised join answers for the sources inside; alone
+            // in the FROM clause its columns are looked up by bare name,
+            // as on the pin (one two sources share is ambiguous).
+            #[cfg(feature = "nested_from")]
+            if let Some(c) = src.nest.as_slice().get(ci) {
+                if !c.shown(qual) {
+                    continue;
+                }
+                hit = true;
+                if srcs.len() == 1 {
+                    let e = group_column::<E>(cur, None, n, 0).ok_or(Error::Schema {
+                        kind: SchemaKind::UnknownColumn,
+                    })??;
+                    out.push((e, cname.clone()));
+                    continue;
+                }
             }
             let joined = qual.is_none()
                 && last_right.is_some_and(|r| si < r)
@@ -2103,27 +2330,7 @@ pub fn expand_star<E>(
                     None => src.column_ref(cur, si, ci),
                 }
             } else {
-                // With several sources the pin expands `*` to
-                // `q.col` references, so two sources of one name
-                // sharing a column make it ambiguous (v0.16 fix,
-                // ungated: `SELECT * FROM t, t` answered).
-                // The pin writes `schema.q.col` for a table, so a main
-                // and a temp table of one name are told apart (v0.16
-                // review fix).
-                if srcs.len() > 1
-                    && !src.qualifier.is_empty()
-                    && let Some(Err(e)) = {
-                        let q = Some(src.qualifier.as_slice());
-                        #[cfg(feature = "sql")]
-                        let dup = group_column::<E>(cur, q, n, src.db);
-                        #[cfg(not(feature = "sql"))]
-                        let dup = resolve_column_in_group::<E>(cur, q, n);
-                        dup
-                    }
-                {
-                    return Err(e);
-                }
-                src.column_ref(cur, si, ci)
+                own_column::<E>(cur, si, ci, srcs.len() > 1)?
             };
             out.push((e, cname.clone()));
         }
@@ -2135,6 +2342,7 @@ fn literal_value(arena: &Arena, lit: Literal) -> OwnedValue {
     match lit {
         Literal::Null => OwnedValue::Null,
         Literal::Integer(i) => OwnedValue::Integer(i),
+        Literal::Bool(b) => OwnedValue::Integer(i64::from(b)),
         Literal::Real(f) => OwnedValue::Real(f),
         Literal::Text(h) => {
             let mut v = AVec::new();
@@ -2269,6 +2477,7 @@ fn resolve_node<E>(
     planner: SubPlanner<'_, E>,
 ) -> Result<RExpr, E> {
     Ok(match expr {
+        Expr::Literal(Literal::Bool(b)) => resolve_truth::<E>(*b, cur, enclosing)?,
         Expr::Literal(l) => RExpr::Literal(literal_value(arena, *l)),
         Expr::HexTooBig(offset) => {
             return Err(Error::Parse {
@@ -2311,8 +2520,8 @@ fn resolve_node<E>(
         }
         #[cfg(not(feature = "sql"))]
         Expr::Column { table, name } => resolve_col_ref::<E>(*table, *name, arena, cur, enclosing)?,
-        #[cfg(any(feature = "triggers", feature = "foreign_keys"))]
-        Expr::TrigValue(lit, aff, coll) => {
+        #[cfg(any(feature = "triggers", feature = "foreign_keys", feature = "planner"))]
+        Expr::TrigValue(lit, aff, coll, _) => {
             RExpr::AffLiteral(literal_value(arena, *lit), *aff, *coll)
         }
         // Row-value comparisons (resolved out of line).
@@ -2320,11 +2529,11 @@ fn resolve_node<E>(
         Expr::Binary(op, l, r) if is_cmp_op(*op) && (is_row(l) || is_row(r)) => {
             resolve_other::<E>(expr, arena, cur, enclosing, planner)?
         }
-        Expr::Binary(op, l, r) => RExpr::Binary(
-            *op,
-            Box::new(resolve_node::<E>(l, arena, cur, enclosing, &mut *planner)?),
-            Box::new(resolve_node::<E>(r, arena, cur, enclosing, &mut *planner)?),
-        ),
+        Expr::Binary(op, l, r) => {
+            let l = resolve_node::<E>(l, arena, cur, enclosing, &mut *planner)?;
+            let e = resolve_node::<E>(r, arena, cur, enclosing, &mut *planner)?;
+            binary_or_truth(*op, l, e, r)
+        }
         Expr::Neg(e) => RExpr::Neg(Box::new(resolve_node::<E>(
             e,
             arena,
@@ -2417,6 +2626,10 @@ fn resolve_col_ref<E>(
             b"ambiguous column name: "
         };
         let col = handle_bytes(arena, name);
+        #[cfg(feature = "error_text")]
+        if let Some(e) = note_col_ref(k, table, name, arena) {
+            return Err(e);
+        }
         return Err(match table {
             // (Placed at the reference's first part, as the pin's
             // `sqlite3RecordErrorOffsetOfExpr` walks a TK_DOT left.)
@@ -2427,6 +2640,18 @@ fn resolve_col_ref<E>(
             None => crate::error::named_at(arena, k, &[what, col], col),
         });
     }
+    #[cfg(all(feature = "error_text", feature = "window"))]
+    if let Err(Error::Schema {
+        kind: SchemaKind::MisusedWindow,
+    }) = r
+    {
+        return Err(crate::error::says!(
+            arena,
+            MisusedWindow,
+            "misuse of aliased window function {}",
+            crate::error::Nm(handle_bytes(arena, name))
+        ));
+    }
     let r = r?;
     #[cfg(feature = "sql")]
     if core::iter::once(cur)
@@ -2436,6 +2661,101 @@ fn resolve_col_ref<E>(
         trace_column(cur, enclosing, table, name, arena);
     }
     Ok(r)
+}
+
+/// The bare word TRUE / FALSE: the column (or result alias) of that
+/// name when one is in scope, else the integer (`Literal::Bool`).
+#[inline(never)]
+fn resolve_truth<E>(b: bool, cur: &ScopeGroup, enclosing: &[ScopeGroup]) -> Result<RExpr, E> {
+    let name: &[u8] = if b { b"true" } else { b"false" };
+    match resolve_column::<E>(
+        cur,
+        enclosing,
+        None,
+        name,
+        #[cfg(feature = "sql")]
+        0,
+    ) {
+        Err(Error::Schema {
+            kind: SchemaKind::UnknownColumn,
+        }) => Ok(RExpr::Literal(OwnedValue::Integer(i64::from(b)))),
+        r => r,
+    }
+}
+
+/// `l op r`, `r` resolved from `src`. `x IS [NOT] TRUE / FALSE`,
+/// the word naming no column, is the pin's truth test (`TK_TRUTH`;
+/// COLLATE and parentheses skipped): any true value IS TRUE, NULL is
+/// neither. Written as the CASE it equals.
+#[inline(never)]
+fn binary_or_truth(op: BinOp, l: RExpr, r: RExpr, src: &Expr) -> RExpr {
+    #[cfg_attr(not(feature = "sql"), allow(unused_mut))]
+    let mut s = src;
+    #[cfg(feature = "sql")]
+    while let Expr::Collate(x, _) = s {
+        s = x;
+    }
+    let mut v = &r;
+    while let RExpr::Collate(x, _) = v {
+        v = x;
+    }
+    if let (BinOp::Is | BinOp::IsNot, Expr::Literal(Literal::Bool(b))) = (op, s)
+        && matches!(v, RExpr::Literal(OwnedValue::Integer(i)) if *i == i64::from(*b))
+    {
+        let int = |v: bool| RExpr::Literal(OwnedValue::Integer(i64::from(v)));
+        let test = if *b { l } else { RExpr::Not(Box::new(l)) };
+        let mut whens = AVec::new();
+        whens.push((test, int(op == BinOp::Is)));
+        return RExpr::Case {
+            base: None,
+            whens,
+            otherwise: Some(Box::new(int(op == BinOp::IsNot))),
+        };
+    }
+    RExpr::Binary(op, Box::new(l), Box::new(r))
+}
+
+/// The messages for an unresolved column that name more than the column
+/// (`error_text`): its database (`main.t.x`), or that a double-quoted
+/// name was perhaps meant as a string.
+#[cfg(feature = "error_text")]
+fn note_col_ref<E>(
+    k: SchemaKind,
+    table: Option<crate::arena::ABytes>,
+    name: crate::arena::ABytes,
+    arena: &Arena,
+) -> Option<Error<E>> {
+    use crate::error::{Key, Nm, says};
+    let col = handle_bytes(arena, name);
+    let what = if k == SchemaKind::UnknownColumn {
+        "no such column"
+    } else {
+        "ambiguous column name"
+    };
+    let e = Error::Schema { kind: k };
+    if let Some(t) = table {
+        let db = arena.qualifier(t)?;
+        arena.say(
+            Key::Schema(k),
+            Some(db),
+            format_args!(
+                "{what}: {}.{}.{}",
+                Nm(db),
+                Nm(handle_bytes(arena, t)),
+                Nm(col)
+            ),
+        );
+        return Some(e);
+    }
+    (k == SchemaKind::UnknownColumn && arena.quoted(name)).then(|| {
+        says!(
+            @at col;
+            arena,
+            UnknownColumn,
+            "no such column: \"{}\" - should this be a string literal in single-quotes?",
+            Nm(col)
+        )
+    })
 }
 
 /// The nodes `resolve_scoped` leaves out of its own frame.
@@ -2541,6 +2861,7 @@ fn res_in_sub_row<E>(
             let xp = resolve_row::<E>(x, arena, cur, enclosing, &mut *planner)?;
             let plan = planner(stmt, cur, enclosing)?;
             if plan.width() != xp.len() {
+                sub_width::<E>(arena, plan.width(), xp.len());
                 return late::<E>(SchemaKind::ColumnCountMismatch, cur, enclosing);
             }
             RExpr::InSub(
@@ -2569,6 +2890,7 @@ fn res_in_sub<E>(
             let xr = resolve_node::<E>(x, arena, cur, enclosing, &mut *planner)?;
             let plan = planner(stmt, cur, enclosing)?;
             if plan.width() != 1 {
+                sub_width::<E>(arena, plan.width(), 1);
                 return late::<E>(SchemaKind::ColumnCountMismatch, cur, enclosing);
             }
             RExpr::InSub(Box::new(xr), Box::new(plan), *neg)
@@ -2582,7 +2904,7 @@ fn res_in_sub<E>(
 #[inline(never)]
 fn res_scalar_sub<E>(
     expr: &Expr,
-    _arena: &Arena,
+    #[cfg_attr(not(feature = "error_text"), allow(unused_variables))] arena: &Arena,
     cur: &ScopeGroup,
     enclosing: &[ScopeGroup],
     planner: SubPlanner<'_, E>,
@@ -2592,6 +2914,7 @@ fn res_scalar_sub<E>(
         Expr::ScalarSubquery(stmt) => {
             let plan = planner(stmt, cur, enclosing)?;
             if plan.width() != 1 {
+                sub_width::<E>(arena, plan.width(), 1);
                 return late::<E>(SchemaKind::ColumnCountMismatch, cur, enclosing);
             }
             RExpr::SubScalar(Box::new(first_row_limit(plan)))
@@ -2638,8 +2961,20 @@ fn res_row_item<E>(
         Expr::RowItem(e, i, n) => {
             let parts = resolve_row::<E>(e, arena, cur, enclosing, &mut *planner)?;
             if parts.len() != usize::from(*n) {
-                return Err(Error::Schema {
-                    kind: SchemaKind::ColumnCountMismatch,
+                return Err(match **e {
+                    // (`SET a = (SELECT 1, 2)` is a scalar subquery.)
+                    Expr::ScalarSubquery(_) if *n == 1 => crate::error::says!(
+                        arena,
+                        ColumnCountMismatch,
+                        "sub-select returns {} columns - expected 1",
+                        parts.len()
+                    ),
+                    _ => crate::error::says!(
+                        arena,
+                        ColumnCountMismatch,
+                        "{n} columns assigned {} values",
+                        parts.len()
+                    ),
                 });
             }
             parts
@@ -2724,12 +3059,19 @@ fn res_row_in_list<E>(
                 // Each item must itself be a row value of the
                 // same size (the pin's VALUES rewrite: "IN(...)
                 // element has N terms - expected M").
+                let width = |got: usize| {
+                    crate::error::says!(@key Schema(SchemaKind::RowValueMisused), row_misused();
+                        arena,
+                        "IN(...) element has {got} term{} - expected {}",
+                        if got > 1 { "s" } else { "" },
+                        xp.len())
+                };
                 let Expr::Vector(_) = e else {
-                    return Err(row_misused());
+                    return Err(width(1));
                 };
                 let ip = resolve_row::<E>(e, arena, cur, enclosing, &mut *planner)?;
                 if ip.len() != xp.len() {
-                    return Err(row_misused());
+                    return Err(width(ip.len()));
                 }
                 items.push(RExpr::Scalar(ScalarFn::Vector, ip));
             }
@@ -3048,6 +3390,18 @@ fn late<E>(kind: SchemaKind, _: &ScopeGroup, _: &[ScopeGroup]) -> Result<RExpr, 
     Err(Error::Schema { kind })
 }
 
+/// Note the message of a subquery of `n` columns where `want` belong.
+#[inline(always)]
+#[cfg_attr(not(feature = "error_text"), allow(unused_variables))]
+fn sub_width<E>(arena: &Arena, n: usize, want: usize) {
+    #[cfg(feature = "error_text")]
+    let _: Error<E> = crate::error::says!(
+        arena,
+        ColumnCountMismatch,
+        "sub-select returns {n} columns - expected {want}"
+    );
+}
+
 /// The pin's "row value misused" (v0.16).
 #[cfg(feature = "sql")]
 fn row_misused<E>() -> Error<E> {
@@ -3293,6 +3647,15 @@ fn scalar_fn(name: &[u8]) -> Option<ScalarFn> {
         if let Some(a) = crate::fts5::aux::AuxFn::lookup(name) {
             return Some(ScalarFn::Fts5(a));
         }
+        #[cfg(feature = "fts4")]
+        {
+            if eq_ci(name, b"fts3_tokenizer") {
+                return Some(ScalarFn::Fts3Tokenizer);
+            }
+            if let Some(a) = crate::fts3::aux::AuxFn::lookup(name) {
+                return Some(ScalarFn::Fts3(a));
+            }
+        }
     }
     #[cfg(feature = "rtree")]
     if f.is_none() {
@@ -3325,6 +3688,14 @@ fn arity(f: ScalarFn) -> (usize, usize) {
         ScalarFn::Match => (2, 2),
         #[cfg(feature = "fts5")]
         ScalarFn::Fts5(_) => (1, usize::MAX),
+        #[cfg(feature = "fts4")]
+        ScalarFn::Fts3(a) => match a {
+            crate::fts3::aux::AuxFn::Snippet => (1, usize::MAX),
+            crate::fts3::aux::AuxFn::Matchinfo => (1, 2),
+            _ => (1, 1),
+        },
+        #[cfg(feature = "fts4")]
+        ScalarFn::Fts3Tokenizer => (1, 2),
         ScalarFn::Substr => (2, 3),
         ScalarFn::Round | ScalarFn::Trim | ScalarFn::Ltrim | ScalarFn::Rtrim => (1, 2),
         ScalarFn::Replace => (3, 3),
@@ -3390,7 +3761,12 @@ pub(crate) fn user_fn<E>(
     let known = || builtin_known(name);
     let kind = match notes.functions.find(name, n) {
         Found::Fn(f, shape) => {
-            if f.flags().contains(FunctionFlags::DIRECT_ONLY) && notes.in_schema(name) {
+            let direct = f.flags().contains(FunctionFlags::DIRECT_ONLY);
+            // `PRAGMA trusted_schema` off (`session::trust`).
+            #[cfg(feature = "pragma_settings")]
+            let direct =
+                direct || (notes.untrusted.get() && !f.flags().contains(FunctionFlags::INNOCUOUS));
+            if direct && notes.in_schema(name) {
                 return Err(crate::error::named(
                     arena,
                     SchemaKind::UnsafeFunction,
@@ -3400,7 +3776,12 @@ pub(crate) fn user_fn<E>(
             return Ok(Some((f, shape)));
         }
         Found::No if known() || !notes.functions.named(name) => return Ok(None),
-        Found::Removed if !known() && !notes.functions.named(name) => SchemaKind::UnknownFunction,
+        Found::Removed
+            if (!known() || crate::function::overloaded(name, n))
+                && !notes.functions.named(name) =>
+        {
+            SchemaKind::UnknownFunction
+        }
         Found::No | Found::Removed => SchemaKind::WrongArgumentCount,
     };
     Err(if kind == SchemaKind::UnknownFunction {
@@ -3412,6 +3793,44 @@ pub(crate) fn user_fn<E>(
             &[b"wrong number of arguments to function ", name, b"()"],
             name,
         )
+    })
+}
+
+/// Whether a call of `name` is a full-text table's auxiliary function,
+/// whatever the application registered (the pin's xFindFunction): its
+/// first argument is a column of such a table.
+#[cfg(all(feature = "functions", feature = "fts5"))]
+fn aux_call<E>(
+    name: &[u8],
+    args: &[Expr],
+    arena: &Arena,
+    cur: &ScopeGroup,
+    enclosing: &[ScopeGroup],
+    planner: SubPlanner<'_, E>,
+) -> bool {
+    let five = crate::fts5::aux::AuxFn::lookup(name).is_some();
+    #[cfg(feature = "fts4")]
+    let three = crate::fts3::aux::AuxFn::lookup(name).is_some();
+    #[cfg(not(feature = "fts4"))]
+    let three = false;
+    if !(five || three) || !arena.functions().is_some_and(|n| n.functions.named(name)) {
+        return false;
+    }
+    let Some(Ok(RExpr::Column(slot, ..))) = args
+        .first()
+        .map(|a| resolve_node::<E>(a, arena, cur, enclosing, planner))
+    else {
+        return false;
+    };
+    core::iter::once(cur).chain(enclosing.iter()).any(|g| {
+        g.sources.iter().zip(g.offsets.iter()).any(|(s, off)| {
+            #[cfg(feature = "fts4")]
+            let has = if s.fts3 { three } else { five };
+            #[cfg(not(feature = "fts4"))]
+            let has = five;
+            has && s.fts_col.is_some()
+                && slot.checked_sub(*off).is_some_and(|c| c < s.columns.len())
+        })
     })
 }
 
@@ -3436,6 +3855,8 @@ fn resolve_named<E>(
     let over = clause.is_some_and(|c| c.over.is_some());
     #[cfg(not(feature = "window"))]
     let over = false;
+    #[cfg(feature = "fts5")]
+    let over = over || aux_call::<E>(name, args, arena, cur, enclosing, planner);
     if !over && let Some((f, shape)) = user_fn::<E>(arena, name, args.len())? {
         if shape == Shape::Scalar {
             if let Some(c) = clause {
@@ -3452,10 +3873,13 @@ fn resolve_named<E>(
                 ));
             }
             // (`f(*)` is `f()`, and DISTINCT is ignored.)
-            return Ok(RExpr::Scalar(
-                ScalarFn::User(f),
-                resolve_args::<E>(args, arena, cur, enclosing, planner)?,
-            ));
+            #[cfg_attr(not(feature = "json"), allow(unused_mut))]
+            let mut args = resolve_args::<E>(args, arena, cur, enclosing, planner)?;
+            #[cfg(feature = "json")]
+            for x in args.as_mut_slice() {
+                crate::jsub::carry(x);
+            }
+            return Ok(RExpr::Scalar(ScalarFn::User(f), args));
         }
         #[cfg(feature = "window")]
         let was = cur.win.ok.replace(false);
@@ -3506,9 +3930,13 @@ fn resolve_func<E>(
             );
         }
         if crate::window::WinFn::builtin(name).is_some() {
-            return Err(Error::Schema {
-                kind: SchemaKind::MisusedWindow,
-            });
+            return Err(crate::error::says!(
+                @at name;
+                arena,
+                MisusedWindow,
+                "misuse of window function {}()",
+                crate::error::Nm(name)
+            ));
         }
         let aggregate = agg_kind(name)
             .is_some_and(|k| !(matches!(k, AggKind::Min | AggKind::Max) && args.len() > 1));
@@ -3524,6 +3952,312 @@ fn resolve_func<E>(
     resolve_call_body::<E>(
         name, distinct, star, args, clause, arena, cur, enclosing, planner,
     )
+}
+
+/// What `e` misuses: an aggregate or an alias of one inside an
+/// aggregate's arguments, else (`outer`) the first aggregate, or alias
+/// of one, that belongs to no aggregate. Each is a name of the
+/// statement text.
+#[cfg(feature = "error_text")]
+enum Misuse {
+    Nested(crate::arena::ABytes),
+    Aliased(crate::arena::ABytes),
+    Outer(crate::arena::ABytes),
+}
+
+/// The name of the aggregate `e` itself calls (not a window call, nor
+/// the scalar `min` / `max` of several arguments).
+#[cfg(feature = "error_text")]
+fn agg_call(e: &Expr, arena: &Arena) -> Option<crate::arena::ABytes> {
+    let Expr::Func {
+        name, args, clause, ..
+    } = e
+    else {
+        return None;
+    };
+    #[cfg(feature = "window")]
+    if clause.as_ref().is_some_and(|c| c.over.is_some()) {
+        return None;
+    }
+    #[cfg(not(feature = "window"))]
+    let _ = clause;
+    let n = handle_bytes(arena, *name);
+    #[cfg(feature = "functions")]
+    if let Some(notes) = arena.functions() {
+        use crate::function::{Found, Shape};
+        match notes.functions.find(n, args.len()) {
+            Found::Fn(_, shape) => return (shape != Shape::Scalar).then_some(*name),
+            Found::Removed => return None,
+            Found::No => {}
+        }
+    }
+    let k = agg_kind(n)?;
+    let scalar = matches!(k, AggKind::Min | AggKind::Max) && args.len() > 1;
+    (!scalar).then_some(*name)
+}
+
+/// The aggregate `e` calls, or that the item of `items` it is an alias
+/// of does; the alias comes with it.
+#[cfg(feature = "error_text")]
+fn agg_named(
+    e: &Expr,
+    items: &[crate::sql::SelectItem],
+    arena: &Arena,
+) -> Option<(crate::arena::ABytes, Option<crate::arena::ABytes>)> {
+    if let Some(n) = agg_call(e, arena) {
+        return Some((n, None));
+    }
+    let Expr::Column {
+        table: None, name, ..
+    } = e
+    else {
+        return None;
+    };
+    let n = handle_bytes(arena, *name);
+    items.iter().find_map(|i| {
+        let crate::sql::SelectItem::Expr(x, Some(a), _) = i else {
+            return None;
+        };
+        if !eq_ci(handle_bytes(arena, *a), n) {
+            return None;
+        }
+        let mut agg = None;
+        crate::rules::expr_any(x, &mut |y| {
+            agg = agg_call(y, arena);
+            agg.is_some()
+        });
+        agg.map(|g| (g, Some(*name)))
+    })
+}
+
+#[cfg(feature = "error_text")]
+fn find_misuse(
+    e: &Expr,
+    items: &[crate::sql::SelectItem],
+    arena: &Arena,
+    outer: bool,
+) -> Option<Misuse> {
+    let mut out = None;
+    let mut first = None;
+    crate::rules::expr_any(e, &mut |x| {
+        let Some((agg, alias)) = agg_named(x, items, arena) else {
+            return false;
+        };
+        if first.is_none() {
+            first = Some(agg);
+        }
+        if alias.is_some() {
+            return false;
+        }
+        crate::rules::expr_any(x, &mut |y| {
+            if core::ptr::eq(x, y) {
+                return false;
+            }
+            out = agg_named(y, items, arena).map(|(n, a)| match a {
+                Some(a) => Misuse::Aliased(a),
+                None => Misuse::Nested(n),
+            });
+            out.is_some()
+        })
+    });
+    out.or(first.filter(|_| outer).map(Misuse::Outer))
+}
+
+/// `find_misuse` in the subqueries of `e`.
+#[cfg(feature = "error_text")]
+fn sub_misuse(
+    e: &Expr,
+    items: &[crate::sql::SelectItem],
+    arena: &Arena,
+    outer: bool,
+) -> Option<Misuse> {
+    let mut out = None;
+    crate::rules::expr_any(e, &mut |x| {
+        let (Expr::InSubquery(_, s, _) | Expr::ScalarSubquery(s) | Expr::ExistsSubquery(s)) = x
+        else {
+            return false;
+        };
+        for core in core::iter::once(&**s).chain(s.compound.iter().map(|(_, c)| c)) {
+            let own = core.items.iter().filter_map(|i| match i {
+                crate::sql::SelectItem::Expr(x, ..) => Some(x),
+                _ => None,
+            });
+            let parts = own
+                .chain(core.filter.iter())
+                .chain(core.group_by.iter())
+                .chain(core.having.iter())
+                .chain(core.order_by.iter().map(|(x, _)| x));
+            for p in parts {
+                out = find_misuse(p, items, arena, outer)
+                    .or_else(|| sub_misuse(p, items, arena, outer));
+                if out.is_some() {
+                    return true;
+                }
+            }
+        }
+        false
+    });
+    out
+}
+
+/// Note the pin's message for an aggregate that `e` may not hold (v0.17,
+/// #54, `error_text`): its resolver's `misuse of aggregate function f()`,
+/// or, for one it finds only as it generates code (`coded`: a query that
+/// aggregates elsewhere), `misuse of aggregate: f()`. `items` are the
+/// result columns whose aliases `e` may read.
+#[cfg(feature = "error_text")]
+pub(crate) fn note_misuse(
+    arena: &Arena,
+    key: crate::error::Key,
+    e: &Expr,
+    items: &[crate::sql::SelectItem],
+    coded: bool,
+) {
+    let (m, coded) = match find_misuse(e, items, arena, true) {
+        Some(m) => (Some(m), coded),
+        None => (sub_misuse(e, items, arena, true), true),
+    };
+    say_misuse(arena, key, m, coded);
+}
+
+#[cfg(feature = "error_text")]
+fn say_misuse(arena: &Arena, key: crate::error::Key, m: Option<Misuse>, coded: bool) {
+    use crate::error::Nm;
+    let name = |h| handle_bytes(arena, h);
+    match m {
+        Some(Misuse::Aliased(a)) => arena.say(
+            key,
+            None,
+            format_args!("misuse of aliased aggregate {}", Nm(name(a))),
+        ),
+        Some(Misuse::Outer(n)) if coded => arena.say(
+            key,
+            Some(name(n)),
+            format_args!("misuse of aggregate: {}()", Nm(name(n))),
+        ),
+        Some(Misuse::Outer(n) | Misuse::Nested(n)) => arena.say(
+            key,
+            Some(name(n)),
+            format_args!("misuse of aggregate function {}()", Nm(name(n))),
+        ),
+        None => {}
+    }
+}
+
+/// `note_misuse` for a SELECT refused as a whole: an aggregate inside
+/// another's arguments, else one in the ORDER BY of a query that does
+/// not aggregate.
+#[cfg(feature = "error_text")]
+pub(crate) fn note_stmt_misuse(arena: &Arena, stmt: &crate::sql::SelectStmt) {
+    let own = stmt.items.iter().filter_map(|i| match i {
+        crate::sql::SelectItem::Expr(x, ..) => Some(x),
+        _ => None,
+    });
+    let items = stmt.items.as_slice();
+    let order = || stmt.order_by.iter().map(|(x, _)| x);
+    let m = own
+        .chain(stmt.having.iter())
+        .chain(order())
+        .find_map(|e| {
+            find_misuse(e, items, arena, false).or_else(|| sub_misuse(e, items, arena, false))
+        })
+        .or_else(|| order().find_map(|e| find_misuse(e, items, arena, true)));
+    let key = crate::error::Key::Schema(SchemaKind::MisusedAggregate);
+    say_misuse(arena, key, m, true);
+}
+
+/// The name of the first call in `e` of a function that is not
+/// deterministic, or of a clock keyword.
+#[cfg(feature = "error_text")]
+pub(crate) fn nondet_name<'a>(e: &Expr, arena: &'a Arena) -> Option<&'a [u8]> {
+    let mut out = None;
+    crate::rules::expr_any(e, &mut |x| {
+        if let Expr::Func { name, args, .. } = x {
+            let n = handle_bytes(arena, *name);
+            #[cfg(feature = "functions")]
+            let own = arena
+                .functions()
+                .and_then(|a| match a.functions.find(n, args.len()) {
+                    crate::function::Found::Fn(f, _) => Some(ScalarFn::User(f)),
+                    _ => None,
+                });
+            #[cfg(not(feature = "functions"))]
+            let own = {
+                let _ = args;
+                None
+            };
+            if own
+                .or_else(|| scalar_fn(n))
+                .is_some_and(ScalarFn::nondeterministic)
+            {
+                out = Some(n);
+            }
+        }
+        out.is_some()
+    });
+    out
+}
+
+/// Note the aggregate, or alias of one, in another's arguments, ORDER
+/// BY or FILTER.
+#[cfg(feature = "error_text")]
+fn note_nested(
+    arena: &Arena,
+    args: &[Expr],
+    clause: Option<&crate::sql::ast::FuncClause>,
+    cur: &ScopeGroup,
+    enclosing: &[ScopeGroup],
+) {
+    let mut m = None;
+    let mut find = |x: &Expr| {
+        m = agg_call(x, arena).map(Misuse::Nested);
+        if m.is_none()
+            && let Expr::Column {
+                table: None, name, ..
+            } = x
+        {
+            let n = handle_bytes(arena, *name);
+            m = core::iter::once(cur)
+                .chain(enclosing.iter())
+                .flat_map(|g| g.aliases.iter())
+                .any(|(a, r)| eq_ci(a.as_slice(), n) && has_agg(r))
+                .then_some(Misuse::Aliased(*name));
+        }
+        m.is_some()
+    };
+    let _ = args
+        .iter()
+        .chain(
+            clause
+                .iter()
+                .flat_map(|c| c.order_by.iter().map(|(x, _)| x).chain(c.filter.iter())),
+        )
+        .any(|e| crate::rules::expr_any(e, &mut find));
+    let key = crate::error::Key::Schema(SchemaKind::MisusedAggregate);
+    say_misuse(arena, key, m, false);
+}
+
+/// The pin's "misuse of aggregate" for one that `e` may not hold
+/// (`note_misuse`).
+#[inline(always)]
+#[cfg_attr(not(feature = "error_text"), allow(unused_variables))]
+pub(crate) fn agg_misuse<E>(
+    arena: &Arena,
+    e: &Expr,
+    items: &[crate::sql::SelectItem],
+    coded: bool,
+) -> Error<E> {
+    #[cfg(feature = "error_text")]
+    note_misuse(
+        arena,
+        crate::error::Key::Schema(SchemaKind::MisusedAggregate),
+        e,
+        items,
+        coded,
+    );
+    Error::Schema {
+        kind: SchemaKind::MisusedAggregate,
+    }
 }
 
 /// The aggregate a function name calls, if any.
@@ -3580,6 +4314,9 @@ pub(crate) fn json_agg_args(
     let mut out: AVec<RExpr> = AVec::new();
     if distinct && !a.object {
         out.extend_from_slice(own.as_slice());
+    }
+    for x in own.as_mut_slice() {
+        crate::jsub::carry(x);
     }
     out.push(RExpr::Scalar(ScalarFn::Json(a.frag_fn()), own));
     let k = out.len();
@@ -3650,6 +4387,52 @@ fn resolve_call_body<E>(
             kind: SchemaKind::UnknownFunction,
         });
     }
+    // The FTS3 / FTS4 ones (leaf `fts4`), which take any column of the
+    // table where they are resolved.
+    #[cfg(feature = "fts4")]
+    if let Some(a) = crate::fts3::aux::AuxFn::lookup(name)
+        && !star
+    {
+        let (lo, hi) = arity(ScalarFn::Fts3(a));
+        if args.len() < lo || args.len() > hi {
+            return Err(crate::error::named_err!(
+                @at name;
+                arena,
+                WrongArgumentCount,
+                b"wrong number of arguments to function ",
+                name,
+                b"()"
+            ));
+        }
+        let mut r = resolve_args::<E>(args, arena, cur, enclosing, &mut *planner)?;
+        let col = match r.as_slice().first() {
+            Some(RExpr::Column(slot, ..)) => {
+                core::iter::once(cur).chain(enclosing.iter()).find_map(|g| {
+                    g.sources
+                        .iter()
+                        .zip(g.offsets.iter())
+                        .filter(|(s, _)| s.fts3)
+                        .find_map(|(s, off)| {
+                            let c = slot.checked_sub(*off)?;
+                            (c < s.columns.len()).then(|| (s.fts_col == Some(c), s, *off))
+                        })
+                })
+            }
+            _ => None,
+        };
+        if let Some((table, s, off)) = col {
+            r[0] = if table {
+                RExpr::Column(off + s.columns.len() - 1, Affinity::Blob, None)
+            } else {
+                RExpr::Literal(OwnedValue::Null)
+            };
+            return Ok(RExpr::Scalar(ScalarFn::Fts3(a), r));
+        }
+        if a != crate::fts3::aux::AuxFn::Snippet {
+            r[0] = RExpr::Literal(OwnedValue::Integer(-1));
+            return Ok(RExpr::Scalar(ScalarFn::Fts3(a), r));
+        }
+    }
     // The FTS5 auxiliary functions (v0.16, `fts5`): the first
     // argument must be a full-text table's hidden column, as the
     // pin's xFindFunction overloading requires.
@@ -3660,16 +4443,23 @@ fn resolve_call_body<E>(
         let r = resolve_args::<E>(args, arena, cur, enclosing, &mut *planner)?;
         let hidden = |slot: usize| {
             core::iter::once(cur).chain(enclosing.iter()).any(|g| {
-                g.sources
-                    .iter()
-                    .zip(g.offsets.iter())
-                    .any(|(s, off)| s.fts_col.is_some_and(|c| off + c == slot))
+                g.sources.iter().zip(g.offsets.iter()).any(|(s, off)| {
+                    #[cfg(feature = "fts4")]
+                    if s.fts3 {
+                        return false;
+                    }
+                    s.fts_col.is_some_and(|c| off + c == slot)
+                })
             })
         };
         if !matches!(r.as_slice().first(), Some(RExpr::Column(slot, ..)) if hidden(*slot)) {
-            return Err(Error::Schema {
-                kind: SchemaKind::Fts5Context,
-            });
+            return Err(crate::error::says!(
+                @at name;
+                arena,
+                Fts5Context,
+                "unable to use function {} in the requested context",
+                crate::error::Nm(name)
+            ));
         }
         return Ok(RExpr::Scalar(ScalarFn::Fts5(a), r));
     }
@@ -3679,14 +4469,26 @@ fn resolve_call_body<E>(
     // several arguments are the scalar forms.
     #[cfg(feature = "sql")]
     if let Some(c) = clause
+        // (An unknown name is refused as one, below.)
+        && (cfg!(not(feature = "error_text")) || agg.is_some() || scalar_fn(name).is_some())
         && (agg.is_none() || (matches!(agg, Some(AggKind::Min | AggKind::Max)) && args.len() > 1))
     {
-        return Err(Error::Schema {
-            kind: if c.order_by.is_empty() {
-                SchemaKind::FilterNonAggregate
-            } else {
-                SchemaKind::OrderByNonAggregate
-            },
+        return Err(if c.order_by.is_empty() {
+            crate::error::says!(
+                @at name;
+                arena,
+                FilterNonAggregate,
+                "FILTER may not be used with non-aggregate {}()",
+                crate::error::Nm(name)
+            )
+        } else {
+            crate::error::says!(
+                @at name;
+                arena,
+                OrderByNonAggregate,
+                "ORDER BY may not be used with non-aggregate {}()",
+                crate::error::Nm(name)
+            )
         });
     }
     if let Some(kind) = agg {
@@ -3756,9 +4558,12 @@ fn resolve_call_body<E>(
         && !matches!(args.get(1), Some(Expr::Literal(Literal::Real(r)))
             if (0.0..=1.0).contains(r) && !r.is_sign_negative())
     {
-        return Err(Error::Schema {
-            kind: SchemaKind::LikelihoodNotConstant,
-        });
+        return Err(crate::error::says!(
+            @at name;
+            arena,
+            LikelihoodNotConstant,
+            "second argument to likelihood() must be a constant between 0.0 and 1.0"
+        ));
     }
     #[allow(unused_mut)]
     let mut rargs = resolve_args::<E>(args, arena, cur, enclosing, &mut *planner)?;
@@ -3774,6 +4579,12 @@ fn resolve_call_body<E>(
             0.9375
         };
         rargs.push(RExpr::Literal(OwnedValue::Real(p)));
+    }
+    #[cfg(feature = "json")]
+    if matches!(f, ScalarFn::Json(j) if j.op.reads_subtype()) {
+        for x in rargs.as_mut_slice() {
+            crate::jsub::carry(x);
+        }
     }
     Ok(RExpr::Scalar(f, rargs))
 }
@@ -3831,10 +4642,7 @@ fn resolve_agg<E>(
     };
     #[cfg(feature = "functions")]
     let star = star && !matches!(kind, AggKind::User(_));
-    if star && kind != AggKind::Count {
-        return Err(Error::Unsupported);
-    }
-    if !star && (args.len() < want.0 || args.len() > want.1) {
+    if (star && kind != AggKind::Count) || (!star && (args.len() < want.0 || args.len() > want.1)) {
         return Err(crate::error::named_err!(
             @at name;
             arena,
@@ -3923,6 +4731,8 @@ fn resolve_agg<E>(
     #[cfg(not(feature = "sql"))]
     let ignored: &[RExpr] = &[];
     if all.iter().chain(ignored.iter()).any(has_direct_agg) {
+        #[cfg(feature = "error_text")]
+        note_nested(arena, args, clause, cur, enclosing);
         return Err(Error::Schema {
             kind: SchemaKind::MisusedAggregate,
         });
@@ -3951,6 +4761,14 @@ fn resolve_agg<E>(
         alias: false,
         #[cfg(feature = "sql")]
         ext,
+        #[cfg(feature = "sql")]
+        end: if lvl == 0 {
+            (0, 0)
+        } else {
+            let (cw, cs) = cur.end();
+            let (ew, es) = ScopeGroup::stack_end(enclosing);
+            slot_pair(cw.max(ew), cs.max(es)).ok_or(Error::Unsupported)?
+        },
     })
 }
 
@@ -3987,6 +4805,12 @@ pub fn same_expr(a: &RExpr, b: &RExpr) -> bool {
         (RExpr::Cast(x, f), RExpr::Cast(y, g)) => f == g && same_expr(x, y),
         (RExpr::Collate(x, c), RExpr::Collate(y, d)) => c == d && same_expr(x, y),
         (RExpr::Scalar(f, x), RExpr::Scalar(g, y)) => f == g && all(x.as_slice(), y.as_slice()),
+        (RExpr::Between(x, p, q, n), RExpr::Between(y, r, s, m)) => {
+            n == m && same_expr(x, y) && same_expr(p, r) && same_expr(q, s)
+        }
+        (RExpr::InList(x, l, n, _), RExpr::InList(y, r, m, _)) => {
+            n == m && same_expr(x, y) && all(l.as_slice(), r.as_slice())
+        }
         // (v0.17: CASE and LIKE too, as the pin's sqlite3ExprCompare.)
         (RExpr::Like(x1, y1, n), RExpr::Like(x2, y2, m)) => {
             n == m && same_expr(x1, x2) && same_expr(y1, y2)
@@ -4437,16 +5261,25 @@ pub fn has_owned_sub_agg(e: &RExpr) -> bool {
     any
 }
 
+/// How many aggregates of this query's sit in nested subqueries of
+/// `e`, inert ones apart (`has_owned_sub_agg`).
+#[cfg(feature = "window")]
+pub fn owned_sub_aggs(e: &RExpr) -> usize {
+    let mut n = 0;
+    visit_aggs(e, 0, &mut |a, d| n += usize::from(d > 0 && !is_inert(a)));
+    n
+}
+
 /// Whether an aggregate's arguments hold another aggregate of
 /// the same query (v0.16; the pin's "misuse of aggregate
 /// function": `sum(max(a))`, `sum((SELECT max(t.a) FROM u))`).
 pub fn has_nested_agg(e: &RExpr) -> bool {
     let mut bad = false;
     visit_aggs(e, 0, &mut |a, d| {
-        if d == 0
-            && let RExpr::Agg { args, .. } = a
-        {
-            bad |= args.iter().any(has_agg);
+        if let RExpr::Agg { args, .. } = a {
+            for x in args.iter() {
+                visit_aggs(x, d, &mut |n, _| bad |= !is_inert(n));
+            }
         }
     });
     bad
@@ -4509,7 +5342,12 @@ pub(crate) fn walk_aggs_mut(
     f: &mut dyn FnMut(&mut RExpr, u8) -> core::result::Result<bool, ()>,
 ) -> core::result::Result<(), ()> {
     let fold = f;
-    if matches!(e, RExpr::Agg { .. }) && fold(e, d)? {
+    // (The JSON wrappers too: `jsub::drop_subtypes`.)
+    #[cfg(feature = "json")]
+    let hit = matches!(e, RExpr::Agg { .. } | RExpr::Scalar(ScalarFn::Json(_), _));
+    #[cfg(not(feature = "json"))]
+    let hit = matches!(e, RExpr::Agg { .. });
+    if hit && fold(e, d)? {
         return Ok(());
     }
     match e {
@@ -4770,7 +5608,7 @@ pub fn subs_reading(e: &RExpr, root: u32, out: &mut AVec<usize>) {
 
 /// `subs_reading` over one plan and the plans inside it.
 #[cfg(any(feature = "triggers", feature = "foreign_keys"))]
-fn plan_subs_reading(p: &SubPlan, root: u32, out: &mut AVec<usize>) {
+pub(crate) fn plan_subs_reading(p: &SubPlan, root: u32, out: &mut AVec<usize>) {
     let mut direct = false;
     let mut cores: AVec<&SubPlan> = AVec::new();
     cores.push(p);
@@ -4991,99 +5829,13 @@ fn in_sub_list(x: &RExpr, plan: &SubPlan, sx: RExpr, value: &SubValue, neg: bool
 
 /// `values` is consumed in `collect_subs` order; the caller
 /// guarantees the counts match.
-/// A scalar subquery node `e`'s value `v` as a literal. A compound
-/// subquery's text keeps the JSON subtype when every arm's result
-/// carries it or is never text (v0.16 review fix, `json`; probed:
-/// `json_array((SELECT json('[1]') UNION ALL SELECT 2))` is
-/// `[[1]]`, and so for UNION / EXCEPT, not INTERSECT; a plain
-/// subquery drops it).
-fn sub_literal(e: &RExpr, v: &OwnedValue) -> RExpr {
-    #[cfg(feature = "json")]
-    if let (RExpr::SubScalar(p), OwnedValue::Text(_)) = (e, v)
-        && compound_keeps_json(p)
-    {
-        let mut a = AVec::new();
-        a.push(RExpr::Literal(v.clone()));
-        return RExpr::Scalar(
-            ScalarFn::Json(crate::json::JsonFn {
-                op: crate::json::Op::Subtyped,
-                blob: false,
-            }),
-            a,
-        );
-    }
-    let _ = e;
-    RExpr::Literal(v.clone())
-}
-
-/// `sub_literal`'s test: `p` is a compound without INTERSECT whose
-/// arms' result columns (`scalar_col`) are each a JSON text result
-/// (a JSON function or aggregate that always is) or never text (a
-/// numeric or NULL literal, a `jsonb` result), at least one the
-/// former. An arm whose column might be plain text leaves the
-/// value without the subtype (hipp does not track which arm a row
-/// came from).
-#[cfg(feature = "json")]
-fn compound_keeps_json(p: &SubPlan) -> bool {
-    if p.compound.is_empty()
-        || p.compound
-            .iter()
-            .any(|(op, _)| *op == crate::sql::CompoundOp::Intersect)
-    {
-        return false;
-    }
-    // Some(true): JSON text; Some(false): never text; None: either.
-    fn class(e: &RExpr) -> Option<bool> {
-        match e {
-            RExpr::Scalar(ScalarFn::Json(f), _) if f.always_json() => Some(true),
-            RExpr::Scalar(ScalarFn::Json(f), _) if f.blob => Some(false),
-            RExpr::Agg {
-                kind: AggKind::Json(a),
-                ..
-            } => Some(!a.blob),
-            RExpr::Literal(OwnedValue::Integer(_) | OwnedValue::Real(_) | OwnedValue::Null)
-            | RExpr::AffLiteral(
-                OwnedValue::Integer(_) | OwnedValue::Real(_) | OwnedValue::Null,
-                ..,
-            ) => Some(false),
-            _ => None,
-        }
-    }
-    let col = p.scalar_col;
-    let mut json = false;
-    let arms = core::iter::once(p).chain(p.compound.iter().map(|(_, t)| &**t));
-    for arm in arms {
-        let mut cells: AVec<&RExpr> = AVec::new();
-        if arm.values.is_empty()
-            && let Some(c) = arm.items.as_slice().get(col)
-        {
-            cells.push(c);
-        }
-        for r in arm.values.iter() {
-            if let Some(c) = r.as_slice().get(col) {
-                cells.push(c);
-            }
-        }
-        if cells.is_empty() {
-            return false;
-        }
-        for c in cells.iter() {
-            match class(c) {
-                Some(j) => json |= j,
-                None => return false,
-            }
-        }
-    }
-    json
-}
-
 pub fn substitute(e: &RExpr, values: &[SubValue], pos: &mut usize) -> RExpr {
     match e {
         RExpr::SubScalar(_) | RExpr::SubExists(_) => {
             let v = match &values[*pos] {
                 SubValue::One(v, aff) => match aff {
                     Some(a) => RExpr::AffLiteral(v.clone(), Some(*a), None),
-                    None => sub_literal(e, v),
+                    None => RExpr::Literal(v.clone()),
                 },
                 SubValue::Many(_, _) => RExpr::Literal(OwnedValue::Null),
                 SubValue::Fail(k) => RExpr::Raise(*k),
@@ -5178,6 +5930,8 @@ pub fn substitute(e: &RExpr, values: &[SubValue], pos: &mut usize) -> RExpr {
             alias,
             #[cfg(feature = "sql")]
             ext,
+            #[cfg(feature = "sql")]
+            end,
         } => {
             let mut out = AVec::new();
             for a in args.iter() {
@@ -5193,6 +5947,8 @@ pub fn substitute(e: &RExpr, values: &[SubValue], pos: &mut usize) -> RExpr {
                 alias: *alias,
                 #[cfg(feature = "sql")]
                 ext: ext.clone(),
+                #[cfg(feature = "sql")]
+                end: *end,
             }
         }
     }
@@ -5399,7 +6155,7 @@ pub fn substitute_group(
             let v = match &values[*pos] {
                 SubValue::One(v, aff) => match aff {
                     Some(a) => RExpr::AffLiteral(v.clone(), Some(*a), None),
-                    None => sub_literal(e, v),
+                    None => RExpr::Literal(v.clone()),
                 },
                 SubValue::Many(_, _) => RExpr::Literal(OwnedValue::Null),
                 SubValue::Fail(k) => RExpr::Raise(*k),
@@ -5595,8 +6351,21 @@ pub fn to_number(v: &OwnedValue) -> Option<Num> {
         OwnedValue::Null => None,
         OwnedValue::Integer(i) => Some(Num::Int(*i)),
         OwnedValue::Real(r) => Some(Num::Real(*r)),
-        OwnedValue::Text(t) => Some(parse_num_prefix(t.as_slice()).unwrap_or(Num::Int(0))),
-        OwnedValue::Blob(t) => Some(parse_num_prefix(t.as_slice()).unwrap_or(Num::Int(0))),
+        OwnedValue::Text(t) | OwnedValue::Blob(t) => {
+            let n = parse_num_prefix(t.as_slice()).unwrap_or(Num::Int(0));
+            // `computeNumericType`: an integer that ends at a NUL is a
+            // whole number to `sqlite3AtoF`, not to `sqlite3Atoi64`,
+            // so it is a REAL (`x'3500' + 0` is 5.0).
+            match n {
+                Num::Int(i)
+                    if t.as_slice().contains(&0)
+                        && crate::record::text_to_number(t.as_slice()).is_some() =>
+                {
+                    Some(Num::Real(i as f64))
+                }
+                n => Some(n),
+            }
+        }
     }
 }
 
@@ -5730,6 +6499,9 @@ fn bool_val(b: bool) -> OwnedValue {
 /// differ from INSERT affinity's whole-string rule.
 pub fn cast_value(v: &OwnedValue, aff: Affinity) -> OwnedValue {
     match aff {
+        // (No CAST names it.)
+        #[cfg(feature = "sql")]
+        Affinity::None => v.clone(),
         Affinity::Blob => match v {
             OwnedValue::Text(t) => OwnedValue::Blob(t.clone()),
             OwnedValue::Integer(_) | OwnedValue::Real(_) => match to_text(v) {
@@ -5808,6 +6580,11 @@ pub struct Env {
     /// databases' connections, whose errors surface as its own.
     #[cfg(feature = "sql")]
     pub(crate) notes: alloc::rc::Rc<crate::error::Notes>,
+    /// The flag pragmas of leaf `pragma_settings`
+    /// (`session::settings::Flag` bits): one set per connection,
+    /// shared with its TEMP and attached databases' connections.
+    #[cfg(feature = "pragma_settings")]
+    pub(crate) flags: alloc::rc::Rc<core::cell::Cell<u32>>,
     #[cfg(feature = "sql")]
     pub last_rowid: core::cell::Cell<i64>,
     #[cfg(feature = "sql")]
@@ -5908,6 +6685,20 @@ impl Env {
         Calls::NONE
     }
 
+    /// Whether a call of `f` with two arguments is `x MATCH q`, which a
+    /// full-text table's xBestIndex takes: the built-in placeholder,
+    /// or a function the application named `match`.
+    #[cfg(feature = "fts5")]
+    #[inline]
+    #[cfg_attr(not(feature = "functions"), allow(clippy::unused_self))]
+    pub fn is_match(&self, f: ScalarFn) -> bool {
+        #[cfg(feature = "functions")]
+        if let ScalarFn::User(u) = f {
+            return eq_ci(self.notes.functions.name(u).as_slice(), b"match");
+        }
+        f == ScalarFn::Match
+    }
+
     /// A fresh connection's state: no rows inserted or changed,
     /// the random stream seeded from `seed` (`Config::nonce_seed`).
     pub fn new(seed: u64) -> Env {
@@ -5915,6 +6706,10 @@ impl Env {
         Env {
             #[cfg(feature = "sql")]
             notes: alloc::rc::Rc::default(),
+            #[cfg(feature = "pragma_settings")]
+            flags: alloc::rc::Rc::new(core::cell::Cell::new(
+                crate::session::settings::DEFAULT_FLAGS,
+            )),
             #[cfg(feature = "sql")]
             last_rowid: core::cell::Cell::new(0),
             #[cfg(feature = "sql")]
@@ -5980,6 +6775,16 @@ impl Env {
     /// `changes()`, as nested statements' changes do on the pin.
     #[cfg(feature = "rtree")]
     pub fn add_total(&self, n: i64) {
+        self.total_changes
+            .set(self.total_changes.get().saturating_add(n));
+    }
+
+    /// A module's internal statement changed `n` rows (leaf `fts4`):
+    /// they join `total_changes()`, and are `changes()` too unless
+    /// the statement that caused it counts its own.
+    #[cfg(feature = "fts4")]
+    pub fn nested(&self, n: i64) {
+        self.changes.set(n);
         self.total_changes
             .set(self.total_changes.get().saturating_add(n));
     }
@@ -6160,6 +6965,8 @@ fn class_of_affinity(aff: Affinity) -> CmpClass {
         Affinity::Integer | Affinity::Real | Affinity::Numeric => CmpClass::Numeric,
         Affinity::Text => CmpClass::Text,
         Affinity::Blob => CmpClass::Blob,
+        #[cfg(feature = "sql")]
+        Affinity::None => CmpClass::None,
     }
 }
 
@@ -6173,6 +6980,15 @@ fn cmp_class(e: &RExpr) -> CmpClass {
         // A rowid reference behaves as an INTEGER-affinity
         // column (oracle-probed: `rowid = '1'` matches rowid 1).
         RExpr::Rowid(_) => CmpClass::Numeric,
+        #[cfg(feature = "json")]
+        RExpr::Scalar(ScalarFn::Json(f), a) if f.op.is_wrapper() => {
+            a.as_slice().first().map_or(CmpClass::None, cmp_class)
+        }
+        #[cfg(feature = "json")]
+        RExpr::Scalar(ScalarFn::Json(f), _) => {
+            f.op.each_affinity()
+                .map_or(CmpClass::None, class_of_affinity)
+        }
         _ => CmpClass::None,
     }
 }
@@ -6295,15 +7111,6 @@ pub(crate) fn index_probe_aff(key: &RExpr, val: &RExpr) -> Option<Option<Affinit
     }
 }
 
-/// Whether `e` has a TEXT comparison affinity of its own (v0.17,
-/// `planner`): against a FROM subquery's affinity-less column
-/// (`SQLITE_AFF_NONE`) it makes the comparison TEXT, which the pin's
-/// `sqlite3IndexAffinityOk` refuses for that column's index.
-#[cfg(feature = "planner")]
-pub(crate) fn text_class(e: &RExpr) -> bool {
-    cmp_class(e) == CmpClass::Text
-}
-
 /// How an index lookup converts the items of a written `key IN
 /// (list)` (v0.16, `expr_index`): by the left operand's comparison
 /// affinity alone (`adjust_in`).
@@ -6336,6 +7143,8 @@ fn apply_cmp_affinity(v: OwnedValue, aff: Affinity) -> OwnedValue {
             _ => v,
         },
         Affinity::Blob => v,
+        #[cfg(feature = "sql")]
+        Affinity::None => v,
     }
 }
 
@@ -6464,6 +7273,13 @@ pub fn expr_coll(e: &RExpr) -> Option<Coll> {
             RExpr::AffLiteral(_, _, Some(c)) => return Some(*c),
             RExpr::Collate(_, c) => return Some(*c),
             RExpr::Cast(x, _) | RExpr::Pos(x) => p = x,
+            #[cfg(feature = "json")]
+            RExpr::Scalar(ScalarFn::Json(f), a) if f.op.is_wrapper() => p = a.as_slice().first()?,
+            // (A table column's, declared without one.)
+            #[cfg(feature = "json")]
+            RExpr::Scalar(ScalarFn::Json(f), _) if f.op.is_each_column() => {
+                return Some(Coll::Binary);
+            }
             _ if has_explicit_coll(p) => p = explicit_child(p)?,
             _ => return None,
         }
@@ -7602,12 +8418,93 @@ fn fts5_aux<E>(
         .ok()
         .and_then(|i| rows.as_slice().get(i))
         .ok_or_else(ctxerr)?;
+    #[cfg(feature = "fts4")]
+    let crate::fts5::aux::Slot::Five(row) = row else {
+        return Err(ctxerr());
+    };
+    #[cfg(not(feature = "fts4"))]
+    let crate::fts5::aux::Slot::Five(row) = row;
     crate::fts5::aux::call(f, row, v.get(1..).unwrap_or(&[])).map_err(|e| match e {
         AuxErr::Args => err(SchemaKind::Fts5Arguments),
         AuxErr::Context => ctxerr(),
         AuxErr::Range => err(SchemaKind::Fts5Context),
         AuxErr::Corrupt => err(SchemaKind::VtabCorrupt),
     })
+}
+
+/// An fts3 / fts4 auxiliary function over the row its first argument's
+/// handle names (leaf `fts4`).
+#[cfg(feature = "fts4")]
+fn fts3_aux<E>(
+    f: crate::fts3::aux::AuxFn,
+    v: &[OwnedValue],
+    ctx: &Ctx<'_>,
+) -> Result<OwnedValue, E> {
+    use crate::fts3::aux::AuxErr;
+    // (NULL: another column, or the table's own on the padded side of a
+    // LEFT JOIN; a negative one: no fts3 / fts4 table's column.)
+    let kind = SchemaKind::Fts4Function;
+    let fail = |parts: &[&[u8]]| {
+        if let Some(e) = ctx.env {
+            e.notes.note(kind, parts);
+        }
+        Error::Schema { kind }
+    };
+    if matches!(v.first(), Some(OwnedValue::Integer(i64::MIN..0))) {
+        return Err(fail(&[
+            b"unable to use function ",
+            f.name(),
+            b" in the requested context",
+        ]));
+    }
+    let row = match (v.first(), ctx.env) {
+        (Some(OwnedValue::Integer(h)), Some(env)) => env
+            .fts_rows
+            .try_borrow()
+            .ok()
+            .and_then(|r| r.as_slice().get(usize::try_from(*h).ok()?).cloned()),
+        _ => None,
+    };
+    let Some(crate::fts5::aux::Slot::Three(row)) = row else {
+        return Err(fail(&[b"illegal first argument to ", f.name()]));
+    };
+    row.call(f, v.get(1..).unwrap_or(&[])).map_err(|e| match e {
+        AuxErr::Args => fail(&[b"wrong number of arguments to function ", f.name(), b"()"]),
+        AuxErr::Request(c) => fail(&[b"unrecognized matchinfo request: ", &[c]]),
+        AuxErr::NullMark => fail(&[b"out of memory"]),
+        AuxErr::Logic => Error::Schema {
+            kind: SchemaKind::Fts5Command,
+        },
+        AuxErr::Corrupt => Error::Schema {
+            kind: SchemaKind::VtabCorrupt,
+        },
+    })
+}
+
+/// `fts3TokenizerFunc` with the function disabled, as it is unless
+/// `SQLITE_DBCONFIG_ENABLE_FTS3_TOKENIZER` turns it on.
+#[cfg(feature = "fts4")]
+fn fts3_tokenizer<E>(v: &[OwnedValue], ctx: &Ctx<'_>) -> Result<OwnedValue, E> {
+    let kind = SchemaKind::Fts4Function;
+    let fail = |parts: &[&[u8]]| {
+        if let Some(e) = ctx.env {
+            e.notes.note(kind, parts);
+        }
+        Error::Schema { kind }
+    };
+    if v.len() == 2 {
+        return Err(fail(&[b"fts3tokenize disabled"]));
+    }
+    let n = v
+        .first()
+        .and_then(crate::fts5::aux::text_of)
+        .unwrap_or_default();
+    match crate::fts3::tok::Tokenizer::create(n.as_slice(), &[]) {
+        Err(crate::fts3::tok::TokErr::Unknown(_)) => {
+            Err(fail(&[b"unknown tokenizer: ", n.as_slice()]))
+        }
+        _ => Ok(OwnedValue::Null),
+    }
 }
 
 /// `eval_scalar` over the evaluated argument values (one copy:
@@ -7630,11 +8527,23 @@ fn scalar_values<E>(
     #[cfg(feature = "fts5")]
     match f {
         ScalarFn::Match => {
+            #[cfg(feature = "error_text")]
+            if let Some(env) = ctx.env {
+                env.notes.say(
+                    crate::error::Key::Schema(SchemaKind::Fts5Context),
+                    None,
+                    format_args!("unable to use function MATCH in the requested context"),
+                );
+            }
             return Err(Error::Schema {
                 kind: SchemaKind::Fts5Context,
             });
         }
         ScalarFn::Fts5(a) => return fts5_aux::<E>(a, v, ctx),
+        #[cfg(feature = "fts4")]
+        ScalarFn::Fts3(a) => return fts3_aux::<E>(a, v, ctx),
+        #[cfg(feature = "fts4")]
+        ScalarFn::Fts3Tokenizer => return fts3_tokenizer::<E>(v, ctx),
         _ => {}
     }
     let Some(v0) = v.first() else {
@@ -7991,6 +8900,72 @@ fn scalar_values<E>(
     })
 }
 
+/// Note the message of JSON call `f(vs)`'s error `kind`: the path it
+/// could not read, or the function that takes pairs.
+#[cfg(all(feature = "json", feature = "error_text"))]
+#[inline(never)]
+fn note_json(
+    notes: &crate::error::Notes,
+    f: crate::json::JsonFn,
+    vs: &[(OwnedValue, bool)],
+    kind: SchemaKind,
+) {
+    use crate::json::Op;
+    let pairs = match f.op {
+        Op::Insert => "json_insert",
+        Op::Replace => "json_replace",
+        Op::ArrayInsert => "json_array_insert",
+        Op::Set => "json_set",
+        _ => "",
+    };
+    if kind == SchemaKind::JsonOddArgs {
+        notes.say(
+            kind.into(),
+            None,
+            format_args!("{pairs}() needs an odd number of arguments"),
+        );
+        return;
+    }
+    let (Some(doc), step) = (vs.first(), if pairs.is_empty() { 1 } else { 2 }) else {
+        return;
+    };
+    let mut calls = vs.get(1..).unwrap_or_default().chunks(step);
+    // The first path that fails alone; the only one is not tried.
+    let one = calls.len() == 1;
+    let bad = calls.find(|c| {
+        let mut call = AVec::new();
+        call.push(doc.clone());
+        for v in c.iter() {
+            call.push(v.clone());
+        }
+        one || matches!(crate::json::eval(f, call.as_slice()), Err(k) if k == kind)
+    });
+    if let Some((p, _)) = bad.and_then(|c| c.first()) {
+        note_json_path(notes, p, kind);
+    }
+}
+
+/// Note the message of a JSON path's error `kind`.
+#[cfg(all(feature = "json", feature = "error_text"))]
+pub(crate) fn note_json_path(notes: &crate::error::Notes, path: &OwnedValue, kind: SchemaKind) {
+    let what = match kind {
+        SchemaKind::JsonBadPath => "bad JSON path",
+        SchemaKind::JsonNotArrayElement => "not an array element",
+        _ => return,
+    };
+    let t = to_text(path).unwrap_or_default();
+    // (The pin's `%Q`: each quote doubled.)
+    let mut q = AVec::new();
+    for b in t.iter().take_while(|b| **b != 0) {
+        q.push(*b);
+        if *b == b'\'' {
+            q.push(*b);
+        }
+    }
+    let q = crate::error::Nm(q.as_slice());
+    notes.say(kind.into(), None, format_args!("{what}: '{q}'"));
+}
+
 /// A JSON function's call (v0.16, `json`): its arguments with
 /// their JSON subtype (`eval_json_arg`), then `json::eval`.
 #[cfg(feature = "json")]
@@ -8015,7 +8990,13 @@ fn eval_json_call<E>(
         return crate::json::each_column(f, vs.as_slice(), ctx.env.map(|e| &e.json_docs))
             .map_err(|kind| Error::Schema { kind });
     }
-    let r = crate::json::eval(f, vs.as_slice()).map_err(|kind| Error::Schema { kind })?;
+    let r = crate::json::eval(f, vs.as_slice()).map_err(|kind| {
+        #[cfg(feature = "error_text")]
+        if let Some(env) = ctx.env {
+            note_json(&env.notes, f, vs.as_slice(), kind);
+        }
+        Error::Schema { kind }
+    })?;
     // A text result goes through the pin's UTF-8 → UTF-16 conversion
     // (v0.16, `utf16`: a lone surrogate becomes U+FFFD).
     #[cfg(feature = "utf16")]
@@ -8062,10 +9043,11 @@ pub(crate) fn json_arg16(
 /// function's text result does, and so does a value passed on
 /// unchanged by `+x`, COLLATE, CAST to TEXT, CASE, coalesce /
 /// ifnull, iif, nullif, the multi-argument min / max and likely /
-/// unlikely / likelihood, as on the pin; so does a JSON
-/// aggregate's text result. Anything else — a column (but a
-/// `json_each` value, see `json::Op::EachValue`), a subquery, any
-/// other function, a value read back from a table — does not.
+/// unlikely / likelihood, as on the pin. A JSON aggregate, min / max,
+/// a scalar subquery and a FROM subquery's `json_each` value come
+/// wrapped by `jsub` (v0.17). Anything else — a column (but a
+/// `json_each` value, see `json::Op::EachValue`), any other function,
+/// a value read back from a table — does not.
 #[cfg(feature = "json")]
 pub(crate) fn eval_json_arg<E>(e: &RExpr, ctx: &Ctx<'_>) -> Result<(OwnedValue, bool), E> {
     let plain =
@@ -8200,26 +9182,6 @@ pub(crate) fn eval_json_arg<E>(e: &RExpr, ctx: &Ctx<'_>) -> Result<(OwnedValue, 
                 None => Ok((OwnedValue::Null, false)),
             }
         }
-        RExpr::Agg {
-            kind: AggKind::Json(a),
-            ..
-        } if !a.blob => {
-            let v = eval_body::<E>(e, ctx)?;
-            let sub = matches!(v, OwnedValue::Text(_));
-            Ok((v, sub))
-        }
-        // An aggregate min / max is one of its argument's values,
-        // subtype and all (when the argument is always JSON).
-        RExpr::Agg {
-            kind: AggKind::Min | AggKind::Max,
-            args,
-            ..
-        } if matches!(args.as_slice().first(), Some(RExpr::Scalar(ScalarFn::Json(f), _)) if f.always_json()) =>
-        {
-            let v = eval_body::<E>(e, ctx)?;
-            let sub = matches!(v, OwnedValue::Text(_));
-            Ok((v, sub))
-        }
         _ => plain(e),
     }
 }
@@ -8238,7 +9200,62 @@ fn eval_agg<E>(e: &RExpr, rows: &[RowData], ctx: &Ctx<'_>) -> Result<OwnedValue,
             arg_rows.push(vs);
         }
     }
+    #[cfg(feature = "error_text")]
+    if let Some(env) = ctx.env {
+        return fold_named(&p, arg_rows, ctx.enc(), env);
+    }
     crate::agg::fold::<E>(&p, arg_rows, ctx.enc(), ctx.calls)
+}
+
+/// `agg::fold`, whose error names the aggregate (`note_fold`).
+#[cfg(feature = "sql")]
+#[inline(always)]
+#[cfg_attr(not(feature = "error_text"), allow(unused_variables))]
+pub(crate) fn fold_named<E>(
+    p: &AggParts<'_>,
+    rows: AVec<AVec<OwnedValue>>,
+    enc: crate::record::TextEnc,
+    env: &Env,
+) -> Result<OwnedValue, E> {
+    let r = crate::agg::fold::<E>(p, rows, enc, env.calls());
+    #[cfg(feature = "error_text")]
+    if let Err(Error::Schema { kind }) = r {
+        note_fold(&env.notes, p.kind, kind);
+    }
+    r
+}
+
+/// Note the pin's message for `kind`, which folding aggregate `agg`
+/// raised: the percentile functions name themselves.
+#[cfg(feature = "error_text")]
+pub(crate) fn note_fold(notes: &crate::error::Notes, agg: AggKind, kind: SchemaKind) {
+    let (f, top) = match agg {
+        AggKind::Median => ("median", "1.0"),
+        AggKind::Percentile => ("percentile", "100.0"),
+        AggKind::PercentileCont => ("percentile_cont", "1.0"),
+        AggKind::PercentileDisc => ("percentile_disc", "1.0"),
+        _ => return,
+    };
+    let key = crate::error::Key::Schema(kind);
+    match kind {
+        SchemaKind::PercentileFraction => notes.say(
+            key,
+            None,
+            format_args!("the fraction argument to {f}() is not between 0.0 and {top}"),
+        ),
+        SchemaKind::PercentileFractionVaries => notes.say(
+            key,
+            None,
+            format_args!("the fraction argument to {f}() is not the same for all input rows"),
+        ),
+        SchemaKind::PercentileNotNumeric => {
+            notes.say(key, None, format_args!("input to {f}() is not numeric"));
+        }
+        SchemaKind::PercentileInfinite => {
+            notes.say(key, None, format_args!("Inf input to {f}()"));
+        }
+        _ => {}
+    }
 }
 
 /// Evaluate a resolved expression.
@@ -8354,17 +9371,22 @@ fn eval_raise<E>(
             }
         }
     }
+    let kind = match k {
+        RaiseKind::Ignore => SchemaKind::RaiseIgnore,
+        RaiseKind::Rollback => SchemaKind::RaiseRollback,
+        RaiseKind::Abort => SchemaKind::RaiseAbort,
+        RaiseKind::Fail => SchemaKind::RaiseFail,
+    };
     if let Some(env) = ctx.env {
+        #[cfg(feature = "error_text")]
+        env.notes.say(
+            kind.into(),
+            None,
+            format_args!("{}", crate::error::Nm(msg.as_slice())),
+        );
         *env.raise_msg.borrow_mut() = msg;
     }
-    Err(Error::Schema {
-        kind: match k {
-            RaiseKind::Ignore => SchemaKind::RaiseIgnore,
-            RaiseKind::Rollback => SchemaKind::RaiseRollback,
-            RaiseKind::Abort => SchemaKind::RaiseAbort,
-            RaiseKind::Fail => SchemaKind::RaiseFail,
-        },
-    })
+    Err(Error::Schema { kind })
 }
 
 /// Evaluate `e` against `ctx` for a caller of any storage type.
@@ -8676,7 +9698,7 @@ pub fn constant_terms_hold<E>(filter: &RExpr, ctx: &Ctx<'_>) -> Result<bool, E> 
 /// what stands in for the column (the constant, with the column's
 /// affinity, as an `AffLiteral`; the constant itself when computing
 /// it failed) and the column's affinity.
-type ConstBind = (usize, usize, RExpr, Affinity);
+pub(crate) type ConstBind = (usize, usize, RExpr, Affinity);
 
 /// A column (or a table's rowid: the INTEGER PRIMARY KEY column
 /// resolves to it) as a constant-propagation key, with its affinity
@@ -8726,7 +9748,9 @@ fn prop_eq(t: &RExpr) -> Option<(&RExpr, &RExpr, bool)> {
 /// `constant_terms_hold` for a SELECT core: the WHERE clause
 /// `filter`, then the ON clause of each inner-joined source (the
 /// pin moves those into WHERE; an outer join's ON is tested per
-/// row), after the pin's constant propagation (`propagateConstants`):
+/// row, and so is every ON beside a RIGHT / FULL JOIN, whose
+/// unmatched rows a false one still leaves), after the pin's
+/// constant propagation (`propagateConstants`):
 /// a term `column = constant` (BINARY, the constant of no affinity;
 /// the last such term of a column, the pin scanning right to left;
 /// the rowid and its alias included; `column IN (constant)` too)
@@ -8748,29 +9772,25 @@ pub fn join_constants_hold<E>(
     if let Some(f) = filter {
         and_terms(f, &mut terms);
     }
-    let right_join = sources.iter().any(|s| s.kind.pads_left());
-    for s in sources {
-        if let Some(on) = &s.on
-            && !s.kind.pads_left()
-            && !s.kind.pads_right()
-        {
-            and_terms(on, &mut terms);
+    if !sources.iter().any(|s| s.kind.pads_left()) {
+        for s in sources {
+            if let Some(on) = &s.on
+                && !s.kind.pads_right()
+            {
+                and_terms(on, &mut terms);
+            }
         }
     }
-    let binds = if right_join {
-        AVec::new()
-    } else {
-        prop_binds(terms.as_slice(), &mut |v, aff, coll| {
-            match match v {
-                RExpr::Literal(x) => Ok(x.clone()),
-                _ => eval::<E>(v, ctx),
-            } {
-                Ok(x) => RExpr::AffLiteral(crate::record::apply_affinity(x, aff), Some(aff), coll),
-                // It fails again wherever a term reads it.
-                Err(_) => v.clone(),
-            }
-        })
-    };
+    let binds = prop_binds(terms.as_slice(), &mut |v, aff, coll| {
+        match match v {
+            RExpr::Literal(x) => Ok(x.clone()),
+            _ => eval::<E>(v, ctx),
+        } {
+            Ok(x) => RExpr::AffLiteral(crate::record::apply_affinity(x, aff), Some(aff), coll),
+            // It fails again wherever a term reads it.
+            Err(_) => v.clone(),
+        }
+    });
     for (i, t) in terms.iter().enumerate() {
         let mut t2;
         let t: &RExpr = if binds.is_empty() {
@@ -8815,22 +9835,45 @@ fn prop_binds(
     binds
 }
 
-/// Whether the pin's constant propagation rewrites a column of term
-/// `i` of the AND terms `terms` (v0.17, `planner`): the WHERE
-/// push-down copies such a term with the column fixed to its constant
-/// and the column's affinity (`EP_FixedCol`, which `substExpr` leaves
-/// alone), so it does not push the arm's expression in its place.
+/// The columns the pin's constant propagation fixes over the AND terms
+/// `terms` (v0.17, `planner`), for `prop_value`.
 #[cfg(feature = "planner")]
-pub(crate) fn prop_rewrites(terms: &[&RExpr], i: usize) -> bool {
-    let binds = prop_binds(terms, &mut |_, _, _| {
-        RExpr::Raise(SchemaKind::UnknownColumn)
-    });
-    let Some(t) = terms.get(i) else {
-        return false;
+pub(crate) fn prop_columns(terms: &[&RExpr]) -> AVec<ConstBind> {
+    prop_binds(terms, &mut |v, aff, coll| match v {
+        RExpr::Literal(x) => RExpr::AffLiteral(
+            crate::record::apply_affinity(x.clone(), aff),
+            Some(aff),
+            coll,
+        ),
+        _ => RExpr::Raise(SchemaKind::UnknownColumn),
+    })
+}
+
+/// A fixed column's constant, with the column's affinity and collation.
+#[cfg(feature = "planner")]
+pub(crate) type FixedCol<'b> = (&'b OwnedValue, Affinity, Option<Coll>);
+
+/// What stands for column `e` in term `i` of the terms `binds` came
+/// from: its constant with its affinity (`EP_FixedCol`); `Err` when
+/// the term is not to be rewritten here (a constant other than a
+/// literal; a BLOB affinity column, which the pin fixes only as some
+/// operands: `propagateConstantExprRewrite`).
+#[cfg(feature = "planner")]
+pub(crate) fn prop_value<'b>(
+    binds: &'b [ConstBind],
+    i: usize,
+    e: &RExpr,
+) -> core::result::Result<Option<FixedCol<'b>>, ()> {
+    let Some((key, ..)) = prop_key(e) else {
+        return Ok(None);
     };
-    let mut t2 = (*t).clone();
-    propagate(&mut t2, binds.as_slice(), i, false);
-    has_raise(&t2) && !has_raise(t)
+    let Some((_, _, with, aff)) = binds.iter().find(|b| b.0 == key && b.1 != i) else {
+        return Ok(None);
+    };
+    match with {
+        RExpr::AffLiteral(v, _, c) if *aff != Affinity::Blob => Ok(Some((v, *aff, *c))),
+        _ => Err(()),
+    }
 }
 
 /// `join_constants_hold`'s rewrite of term `i` (`binds`), in place
@@ -8844,7 +9887,7 @@ fn propagate(e: &mut RExpr, binds: &[ConstBind], i: usize, operand: bool) {
     if let Some((key, ..)) = prop_key(e) {
         if let Some((_, def, with, aff)) = binds.iter().find(|b| b.0 == key)
             && *def != i
-            && (operand || *aff != Affinity::Blob)
+            && (operand || !aff.untyped())
         {
             *e = with.clone();
         }

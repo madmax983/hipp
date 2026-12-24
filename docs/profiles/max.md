@@ -4,7 +4,7 @@
 hipp = { git = "https://github.com/madmax983/hipp", default-features = false, features = ["max"] }
 ```
 
-**Budget:** 1 MiB of code on thumbv7em (ratchet 1,042,256 B). `no_std`.
+**Budget:** 1 MiB of code on thumbv7em (ratchet 1,035,156 B). `no_std`.
 **Example:** [`examples/max.rs`](../../examples/max.rs).
 
 ```bash
@@ -121,12 +121,27 @@ sqlite> SELECT total FROM totals WHERE region = 'west'
 42
 ```
 
+An INSTEAD OF UPDATE trigger takes `UPDATE ... FROM` too, and any write to
+a view may start with a WITH clause:
+
+```sql
+CREATE TRIGGER totals_upd INSTEAD OF UPDATE ON totals
+BEGIN INSERT INTO sales (region, month, amount) VALUES (NEW.region, 0, NEW.total - OLD.total); END;
+WITH goal(r, t) AS (VALUES ('west', 50)) UPDATE totals SET total = t FROM goal WHERE r = region;
+```
+
+```text
+sqlite> SELECT total FROM totals WHERE region = 'west'
+50
+```
+
 Triggers fire in SQLite's order with its recursion rules
 (`PRAGMA recursive_triggers`, a depth limit set by
 `Config::max_trigger_depth`). `ALTER TABLE` rewrites trigger texts as SQLite
 does. Without `triggers`, writes to a table that has a trigger are refused,
-never run without it. A TEMP trigger on a main table needs the
-[xl](xl.md) leaf `temp_triggers`; max refuses it (`Error::Unsupported`).
+never run without it. A TEMP trigger on a main or attached table, or one
+that writes another database's table, needs the [xl](xl.md) leaf
+`temp_triggers`; max refuses it (`Error::Unsupported`).
 
 ## Foreign keys (`foreign_keys`)
 
@@ -186,6 +201,8 @@ sqlite> SELECT json_group_array(region) FROM (SELECT DISTINCT region FROM sales 
 ["east","north","south","west"]
 sqlite> SELECT hex(jsonb('[1,"a"]')), json(jsonb('[1,"a"]'))
 4B13311761|[1,"a"]
+sqlite> SELECT json_array(max(v)), subtype(max(v)), subtype('[1]') FROM (SELECT value v FROM json_each('[[1],[2]]'))
+[[2]]|74|0
 ```
 
 The functions are `json`, `jsonb`, `json_array`, `json_object`,
@@ -193,8 +210,13 @@ The functions are `json`, `jsonb`, `json_array`, `json_object`,
 `json_remove` / `json_array_insert` (and their `jsonb_` forms), `json_patch`,
 `json_type`, `json_valid`, `json_quote`, `json_array_length`,
 `json_error_position`, `json_pretty`, `json_group_array`,
-`json_group_object`, `json_each` and `json_tree`. JSON5 input, the JSON
-subtype rules and the 1000-level nesting limit behave as on SQLite.
+`json_group_object`, `subtype`, `json_each` and `json_tree`. JSON5 input,
+the JSON subtype rules and the 1000-level nesting limit behave as on SQLite.
+
+A `json_each` or `json_tree` call without a JSON argument has no rows. A
+WHERE or ON clause on its hidden columns (`FROM json_each WHERE json = X`),
+from which SQLite takes the argument, is the [xl](xl.md) leaf
+`json_constraints`; max refuses it (`Error::Unsupported`).
 
 ## Expression and partial indexes (`expr_index`)
 
@@ -334,7 +356,8 @@ The table options are `UNINDEXED` columns, `prefix=`, tokenizers
 `highlight()` and `snippet()`. `fts5vocab` tables, the special INSERT
 commands (`'integrity-check'`, `'optimize'`, `'merge'`, ...) and automerge are
 supported. The shadow tables are byte-compatible with SQLite's. Deletes on
-contentless tables and `secure-delete` are in [xl](xl.md).
+contentless tables and `secure-delete` are in [xl](xl.md), as are the older
+FTS3 and FTS4 modules ([`fts4`](xl.md#fts3-and-fts4-full-text-search-fts4)).
 
 ## EXPLAIN QUERY PLAN (`explain`)
 
@@ -407,7 +430,10 @@ south
 
 SQLite's limit of 10 attached databases applies, as does its name lookup
 order (temp, main, then attached in attach order). Schema-qualified names
-work everywhere SQLite takes them. Under `std`, `FileStorage` opens attached
+work everywhere SQLite takes them. A query of main uses the indexes of the
+attached tables it reads. A write of an attached or TEMP table reads the
+other databases' tables whole first; the [xl](xl.md) leaf `attach_index`
+uses their indexes. Under `std`, `FileStorage` opens attached
 files itself.
 
 ## Write-ahead logging (`wal`)
@@ -433,10 +459,11 @@ one. `PRAGMA wal_checkpoint` (PASSIVE / FULL / RESTART / TRUNCATE), automatic
 checkpoints (`wal_autocheckpoint`), `synchronous` and `journal_size_limit`
 all work. `Connection::close` checkpoints and deletes the log.
 
-WAL here is **single-process**, as SQLite's `locking_mode=EXCLUSIVE`: the
+WAL in max is **single-process**, as SQLite's `locking_mode=EXCLUSIVE`: the
 wal-index lives in heap memory and no `-shm` is written. A `-shm` that
 another process holds is refused (`DatabaseBusy`). Without `wal`, a WAL file
-is refused at open (`WalUnsupported`) rather than read stale.
+is refused at open (`WalUnsupported`) rather than read stale. xl's
+[`locking`](xl.md#several-connections-on-one-database-locking) lifts this.
 
 ## Journal modes and locking (`journal_modes`)
 
@@ -472,8 +499,8 @@ Each mode leaves the files SQLite leaves:
 An in-memory database takes only MEMORY, and a transaction that has
 written keeps its mode, as on SQLite. `locking_mode = EXCLUSIVE` keeps a
 DELETE-mode journal (header zeroed) until close or the switch back to
-NORMAL, as SQLite's exclusive mode does. hipp has no other processes to lock
-out. Without `journal_modes`, the other modes and `locking_mode` are refused
+NORMAL, as SQLite's exclusive mode does. Without `locking`
+(xl) there are no other processes to lock out. Without `journal_modes`, the other modes and `locking_mode` are refused
 (`Unsupported`).
 
 `pragma_lists` adds `function_list`, `module_list`, `pragma_list` and

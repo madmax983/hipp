@@ -1,5 +1,5 @@
 //! Everything the **xl** profile adds over max
-//! (`--no-default-features --features xl`, ≤ 1.25 MiB of code on
+//! (`--no-default-features --features xl`, ≤ 1.5 MiB of code on
 //! thumbv7em; the default features are `std` + `xl`): the leaves past
 //! `max`'s budget (ADR 0004).
 //!
@@ -10,10 +10,25 @@
 //!   EXISTS-to-join.
 //! - `fts5_delete`: FTS5 deletes on `contentless_delete=1` tables
 //!   (tombstones) and `secure-delete`.
-//! - `temp_triggers`: TEMP triggers on main tables, whose bodies may
-//!   write main, TEMP and attached tables, undone together.
+//! - `fts4`: FTS3 and FTS4 full-text search, `fts4aux` and
+//!   `fts3tokenize`.
+//! - `temp_triggers`: TEMP triggers on tables of any database, whose
+//!   bodies may write main, TEMP and attached tables, undone together,
+//!   and which ALTER TABLE rewrites.
+//! - `json_constraints`: `FROM json_each WHERE json = ...`, the call's
+//!   arguments given by constraints on its hidden columns.
+//! - `nested_from`: parenthesised joins in a FROM clause.
+//! - `pragma_tables`: the `pragma_*` functions as table sources, joined
+//!   to other tables.
+//! - `pragma_settings`: `trusted_schema`, `count_changes`,
+//!   `reverse_unordered_selects` and the other settings pragmas.
+//! - `attach_index`: writes of attached and TEMP tables that read
+//!   other databases through their indexes.
+//! - `error_text`: SQLite's full message for every error.
 //! - `functions`: SQL functions the application defines: scalar,
 //!   aggregate and window ones, the REGEXP operator, collations.
+//! - `locking`: several connections on one database at once, held
+//!   apart by SQLite's own file locks.
 //!
 //! The planner changes how fast a query runs, never what it returns:
 //! a `max` build answers every query here identically, in FROM order.
@@ -27,7 +42,7 @@
 
 mod common;
 
-use common::{check, exec, exec_all, fails, plan, section};
+use common::{check, exec, exec_all, fails, fails_as, plan, section};
 use hipp::storage::{AttachTarget, block_on};
 use hipp::{
     Aggregate, Config, Connection, Context, FunctionError, FunctionFlags, MemStorage, OwnedValue,
@@ -54,9 +69,16 @@ fn main() {
         flattening(&mut db).await;
         one_row(&mut db).await;
         compound_merge(&mut db).await;
+        nested_joins(&mut db).await;
         fts5_delete(&mut db).await;
+        fts4(&mut db).await;
         temp_triggers(&mut db).await;
+        json_constraints(&mut db).await;
+        pragmas(&mut db).await;
+        attach_index(&mut db).await;
+        error_text(&mut db).await;
         functions(&mut db).await;
+        several_connections().await;
     });
     println!("\nxl: ok");
 }
@@ -302,6 +324,32 @@ async fn flattening(db: &mut Db) {
         &["10"],
     )
     .await;
+    // A UNION ALL is merged too: its reader runs once per arm, each
+    // with its own access path.
+    exec(
+        db,
+        "CREATE VIEW names AS SELECT id, name FROM customer UNION ALL SELECT id, name FROM product",
+    )
+    .await;
+    let q = "SELECT name FROM names WHERE id = 7";
+    plan(
+        db,
+        q,
+        &[
+            "COMPOUND QUERY",
+            "LEFT-MOST SUBQUERY",
+            "SEARCH customer USING INTEGER PRIMARY KEY (rowid=?)",
+            "UNION ALL",
+            "SEARCH product USING INTEGER PRIMARY KEY (rowid=?)",
+        ],
+    )
+    .await;
+    check(db, q, &["c7", "p7"]).await;
+    // A materialized subquery is read backwards for the reverse of its
+    // own ORDER BY: no sorter.
+    let q = "WITH early AS MATERIALIZED (SELECT id, day FROM orders ORDER BY id LIMIT 3) SELECT id FROM early ORDER BY id DESC";
+    plan(db, q, &["MATERIALIZE early", "SCAN orders", "SCAN early"]).await;
+    check(db, q, &["3", "2", "1"]).await;
     // An aggregate subquery cannot be merged; the WHERE term is
     // pushed down into it instead, before its GROUP BY.
     plan(
@@ -455,8 +503,85 @@ async fn fts5_delete(db: &mut Db) {
     check(db, "PRAGMA integrity_check", &["ok"]).await;
 }
 
+async fn fts4(db: &mut Db) {
+    section("FTS3 and FTS4 full-text search (feature `fts4`)");
+    exec_all(
+        db,
+        &[
+            "CREATE VIRTUAL TABLE mail USING fts4(subject, body, tokenize=porter)",
+            "INSERT INTO mail (docid, subject, body) VALUES
+                (1, 'database software', 'installing the new database'),
+                (2, 'lunch', 'the database people are eating'),
+                (3, 'release notes', 'a new release of the software')",
+        ],
+    )
+    .await;
+    check(
+        db,
+        "SELECT docid, subject FROM mail WHERE mail MATCH 'install* OR subject:lunch'",
+        &["1|database software", "2|lunch"],
+    )
+    .await;
+    check(
+        db,
+        "SELECT docid, snippet(mail, '[', ']', '...') FROM mail WHERE mail MATCH 'new NEAR/2 releases'",
+        &["3|a [new] [release] of the software"],
+    )
+    .await;
+    check(
+        db,
+        "SELECT docid, offsets(mail), hex(matchinfo(mail, 'pcn')) FROM mail WHERE mail MATCH 'lunch'",
+        &["2|0 0 0 5|010000000200000003000000"],
+    )
+    .await;
+    // The terms of an index, and a tokenizer on its own.
+    exec(db, "CREATE VIRTUAL TABLE terms USING fts4aux(mail)").await;
+    check(
+        db,
+        "SELECT term, documents, occurrences FROM terms WHERE col = '*' AND term BETWEEN 'd' AND 'l'",
+        &["databas|2|3", "eat|1|1", "instal|1|1"],
+    )
+    .await;
+    check(
+        db,
+        "SELECT token, start, end FROM fts3tokenize WHERE input = 'Full text'",
+        &["full|0|4", "text|5|9"],
+    )
+    .await;
+    exec(db, "INSERT INTO mail(mail) VALUES ('integrity-check')").await;
+}
+
+async fn nested_joins(db: &mut Db) {
+    section("Parenthesised joins (feature `nested_from`)");
+    exec_all(
+        db,
+        &[
+            "CREATE TABLE shipment (order_id INTEGER PRIMARY KEY, carrier TEXT)",
+            "INSERT INTO shipment VALUES (199, 'post'), (399, 'rail'), (1, 'post')",
+        ],
+    )
+    .await;
+    // The join inside runs first, so a customer without a shipped order
+    // keeps its row.
+    check(
+        db,
+        "SELECT c.name, o.id, s.carrier FROM customer c
+         LEFT JOIN (orders o JOIN shipment s ON s.order_id = o.id) ON o.customer = c.id
+         WHERE c.id IN (2, 3, 200) ORDER BY c.id, o.id",
+        &["c2|1|post", "c3||", "c200|199|post", "c200|399|rail"],
+    )
+    .await;
+    // `*` shows every column of the tables inside.
+    check(
+        db,
+        "SELECT * FROM (shipment s JOIN orders o ON o.id = s.order_id) AS q WHERE q.carrier = 'rail'",
+        &["399|rail|399|200|50|5|2026-01-08"],
+    )
+    .await;
+}
+
 async fn temp_triggers(db: &mut Db) {
-    section("TEMP triggers on main tables (feature `temp_triggers`)");
+    section("TEMP triggers across databases (feature `temp_triggers`)");
     // Without std there is no file system: the attach hook maps the
     // names ATTACH gives to storage. Here, shared in-memory "files".
     let files: Rc<RefCell<HashMap<Vec<u8>, MemStorage>>> = Rc::default();
@@ -496,13 +621,144 @@ async fn temp_triggers(db: &mut Db) {
         &["1|2"],
     )
     .await;
+    // ALTER TABLE rewrites it, and one on the attached table writes main.
+    exec_all(
+        db,
+        &[
+            "ALTER TABLE todo RENAME TO tasks",
+            "ALTER TABLE archive.gone RENAME COLUMN item TO label",
+            "CREATE TEMP TRIGGER put_back AFTER DELETE ON archive.gone BEGIN
+                INSERT INTO main.tasks (item) VALUES (OLD.label); END",
+            "DELETE FROM archive.gone WHERE label = 'ink'",
+            "DELETE FROM tasks WHERE item = 'pen'",
+        ],
+    )
+    .await;
+    check(db, "SELECT item FROM tasks", &["map", "ink"]).await;
+    check(db, "SELECT label FROM archive.gone", &["pen"]).await;
+    check(
+        db,
+        "SELECT tbl_name FROM sqlite_temp_master",
+        &["tasks", "gone"],
+    )
+    .await;
+    // (One whose table is gone would fail any later ALTER TABLE.)
+    exec(db, "DROP TRIGGER put_back").await;
+    exec(db, "DROP TRIGGER keep_gone").await;
     exec(db, "DETACH archive").await;
     // The attached file holds what the trigger wrote.
     let image = files.borrow()[&b"archive.db"[..]].snapshot();
     let mut other = Connection::open(MemStorage::from_bytes(image), Config::default())
         .await
         .expect("open archive");
-    check(&mut other, "SELECT item FROM gone", &["pen", "ink"]).await;
+    check(&mut other, "SELECT label FROM gone", &["pen"]).await;
+}
+
+async fn json_constraints(db: &mut Db) {
+    section("Hidden columns of json_each (feature `json_constraints`)");
+    exec_all(
+        db,
+        &[
+            "CREATE TABLE note (id INTEGER PRIMARY KEY, tags TEXT)",
+            "INSERT INTO note (tags) VALUES ('[\"red\",\"big\"]'), ('[\"blue\"]')",
+        ],
+    )
+    .await;
+    check(
+        db,
+        "SELECT note.id, value FROM note JOIN json_each ON json = tags",
+        &["1|red", "1|big", "2|blue"],
+    )
+    .await;
+    check(
+        db,
+        "SELECT fullkey, value FROM json_each WHERE json = '{\"a\":[5,6]}' AND root = '$.a'",
+        &["$.a[0]|5", "$.a[1]|6"],
+    )
+    .await;
+}
+
+async fn attach_index(db: &mut Db) {
+    section("Index access across databases (feature `attach_index`)");
+    exec_all(
+        db,
+        &[
+            "CREATE TABLE price (sku INTEGER PRIMARY KEY, name TEXT, cents INT)",
+            "CREATE INDEX price_name ON price(name)",
+            "INSERT INTO price VALUES (1, 'pen', 120), (2, 'ink', 450), (3, 'map', 900)",
+            // (Storage by the attach hook of the section above.)
+            "ATTACH DATABASE 'orders.db' AS sales",
+            "CREATE TABLE sales.line (id INTEGER PRIMARY KEY, item TEXT, cents INT)",
+            "INSERT INTO sales.line (item) VALUES ('map'), ('pen')",
+        ],
+    )
+    .await;
+    // The write runs on the attached database; its read of main seeks
+    // by main's index.
+    let update = "UPDATE sales.line SET cents = (SELECT cents FROM price WHERE name = line.item)";
+    plan(
+        db,
+        update,
+        &[
+            "SCAN sales.line",
+            "CORRELATED SCALAR SUBQUERY 1",
+            "SEARCH price USING INDEX price_name (name=?)",
+        ],
+    )
+    .await;
+    exec(db, update).await;
+    check(
+        db,
+        "SELECT item, cents FROM sales.line",
+        &["map|900", "pen|120"],
+    )
+    .await;
+}
+
+async fn error_text(db: &mut Db) {
+    section("SQLite's error messages (feature `error_text`)");
+    exec_all(
+        db,
+        &[
+            "CREATE TABLE pair (a INT, b INT) STRICT",
+            "CREATE VIEW pairs AS SELECT a FROM pair",
+        ],
+    )
+    .await;
+    for (sql, code, message) in [
+        (
+            "INSERT INTO pair VALUES (1)",
+            1,
+            "table pair has 2 columns but 1 values were supplied",
+        ),
+        (
+            "INSERT INTO pair VALUES ('x', 2)",
+            3091,
+            "cannot store TEXT value in INT column pair.a",
+        ),
+        (
+            "SELECT * FROM main.missing",
+            1,
+            "no such table: main.missing",
+        ),
+        (
+            "SELECT a, b FROM pair ORDER BY 3",
+            1,
+            "1st ORDER BY term out of range - should be between 1 and 2",
+        ),
+        (
+            "SELECT sum(count(*)) FROM pair",
+            1,
+            "misuse of aggregate function count()",
+        ),
+        (
+            "ALTER TABLE pair DROP COLUMN a",
+            1,
+            "error in view pairs after drop column: no such column: a",
+        ),
+    ] {
+        fails_as(db, sql, code, message).await;
+    }
 }
 
 /// `product(x)`: the product of the values in a group or a frame.
@@ -632,4 +888,92 @@ async fn functions(db: &mut Db) {
     db.remove_collation("by_number").expect("remove by_number");
     check(db, "SELECT tag FROM release", &["v10", "v9", "v100"]).await;
     fails(db, "SELECT tag FROM release ORDER BY tag").await;
+}
+
+async fn pragmas(db: &mut Db) {
+    section("Pragma functions as tables (feature `pragma_tables`)");
+    exec_all(
+        db,
+        &[
+            "CREATE TABLE writer (id INTEGER PRIMARY KEY, name TEXT)",
+            "CREATE TABLE book (id INTEGER PRIMARY KEY, title TEXT, writer REFERENCES writer)",
+            "INSERT INTO book VALUES (1, 'Dune', 9)",
+        ],
+    )
+    .await;
+    check(
+        db,
+        "SELECT m.name, group_concat(c.name) FROM sqlite_schema m JOIN pragma_table_info(m.name) c
+          WHERE m.name IN ('writer', 'book') GROUP BY m.name",
+        &["book|id,title,writer", "writer|id,name"],
+    )
+    .await;
+    check(
+        db,
+        "SELECT name FROM pragma_table_info WHERE arg = 'writer'",
+        &["id", "name"],
+    )
+    .await;
+    check(
+        db,
+        "SELECT \"table\", parent FROM pragma_foreign_key_check",
+        &["book|writer"],
+    )
+    .await;
+    section("Settings pragmas (feature `pragma_settings`)");
+    exec(
+        db,
+        "CREATE VIEW writer_columns AS SELECT name FROM pragma_table_info('writer')",
+    )
+    .await;
+    check(db, "SELECT * FROM writer_columns", &["id", "name"]).await;
+    exec(db, "PRAGMA trusted_schema = OFF").await;
+    fails(db, "SELECT * FROM writer_columns").await;
+    exec(db, "PRAGMA trusted_schema = ON").await;
+    exec(db, "PRAGMA count_changes = ON").await;
+    check(
+        db,
+        "INSERT INTO writer VALUES (1, 'Ann'), (2, 'Bob')",
+        &["2"],
+    )
+    .await;
+    exec(db, "PRAGMA count_changes = OFF").await;
+    exec(db, "PRAGMA reverse_unordered_selects = ON").await;
+    check(db, "SELECT name FROM writer", &["Bob", "Ann"]).await;
+    exec(db, "PRAGMA reverse_unordered_selects = OFF").await;
+}
+
+async fn several_connections() {
+    section("Several connections on one database (feature `locking`)");
+    // Two openings of one file, each with its own locks. With
+    // `FileStorage` the second could as well be another process, or
+    // SQLite itself.
+    let file = MemStorage::new();
+    let mut a = Connection::open(file.connect(), Config::default())
+        .await
+        .expect("open a");
+    let mut b = Connection::open(file.connect(), Config::default())
+        .await
+        .expect("open b");
+    exec(&mut a, "CREATE TABLE stock (item TEXT, n INTEGER)").await;
+    exec(&mut a, "INSERT INTO stock VALUES ('pen', 5)").await;
+    check(&mut b, "SELECT n FROM stock", &["5"]).await;
+    // One writer at a time; readers see the last commit.
+    exec(&mut a, "BEGIN IMMEDIATE").await;
+    exec(&mut a, "UPDATE stock SET n = 4").await;
+    check(&mut b, "SELECT n FROM stock", &["5"]).await;
+    assert_eq!(
+        fails(&mut b, "UPDATE stock SET n = 0").await,
+        "DatabaseBusy"
+    );
+    exec(&mut a, "COMMIT").await;
+    check(&mut b, "SELECT n FROM stock", &["4"]).await;
+    // In WAL mode a reader keeps its snapshot while others commit.
+    check(&mut a, "PRAGMA journal_mode = WAL", &["wal"]).await;
+    exec(&mut b, "BEGIN").await;
+    check(&mut b, "SELECT n FROM stock", &["4"]).await;
+    exec(&mut a, "UPDATE stock SET n = 3").await;
+    check(&mut b, "SELECT n FROM stock", &["4"]).await;
+    exec(&mut b, "COMMIT").await;
+    check(&mut b, "SELECT n FROM stock", &["3"]).await;
 }

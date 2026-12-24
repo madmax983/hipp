@@ -1265,3 +1265,398 @@ SELECT a FROM t WHERE b = 60 AND a IS NOT NULL
 = 'x'
 PRAGMA integrity_check
 = 'ok'
+# TEMP triggers across databases
+< fold fold
+< len len
+< rev rev
+PRAGMA foreign_keys = ON
+ATTACH ':memory:' AS aux
+CREATE TABLE t(a COLLATE fold, b)
+CREATE TABLE log(m)
+CREATE TABLE aux.u(a COLLATE len, b)
+CREATE TEMP TABLE w(a COLLATE fold, b COLLATE rev)
+CREATE TEMP TRIGGER r1 AFTER INSERT ON aux.u WHEN new.a = 'xyz' BEGIN INSERT INTO main.log VALUES(new.a = 'abc'); INSERT INTO main.log SELECT a FROM main.t WHERE a = 'K'; END
+CREATE TEMP TRIGGER r2 AFTER INSERT ON w BEGIN INSERT INTO main.log VALUES((new.a = 'W') || (new.b < 'b')); INSERT INTO aux.u SELECT new.a || 'zz', 1 WHERE new.a = 'W'; END
+CREATE TEMP TRIGGER r3 AFTER UPDATE ON t WHEN old.a = new.a BEGIN DELETE FROM aux.u WHERE a = 'QQQ'; INSERT INTO w VALUES(new.a, 'x'); END
+INSERT INTO t VALUES('k', 1)
+INSERT INTO aux.u VALUES('pqr', 1)
+SELECT m FROM log
+= 1
+= 'k'
+INSERT INTO w VALUES('w', 'c')
+SELECT m FROM log
+= 1
+= 'k'
+= '11'
+= 1
+= 'k'
+SELECT a FROM aux.u
+= 'pqr'
+= 'wzz'
+UPDATE t SET a = 'K'
+SELECT m FROM log
+= 1
+= 'k'
+= '11'
+= 1
+= 'k'
+= '01'
+SELECT a FROM aux.u
+SELECT a, b FROM w
+= 'w'|'c'
+= 'K'|'x'
+CREATE TEMP VIEW v AS SELECT a, b FROM main.t WHERE a = 'k' COLLATE fold ORDER BY b COLLATE rev
+ALTER TABLE t RENAME COLUMN a TO c
+ALTER TABLE aux.u RENAME TO u2
+ALTER TABLE w RENAME COLUMN b TO d
+! 1 error in trigger r2: no such column: new.d
+SELECT sql FROM sqlite_temp_schema
+= 'CREATE TABLE w(a COLLATE fold, b COLLATE rev)'
+= 'CREATE TRIGGER r1 AFTER INSERT ON aux."u2" WHEN new.a = 'xyz' BEGIN INSERT INTO main.log VALUES(new.a = 'abc'); INSERT INTO main.log SELECT c FROM main.t WHERE c = 'K'; END'
+= 'CREATE TRIGGER r2 AFTER INSERT ON w BEGIN INSERT INTO main.log VALUES((new.a = 'W') || (new.b < 'b')); INSERT INTO aux."u2" SELECT new.a || 'zz', 1 WHERE new.a = 'W'; END'
+= 'CREATE TRIGGER r3 AFTER UPDATE ON t WHEN old.c = new.c BEGIN DELETE FROM aux."u2" WHERE a = 'QQQ'; INSERT INTO w VALUES(new.c, 'x'); END'
+= 'CREATE VIEW v AS SELECT c, b FROM main.t WHERE c = 'k' COLLATE fold ORDER BY b COLLATE rev'
+SELECT * FROM v
+= 'K'|1
+INSERT INTO w VALUES('W', 'a')
+SELECT m FROM log
+= 1
+= 'k'
+= '11'
+= 1
+= 'k'
+= '01'
+= '10'
+= 1
+= 'K'
+SELECT a FROM aux.u2
+= 'Wzz'
+CREATE TABLE p(k COLLATE fold PRIMARY KEY)
+CREATE TABLE q(k COLLATE rev REFERENCES p ON DELETE CASCADE)
+CREATE TEMP TRIGGER r4 AFTER DELETE ON q BEGIN INSERT INTO main.log VALUES('q' || old.k); END
+INSERT INTO p VALUES('One'), ('Two')
+INSERT INTO q VALUES('ONE'), ('two')
+DELETE FROM p WHERE k = 'one'
+SELECT * FROM q
+= 'two'
+SELECT m FROM log WHERE m LIKE 'q%'
+= 'qONE'
+# missing: joins, unions and copies
+< rev rev
+PRAGMA page_size = 1024
+CREATE TABLE t(a TEXT COLLATE rev, b)
+CREATE TABLE t2(a TEXT COLLATE rev, b)
+CREATE TABLE i(a TEXT COLLATE rev, b)
+CREATE INDEX ia ON i(a)
+CREATE TABLE i2(a TEXT COLLATE rev, b)
+CREATE INDEX i2a ON i2(a)
+CREATE TABLE w(a TEXT COLLATE rev PRIMARY KEY, b) WITHOUT ROWID
+CREATE TABLE w2(a TEXT COLLATE rev PRIMARY KEY, b) WITHOUT ROWID
+CREATE TABLE o(k, a)
+INSERT INTO t VALUES('a', 1), ('b', 2), ('c', 3)
+INSERT INTO i SELECT * FROM t
+INSERT INTO w SELECT * FROM t
+INSERT INTO o VALUES(1, 'a'), (9, 'q')
+~
+INSERT INTO t2 SELECT * FROM t
+SELECT * FROM t2
+= 'a'|1
+= 'b'|2
+= 'c'|3
+INSERT INTO i2 SELECT * FROM i
+! 257 no such collation sequence: rev
+INSERT INTO i2 SELECT * FROM t
+! 257 no such collation sequence: rev
+INSERT INTO w2 SELECT * FROM w
+! 257 no such collation sequence: rev
+INSERT INTO t2 SELECT * FROM i
+SELECT count(*) FROM t2
+= 6
+SELECT t.a, o.k FROM t RIGHT JOIN o ON o.k = t.b
+= 'a'|1
+= NULL|9
+SELECT t.a, o.k FROM t FULL JOIN o ON o.k = t.b
+= 'a'|1
+= 'b'|NULL
+= 'c'|NULL
+= NULL|9
+SELECT t.a, o.k FROM t RIGHT JOIN o ON o.a = t.a
+! 257 no such collation sequence: rev
+SELECT t.a, o.k FROM t RIGHT JOIN o ON t.a = o.a
+! 257 no such collation sequence: rev
+SELECT i.a, o.k FROM o LEFT JOIN i ON i.b = o.k
+= 'a'|1
+= NULL|9
+SELECT * FROM (o JOIN t ON o.k = t.b) JOIN t2 ON t2.b = t.b
+= 1|'a'|'a'|1|'a'|1
+= 1|'a'|'a'|1|'a'|1
+SELECT * FROM (SELECT a, b FROM t UNION ALL SELECT a, k FROM o) WHERE b = 1
+! 257 no such collation sequence: rev
+SELECT * FROM (SELECT a, b FROM t UNION ALL SELECT a, k FROM o) WHERE a = 'a'
+! 257 no such collation sequence: rev
+SELECT * FROM (SELECT k, a FROM o UNION ALL SELECT b, a FROM t) WHERE a = 'a'
+! 257 no such collation sequence: rev
+SELECT a FROM (SELECT a, b FROM t UNION ALL SELECT a, k FROM o) ORDER BY b
+! 257 no such collation sequence: rev
+SELECT a FROM (SELECT a, b FROM t UNION ALL SELECT a, k FROM o) ORDER BY a
+! 257 no such collation sequence: rev
+SELECT b, a FROM t WHERE b IN (SELECT k FROM o WHERE o.a = t.a)
+! 257 no such collation sequence: rev
+SELECT b, a FROM t WHERE EXISTS (SELECT 1 FROM o WHERE o.k = t.b)
+= 1|'a'
+SELECT b FROM t WHERE b = 1 OR b = 2
+= 1
+= 2
+SELECT b FROM t WHERE b = 1 OR a = 'b'
+! 257 no such collation sequence: rev
+SELECT b FROM i WHERE a = 'a' OR b = 2
+! 257 no such collation sequence: rev
+UPDATE t SET b = o.k FROM o WHERE o.k = t.b
+UPDATE t SET b = o.k FROM o WHERE o.a = t.a
+! 257 no such collation sequence: rev
+SELECT json_group_array(a) FROM t
+= '["a","b","c"]'
+SELECT json_group_array(a ORDER BY b) FROM t
+= '["a","b","c"]'
+SELECT json_group_array(a ORDER BY a) FROM t
+! 257 no such collation sequence: rev
+SELECT j.value, t.b FROM t, json_each('[1,2]') j WHERE j.value = t.b
+= 1|1
+= 2|2
+SELECT j.value, t.b FROM t, json_each('["a"]') j WHERE j.value = t.a
+! 257 no such collation sequence: rev
+SELECT j.value, t.b FROM t, json_each('["a"]') j WHERE t.a = j.value
+! 257 no such collation sequence: rev
+SELECT sum(b) OVER (ORDER BY b ROWS 1 PRECEDING), a FROM t
+! 257 no such collation sequence: rev
+SELECT x.a FROM t x JOIN t y ON x.b = y.b
+= 'a'
+= 'b'
+= 'c'
+SELECT x.a FROM t x JOIN t y USING (a)
+! 257 no such collation sequence: rev
+PRAGMA index_info(ia)
+= 0|0|'a'
+PRAGMA index_xinfo(ia)
+= 0|0|'a'|0|'rev'|1
+= 1|-1|NULL|0|'BINARY'|0
+SELECT name, coll FROM pragma_index_xinfo('ia')
+= 'a'|'rev'
+= NULL|'BINARY'
+SELECT name FROM pragma_table_info('i')
+= 'a'
+= 'b'
+PRAGMA optimize
+! 257 no such collation sequence: rev
+PRAGMA integrity_check(i)
+! 257 no such collation sequence: rev
+REINDEX expressions
+ALTER TABLE i ADD COLUMN z DEFAULT 4
+SELECT * FROM i
+= 'a'|1|4
+= 'b'|2|4
+= 'c'|3|4
+# missing: TEMP triggers and other databases
+< rev rev
+ATTACH ':memory:' AS x
+CREATE TABLE t(a TEXT COLLATE rev, b)
+CREATE TABLE i(a TEXT COLLATE rev UNIQUE, b)
+CREATE TABLE x.u(a TEXT COLLATE rev, b)
+CREATE TABLE x.ui(a TEXT COLLATE rev UNIQUE, b)
+CREATE TABLE x.log(m)
+INSERT INTO t VALUES('a', 1), ('b', 2)
+INSERT INTO i SELECT * FROM t
+INSERT INTO x.u SELECT * FROM t
+INSERT INTO x.ui SELECT * FROM t
+CREATE TEMP TRIGGER g1 AFTER INSERT ON t BEGIN INSERT INTO x.log VALUES(new.a); END
+CREATE TEMP TRIGGER g2 AFTER UPDATE ON t WHEN new.a = 'z' BEGIN INSERT INTO x.log VALUES(new.a); END
+CREATE TEMP TRIGGER g3 AFTER DELETE ON x.u BEGIN INSERT INTO main.t VALUES(old.a, 9); END
+CREATE TEMP TRIGGER g4 AFTER UPDATE ON x.u BEGIN INSERT INTO main.i VALUES('zz', 9); END
+CREATE TEMP VIEW v AS SELECT a, b FROM x.u
+> rev
+INSERT INTO t VALUES('c', 3)
+UPDATE t SET b = 4 WHERE b = 3
+! 257 no such collation sequence: rev
+DELETE FROM x.u WHERE b = 1
+UPDATE x.u SET b = 7
+! 257 no such collation sequence: rev
+SELECT * FROM t
+= 'a'|1
+= 'b'|2
+= 'c'|3
+= 'a'|9
+SELECT m FROM x.log
+= 'c'
+= 'a'
+SELECT * FROM v
+! 257 no such collation sequence: rev
+SELECT * FROM v WHERE a = 'b'
+! 257 no such collation sequence: rev
+SELECT t.a, u.a FROM t JOIN x.u u ON t.b = u.b
+= 'b'|'b'
+SELECT t.a, u.a FROM t JOIN x.u u ON t.a = u.a
+! 257 no such collation sequence: rev
+INSERT INTO t SELECT * FROM x.u
+INSERT INTO x.ui SELECT * FROM t
+! 257 no such collation sequence: rev
+INSERT INTO x.u SELECT * FROM t
+UPDATE x.ui SET b = 5
+UPDATE x.ui SET a = 5
+! 257 no such collation sequence: rev
+DELETE FROM x.ui WHERE b = 5
+! 257 no such collation sequence: rev
+SELECT * FROM x.ui
+= 'a'|5
+= 'b'|5
+DROP TABLE x.ui
+SELECT count(*) FROM x.u
+= 6
+# missing: terms pushed into a compound
+< rev rev
+CREATE TABLE t(a TEXT COLLATE rev, b)
+CREATE TABLE o(k, a)
+CREATE VIEW v AS SELECT k, a FROM o UNION ALL SELECT b, a FROM t
+CREATE VIEW n AS SELECT k, a FROM o UNION ALL SELECT b, a COLLATE nocase FROM t
+INSERT INTO t VALUES('a', 1), ('b', 2), ('c', 3)
+INSERT INTO o VALUES(1, 'a'), (9, 'q')
+SELECT * FROM v WHERE a = 'a'
+= 1|'a'
+= 1|'a'
+SELECT * FROM v WHERE a > 'a'
+= 9|'q'
+= 2|'b'
+= 3|'c'
+SELECT * FROM v WHERE a > 'a' LIMIT 3
+= 9|'q'
+= 2|'b'
+= 3|'c'
+SELECT a > 'a' FROM v
+= 0
+= 1
+= 0
+= 1
+= 1
+~
+SELECT * FROM v WHERE a = 'a'
+! 257 no such collation sequence: rev
+SELECT * FROM v WHERE a > 'a'
+! 257 no such collation sequence: rev
+SELECT * FROM v WHERE k = 1
+= 1|'a'
+= 1|'a'
+SELECT * FROM v WHERE a LIKE 'a'
+! 257 no such collation sequence: rev
+SELECT * FROM v WHERE a || '' = 'a'
+! 257 no such collation sequence: rev
+SELECT * FROM v WHERE a = 'a' COLLATE nocase
+! 257 no such collation sequence: rev
+SELECT * FROM v WHERE a IN ('a', 'b')
+! 257 no such collation sequence: rev
+SELECT * FROM v WHERE a IS NULL
+! 257 no such collation sequence: rev
+SELECT a = 'a' FROM v
+= 1
+= 0
+= 1
+= 0
+= 0
+SELECT a, a IS NOT NULL FROM v
+= 'a'|1
+= 'q'|1
+= 'a'|1
+= 'b'|1
+= 'c'|1
+SELECT a > 'a' FROM v
+= 0
+= 1
+= 0
+= 1
+= 1
+SELECT max(a) FROM v
+= 'q'
+SELECT count(*) FROM v
+= 5
+SELECT count(a) FROM v
+= 5
+SELECT * FROM v ORDER BY a
+= 1|'a'
+= 1|'a'
+= 2|'b'
+= 3|'c'
+= 9|'q'
+SELECT * FROM v ORDER BY k, a
+= 1|'a'
+= 1|'a'
+= 2|'b'
+= 3|'c'
+= 9|'q'
+SELECT * FROM v ORDER BY k
+= 1|'a'
+= 1|'a'
+= 2|'b'
+= 3|'c'
+= 9|'q'
+SELECT DISTINCT a FROM v
+= 'a'
+= 'q'
+= 'b'
+= 'c'
+SELECT a, count(*) FROM v GROUP BY a
+= 'a'|2
+= 'b'|1
+= 'c'|1
+= 'q'|1
+SELECT * FROM v JOIN o ON o.k = v.k
+= 1|'a'|1|'a'
+= 1|'a'|1|'a'
+= 9|'q'|9|'q'
+SELECT * FROM v JOIN o ON o.a = v.a
+= 1|'a'|1|'a'
+= 1|'a'|1|'a'
+= 9|'q'|9|'q'
+SELECT * FROM v JOIN o ON v.a = o.a
+= 1|'a'|1|'a'
+= 1|'a'|1|'a'
+= 9|'q'|9|'q'
+SELECT * FROM o LEFT JOIN v ON v.a = o.a
+= 1|'a'|1|'a'
+= 1|'a'|1|'a'
+= 9|'q'|9|'q'
+SELECT * FROM o LEFT JOIN v ON v.a = 'a'
+! 257 no such collation sequence: rev
+SELECT * FROM (SELECT k, a FROM o UNION SELECT b, a FROM t) WHERE a = 'a'
+! 257 no such collation sequence: rev
+SELECT * FROM (SELECT k, a FROM o UNION SELECT b, a FROM t) WHERE k = 1
+! 257 no such collation sequence: rev
+SELECT * FROM (SELECT k, a FROM o UNION ALL SELECT b, a FROM t LIMIT 9) WHERE a = 'a'
+= 1|'a'
+= 1|'a'
+SELECT * FROM n WHERE a = 'A'
+SELECT * FROM (SELECT b, max(a) a FROM t) WHERE a = 'a'
+! 257 no such collation sequence: rev
+SELECT * FROM (SELECT DISTINCT b, a FROM t WHERE b = 1) WHERE a = 'a'
+! 257 no such collation sequence: rev
+SELECT * FROM (SELECT b, a, count(*) FROM t GROUP BY b) WHERE a = 'a'
+! 257 no such collation sequence: rev
+SELECT * FROM (SELECT b, a, count(*) FROM t GROUP BY b) WHERE b = 2
+! 257 no such collation sequence: rev
+SELECT upper(a), a FROM v WHERE k = 1
+= 'A'|'a'
+= 'A'|'a'
+SELECT CASE a WHEN 'a' THEN 1 END FROM v
+= 1
+= NULL
+= 1
+= NULL
+= NULL
+SELECT k FROM o WHERE a IN (SELECT a FROM v)
+= 1
+= 9
+SELECT k FROM o WHERE k IN (SELECT k FROM v WHERE a = 'a')
+! 257 no such collation sequence: rev
+SELECT row_number() OVER (ORDER BY k), a FROM v
+= 1|'a'
+= 2|'a'
+= 3|'b'
+= 4|'c'
+= 5|'q'

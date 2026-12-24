@@ -26,6 +26,11 @@ const DIFFERS: &[(&str, &str)] = &[
         "missing: more statements",
         "INSERT INTO t VALUES(3, 'c', 20) ON CONFLICT(b COLLATE nosuch) DO NOTHING",
     ),
+    // The message does not name the trigger.
+    (
+        "TEMP triggers across databases",
+        "ALTER TABLE w RENAME COLUMN b TO d",
+    ),
 ];
 
 #[test]

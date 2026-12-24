@@ -32,8 +32,10 @@
 
 mod common;
 
+#[cfg(not(feature = "temp_triggers"))]
+use hipp::Error;
 use hipp::storage::block_on;
-use hipp::{Config, Connection, Error, FileStorage, Step};
+use hipp::{Config, Connection, FileStorage, Step};
 use std::path::{Path, PathBuf};
 
 fn fresh_dir(tag: &str) -> PathBuf {
@@ -755,14 +757,11 @@ fn integrity_check_rows_and_temp() {
     );
 }
 
-/// What hipp still refuses cleanly where the pin answers (STATUS.md's
-/// v0.17 honest gaps): a TEMP trigger on an attached table or a main
-/// view, and a TEMP trigger on a TEMP table writing another database's
-/// table. (TEMP triggers on main tables run since the v0.17
-/// `temp_triggers` unit: `tests/temp_triggers_v17.rs`. An attached
-/// database's write
-/// reading another database's view runs since the v0.17 `stmt_txn`
-/// unit: `tests/stmt_txn_v17.rs`.)
+/// What a build without `temp_triggers` refuses cleanly: a TEMP
+/// trigger on an attached table or a main view, and a TEMP trigger on
+/// a TEMP table writing another database's table. With the feature
+/// they run: `tests/temp_triggers_v17.rs`.
+#[cfg(not(feature = "temp_triggers"))]
 #[test]
 fn documented_refusals() {
     let d = fresh_dir("refusals");

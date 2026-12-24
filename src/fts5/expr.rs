@@ -25,15 +25,18 @@ use alloc::boxed::Box;
 /// Why a query is refused (the pin's messages, string-free).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExprErr {
-    /// "fts5: syntax error near ...", "unterminated string",
-    /// "expected integer, got ...".
+    /// "fts5: syntax error near ...", "unterminated string".
     Syntax,
+    /// "expected integer, got ..." (the token before).
+    Integer,
     /// "no such column: X".
     NoColumn,
     /// "fts5: column queries are not supported (detail=none)".
     ColumnQuery,
-    /// "fts5: phrase / NEAR queries are not supported (detail!=full)".
+    /// "fts5: phrase queries are not supported (detail!=full)".
     PhraseQuery,
+    /// "fts5: NEAR queries are not supported (detail!=full)".
+    NearQuery,
     /// "fts5 expression tree is too large (maximum depth 256)".
     TooDeep,
 }
@@ -103,12 +106,21 @@ enum Tk {
 
 /// `fts5ExprGetToken` over the whole query.
 fn lex(q: &[u8]) -> Result<AVec<Tk>, ExprErr> {
+    lex_to(q, &mut AVec::new())
+}
+
+/// `lex`, `at` receiving where each token begins.
+fn lex_to(q: &[u8], at: &mut AVec<usize>) -> Result<AVec<Tk>, ExprErr> {
     let mut out = AVec::new();
     let mut i = 0;
     loop {
         while matches!(q.get(i), Some(b' ' | b'\t' | b'\n' | b'\r')) {
             i += 1;
         }
+        #[cfg(feature = "error_text")]
+        at.push(i);
+        #[cfg(not(feature = "error_text"))]
+        let _ = &at;
         let Some(&c) = q.get(i) else {
             out.push(Tk::Eof);
             return Ok(out);
@@ -445,14 +457,19 @@ impl Parser<'_> {
                 return Err(ExprErr::Syntax);
             }
             if self.eat(&Tk::Comma) {
-                let Tk::Str(d, _) = self.peek(0).clone() else {
+                let Tk::Str(d, quoted) = self.peek(0).clone() else {
                     return Err(ExprErr::Syntax);
                 };
                 self.p += 1;
+                // (The pin reads the token as written: a quote is no
+                // digit.)
+                if quoted {
+                    return Err(ExprErr::Integer);
+                }
                 let mut v = 0i32;
                 for c in d.iter() {
                     if !c.is_ascii_digit() {
-                        return Err(ExprErr::Syntax);
+                        return Err(ExprErr::Integer);
                     }
                     v = v.wrapping_mul(10).wrapping_add(i32::from(c - b'0'));
                 }
@@ -461,7 +478,7 @@ impl Parser<'_> {
             self.expect(&Tk::Rp)?;
             let multi = self.e.leaves[leaf].phrases.len() != 1;
             if self.cfg.detail != Detail::Full && multi {
-                return Err(ExprErr::PhraseQuery);
+                return Err(ExprErr::NearQuery);
             }
         } else {
             let caret = self.eat(&Tk::Caret);
@@ -643,6 +660,83 @@ impl Expr {
         let full = cfg.detail == Detail::Full;
         let col = (cfg.detail != Detail::None).then_some(col);
         Self::parse_as(q.as_slice(), cfg, col, !full).map(Some)
+    }
+
+    /// The pin's message for why query `q` does not parse
+    /// (`Expr::parse` fails), given to `say`.
+    #[cfg(feature = "error_text")]
+    pub(crate) fn fault(q: &[u8], cfg: &Config, say: &dyn Fn(core::fmt::Arguments<'_>)) {
+        use crate::error::Nm;
+        let mut at = AVec::new();
+        let lexed = lex_to(q, &mut at);
+        // The pin parses as it lexes: the tokens before a bad one
+        // come first.
+        let bad = lexed.is_err().then(|| at.len().saturating_sub(1));
+        let t = match lexed {
+            Ok(t) => t,
+            Err(_) => {
+                let end = at.as_slice().last().copied().unwrap_or(0);
+                lex(q.get(..end).unwrap_or_default()).unwrap_or_default()
+            }
+        };
+        let mut p = Parser {
+            t,
+            p: 0,
+            cfg,
+            e: Expr {
+                root: Node::Leaf(0),
+                phrases: AVec::new(),
+                leaves: AVec::new(),
+            },
+            to_and: false,
+        };
+        let e = match p.or() {
+            Ok(root) if p.peek(0) == &Tk::Eof && height(&root) > MAX_DEPTH => ExprErr::TooDeep,
+            Ok(_) if p.peek(0) == &Tk::Eof && bad.is_none() => ExprErr::ColumnQuery,
+            Ok(_) => ExprErr::Syntax,
+            Err(e) => e,
+        };
+        // Token `k`, as written.
+        let word = |k: usize| {
+            let from = at.as_slice().get(k).copied().unwrap_or(q.len());
+            let t = q.get(from..).unwrap_or_default();
+            let n = match t.first() {
+                None | Some(0) => 0,
+                Some(b'"') => crate::fts5::config::dequote(t).1,
+                Some(c) if is_bareword(*c) => t.iter().take_while(|c| is_bareword(**c)).count(),
+                Some(_) => 1,
+            };
+            Nm(t.get(..n).unwrap_or_default())
+        };
+        match e {
+            ExprErr::Syntax => match bad {
+                Some(b) if p.p >= b && word(b).0.starts_with(b"\"") => {
+                    say(format_args!("unterminated string"));
+                }
+                _ => say(format_args!("fts5: syntax error near \"{}\"", word(p.p))),
+            },
+            ExprErr::Integer => {
+                let k = p.p.saturating_sub(1);
+                say(format_args!("expected integer, got \"{}\"", word(k)));
+            }
+            ExprErr::NoColumn => {
+                if let Tk::Str(s, _) = p.peek(0) {
+                    say(format_args!("no such column: {}", Nm(s.as_slice())));
+                }
+            }
+            ExprErr::ColumnQuery => say(format_args!(
+                "fts5: column queries are not supported (detail=none)"
+            )),
+            ExprErr::PhraseQuery => say(format_args!(
+                "fts5: phrase queries are not supported (detail!=full)"
+            )),
+            ExprErr::NearQuery => say(format_args!(
+                "fts5: NEAR queries are not supported (detail!=full)"
+            )),
+            ExprErr::TooDeep => say(format_args!(
+                "fts5 expression tree is too large (maximum depth {MAX_DEPTH})"
+            )),
+        }
     }
 
     fn parse_as(q: &[u8], cfg: &Config, col: Option<usize>, to_and: bool) -> Result<Expr, ExprErr> {

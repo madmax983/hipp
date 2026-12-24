@@ -338,11 +338,7 @@ pub fn in_key<'x>(
             chng.push(i);
         }
     }
-    let aff = |e: &RExpr| match strip(e) {
-        RExpr::Column(_, a, _) | RExpr::Cast(_, a) | RExpr::AffLiteral(_, Some(a), _) => Some(*a),
-        RExpr::Rowid(_) => Some(crate::record::Affinity::Integer),
-        _ => None,
-    };
+    let aff = |e: &RExpr| crate::query::raw_affinity(strip(e));
     let mut prev: Option<usize> = None;
     for _ in 0..2 {
         let cand = ts.iter().find(|(k, _, _)| {
@@ -495,6 +491,8 @@ pub(crate) fn or_costs(
             #[cfg(feature = "explain")]
             dset: &[],
             jm: jm.as_ref(),
+            #[cfg(feature = "planner")]
+            start: q.start,
         };
         let mut cur: AVec<(u64, i32, i32)> = AVec::new();
         for l in candidates(&qb, s, tab, b.ts.as_slice()).iter() {
@@ -757,6 +755,8 @@ fn sub_plan(
         #[cfg(feature = "explain")]
         dset: &[],
         jm: None,
+        #[cfg(feature = "planner")]
+        start: 0,
     };
     let loops = candidates(&qs, s, tab, ts.as_slice());
     let list = insert_all(&qs, s, tab, ts.as_slice(), loops.as_slice(), false);

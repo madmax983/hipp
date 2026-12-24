@@ -1369,15 +1369,16 @@ pub unsafe extern "C" fn hipp_rs_db_config(
             // (There is no lookaside memory to size.)
             1001 => return SQLITE_OK,
             1002 => "foreign_keys",
+            1012 => "legacy_alter_table",
+            1017 => "trusted_schema",
             // Fixed at what hipp does: 1 for triggers, defensive mode,
-            // double-quoted strings, views, a trusted schema and
-            // ATTACH's rights; 0 for the rest. Asking for the other
+            // double-quoted strings, views and ATTACH's rights; 0 for the rest. Asking for the other
             // setting is an error.
-            1003 | 1010 | 1013 | 1014 | 1015 | 1017 | 1020 | 1021 | 1022 => {
+            1003 | 1010 | 1013 | 1014 | 1015 | 1020 | 1021 | 1022 => {
                 set(1);
                 return if onoff == 0 { SQLITE_ERROR } else { SQLITE_OK };
             }
-            1004..=1009 | 1011 | 1012 | 1016 | 1018 | 1019 => {
+            1004..=1009 | 1011 | 1016 | 1018 | 1019 => {
                 set(0);
                 return if onoff > 0 { SQLITE_ERROR } else { SQLITE_OK };
             }

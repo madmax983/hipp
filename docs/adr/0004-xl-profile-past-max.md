@@ -39,6 +39,12 @@
    profiles (`.github/workflows/ci.yml`, `ci/local-gates.sh`), and
    `ci/feature-sets.txt` lists `xl` and `std,xl`.
 
+6. **Amended 2026-12-23: the budget is 1,572,864 B (1.5 MiB).** With the
+   `fts4` and `functions` leaves xl was 832 B under 1.25 MiB, and the
+   rest of the parity work (virtual tables in every database, byte
+   identical files, collations, more pragmas) is larger than that. The
+   other budgets stay. The rules above are otherwise unchanged.
+
 ## Consequences
 
 - `max` stays a fixed, 1 MiB target for embedded builds that want

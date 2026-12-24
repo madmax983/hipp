@@ -133,10 +133,18 @@ impl<S: Storage> Connection<S> {
                 #[cfg(feature = "fts5")]
                 {
                     rows.push(row(text(b"fts5vocab")));
+                    #[cfg(feature = "fts4")]
+                    for n in [&b"fts4aux"[..], b"fts3"] {
+                        rows.push(row(text(n)));
+                    }
                     rows.push(row(text(b"fts5")));
+                    #[cfg(feature = "fts4")]
+                    rows.push(row(text(b"fts4")));
                 }
                 #[cfg(feature = "rtree")]
                 rows.push(row(text(b"rtree")));
+                #[cfg(feature = "fts4")]
+                rows.push(row(text(b"fts3tokenize")));
             }
             Prag::PragmaList => {
                 let mut names: AVec<&str> = AVec::new();
