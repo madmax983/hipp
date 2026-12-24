@@ -348,6 +348,17 @@ impl<S: Storage> Connection<S> {
         }
     }
 
+    /// Whether the statement planned is a program's: one runs, or a
+    /// write's triggers are checked as it is prepared. The pin looks
+    /// at every key of such an INSERT, even of one row.
+    fn compiles_program(&self) -> bool {
+        #[cfg(feature = "triggers")]
+        if self.trig.validate_depth.get() > 0 {
+            return true;
+        }
+        self.in_program()
+    }
+
     /// One table's row shape.
     fn fk_shape(
         &self,
@@ -561,7 +572,7 @@ impl<S: Storage> Connection<S> {
         let Some(t) = self.catalog.find(ca, table) else {
             return Ok(None);
         };
-        let top = !self.in_program();
+        let top = !self.compiles_program();
         let mut out = FkTarget {
             child: AVec::new(),
             parent: AVec::new(),
@@ -623,6 +634,14 @@ impl<S: Storage> Connection<S> {
             };
             let Some((index, ccols, pcols)) = self.fk_locate(t, p, f, &sc) else {
                 if ignore {
+                    continue;
+                }
+                // (An UPDATE looks at this table's key on itself only
+                // when it changes some key.)
+                if let Event::Update(assigned, rowid_set) = ev
+                    && !modified(ccols.as_slice(), assigned, rowid_set, t.rowid_alias)
+                {
+                    unusable = true;
                     continue;
                 }
                 return Err(mismatch(&self.env, handle_bytes(ca, t.name), ptab));
@@ -1155,7 +1174,13 @@ impl<S: Storage> Connection<S> {
     /// when it fires UPDATE triggers or its assignments change a key
     /// (`sqlite3FkRequired`; v0.16 review fix: every DO UPDATE
     /// counted, so a mismatched key it does not change failed it).
-    pub(super) fn upsert_multi(&self, plan: &Plan, table: &[u8], arena: &Arena) -> bool {
+    pub(super) fn upsert_multi(
+        &self,
+        plan: &Plan,
+        table: &[u8],
+        columns: &Option<AVec<crate::arena::ABytes>>,
+        arena: &Arena,
+    ) -> bool {
         let Plan::Insert {
             upsert: Some(up),
             cols,
@@ -1166,8 +1191,10 @@ impl<S: Storage> Connection<S> {
             return false;
         };
         // v0.17 (#45): any clause of a chained upsert.
-        up.chain()
-            .any(|u| self.upsert_clause_multi(u, cols.len(), *rowid_alias, table, arena))
+        self.upsert_runs(table, copy_names(columns, arena).as_ref())
+            && up
+                .chain()
+                .any(|u| self.upsert_clause_multi(u, cols.len(), *rowid_alias, table, arena))
     }
 
     /// `upsert_multi` for one upsert clause (v0.17).
@@ -1256,7 +1283,15 @@ impl<S: Storage> Connection<S> {
         // rowid flag — `None`: a DELETE —, multi).
         let mut todo: AVec<(AVec<u8>, Option<Assigned>)> = AVec::new();
         match (body, plan) {
-            (Ast::Insert { table, .. }, Plan::Insert { .. }) => {
+            (
+                Ast::Insert { table, columns, .. },
+                Plan::Insert {
+                    upsert,
+                    cols,
+                    rowid_alias,
+                    ..
+                },
+            ) => {
                 let name = copy_vec(handle_bytes(arena, *table));
                 #[cfg(feature = "triggers")]
                 let trig = self
@@ -1274,8 +1309,8 @@ impl<S: Storage> Connection<S> {
                 let trig = false;
                 let multi = trig
                     || insert_plan_multi(plan)
-                    || self.in_program()
-                    || self.upsert_multi(plan, name.as_slice(), arena);
+                    || self.compiles_program()
+                    || self.upsert_multi(plan, name.as_slice(), columns, arena);
                 // (A copy of a whole table that need not find this one
                 // empty checks no key, so an unusable one is no error.)
                 let free = !trig
@@ -1283,6 +1318,17 @@ impl<S: Storage> Connection<S> {
                         || self.copy_plan(body, plan, arena).is_some_and(|x| !x.empty));
                 if !free {
                     self.fk_target(name.as_slice(), Event::Insert, multi, false, arena)?;
+                }
+                // (A DO UPDATE's actions, as an UPDATE's.)
+                if self.upsert_runs(name.as_slice(), copy_names(columns, arena).as_ref()) {
+                    for u in upsert
+                        .iter()
+                        .flat_map(|u| u.chain())
+                        .filter(|u| u.do_update)
+                    {
+                        let a = assigned_columns(u.sets.as_slice(), cols.len(), *rowid_alias);
+                        todo.push((name.clone(), Some(a)));
+                    }
                 }
                 if insert_replaces(plan) {
                     todo.push((name, None));
@@ -1850,13 +1896,7 @@ impl<S: Storage> Connection<S> {
                 // program's conflict action, else its own clause.
                 let r = match planned {
                     Ok((ast, plan)) => {
-                        let inherit = if orconf.is_some()
-                            || trigger::explicit_conflict::<S::Error>(text, arena)
-                        {
-                            trigger::ast_conflict(&ast)
-                        } else {
-                            None
-                        };
+                        let inherit = trigger::handed_on(&ast);
                         let at = (p.clone(), k);
                         let w = SimAt {
                             at: Some(&at),
@@ -2208,14 +2248,14 @@ impl<'c, S: Storage> Statement<'c, S> {
             Ast::With { body, .. } => body.as_ref(),
             a => a,
         };
-        let Ast::Insert { table, .. } = body else {
+        let Ast::Insert { table, columns, .. } = body else {
             return true;
         };
         let name = copy_vec(handle_bytes(&self.arena, *table));
         let ckpt = self.arena.checkpoint();
         let m = self
             .conn
-            .upsert_multi(&self.plan, name.as_slice(), &self.arena);
+            .upsert_multi(&self.plan, name.as_slice(), columns, &self.arena);
         self.arena.rewind(ckpt);
         m
     }
@@ -2771,14 +2811,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         // The pin's `onError` of the statement: its explicit conflict
         // clause (a DELETE has none).
         #[cfg(feature = "triggers")]
-        let orconf = if trigger::explicit_conflict::<S::Error>(
-            handle_bytes(&self.arena, self.sql_text),
-            &self.arena,
-        ) {
-            trigger::ast_conflict(&self.ast)
-        } else {
-            None
-        };
+        let orconf = trigger::handed_on(&self.ast);
         #[cfg(not(feature = "triggers"))]
         let orconf = None;
         let w = SimAt { at: None, orconf };

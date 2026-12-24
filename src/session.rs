@@ -2609,6 +2609,7 @@ impl<S: Storage> Connection<S> {
         #[cfg(feature = "triggers")]
         {
             use crate::sql::ast::TrigEvent;
+            let passes = trigger::handed_on(ast);
             let body = match ast {
                 Ast::With { body, .. } => body.as_ref(),
                 a => a,
@@ -2647,22 +2648,31 @@ impl<S: Storage> Connection<S> {
                         handle_bytes(arena, *table),
                         TrigEvent::Delete,
                         None,
+                        Some(ConflictAction::Replace),
                         arena,
                     )?;
                 }
                 _ => {}
             }
             match body {
-                Ast::Insert { table, upsert, .. } => {
+                Ast::Insert {
+                    table,
+                    upsert,
+                    columns,
+                    ..
+                } => {
                     let t = handle_bytes(arena, *table);
-                    self.validate_triggers(t, TrigEvent::Insert, None, arena)?;
+                    self.validate_triggers(t, TrigEvent::Insert, None, passes, arena)?;
                     for u in upsert.iter().flat_map(|u| u.chain()) {
-                        if let crate::sql::UpsertAction::Update { assignments, .. } = &u.action {
+                        if let crate::sql::UpsertAction::Update { assignments, .. } = &u.action
+                            && self.upsert_runs(t, copy_names(columns, arena).as_ref())
+                        {
                             let n = names(assignments);
                             self.validate_triggers(
                                 t,
                                 TrigEvent::Update,
                                 Some(n.as_slice()),
+                                Some(ConflictAction::Abort),
                                 arena,
                             )?;
                         }
@@ -2673,11 +2683,17 @@ impl<S: Storage> Connection<S> {
                 } => {
                     let n = names(assignments);
                     let t = handle_bytes(arena, *table);
-                    self.validate_triggers(t, TrigEvent::Update, Some(n.as_slice()), arena)?;
+                    self.validate_triggers(
+                        t,
+                        TrigEvent::Update,
+                        Some(n.as_slice()),
+                        passes,
+                        arena,
+                    )?;
                 }
                 Ast::Delete { table, .. } => {
                     let t = handle_bytes(arena, *table);
-                    self.validate_triggers(t, TrigEvent::Delete, None, arena)?;
+                    self.validate_triggers(t, TrigEvent::Delete, None, None, arena)?;
                 }
                 _ => {}
             }
@@ -5958,6 +5974,26 @@ impl<S: Storage> Connection<S> {
                 Hint::By(ix.root)
             }
         })
+    }
+
+    /// Whether an INSERT of these `columns` (`None`: all) into `name`
+    /// checks a constraint its DO UPDATE may answer: a rowid it gives,
+    /// or a UNIQUE index. The pin compiles no DO UPDATE otherwise, so
+    /// neither its triggers nor its foreign keys.
+    #[cfg(any(feature = "triggers", feature = "foreign_keys"))]
+    pub(super) fn upsert_runs(&self, name: &[u8], columns: Option<&AVec<AVec<u8>>>) -> bool {
+        let ca = &self.catalog_arena;
+        let Some(t) = self.catalog.find(ca, name) else {
+            return true;
+        };
+        let alias = t.rowid_alias.and_then(|i| t.columns.as_slice().get(i));
+        (match columns {
+            None => alias.is_some(),
+            Some(c) => c.iter().any(|c| {
+                crate::query::is_rowid_name(c.as_slice())
+                    || alias.is_some_and(|a| eq_ci(c.as_slice(), handle_bytes(ca, a.name)))
+            }),
+        }) || self.catalog.indexes_for(ca, name).any(|i| i.unique)
     }
 
     /// Whether a write of `name` under the statement action `stmt` may
@@ -9904,6 +9940,16 @@ fn key_from_rec(
         });
     }
     key
+}
+
+/// An INSERT's column list, copied out of the arena.
+#[cfg(any(feature = "triggers", feature = "foreign_keys"))]
+fn copy_names(names: &Option<AVec<crate::arena::ABytes>>, arena: &Arena) -> Option<AVec<AVec<u8>>> {
+    let mut out = AVec::new();
+    for n in names.as_ref()?.iter() {
+        out.push(copy_vec(handle_bytes(arena, *n)));
+    }
+    Some(out)
 }
 
 /// An UPDATE's (or upsert DO UPDATE's) change set (v0.16): per
