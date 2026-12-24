@@ -445,7 +445,8 @@ sqlite> SELECT id, amount FROM archive.big ORDER BY id
 3|120
 6|200
 ```
- A query of main uses the indexes of the
+
+A query of main uses the indexes of the
 attached tables it reads. A write of an attached or TEMP table reads the
 other databases' tables whole first; the [xl](xl.md) leaf `attach_index`
 uses their indexes. Under `std`, `FileStorage` opens attached

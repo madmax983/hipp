@@ -34,8 +34,8 @@ prints nothing for a DELETE that clears its table whole.
 
 **Evidence.** `hipp-cli/tests/cli_v17_subquery_probe.rs`: 450
 comparisons of five key affinities with six subquery affinities, their
-plans, and 20 writes, against the live pin, and the EXPLAIN cases above. Of 3,000 generated UPDATEs
-and DELETEs none wrote other rows than the pin; plans that differ went
+plans, and 20 writes, against the live pin, and the EXPLAIN cases
+above. Of 3,000 generated UPDATEs and DELETEs none wrote other rows than the pin; plans that differ went
 from 1,271 to 183. Of 4,000 generated SELECTs, 26 gave a different
 result before and 3 now, all in row order only.
 
@@ -70,12 +70,12 @@ result before and 3 now, all in row order only.
 script run by hipp and the live 3.54.1 pin with the output compared;
 `stmt_txn_v17::view_name_clash` (it asserted the refusal before).
 
-**Size.** tiny +0, full +464 B (`expand_star`, the quoted `"temp"`), max
-+2,096 B, xl +2,160 B.
+**Size.** With the unit above, on the main that has the combined parity
+units: tiny +0, full +376 B (`x.*`), max +1,856 B, xl +1,952 B.
 
 **Honest gaps.**
-- A pragma function read by a write of an attached or TEMP table, and
-  attaching one file twice, are still refused.
+- A pragma function read by a write of an attached or TEMP table is
+  still refused.
 
 ### Merge: thirteen parity units in one (2026-12-24)
 
