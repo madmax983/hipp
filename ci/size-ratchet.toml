@@ -345,7 +345,7 @@ justify_over = 16384
 # (~2.7 KB), integrity_check's per-database runs (`run_kept`), attached
 # WITHOUT ROWID handles cleared per statement; offset -152 B.
 # 995,268 -> 997,308 (v0.17 order_eqp, ungated correctness; STATUS.md):
-# +2,016 B, the `full` growth plus a scalar / EXISTS subquery planned
+# +2,040 B, the `full` growth plus a scalar / EXISTS subquery planned
 # for the pin's LIMIT (`expr_index`) and the IN operator's Bloom filter
 # / VALUES plan lines (`explain`, `Walk::blooms`).
 # 997,308 -> 1,001,204 (v0.17 stmt_txn review fixes, `attach` / `vtab`
@@ -664,7 +664,9 @@ justify_over = 32768
 # +128 B (v0.17, #67): `Storage::read_only` (a write to such a database
 # is refused before it starts) and no result columns for a PRAGMA that
 # sets a value. STATUS.md.
-ratchet = 1208460
+# -64 B (v0.17, #67): a window aggregate's `finish` cannot fail the
+# statement.
+ratchet = 1208412
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768
