@@ -71,7 +71,7 @@ impl<S: Storage> Connection<S> {
         if !self.pager.shared() || self.pager.in_txn() || self.pager.reading() {
             return Ok(());
         }
-        let known = self.pager.loaded() && self.pager.schema_cookie() == self.catalog.cookie;
+        let known = self.pager.loaded() && self.catalog_fresh();
         if known && self.pager.unchanged().await {
             return Ok(());
         }
@@ -94,10 +94,20 @@ impl<S: Storage> Connection<S> {
         Ok(())
     }
 
+    /// The catalog is of the schema last seen, and of the application's
+    /// collations as they are (reading it again needs the read lock).
+    fn catalog_fresh(&self) -> bool {
+        #[cfg(feature = "functions")]
+        if self.colls_seen != self.env.notes.collations.changes() {
+            return false;
+        }
+        self.pager.schema_cookie() == self.catalog.cookie
+    }
+
     /// Rebuild the catalog if another connection changed the schema
     /// (inside a read transaction). Returns whether it did.
     async fn resync(&mut self) -> Result<bool, S::Error> {
-        if self.pager.schema_cookie() == self.catalog.cookie {
+        if self.catalog_fresh() {
             return Ok(false);
         }
         #[cfg(feature = "utf16")]

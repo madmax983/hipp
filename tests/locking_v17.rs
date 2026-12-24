@@ -744,6 +744,60 @@ fn read_only_beside_a_writer() {
     }
 }
 
+/// A collation the application defines, beside other connections: the
+/// schema they change meanwhile is read with it, under the read lock.
+#[test]
+fn a_collation_beside_others() {
+    for mode in ["DELETE", "WAL"] {
+        let db = temp_db(&format!("locking-coll-{mode}"));
+        let define = |h: &mut Hipp| {
+            h.0.create_collation("backwards", |a, b| b.cmp(a))
+                .expect("define");
+        };
+        let mut a = Hipp::open(&db);
+        a.run(&format!("PRAGMA journal_mode = {mode}"));
+        let mut b = Hipp::open(&db);
+        define(&mut a);
+        a.run("CREATE TABLE t(a COLLATE backwards UNIQUE); INSERT INTO t VALUES('x'),('y')");
+        // Defined after the file's schema moved, and with it known.
+        define(&mut b);
+        assert_eq!(b.run("SELECT a FROM t ORDER BY a"), "y / x", "{mode}");
+        a.run("DROP TABLE t; CREATE TABLE u(b COLLATE backwards); INSERT INTO u VALUES('p'),('q')");
+        define(&mut b);
+        assert_eq!(b.run("SELECT b FROM u ORDER BY b"), "q / p", "{mode}");
+        // Defined again while another connection has the file to itself.
+        if mode == "DELETE" {
+            assert_eq!(a.run("BEGIN EXCLUSIVE; INSERT INTO u VALUES('r')"), "");
+            define(&mut b);
+            assert_eq!(b.run("SELECT b FROM u"), "ERR: database is locked");
+            assert_eq!(a.run("COMMIT"), "");
+        } else {
+            a.run("INSERT INTO u VALUES('r')");
+        }
+        assert_eq!(b.run("SELECT b FROM u ORDER BY b"), "r / q / p", "{mode}");
+        b.close();
+        a.close();
+    }
+}
+
+/// Reading the schema again for a new collation, in a `prepare`, leaves
+/// no lock behind.
+#[test]
+fn a_new_collation_holds_no_lock() {
+    let db = temp_db("locking-coll-lock");
+    let mut a = Hipp::open(&db);
+    a.run("CREATE TABLE t(a)");
+    let mut b = Hipp::open(&db);
+    assert_eq!(b.run("SELECT * FROM t"), "");
+    b.0.create_collation("backwards", |a, b| b.cmp(a))
+        .expect("define");
+    drop(block_on(b.0.prepare("SELECT * FROM t")).expect("prepare"));
+    assert_eq!(a.run("INSERT INTO t VALUES(1)"), "");
+    assert_eq!(b.run("SELECT * FROM t"), "1");
+    b.close();
+    a.close();
+}
+
 /// A writer killed in the middle of a commit leaves a hot journal: the
 /// next connection, of either engine, rolls it back, and a live
 /// writer's journal is left alone.
