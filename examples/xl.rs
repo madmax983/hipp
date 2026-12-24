@@ -17,7 +17,8 @@
 //!   and which ALTER TABLE rewrites.
 //! - `json_constraints`: `FROM json_each WHERE json = ...`, the call's
 //!   arguments given by constraints on its hidden columns.
-//! - `nested_from`: parenthesised joins in a FROM clause.
+//! - `nested_from`: parenthesised joins in a FROM clause, and UPDATE ...
+//!   FROM whose values aggregate.
 //! - `pragma_tables`: the `pragma_*` functions as table sources, joined
 //!   to other tables.
 //! - `pragma_settings`: `trusted_schema`, `count_changes`,
@@ -576,6 +577,19 @@ async fn nested_joins(db: &mut Db) {
         db,
         "SELECT * FROM (shipment s JOIN orders o ON o.id = s.order_id) AS q WHERE q.carrier = 'rail'",
         &["399|rail|399|200|50|5|2026-01-08"],
+    )
+    .await;
+    // UPDATE ... FROM whose value aggregates the joined rows: one row,
+    // the maximum's.
+    exec_all(
+        db,
+        &["UPDATE shipment SET carrier = 'latest, ' || max(o.id) FROM orders o WHERE o.id = order_id"],
+    )
+    .await;
+    check(
+        db,
+        "SELECT * FROM shipment",
+        &["1|post", "199|post", "399|latest, 399"],
     )
     .await;
 }

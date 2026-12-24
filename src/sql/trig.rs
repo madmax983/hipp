@@ -262,9 +262,14 @@ impl Walker<'_> {
                 }
                 r
             }
-            Ast::Delete { table, filter, .. } => {
+            Ast::Delete {
+                table,
+                alias,
+                filter,
+                ..
+            } => {
                 let n = self.scope.len();
-                self.scope.push(*table);
+                self.scope.push(alias.unwrap_or(*table));
                 let r = match filter {
                     Some(f) => self.expr::<E>(f),
                     None => Ok(()),

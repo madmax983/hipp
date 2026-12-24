@@ -1215,8 +1215,21 @@ pub fn prepare_default<E>(
         }
         other => other.map_err(|e| crate::error::stored(arena, e))?,
     };
+    // The pin looks an aggregate up as a plain function here.
     if has_agg(&r) {
-        return Err(Error::Unsupported);
+        #[cfg(feature = "error_text")]
+        expr_any(&e, &mut |x| {
+            let name = crate::query::agg_call(x, arena);
+            if let Some(n) = name {
+                let n = crate::error::Nm(crate::sql::handle_bytes(arena, n));
+                let key = crate::error::Key::Schema(SchemaKind::UnknownFunction);
+                arena.say(key, None, format_args!("unknown function: {n}()"));
+            }
+            name.is_some()
+        });
+        return Err(Error::Schema {
+            kind: SchemaKind::UnknownFunction,
+        });
     }
     let mut row = RowData::empty();
     if expr_refs_range(&r, &RefRange::below(CTIME.len(), 0)) {

@@ -4,7 +4,7 @@
 hipp = { git = "https://github.com/madmax983/hipp", default-features = false, features = ["full"] }
 ```
 
-**Budget:** 512 KiB of code on thumbv7em (ratchet 507,032 B). `no_std`.
+**Budget:** 512 KiB of code on thumbv7em (ratchet 507,288 B). `no_std`.
 **Example:** [`examples/full.rs`](../../examples/full.rs).
 
 ```bash
@@ -341,7 +341,7 @@ brian|110
 `DROP TABLE`:
 
 ```text
-sqlite> DELETE FROM emp WHERE dept IS NULL RETURNING id, name
+sqlite> DELETE FROM emp AS e WHERE e.dept IS NULL RETURNING id, name
 6|finn
 sqlite> SELECT * FROM archive
 finn|60

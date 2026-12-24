@@ -317,7 +317,7 @@ impl<S: Storage> Connection<S> {
         name: &[u8],
         tab: VTab,
     ) -> Result<Plan, S::Error> {
-        use crate::query::{ScopeGroup, has_agg, resolve_scoped};
+        use crate::query::{ScopeGroup, resolve_plain};
         let ncol = tab.visible();
         #[cfg(feature = "fts4")]
         let three = tab.fts3.is_some();
@@ -381,10 +381,7 @@ impl<S: Storage> Connection<S> {
                     }
                     let mut out = AVec::new();
                     for e in row.iter() {
-                        let r = resolve_scoped::<S::Error>(e, arena, &cur, &[], &mut planner)?;
-                        if has_agg(&r) {
-                            return Err(agg_unsupported(arena, e, &[], false));
-                        }
+                        let r = resolve_plain::<S::Error>(e, arena, &cur, &[], &mut planner)?;
                         out.push(r);
                     }
                     rr.push(out);
@@ -477,7 +474,10 @@ impl<S: Storage> Connection<S> {
                 )
             }
             Ast::Delete {
-                filter, returning, ..
+                alias,
+                filter,
+                returning,
+                ..
             } => {
                 if !returning.is_empty() {
                     return Err(Error::Unsupported);
@@ -485,7 +485,8 @@ impl<S: Storage> Connection<S> {
                 let mut extra = AVec::new();
                 extra.push(rowid_expr(arena)?);
                 let multi = !rowid_eq(arena, filter.as_ref(), three);
-                let mut sel = self.ft_change_select(arena, ast, None, filter.clone(), extra, 1)?;
+                let mut sel =
+                    self.ft_change_select(arena, ast, *alias, filter.clone(), extra, 1)?;
                 // A DELETE reads only the rowid (the pin's xUpdate gets
                 // no old values).
                 if let Some(v) = sel

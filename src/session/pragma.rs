@@ -1193,6 +1193,17 @@ impl<S: Storage> Connection<S> {
                 crate::error::Qn(schema.map(|h| handle_bytes(arena, h)), a.as_slice())
             ));
         }
+        // A view's columns are named here on the pin, so what is wrong with
+        // the view is `prepare`'s error.
+        if let (Some(p @ (Prag::TableInfo | Prag::TableXinfo)), Some(a)) = (prag, &arg)
+            && !own
+            && self
+                .catalog
+                .find_view(&self.catalog_arena, a.as_slice())
+                .is_some()
+        {
+            self.table_info_rows(arena, a.as_slice(), p == Prag::TableXinfo)?;
+        }
         Ok(Plan::Pragma(alloc::rc::Rc::new(PragmaPlan {
             prag,
             arg,

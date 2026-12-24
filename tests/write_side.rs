@@ -206,11 +206,15 @@ fn update_where_general_expressions() {
         // Aggregates are not legal in UPDATE/DELETE expressions.
         assert!(matches!(
             exec_err(&mut db, "UPDATE t SET b = count(*)").await,
-            Error::Unsupported
+            Error::Schema {
+                kind: hipp::error::SchemaKind::MisusedAggregate
+            }
         ));
         assert!(matches!(
             exec_err(&mut db, "DELETE FROM t WHERE sum(b) > 1").await,
-            Error::Unsupported
+            Error::Schema {
+                kind: hipp::error::SchemaKind::MisusedAggregate
+            }
         ));
     });
 }

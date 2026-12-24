@@ -108,7 +108,12 @@ pub(super) fn query_plan_prefix<E>(sql: &[u8]) -> Result<Option<usize>, E> {
 /// A FROM source's EXPLAIN QUERY PLAN names (`SubSource::eqp`).
 pub(super) fn source_names(s: &crate::sql::FromSource, arena: &Arena) -> (AVec<u8>, AVec<u8>) {
     let name = handle_bytes(arena, s.table);
-    let alias = s.alias.map(|a| copy_vec(handle_bytes(arena, a)));
+    // (Not the name `Connection::plan_instead` hides a view's by.)
+    let alias = s
+        .alias
+        .map(|a| handle_bytes(arena, a))
+        .filter(|a| a.first() != Some(&0))
+        .map(copy_vec);
     if s.derived.is_some() {
         let own = if s.cte.is_some() {
             copy_vec(name)
@@ -2540,8 +2545,22 @@ pub(super) fn describe<S: Storage>(
             returning,
             #[cfg(feature = "planner")]
             from_join,
+            #[cfg(feature = "nested_from")]
+            agg_from,
             ..
         } => {
+            // An aggregate UPDATE ... FROM: its SELECT's loops.
+            #[cfg(feature = "nested_from")]
+            if *agg_from
+                && let Some(d) = from_sources
+                    .as_slice()
+                    .first()
+                    .and_then(|s| s.derived.as_deref())
+            {
+                w.select_sub(d, 0);
+                w.exprs(returning.as_slice(), 0, &[]);
+                return;
+            }
             // An UPDATE ... FROM the join planner ordered (v0.17
             // review fix): its loops as a SELECT's.
             #[cfg(feature = "planner")]
@@ -2623,9 +2642,13 @@ pub(super) fn describe<S: Storage>(
                 a.eqp.1 &= !a.one_pass;
                 a
             });
+            let alias = match ast {
+                Ast::Delete { alias, .. } => *alias,
+                _ => None,
+            };
             w.write(
                 table(*root),
-                target(*root, None).as_slice(),
+                target(*root, alias).as_slice(),
                 #[cfg(feature = "expr_index")]
                 access.as_ref(),
                 filter.as_ref(),
@@ -2695,7 +2718,9 @@ pub(super) fn describe<S: Storage>(
         #[cfg(feature = "triggers")]
         Plan::Instead(ip) => {
             let (name, insert) = match ast {
-                Ast::Update { table, .. } | Ast::Delete { table, .. } => (*table, false),
+                Ast::Update { table, alias, .. } | Ast::Delete { table, alias, .. } => {
+                    (alias.unwrap_or(*table), false)
+                }
                 Ast::Insert { table, .. } => (*table, true),
                 _ => (crate::arena::ABytes::EMPTY, true),
             };

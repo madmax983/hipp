@@ -174,6 +174,8 @@ mod trigger;
 mod trust;
 #[cfg(feature = "planner")]
 mod unfold;
+#[cfg(feature = "nested_from")]
+mod update_agg;
 #[cfg(feature = "vtab")]
 mod vtab;
 #[cfg(all(feature = "sql", feature = "indexes"))]
@@ -952,6 +954,10 @@ enum Plan {
         /// order gives it, as the pin's UPDATE ... FROM keeps.
         #[cfg(feature = "planner")]
         from_join: Option<Box<FromJoin>>,
+        /// `from_sources` is the one row of an aggregate UPDATE ...
+        /// FROM (`update_agg`).
+        #[cfg(feature = "nested_from")]
+        agg_from: bool,
         /// `RETURNING` expressions resolved against the target
         /// table only (v0.7); empty when the clause is absent.
         #[cfg(feature = "sql")]
@@ -3287,9 +3293,7 @@ impl<S: Storage> Connection<S> {
                                 &[],
                                 &mut planner,
                             )?;
-                            if crate::query::has_agg(&re) {
-                                return Err(agg_unsupported(arena, e, &[], rows.len() > 1));
-                            }
+                            crate::query::no_agg(arena, e, &re, rows.len() > 1)?;
                             if crate::query::has_sub(&re) {
                                 any_sub = true;
                             }
@@ -3751,6 +3755,8 @@ impl<S: Storage> Connection<S> {
             #[cfg(feature = "write")]
             Ast::Delete {
                 table,
+                #[cfg(feature = "sql")]
+                alias,
                 filter,
                 returning,
                 #[cfg(feature = "sql")]
@@ -3758,6 +3764,8 @@ impl<S: Storage> Connection<S> {
             } => self.plan_delete(
                 arena,
                 table,
+                #[cfg(feature = "sql")]
+                *alias,
                 filter,
                 returning,
                 #[cfg(feature = "sql")]
@@ -4453,6 +4461,12 @@ impl<S: Storage> Connection<S> {
             && let Expr::Literal(Literal::Integer(n)) = e
             && (-0x7fff_ffff..=0x7fff_ffff).contains(n)
         {
+            // An ALTER TABLE reading a stored statement's names does not
+            // look at the item (the pin's `IN_RENAME_OBJECT`).
+            #[cfg(feature = "sql")]
+            if self.uncoded.get() {
+                return Ok(RExpr::Literal(OwnedValue::Null));
+            }
             return usize::try_from(*n)
                 .ok()
                 .and_then(|k| k.checked_sub(1))
@@ -4751,7 +4765,7 @@ impl<S: Storage> Connection<S> {
         base_src: usize,
         enclosing: &[crate::query::ScopeGroup],
     ) -> Result<(AVec<AVec<RExpr>>, CompKeys), S::Error> {
-        use crate::query::{ScopeGroup, has_agg, resolve_scoped};
+        use crate::query::{ScopeGroup, no_agg, resolve_scoped};
         let cur = ScopeGroup::new(AVec::new(), AVec::new(), base_src);
         let mut planner = self.sub_planner(arena);
         let mut rows_r: AVec<AVec<RExpr>> = AVec::new();
@@ -4779,10 +4793,8 @@ impl<S: Storage> Connection<S> {
             }
             for e in r.iter() {
                 let re = resolve_scoped::<S::Error>(e, arena, &cur, enclosing, &mut planner)?;
-                if has_agg(&re) {
-                    // (The pin runs a lone row that aggregates.)
-                    return Err(agg_unsupported(arena, e, &[], true));
-                }
+                // (The pin runs a lone row that aggregates.)
+                no_agg(arena, e, &re, true)?;
                 rr.push(re);
             }
             #[cfg(feature = "window")]
@@ -4983,7 +4995,7 @@ impl<S: Storage> Connection<S> {
         offsets: AVec<usize>,
         items: &AVec<SelectItem>,
     ) -> Result<AVec<RExpr>, S::Error> {
-        use crate::query::{has_agg, resolve_scoped};
+        use crate::query::resolve_plain;
         let mut cur = crate::query::ScopeGroup::new(sources, offsets, 0);
         cur.agg_owner = false;
         // The pin's RETURNING row is no schema object: `main.t.col`
@@ -5020,10 +5032,7 @@ impl<S: Storage> Connection<S> {
                     });
                 }
                 SelectItem::Expr(e, _, _) => {
-                    let r = resolve_scoped::<S::Error>(e, arena, &cur, &[], &mut planner)?;
-                    if has_agg(&r) {
-                        return Err(agg_unsupported(arena, e, &[], false));
-                    }
+                    let r = resolve_plain::<S::Error>(e, arena, &cur, &[], &mut planner)?;
                     out.push(r);
                 }
             }
@@ -5050,7 +5059,7 @@ impl<S: Storage> Connection<S> {
         tname: &[u8],
         upsert: &crate::sql::Upsert,
     ) -> Result<UpsertPlan, S::Error> {
-        use crate::query::{ScopeGroup, SourceDesc, has_agg, resolve_scoped};
+        use crate::query::{ScopeGroup, SourceDesc, resolve_plain};
         #[cfg_attr(not(feature = "expr_index"), allow(unused_variables))]
         let target_pred = match &upsert.target_filter {
             // Oracle behaviour, probed in v0.7 (pinned 3.54.1):
@@ -5064,10 +5073,7 @@ impl<S: Storage> Connection<S> {
                 let (sources, offsets) = self.single_source(t, tname);
                 let cur = ScopeGroup::new(sources, offsets, 0);
                 let mut planner = self.sub_planner(arena);
-                let r = resolve_scoped::<S::Error>(tf, arena, &cur, &[], &mut planner)?;
-                if has_agg(&r) {
-                    return Err(agg_unsupported(arena, tf, &[], false));
-                }
+                let r = resolve_plain::<S::Error>(tf, arena, &cur, &[], &mut planner)?;
                 Some(r)
             }
             None => None,
@@ -5188,31 +5194,25 @@ impl<S: Storage> Connection<S> {
                             Nm(handle_bytes(arena, *colname))
                         ));
                     }
-                    let r = resolve_scoped::<S::Error>(
+                    let r = resolve_plain::<S::Error>(
                         e,
                         arena,
                         &cur,
                         enclosing.as_slice(),
                         &mut planner,
                     )?;
-                    if has_agg(&r) {
-                        return Err(agg_unsupported(arena, e, &[], false));
-                    }
                     sets.push((target, r));
                 }
                 let filter = match ufilter {
                     None => None,
                     Some(e) => {
-                        let r = resolve_scoped::<S::Error>(
+                        let r = resolve_plain::<S::Error>(
                             e,
                             arena,
                             &cur,
                             enclosing.as_slice(),
                             &mut planner,
                         )?;
-                        if has_agg(&r) {
-                            return Err(agg_unsupported(arena, e, &[], false));
-                        }
                         Some(r)
                     }
                 };
@@ -5250,7 +5250,7 @@ impl<S: Storage> Connection<S> {
         returning: &AVec<SelectItem>,
         #[cfg(feature = "sql")] indexed: Option<crate::sql::IndexHint>,
     ) -> Result<Plan, S::Error> {
-        use crate::query::{has_agg, resolve_scoped};
+        use crate::query::resolve_plain;
         #[cfg(not(feature = "sql"))]
         let _ = returning;
         let tname = handle_bytes(arena, *table);
@@ -5341,19 +5341,49 @@ impl<S: Storage> Connection<S> {
                     Nm(handle_bytes(arena, *colname))
                 ));
             }
-            let r = resolve_scoped::<S::Error>(e, arena, &cur, &[], &mut planner)?;
-            if has_agg(&r) {
-                return Err(agg_unsupported(arena, e, &[], false));
+            let r = resolve_plain::<S::Error>(e, arena, &cur, &[], &mut planner);
+            // A FROM clause's rows may aggregate, or be a window's
+            // (`update_agg`).
+            #[cfg(feature = "nested_from")]
+            let of_rows = match &r {
+                Err(Error::Schema {
+                    kind: SchemaKind::MisusedAggregate,
+                }) => true,
+                #[cfg(feature = "window")]
+                Err(Error::Schema {
+                    kind: SchemaKind::MisusedWindow,
+                }) => true,
+                _ => false,
+            };
+            #[cfg(feature = "nested_from")]
+            if of_rows && !from.is_empty() {
+                let u = update_agg::Parts {
+                    table,
+                    alias,
+                    conflict,
+                    assignments,
+                    from,
+                    filter,
+                    returning,
+                    indexed,
+                };
+                return self.plan_update_agg(arena, t, &u);
             }
+            let r = r?;
             sets.push((target, r));
         }
         let filter = match filter {
             None => hoisted,
             Some(e) => {
-                let r = resolve_scoped::<S::Error>(e, arena, &cur, &[], &mut planner)?;
-                if has_agg(&r) {
-                    return Err(agg_unsupported(arena, e, &[], false));
-                }
+                let r = crate::query::resolve_where::<S::Error>(
+                    e,
+                    arena,
+                    &cur,
+                    &[],
+                    false,
+                    &mut planner,
+                )?;
+                crate::query::no_agg(arena, e, &r, false)?;
                 Some(and_expr(hoisted, r))
             }
         };
@@ -5448,8 +5478,9 @@ impl<S: Storage> Connection<S> {
         let mut indexes = self.write_index_plans(arena, tname)?;
         #[cfg(all(feature = "indexes", feature = "sql"))]
         resolve_index_conflicts(&mut indexes, stmt);
+        // (Its rows are the table's, whatever the target is called.)
         #[cfg(feature = "sql")]
-        let returning_r = self.plan_returning(arena, t, qualifier, returning)?;
+        let returning_r = self.plan_returning(arena, t, tname, returning)?;
         #[cfg(feature = "expr_index")]
         let access = self.plan_write_access(
             arena,
@@ -5491,6 +5522,8 @@ impl<S: Storage> Connection<S> {
             from_sources: from_plans,
             #[cfg(feature = "planner")]
             from_join,
+            #[cfg(feature = "nested_from")]
+            agg_from: false,
             #[cfg(feature = "sql")]
             returning: returning_r,
             #[cfg(feature = "indexes")]
@@ -5713,29 +5746,38 @@ impl<S: Storage> Connection<S> {
         &self,
         arena: &Arena,
         table: &crate::arena::ABytes,
+        #[cfg(feature = "sql")] alias: Option<crate::arena::ABytes>,
         filter: &Option<Expr>,
         returning: &AVec<SelectItem>,
         #[cfg(feature = "sql")] indexed: Option<crate::sql::IndexHint>,
     ) -> Result<Plan, S::Error> {
-        use crate::query::{has_agg, resolve_scoped};
         #[cfg(not(feature = "sql"))]
         let _ = returning;
         let tname = handle_bytes(arena, *table);
+        #[cfg(feature = "sql")]
+        let qualifier = alias.map_or(tname, |a| handle_bytes(arena, a));
+        #[cfg(not(feature = "sql"))]
+        let qualifier = tname;
         let t = self.write_table(arena, table)?;
         #[cfg(feature = "sql")]
         #[allow(unused_variables)]
         let hint = self.index_hint(arena, t, indexed)?;
-        let (sources, offsets) = self.single_source(t, tname);
+        let (sources, offsets) = self.single_source(t, qualifier);
         let cur = crate::query::ScopeGroup::new(sources, offsets, 0);
         let mut planner = self.sub_planner(arena);
         #[cfg_attr(not(feature = "planner"), allow(unused_mut))]
         let mut filter = match filter {
             None => None,
             Some(e) => {
-                let r = resolve_scoped::<S::Error>(e, arena, &cur, &[], &mut planner)?;
-                if has_agg(&r) {
-                    return Err(agg_unsupported(arena, e, &[], false));
-                }
+                let r = crate::query::resolve_where::<S::Error>(
+                    e,
+                    arena,
+                    &cur,
+                    &[],
+                    false,
+                    &mut planner,
+                )?;
+                crate::query::no_agg(arena, e, &r, false)?;
                 Some(r)
             }
         };
@@ -6391,13 +6433,20 @@ impl<S: Storage> Connection<S> {
         let mut filter = match &stmt.filter {
             None => hoisted,
             Some(e) => {
-                let r = resolve_scoped::<S::Error>(e, arena, &cur, enclosing, &mut planner)?;
+                let r = crate::query::resolve_where::<S::Error>(
+                    e,
+                    arena,
+                    &cur,
+                    enclosing,
+                    true,
+                    &mut planner,
+                )?;
                 // None of this query's aggregates, and none of an
                 // enclosing query's unless this query aggregates
                 // (v0.16: the pin's "misuse of aggregate").
                 let aggregates =
                     !stmt.group_by.is_empty() || items.iter().any(crate::query::has_result_agg);
-                if crate::query::where_agg(&r, aggregates) {
+                if self.coded() && crate::query::where_agg(&r, aggregates) {
                     return Err(crate::query::agg_misuse(
                         arena,
                         e,
@@ -6666,16 +6715,21 @@ impl<S: Storage> Connection<S> {
         // is no misuse either (v0.17 fix: hipp sorted the one row,
         // and failed on a term that errors or aggregates).
         let free = sources.is_empty() && !has_agg && stmt.compound.is_empty();
-        if !has_agg && !free && order_by.iter().any(|(e, _)| crate::query::has_agg(e)) {
+        if self.coded()
+            && !has_agg
+            && !free
+            && order_by.iter().any(|(e, _)| crate::query::has_agg(e))
+        {
             return Err(misused_agg(arena, stmt));
         }
         // An aggregate inside another's arguments (`sum(max(a))`,
         // or one of this query's inside a subquery argument).
-        if items.iter().any(crate::query::has_nested_agg)
-            || having.as_ref().is_some_and(crate::query::has_nested_agg)
-            || order_by
+        if self.coded()
+            && items
                 .iter()
-                .any(|(e, _)| crate::query::has_nested_agg(e))
+                .chain(having.iter())
+                .chain(order_by.iter().map(|(e, _)| e))
+                .any(crate::query::has_nested_agg)
         {
             return Err(misused_agg(arena, stmt));
         }
@@ -7822,8 +7876,8 @@ impl<S: Storage> Connection<S> {
                 };
                 #[cfg(not(feature = "error_text"))]
                 let r = resolve_scoped::<S::Error>(on, arena, cur, enclosing, &mut *planner)?;
-                if has_agg(&r) {
-                    let e = agg_unsupported(arena, on, &[], false);
+                if self.coded() && has_agg(&r) {
+                    let e = crate::query::agg_misuse(arena, on, &[], false);
                     #[cfg(feature = "error_text")]
                     self.env.notes.unplace();
                     return Err(e);
@@ -7865,10 +7919,22 @@ impl<S: Storage> Connection<S> {
         let empty = crate::query::ScopeGroup::new(AVec::new(), AVec::new(), 0);
         let mut planner = self.sub_planner(arena);
         let r = crate::query::resolve_scoped::<S::Error>(e, arena, &empty, &[], &mut planner)?;
-        if crate::query::has_agg(&r) {
+        if self.coded() && crate::query::has_agg(&r) {
             return Err(crate::query::agg_misuse(arena, e, &[], false));
         }
         Ok(Some(r))
+    }
+
+    /// Whether the statement being planned will be coded: one ALTER
+    /// TABLE only reads the names of may hold a misused aggregate (the
+    /// pin's resolver, `IN_RENAME_OBJECT`).
+    #[cfg(feature = "query")]
+    #[inline]
+    fn coded(&self) -> bool {
+        #[cfg(feature = "sql")]
+        return !self.uncoded.get();
+        #[cfg(not(feature = "sql"))]
+        true
     }
 
     /// The v0.3 planner seam for `WHERE <col> = <literal>` on a
@@ -8710,22 +8776,6 @@ fn nth_term<E>(r: &Result<RExpr, E>, arena: &Arena, k: usize, clause: &str, widt
             crate::error::Nth(k + 1)
         );
     }
-}
-
-/// `Unsupported` for an aggregate call in `e`, where the pin allows
-/// none (`query::agg_misuse`).
-#[cfg(feature = "query")]
-#[inline(always)]
-#[cfg_attr(not(feature = "error_text"), allow(unused_variables))]
-fn agg_unsupported<E>(
-    arena: &Arena,
-    e: &Expr,
-    items: &[crate::sql::SelectItem],
-    coded: bool,
-) -> Error<E> {
-    #[cfg(feature = "error_text")]
-    crate::query::note_misuse(arena, crate::error::Key::Unsupported, e, items, coded);
-    Error::Unsupported
 }
 
 /// `MisusedAggregate` for `stmt`: an aggregate in another's arguments,

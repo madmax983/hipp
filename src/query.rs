@@ -2455,6 +2455,102 @@ pub fn resolve_scoped<E>(
     Ok(r)
 }
 
+/// `resolve_scoped` for a WHERE clause: the terms that bound the rowid
+/// are its seek, which compares integers, so the pin codes no comparison
+/// and looks no collation up (`WHERE rowid = 1 COLLATE bogus`;
+/// `planner`, without which that is an unknown collation's error).
+/// `select` is a SELECT's clause, where one term beside others gives its
+/// value to the rest (`propagateConstants`, which does look up).
+#[cfg(feature = "planner")]
+pub fn resolve_where<E>(
+    expr: &Expr,
+    arena: &Arena,
+    cur: &ScopeGroup,
+    enclosing: &[ScopeGroup],
+    select: bool,
+    planner: SubPlanner<'_, E>,
+) -> Result<RExpr, E> {
+    let r = resolve_node::<E>(expr, arena, cur, enclosing, planner)?;
+    let alone = !select || !matches!(r, RExpr::Binary(BinOp::And, ..));
+    let mut seen = 0;
+    if where_misses(&r, alone, 0, &mut seen) || (seen > 4 && where_misses(&r, alone, 3, &mut 0)) {
+        late::<E>(SchemaKind::UnknownCollation, cur, enclosing)?;
+    }
+    Ok(r)
+}
+
+/// `resolve_scoped`.
+#[cfg(not(feature = "planner"))]
+#[inline]
+pub fn resolve_where<E>(
+    expr: &Expr,
+    arena: &Arena,
+    cur: &ScopeGroup,
+    enclosing: &[ScopeGroup],
+    _select: bool,
+    planner: SubPlanner<'_, E>,
+) -> Result<RExpr, E> {
+    resolve_scoped::<E>(expr, arena, cur, enclosing, planner)
+}
+
+/// `coll_misses` over a WHERE clause's terms, less the rowid's bounds
+/// (`resolve_where`). `seen` holds the bounds found: 1 lower, 2 upper,
+/// 4 equal; the pin seeks by the first of each, and by no other beside an
+/// equality (`skip`: the bounds to leave out).
+#[cfg(feature = "planner")]
+fn where_misses(e: &RExpr, alone: bool, skip: u8, seen: &mut u8) -> bool {
+    if let RExpr::Binary(BinOp::And, a, b) = e {
+        let a = where_misses(a, alone, skip, seen);
+        return where_misses(b, alone, skip, seen) || a;
+    }
+    let (x, bound) = match e {
+        RExpr::Binary(op, x, v) if is_constant(v) && !coll_misses(v) => (
+            x,
+            match op {
+                BinOp::Eq | BinOp::Is => 4,
+                BinOp::Gt | BinOp::Ge => 1,
+                BinOp::Lt | BinOp::Le => 2,
+                _ => 0,
+            },
+        ),
+        RExpr::Between(x, a, b, _) if is_constant(a) && is_constant(b) => (x, 3),
+        _ => return coll_misses(e),
+    };
+    let mut x = &**x;
+    while let RExpr::Collate(y, _) = x {
+        x = y;
+    }
+    let seek = bound & !skip != 0 && matches!(x, RExpr::Rowid(_)) && *seen & (bound | 4) == 0;
+    *seen |= if seek { bound } else { 0 };
+    let shared = !alone && matches!(e, RExpr::Binary(BinOp::Eq, ..));
+    (!seek || shared) && coll_misses(e)
+}
+
+/// `resolve_scoped` where no aggregate of the query's own may stand: a
+/// value or condition of a write, an ON clause, an operand of ATTACH
+/// ("misuse of aggregate" on the pin).
+#[inline(never)]
+pub fn resolve_plain<E>(
+    expr: &Expr,
+    arena: &Arena,
+    cur: &ScopeGroup,
+    enclosing: &[ScopeGroup],
+    planner: SubPlanner<'_, E>,
+) -> Result<RExpr, E> {
+    let r = resolve_scoped::<E>(expr, arena, cur, enclosing, planner)?;
+    no_agg(arena, expr, &r, false)?;
+    Ok(r)
+}
+
+/// The error of an aggregate of the query's own in `r`, which `expr`
+/// resolved to (`resolve_plain`; `coded`: as in `agg_misuse`).
+pub fn no_agg<E>(arena: &Arena, expr: &Expr, r: &RExpr, coded: bool) -> Result<(), E> {
+    if has_agg(r) {
+        return Err(agg_misuse(arena, expr, &[], coded));
+    }
+    Ok(())
+}
+
 /// `resolve_scoped` with no collation looked up and no enclosing
 /// scope (v0.17 review fix, `sql`): a CHECK, whose collations are
 /// looked up only by the writes that code it (`TableRules::coded`).
@@ -3931,7 +4027,7 @@ enum Misuse {
 /// The name of the aggregate `e` itself calls (not a window call, nor
 /// the scalar `min` / `max` of several arguments).
 #[cfg(feature = "error_text")]
-fn agg_call(e: &Expr, arena: &Arena) -> Option<crate::arena::ABytes> {
+pub(crate) fn agg_call(e: &Expr, arena: &Arena) -> Option<crate::arena::ABytes> {
     let Expr::Func {
         name, args, clause, ..
     } = e
