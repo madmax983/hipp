@@ -524,10 +524,22 @@ async fn attach(db: &mut Db) {
             "DELETE FROM archive.old_sales WHERE region = 'east'",
             "UPDATE sales SET amount = 0 WHERE region = 'east'",
             "COMMIT",
-            "DETACH archive",
+            "CREATE TABLE stock (item UNIQUE, n)",
+            "INSERT INTO stock VALUES ('nut', 5), ('bolt', 7), ('cog', 9)",
+            "DELETE FROM stock WHERE item = 'nut'",
+            "CREATE TABLE archive.stock (item UNIQUE, n)",
+            "INSERT INTO archive.stock SELECT * FROM main.stock",
         ],
     )
     .await;
+    // A whole table copied across keeps its rowids.
+    check(
+        db,
+        "SELECT rowid, item FROM archive.stock ORDER BY rowid",
+        &["2|bolt", "3|cog"],
+    )
+    .await;
+    exec_all(db, &["DETACH archive"]).await;
     // The attached database is a SQLite file of its own.
     let image = files.borrow()[&b"archive.db"[..]].snapshot();
     let mut other = Connection::open(MemStorage::from_bytes(image), Config::default())

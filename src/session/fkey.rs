@@ -94,6 +94,9 @@ pub(super) struct FkState {
     /// DROP TABLE's DELETE is about to load its triggers: it fires
     /// none (the pin's `disableTriggers`).
     pub silent: bool,
+    /// The INSERT the TEMP database is fed copies a whole table without a
+    /// check of its foreign keys (`xfer::Rowwise::Free`).
+    pub free: bool,
     /// The pin's `isSetNullAction` quirk (see `Sim`): the keys the
     /// top-level write does not look up for its new rows.
     top: Skip,
@@ -393,6 +396,13 @@ impl<S: Storage> Connection<S> {
                 Ok(AVec::new())
             }
         }
+    }
+
+    /// Whether `t` has foreign keys of its own (one whose text hipp cannot
+    /// read counts).
+    pub(super) fn has_fkeys(&self, t: &crate::schema::TableDef) -> bool {
+        let sc = Arena::new(Scope::Statement, 0, 1 << 20).with_functions(&self.env.notes);
+        self.fk_clauses(t, &sc).map_or(true, |f| !f.is_empty())
     }
 
     /// The pin's `sqlite3FkLocateIndex`: the parent key of `f`
@@ -1251,7 +1261,14 @@ impl<S: Storage> Connection<S> {
                     || insert_plan_multi(plan)
                     || self.in_program()
                     || self.upsert_multi(plan, name.as_slice(), arena);
-                self.fk_target(name.as_slice(), Event::Insert, multi, false, arena)?;
+                // (A copy of a whole table that need not find this one
+                // empty checks no key, so an unusable one is no error.)
+                let free = !trig
+                    && (self.fk_free(plan)
+                        || self.copy_plan(body, plan, arena).is_some_and(|x| !x.empty));
+                if !free {
+                    self.fk_target(name.as_slice(), Event::Insert, multi, false, arena)?;
+                }
                 if insert_replaces(plan) {
                     todo.push((name, None));
                 }

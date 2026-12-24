@@ -318,7 +318,7 @@ enum Ask {
 /// Main's answer to it.
 enum Answer<E> {
     Step(HostDone, Result<Option<OwnedValue>, E>),
-    Read(Result<super::super::attach::Rows, E>),
+    Read(Result<super::super::temp::Rows, E>),
 }
 
 /// What that statement left on main.
@@ -1243,7 +1243,7 @@ impl<S: Storage> Connection<S> {
         &mut self,
         db: u8,
         name: AVec<u8>,
-    ) -> Result<super::super::attach::Rows, S::Error> {
+    ) -> Result<super::super::temp::Rows, S::Error> {
         if self.host.is_some() {
             return match self.host_temp(Ask::Read(db, name)).await? {
                 Answer::Read(r) => r,
