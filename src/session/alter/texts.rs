@@ -587,6 +587,8 @@ impl Texts {
 
     /// `row`'s text, now `sql`, must still resolve after `op`.
     async fn check_after<E>(&mut self, row: &Row, sql: &[u8], op: &AlterOp) -> Result<(), E> {
+        #[cfg(not(feature = "error_text"))]
+        let _ = op;
         if self.legacy {
             return Ok(());
         }

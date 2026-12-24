@@ -796,9 +796,9 @@ justify_over = 32768
 # Justified in STATUS.md.
 # +208 B (v0.17, #65): parameters in a table-valued function's arguments
 # are bound (they read as NULL); a failed ATTACH names the file.
-# Merged (13 parity PRs, #109 to #125): measured 1,473,600,
-# +269,692 B on main. Justified in STATUS.md.
-ratchet = 1473600
+# Merged (13 parity PRs, #109 to #125): measured 1,473,944,
+# +270,036 B on main. Justified in STATUS.md.
+ratchet = 1473944
 # (1.5 MiB since 2026-12-23, 1.25 MiB before: ADR 0004.)
 budget = 1572864
 statics_budget = 8192

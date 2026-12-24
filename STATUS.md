@@ -40,7 +40,7 @@ the combination needed.
   the read lock, which is then given back.
 
 **Size.** Against main: tiny -156 B, full -15,004 B, max -7,416 B, xl
-+269,692 B (1,203,908 to 1,473,600; budget 1.5 MiB, ADR 0004).
++270,036 B (1,203,908 to 1,473,944; budget 1.5 MiB, ADR 0004).
 Justification for xl: eight new leaves, each justified in its own entry:
 `fts4` (110,808 B), `error_text` (48,652 B), `locking` (42,700 B),
 `pragma_tables`, `pragma_settings`, `attach_index`, `json_constraints` and
