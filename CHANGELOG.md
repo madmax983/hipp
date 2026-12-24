@@ -416,6 +416,15 @@ Statements that were refused and now run:
   view, and a TEMP write that fails on a deferred foreign key returns its
   `RETURNING` rows first.
 
+### GROUP BY and ORDER BY over `A UNION B UNION ALL C` in FROM
+
+- A FROM subquery, view or CTE whose UNION, INTERSECT or EXCEPT is followed
+  by a UNION ALL was taken to be sorted. `GROUP BY` over it returned the same
+  group twice, and `ORDER BY` returned rows out of order (and the wrong ones
+  under a LIMIT). It is sorted now, as in SQLite.
+- In such a compound, a SELECT after the last UNION, INTERSECT or EXCEPT
+  keeps the ORDER BY of its own FROM subquery, as in SQLite.
+
 ### TEMP triggers on main tables (issue #57, first part)
 
 - New leaf feature `temp_triggers` (in `xl`, the default profile; it does

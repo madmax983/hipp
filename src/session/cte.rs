@@ -791,12 +791,18 @@ impl Expander<'_> {
         let mut head = outer_of(s, n == 0, n > 0, self.arena);
         head.limit |= implicit && n == 0;
         // A compound's cores run under its ORDER BY, or the merge key
-        // of an operator other than UNION ALL (`multiSelectOrderBy`).
-        let merged = !s.order_by.is_empty()
-            || s.compound
+        // of an operator other than UNION ALL (`multiSelectOrderBy`):
+        // the first `merged` of them. Cores a trailing UNION ALL adds
+        // run after that merge, on their own.
+        let merged = if s.order_by.is_empty() {
+            s.compound
                 .iter()
-                .any(|(op, _)| *op != crate::sql::CompoundOp::UnionAll);
-        head.omit |= n > 0 && merged && !core_win(s) && !order_reqd(s, self.arena);
+                .rposition(|(op, _)| *op != crate::sql::CompoundOp::UnionAll)
+                .map_or(0, |i| i + 2)
+        } else {
+            n + 1
+        };
+        head.omit |= n > 0 && merged > 0 && !core_win(s) && !order_reqd(s, self.arena);
         let pre = core::mem::take(&mut self.precounted);
         // (A view copy's cores are numbered right to left, as the pin's
         // walker meets them.)
@@ -814,7 +820,7 @@ impl Expander<'_> {
                 break;
             };
             let mut o = outer_of(c, false, true, self.arena);
-            o.omit |= merged && !core_win(c) && !order_reqd(c, self.arena);
+            o.omit |= k + 1 < merged && !core_win(c) && !order_reqd(c, self.arena);
             // The compound's ORDER BY / LIMIT belong to its last
             // SELECT, as in the pin's parse tree.
             if k + 1 == n {

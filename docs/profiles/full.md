@@ -191,6 +191,9 @@ sqlite> VALUES (1, 'one'), (2, 'two')
 sqlite> SELECT x FROM (SELECT 3 AS x UNION ALL SELECT 1 UNION ALL SELECT 2) ORDER BY x LIMIT 2
 1
 2
+sqlite> SELECT x, count(*) FROM (SELECT 1 AS x UNION SELECT 5 UNION ALL SELECT 1) GROUP BY x
+1|2
+5|1
 ```
 
 Result-column aliases work in WHERE, GROUP BY, HAVING and ORDER BY, as on
