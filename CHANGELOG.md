@@ -5,6 +5,16 @@ All notable changes to hipp. Versions follow the milestones in
 
 ## Unreleased (0.17)
 
+### RIGHT and FULL JOINs find rows by key
+
+- With `planner`, a query with a RIGHT or FULL JOIN no longer compares
+  every pair of rows. Each source's rows are found by the column its ON or
+  USING clause compares, with or without an index on it. On
+  `examples/bolt_reconcile` (new) this runs 89.0% / 94.3% / 96.9% fewer
+  instructions at n = 200 / 400 / 800, and the cost now grows with n, not
+  n². Rows, their order and errors are unchanged. A query that joins only
+  through its WHERE clause still compares every pair.
+
 ### Custom SQL functions from C (issue #67, ADR 0013)
 
 - `hipp-capi`: `sqlite3_create_function()`, `_v2()` and `16()`,
