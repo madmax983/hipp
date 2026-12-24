@@ -44,7 +44,7 @@ indexes, WITHOUT ROWID tables, one to three TEMP triggers that write any
 of them) none gave other rows than the pin, where 36 of the first 300 did
 before; 13 plans differ, all the join planner's choice.
 
-**Size.** tiny +0, full +0, max +56 B, xl +12,424 B.
+**Size.** tiny +0, full +0, max +24 B, xl +12,416 B.
 
 **Honest gaps.**
 - `max` (no `temp_triggers`) still refuses these functions in such writes,

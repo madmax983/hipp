@@ -5611,6 +5611,9 @@ pub(crate) fn plan_subs_reading(p: &SubPlan, root: u32, out: &mut AVec<usize>) {
             match &s.derived {
                 Some(d) => plan_subs_reading(d, root, out),
                 None if s.rec != 0 => {}
+                // (Another database's table may have the same root.)
+                #[cfg(feature = "attach")]
+                None if s.ext != 0 => {}
                 None => direct |= s.root == root,
             }
             if let Some(on) = &s.on {

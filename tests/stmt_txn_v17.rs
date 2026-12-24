@@ -959,9 +959,8 @@ CREATE TEMP TABLE o(v);
 /// A table-valued pragma function (or dbstat) in a statement that
 /// names an attached table is answered by the database the pin finds
 /// its object in: main runs a query that reads one main answers, and
-/// an attached write whose function another database answers is
-/// refused, not answered from the attached file (review fix: such a
-/// write copied the attached `m`'s columns, a query read them).
+/// an attached write asks main for it. A view that reads one needs
+/// `trusted_schema`, which the pin's shell turns off.
 #[test]
 fn pragma_functions_beside_attached_tables() {
     let q = "
@@ -991,21 +990,24 @@ fn pragma_functions_beside_attached_tables() {
         UPDATE aux.m SET zz = (SELECT count(*) FROM m);
         SELECT * FROM aux.m;
         CREATE VIEW pv AS SELECT name FROM pragma_table_info('m');
+        PRAGMA trusted_schema = OFF;
         INSERT INTO aux.o SELECT name FROM pv;
-        SELECT count(*) FROM aux.o;
+        PRAGMA trusted_schema = ON;
+        INSERT INTO aux.o SELECT name FROM pv;
+        SELECT * FROM aux.o;
     ";
     let mut s = lines(FN_SETUP);
     s.extend(lines(q));
     same("fnatt", &s);
 }
 
-/// The refusals the routing keeps (the pin answers them): an attached
-/// write reading a pragma function or dbstat that main (or TEMP)
-/// answers fails, and writes nothing.
+/// An attached write reading a pragma function or dbstat that main (or
+/// TEMP) answers: the pin's rows with `temp_triggers`; without it, it
+/// fails and writes nothing.
 #[test]
-fn pragma_functions_in_attached_writes_refused() {
+fn pragma_functions_in_attached_writes() {
     let mut s = lines(FN_SETUP);
-    let refused = lines(
+    let writes = lines(
         "INSERT INTO aux.o SELECT name FROM pragma_table_info('m');
          INSERT INTO aux.o SELECT name FROM main.pragma_table_info('m');
          INSERT INTO aux.o SELECT name FROM pragma_table_info('m', 'main');
@@ -1018,14 +1020,20 @@ fn pragma_functions_in_attached_writes_refused() {
          WITH c AS (SELECT name FROM pragma_table_info('m')) INSERT INTO aux.o SELECT * FROM c",
     );
     let n = s.len();
-    s.extend(refused.iter().cloned());
+    s.extend(writes.iter().cloned());
     s.push("SELECT count(*) FROM aux.o".to_string());
+    if cfg!(feature = "temp_triggers") {
+        s.push("SELECT * FROM aux.o".to_string());
+        s.push("SELECT * FROM aux.x".to_string());
+        same("fnref", &s);
+        return;
+    }
     let (h, o) = answers("fnref", &s);
-    for i in n..n + refused.len() {
+    for i in n..n + writes.len() {
         assert_eq!(h[i], vec!["!".to_string()], "{}", s[i]);
         assert!(!o[i].contains(&"!".to_string()), "pin answers {}", s[i]);
     }
-    assert_eq!(h[n + refused.len()], vec!["0".to_string()]);
+    assert_eq!(h[n + writes.len()], vec!["0".to_string()]);
 }
 
 const IN_SETUP: &str = "

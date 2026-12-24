@@ -6,7 +6,7 @@ hipp = { git = "https://github.com/madmax983/hipp" }   # default features: std +
 hipp = { git = "https://github.com/madmax983/hipp", default-features = false, features = ["xl"] }
 ```
 
-**Budget:** 1.5 MiB of code on thumbv7em (ratchet 1,488,320 B). `no_std`.
+**Budget:** 1.5 MiB of code on thumbv7em (ratchet 1,488,312 B). `no_std`.
 It is the default profile.
 **Example:** [`examples/xl.rs`](../../examples/xl.rs).
 
