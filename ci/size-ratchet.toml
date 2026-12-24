@@ -255,7 +255,9 @@ justify_over = 4096
 # +176 B (v0.17, rest of #54): `REINDEX nosuch.x` names the unknown
 # database's error; the rest is codegen around sites whose texts
 # compile out without `error_text`.
-ratchet = 508312
+# +112 B (v0.17, #65): parameters in a table-valued function's arguments
+# are bound (they read as NULL).
+ratchet = 508424
 budget = 524288
 statics_budget = 8192
 justify_over = 16384
@@ -520,7 +522,9 @@ justify_over = 16384
 # database is refused rather than stored (the ATTACH router now tells
 # which database a statement names), an FTS5 NEAR distance given as a
 # string is an error; codegen around the compiled-out texts.
-ratchet = 1033368
+# +168 B (v0.17, #65): parameters in a table-valued function's arguments
+# are bound (they read as NULL); a failed ATTACH names the file.
+ratchet = 1033536
 budget = 1048576
 statics_budget = 8192
 justify_over = 32768
@@ -772,7 +776,9 @@ justify_over = 32768
 # and offset for every error (over 200 format strings and their calls,
 # the FTS5 and ALTER wordings, offsets in routed statements).
 # Justified in STATUS.md.
-ratchet = 1434068
+# +208 B (v0.17, #65): parameters in a table-valued function's arguments
+# are bound (they read as NULL); a failed ATTACH names the file.
+ratchet = 1434276
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768

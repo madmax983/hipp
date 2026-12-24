@@ -113,6 +113,8 @@ mod alter;
 #[cfg(feature = "attach")]
 mod attach;
 #[cfg(feature = "sql")]
+mod backup;
+#[cfg(feature = "sql")]
 mod colnames;
 #[cfg(feature = "sql")]
 mod cte;
@@ -1917,7 +1919,14 @@ impl<S: Storage> Connection<S> {
     /// ([`Error::message_in`] over the statement's text).
     #[cfg(feature = "sql")]
     pub fn error_message(&self) -> alloc::string::String {
-        self.env.notes.message()
+        let m = self.env.notes.message();
+        // (The text of the default limit: `set_depth_limits` moves it.)
+        match m.strip_suffix("(maximum depth 1000)") {
+            Some(head) if head == "Expression tree is too large " => {
+                alloc::format!("{head}(maximum depth {})", self.cfg.max_expr_depth)
+            }
+            _ => m,
+        }
     }
 
     /// The byte offset in the prepared SQL that the pin's

@@ -1030,7 +1030,8 @@ mod file_storage {
 
         /// Open an existing file for reading only (v0.17, #67): it is
         /// never created, and a statement that writes to it fails with
-        /// `SQLITE_READONLY` before it starts.
+        /// `SQLITE_READONLY` before it starts. So do the files it attaches; its
+        /// TEMP tables can be written.
         ///
         /// # Errors
         ///
@@ -1210,7 +1211,12 @@ mod file_storage {
                     };
                     #[cfg(not(unix))]
                     let path = PathBuf::from(core::str::from_utf8(name).ok()?);
-                    FileStorage::open(path).ok()
+                    // (The files a read-only one attaches are read-only.)
+                    if self.read_only {
+                        FileStorage::open_read_only(path).ok()
+                    } else {
+                        FileStorage::open(path).ok()
+                    }
                 }
             }
         }

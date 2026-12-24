@@ -207,7 +207,7 @@ impl Store {
         let (f, read_only) = open_file(path, mode)?;
         let claim = Claim::new(path, read_only).ok_or(OpenError::Busy)?;
         Ok(Self {
-            medium: Medium::File(LazyFile::new(f)),
+            medium: Medium::File(LazyFile::new(f, read_only)),
             read_only,
             stop,
             _claim: Some(claim),

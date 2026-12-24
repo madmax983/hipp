@@ -334,6 +334,12 @@ impl Binder<'_> {
             if let Some(on) = &mut f.on {
                 self.expr::<E>(on)?;
             }
+            // A table-valued function's arguments (v0.17 fix: they
+            // stayed unbound, NULL).
+            #[cfg(feature = "sql")]
+            for x in f.args.iter_mut().flat_map(|a| a.as_mut_slice()) {
+                self.expr::<E>(x)?;
+            }
             if let Some(d) = &mut f.derived {
                 self.select::<E>(d)?;
             }

@@ -798,6 +798,32 @@ fn a_new_collation_holds_no_lock() {
     a.close();
 }
 
+/// A whole-database copy takes the locks it needs and gives them back,
+/// and starts from what another connection committed.
+#[test]
+fn a_copied_database_holds_no_lock() {
+    for mode in ["DELETE", "WAL"] {
+        let db = temp_db(&format!("locking-image-{mode}"));
+        let mut a = Hipp::open(&db);
+        a.run(&format!("PRAGMA journal_mode = {mode}; CREATE TABLE t(a)"));
+        let mut b = Hipp::open(&db);
+        let old = block_on(b.0.backup_image(b"main")).expect("image");
+        assert_eq!(a.run("INSERT INTO t VALUES(1)"), "", "{mode}");
+        let new = block_on(b.0.backup_image(b"main")).expect("image");
+        assert_ne!(old.as_slice(), new.as_slice(), "{mode}");
+        assert_eq!(a.run("BEGIN IMMEDIATE"), "");
+        assert!(block_on(b.0.restore_image(b"main", old.as_slice())).is_err());
+        assert_eq!(a.run("COMMIT; SELECT a FROM t"), "1", "{mode}");
+        block_on(b.0.restore_image(b"main", old.as_slice())).expect("restore");
+        assert_eq!(a.run("SELECT a FROM t"), "", "{mode}");
+        assert_eq!(a.run("INSERT INTO t VALUES(2)"), "", "{mode}");
+        block_on(b.0.restore_image(b"main", new.as_slice())).expect("restore");
+        assert_eq!(a.run("SELECT a FROM t"), "1", "{mode}");
+        b.close();
+        a.close();
+    }
+}
+
 /// A writer killed in the middle of a commit leaves a hot journal: the
 /// next connection, of either engine, rolls it back, and a live
 /// writer's journal is left alone.

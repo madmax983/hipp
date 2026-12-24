@@ -4,89 +4,49 @@
 //! CLI (3.54.1).
 //!
 //! Its first job is differential testing; demo surface second.
-//! Dot-commands (v0.17, the pin's text and errors; `shell`): `.bail`,
-//! `.changes`, `.databases`, `.dump` (with `--data-only`, `--nosys`,
-//! `--preserve-rowids`, `--newlines`), `.echo`, `.exit`, `.fullschema`,
-//! `.headers`, `.help`, `.indexes`, `.limit`, `.mode` (`list`, `csv`,
-//! `column`, `line`, `box`, `markdown`, `table`, `quote`, `json`,
-//! `tabs`, `insert`, `ascii`; `render`), `.nullvalue`, `.once`,
-//! `.open`, `.output`, `.parameter`, `.print`, `.quit`, `.read`,
-//! `.schema`, `.separator`, `.show`, `.tables`, `.timer`, `.width`.
-//! No line editing, no `.import`; the pin's other commands, modes and
-//! options are refused by name.
-//!
-//! The command line is the pin shell's (v0.17): `[OPTIONS]
-//! [FILENAME [SQL...]]`, the database `:memory:` when none is
-//! named and opened only when the input first needs it; of the
-//! options hipp takes `-help`, `-version`, the mode options (`-csv`,
-//! `-box`, ...), `-header` / `-noheader`, `-separator`, `-newline`,
-//! `-nullvalue`, `-cmd`, `-bail`, `-echo`, `-batch`, `-noinit` (each
-//! also as `--x`) and `--` / `-`, which end them, and it refuses the
-//! pin's others.
+//! The command line is the pin shell's (`options`), its dot-commands,
+//! prefixes and messages too (`shell`, with `files`, `import`,
+//! `output`, `testcase`, `trace`, `sha3` and `prompt` behind it), and
+//! its output modes (`mode`, `render`). What hipp has nothing behind
+//! (`.expert`, `.load`, `-vfs`, ...) is refused by name; the list is
+//! in `hipp-cli/README.md`. No line editing. The database is
+//! `:memory:` when none is named, and opened only when the input first
+//! needs it.
 //!
 //! Bound parameters (v0.16) work as in the oracle shell: every
 //! parameter of a statement is bound from the `.parameter set`
 //! table by its name (a nameless `?` by `?N`), NULL when the
 //! table has no such key.
 
+mod args;
+mod db;
+mod files;
 mod help;
+mod import;
 mod lazy;
+mod mode;
+mod options;
+mod output;
+mod prompt;
 mod render;
+mod scan;
+mod sha3;
 mod shell;
+mod store;
+mod term;
+mod testcase;
+mod trace;
 
-use std::io::{IsTerminal, Write};
+use std::io::Write;
 use std::process::ExitCode;
 
-use hipp::storage::block_on;
-use hipp::{Config, Connection, FileStorage, MemStorage, OwnedValue, SchemaKind, Step, Value};
+use args::{ArgError, Args, Fault, fail, integer_value, option_name};
+use hipp::{Config, Connection, OwnedValue, SchemaKind, Step, Value};
 
 /// The `.parameter` bindings (v0.16): the oracle shell's
 /// `temp.sqlite_parameters` table — key (the parameter's name as
 /// written, `?N` for a nameless `?`) to value, in key order.
 pub type Params = std::collections::BTreeMap<String, OwnedValue>;
-
-/// The open database: a file or `:memory:`.
-pub enum Db {
-    /// A file, written only once something is (`lazy::LazyFile`, v0.17).
-    File(Connection<lazy::LazyFile>),
-    Mem(Connection<MemStorage>),
-}
-
-fn open_db(path: &str) -> Result<Db, String> {
-    block_on(async {
-        if path == ":memory:" {
-            let mut conn = Connection::open(MemStorage::memory_db(), cli_config())
-                .await
-                .map_err(|e| format!("{e}"))?;
-            // (The pin's shell opens every database so.)
-            conn.set_trusted_schema(false);
-            Ok(Db::Mem(conn))
-        } else {
-            // (The pin shell's `open_db` message.)
-            let fs = FileStorage::open(std::path::Path::new(path)).map_err(|_| {
-                format!("unable to open database \"{path}\": unable to open database file")
-            })?;
-            let fs = lazy::LazyFile::new(fs);
-            let mut conn = Connection::open(fs, cli_config())
-                .await
-                .map_err(|e| format!("{e}"))?;
-            conn.set_trusted_schema(false);
-            Ok(Db::File(conn))
-        }
-    })
-}
-
-/// Close the database as the oracle shell does at exit and on
-/// `.open` (v0.16): in WAL mode the log is checkpointed and the
-/// `-wal` file removed (`Connection::close`).
-fn close_db(db: Db) -> Result<(), String> {
-    block_on(async {
-        match db {
-            Db::File(c) => c.close().await.map_err(|e| format!("{e}")),
-            Db::Mem(c) => c.close().await.map_err(|e| format!("{e}")),
-        }
-    })
-}
 
 /// The CLI's engine configuration: the defaults (under `std` they
 /// include the system clock and, with `datetime`, the process's
@@ -170,7 +130,7 @@ fn prefixed_text(sql: &[u8], db: &[u8]) -> Vec<u8> {
 async fn print_schema<S: hipp::Storage>(
     db: &mut Connection<S>,
     sel: &SchemaSel<'_>,
-    out: &mut dyn Write,
+    out: &mut Vec<Vec<u8>>,
     temp: bool,
     attached: Option<usize>,
 ) {
@@ -209,7 +169,7 @@ async fn print_schema<S: hipp::Storage>(
             // (`--indent` formats a NULL text as an empty one: the pin
             // prints a blank line for it.)
             if sel.indent {
-                let _ = out.write_all(b"\n");
+                out.push(Vec::new());
             }
             continue;
         };
@@ -218,13 +178,13 @@ async fn print_schema<S: hipp::Storage>(
             None if temp => temp_text(sql),
             None => sql.clone(),
         };
-        let shown = if sel.indent {
+        let mut shown = if sel.indent {
             pretty(&shown)
         } else {
             complete_sql(&shown)
         };
-        let _ = out.write_all(&shown);
-        let _ = out.write_all(b";\n");
+        shown.push(b';');
+        out.push(shown);
         // A virtual table (v0.16) gets the view comment too: its
         // declared columns, as the oracle shell lists them.
         let vtab = ty.as_slice() == b"table"
@@ -288,9 +248,9 @@ async fn print_schema<S: hipp::Storage>(
                 body[k] = b'*';
             }
         }
-        let _ = out.write_all(b"/* ");
-        let _ = out.write_all(&body);
-        let _ = out.write_all(b" */\n");
+        if let Some(shown) = out.last_mut() {
+            *shown = [shown.as_slice(), b"\n/* ", &body, b" */"].concat();
+        }
     }
 }
 
@@ -1067,6 +1027,8 @@ fn err_msg<S: hipp::Storage>(
     // (The connection knows where the pin places a named error, or that
     // it does not, and falls back to the error's own offset: v0.17, #54.)
     let off = db.error_offset();
+    // (A limit has none on the pin.)
+    let off = off.filter(|_| !m.contains("Expression tree is too large"));
     if let (Phase::Prepare, Some(off)) = (phase, off) {
         m.push_str(&error_context(rest, off));
     }
@@ -1116,6 +1078,29 @@ fn error_context(sql: &str, off: usize) -> String {
     }
 }
 
+/// What a parameter the `.parameter` table does not have is bound to
+/// (v0.17, #65: the pin's names for values that SQL has no literal for).
+fn named_value(name: &str, last_time: f64) -> OwnedValue {
+    let real = |r: f64| OwnedValue::from_value(Value::Real(r));
+    // (`_NAN` and `_INF` are LIKE patterns: any one character first.)
+    if name.len() == 4 && name[1..].eq_ignore_ascii_case("nan") {
+        real(f64::NAN)
+    } else if name.len() == 4 && name[1..].eq_ignore_ascii_case("inf") {
+        real(f64::INFINITY)
+    } else if let Some(n) = name.strip_prefix("$int_") {
+        let digits = n.strip_prefix('-').unwrap_or(n);
+        let end = digits.bytes().take_while(u8::is_ascii_digit).count();
+        let end = n.len() - digits.len() + end;
+        OwnedValue::from_value(Value::Integer(n[..end].parse().unwrap_or(0)))
+    } else if let Some(t) = name.strip_prefix("$text_") {
+        OwnedValue::from_value(Value::Text(t.as_bytes()))
+    } else if name == "$TIMER" {
+        real(last_time)
+    } else {
+        OwnedValue::from_value(Value::Null)
+    }
+}
+
 /// `run_statement`'s work: the error with the phase it failed in.
 async fn run_statement_inner<S: hipp::Storage>(
     db: &mut Connection<S>,
@@ -1128,7 +1113,7 @@ where
     let mut st = db.prepare(sql).await.map_err(|e| (Phase::Prepare, e))?;
     // `.eqp on` (v0.17, #65): the statement's query plan first, as the
     // pin's `shell_exec` shows it before binding and running it.
-    if io.eqp && st.is_explain() == 0 {
+    if io.modes.now.eqp && st.is_explain() == 0 {
         drop(st);
         let eqp = format!("EXPLAIN QUERY PLAN {sql}");
         if let Ok(mut q) = db.prepare(&eqp).await {
@@ -1145,19 +1130,45 @@ where
         }
         st = db.prepare(sql).await.map_err(|e| (Phase::Prepare, e))?;
     }
+    let trace = &io.trace;
+    let mut values: Vec<Vec<u8>> = Vec::new();
     // The oracle shell's `bind_prepared_stmt`: each parameter
     // from the `.parameter` table by name, else NULL.
     for i in 1..=st.parameter_count() {
         let key = st
             .parameter_name(i)
             .map_or_else(|| format!("?{i}"), str::to_string);
-        if let Some(v) = io.params.get(&key) {
-            st.bind_value(i, v.as_value())
-                .map_err(|e| (Phase::Prepare, e))?;
+        let own;
+        let v = match io.params.get(&key) {
+            Some(v) => v.as_value(),
+            None => {
+                own = named_value(&key, io.last_time);
+                own.as_value()
+            }
+        };
+        if trace.on() {
+            values.push(fmt_literal(v));
         }
+        st.bind_value(i, v).map_err(|e| (Phase::Prepare, e))?;
+    }
+    let traced = trace.on().then(|| {
+        let number = |name: &str| {
+            (1..=st.parameter_count())
+                .find(|i| st.parameter_name(*i) == Some(name))
+                .unwrap_or(0)
+        };
+        let value = |i: usize| {
+            let v = i.checked_sub(1).and_then(|i| values.get(i));
+            v.map_or("NULL".into(), |v| String::from_utf8_lossy(v).into_owned())
+        };
+        trace.text(sql, &number, &value)
+    });
+    let started = std::time::Instant::now();
+    if let Some(sql) = &traced {
+        io.trace.step(&mut io.out, sql, false);
     }
     // EXPLAIN QUERY PLAN (v0.16): the oracle shell's tree.
-    if st.is_explain() == 2 {
+    if st.is_explain() == 2 && io.modes.now.explain {
         let mut rows: Vec<(i64, i64, Vec<u8>)> = Vec::new();
         while let Step::Row = st.step().await.map_err(|e| (Phase::Step, e))? {
             rows.push((
@@ -1174,9 +1185,13 @@ where
     // stepped, so the names are read then). The names are the
     // library's (`Statement::column_name`); only the modes that show
     // them ask for them.
-    let shell::Io { set, out, .. } = io;
-    let mut emit: Option<render::Emit<'_>> = None;
-    let wants = set.wants_names();
+    let shell::Io {
+        modes, out, trace, ..
+    } = io;
+    let mode = &modes.now;
+    let mut emit: Option<render::Emit> = None;
+    let mut rows = 0;
+    let wants = mode.wants_names();
     let names = |st: &hipp::Statement<'_, S>, w: usize| -> Vec<Vec<u8>> {
         // (The renderer sizes its rows by the names: a mode that
         // shows none still gets one per column.)
@@ -1187,35 +1202,48 @@ where
             })
             .collect()
     };
-    loop {
+    let www = mode.is("www");
+    if www {
+        let _ = out.write_all(b"</PRE>\n<TABLE border='1' cellspacing='0' cellpadding='2'>\n");
+    }
+    let failed = loop {
         match st.step().await {
             Ok(Step::Row) => {}
-            Ok(_) => break,
-            Err(e) => {
-                // (The pin's formatter finishes what it has before the
-                // shell reports the error: v0.17, #65.)
-                let w = st.column_count();
-                if w > 0 || set.mode == render::Mode::Count {
-                    emit.unwrap_or_else(|| render::Emit::new(set, names(&st, w)))
-                        .finish_failed(out);
-                }
-                return Err((Phase::Step, e));
-            }
+            Ok(_) => break None,
+            Err(e) => break Some(e),
+        }
+        rows += 1;
+        if let Some(sql) = &traced {
+            trace.step(out, sql, true);
         }
         let w = st.column_count();
         let vals: Vec<render::Val> = (0..w)
             .map(|i| render::Val::of(st.column_value(i).unwrap_or(Value::Null)))
             .collect();
-        let e = emit.get_or_insert_with(|| render::Emit::new(set, names(&st, w)));
-        e.row(vals, out);
+        let e = emit.get_or_insert_with(|| mode.emit(names(&st, w)));
+        e.row(&vals, out);
+    };
+    if let Some(sql) = &traced {
+        trace.done(out, sql, started.elapsed());
     }
+    // (The count mode counts every statement's rows, none included. A
+    // failed statement's rows are finished before its error is reported:
+    // v0.17, #65.)
     let w = st.column_count();
-    // (The count mode counts every statement's rows, none included.)
-    if w > 0 || set.mode == render::Mode::Count {
-        emit.unwrap_or_else(|| render::Emit::new(set, names(&st, w)))
-            .finish(out);
+    if w > 0 || rows > 0 || mode.counts() {
+        let emit = emit.unwrap_or_else(|| mode.emit(names(&st, w)));
+        if failed.is_none() {
+            emit.finish(out);
+        } else {
+            emit.finish_failed(out);
+        }
     }
-    Ok(())
+    if www {
+        let _ = out.write_all(b"</TABLE>\n<PRE>");
+        // (The pin reports no error of a statement shown so.)
+        return Ok(());
+    }
+    failed.map_or(Ok(()), |e| Err((Phase::Step, e)))
 }
 
 /// Split a script into statements on `;` outside of string
@@ -1389,76 +1417,121 @@ const LIMITS: [(&str, i64); 15] = [
     ("trigger_steps", 65000),
 ];
 
-/// The pin's `optionMatch`: `-NAME` or `--NAME`, as `NAME`.
-fn option_name(t: &str) -> Option<&str> {
-    let o = t.strip_prefix('-')?;
-    Some(o.strip_prefix('-').unwrap_or(o))
+/// The limits `.limit` can change: how deep expressions, the parser's
+/// stack and triggers may go, and a number of threads hipp starts none
+/// of.
+#[derive(Debug, Clone, Default)]
+pub struct Limits {
+    set: [Option<i64>; LIMITS.len()],
+}
+
+/// `.limit ?NAME? ?VALUE?`: the limits, one, or changing one.
+fn limits(args: &Args, slot: &mut shell::Slot, io: &mut shell::Io) -> Result<(), Fault> {
+    let line = |i: usize, set: &Limits| {
+        let (name, value) = LIMITS[i];
+        format!("{name:>20} {}\n", set.set[i].unwrap_or(value))
+    };
+    if args.len() > 3 {
+        return fail("Usage: .limit NAME ?NEW-VALUE?");
+    }
+    let Some(name) = args.get(1) else {
+        for i in 0..LIMITS.len() {
+            io.out.console(&line(i, &slot.limits));
+        }
+        return Ok(());
+    };
+    let hits: Vec<usize> = (0..LIMITS.len())
+        .filter(|i| {
+            let n = LIMITS[*i].0.as_bytes();
+            n.get(..name.len())
+                .is_some_and(|n| n.eq_ignore_ascii_case(name.as_bytes()))
+        })
+        .collect();
+    let i = match hits.as_slice() {
+        [one] => *one,
+        [] => {
+            return fail(format_args!(
+                "unknown limit: \"{name}\"\nenter \".limits\" with no arguments for a list."
+            ));
+        }
+        _ => return fail(format_args!("ambiguous limit: \"{name}\"")),
+    };
+    let Some(value) = args.get(2) else {
+        io.out.console(&line(i, &slot.limits));
+        return Ok(());
+    };
+    // (A C `int`: `sqlite3_limit` leaves the limit for a negative one,
+    // and goes no higher than the limit the build has.)
+    let value = i64::from(integer_value(value) as i32);
+    let (name, most) = LIMITS[i];
+    let now = slot.limits.set[i].unwrap_or(LIMITS[i].1);
+    if value < 0 || value.min(most) == now {
+        return Ok(());
+    }
+    let depth = usize::try_from(value.min(most)).ok();
+    let set = match name {
+        "expr_depth" => (depth, None, None),
+        "parser_depth" => (None, depth, None),
+        "trigger_depth" => (None, None, depth),
+        _ => {
+            return fail(format_args!(
+                "Error: .limit {name} cannot be changed in hipp"
+            ));
+        }
+    };
+    if let Some(db) = slot.db.as_mut() {
+        db.conn.set_depth_limits(set.0, set.1, set.2);
+    }
+    slot.limits.set[i] = Some(value.min(most));
+    Ok(())
 }
 
 /// The argument errors of a database command, reported before the
 /// database is opened (the pin opens it only once they pass).
-fn db_precheck(
-    cmd: &str,
-    args: &[(String, usize)],
-    caret: &dyn Fn(usize, &str) -> shell::Failed,
-) -> Result<(), shell::Failed> {
+fn db_precheck(cmd: &str, args: &Args) -> Result<(), Fault> {
+    let words = args.words();
+    let mut pattern = false;
+    let mut words = words.iter().enumerate().skip(1);
     match cmd {
         // (`--indent` changes nothing on the 3.54.1 pin's
         // `.fullschema`.)
-        "fullschema" => match args.get(1).map(|a| a.0.as_str()) {
+        "fullschema" => match args.get(1) {
             None => Ok(()),
-            Some("--indent" | "-indent") if args.len() == 2 => Ok(()),
-            Some(_) => {
-                eprintln!("Usage: .fullschema ?--indent?");
-                Err(shell::Failed)
-            }
+            Some(_) if args.len() == 2 && args.option(1) == Some("indent") => Ok(()),
+            Some(_) => fail("Usage: .fullschema ?--indent?"),
         },
         "schema" => {
-            let mut pat = false;
-            for (t, _) in &args[1..] {
+            for (_, t) in words {
                 match option_name(t) {
-                    Some("indent" | "nosys") => {}
-                    Some("debug") => {
-                        eprintln!("Error: .schema --debug is not supported by hipp");
-                        return Err(shell::Failed);
-                    }
-                    _ if t.starts_with('-') => {
-                        eprintln!("Unknown option: \"{t}\"");
-                        return Err(shell::Failed);
-                    }
-                    _ if !pat => pat = true,
-                    _ => {
-                        eprintln!("Usage: .schema ?--indent? ?--nosys? ?LIKE-PATTERN?");
-                        return Err(shell::Failed);
+                    Some("indent" | "nosys" | "debug") => {}
+                    Some(_) => return fail(format_args!("Unknown option: \"{t}\"")),
+                    None if !pattern => pattern = true,
+                    None => {
+                        return fail("Usage: .schema ?--indent? ?--nosys? ?LIKE-PATTERN?");
                     }
                 }
             }
             Ok(())
         }
         "indexes" => {
-            let mut pat = false;
-            for (t, off) in &args[1..] {
-                match t.as_str() {
-                    "-a" | "-all" | "--all" | "-sys" | "--sys" | "-expr" | "--expr" => {}
-                    _ if t.starts_with('-') => return Err(caret(*off, "unknown option")),
-                    _ if pat => return Err(caret(*off, "unknown argument")),
-                    _ => pat = true,
+            for (i, t) in words {
+                match option_name(t) {
+                    Some("a" | "all" | "sys" | "expr" | "debug") => {}
+                    Some(_) => return Err(ArgError::new(i, "unknown option").into()),
+                    None if pattern => {
+                        return Err(ArgError::new(i, "unknown argument").into());
+                    }
+                    None => pattern = true,
                 }
             }
             Ok(())
         }
         "dump" => {
-            for (t, off) in &args[1..] {
-                if let Some(o) = t.strip_prefix('-')
-                    && !matches!(
-                        o.strip_prefix('-').unwrap_or(o),
-                        "data-only" | "nosys" | "preserve-rowids" | "newlines"
-                    )
-                {
-                    return Err(caret(*off, "unknown option"));
-                }
+            const KNOWN: [&str; 4] = ["data-only", "nosys", "preserve-rowids", "newlines"];
+            match words.find(|(_, t)| option_name(t).is_some_and(|o| !KNOWN.contains(&o))) {
+                Some((i, _)) => Err(ArgError::new(i, "unknown option").into()),
+                None => Ok(()),
             }
-            Ok(())
         }
         _ => Ok(()),
     }
@@ -1471,26 +1544,16 @@ fn db_precheck(
 async fn db_command<S: hipp::Storage>(
     db: &mut Connection<S>,
     cmd: &str,
-    line: &str,
-    args: &[(String, usize)],
+    args: &Args,
     io: &mut shell::Io,
-    ctx: &shell::Ctx,
-) -> Result<(), shell::Failed>
+    read_only: bool,
+) -> Result<(), Fault>
 where
     S::Error: core::fmt::Debug,
 {
-    let a: Vec<&str> = args.iter().map(|(s, _)| s.as_str()).collect();
-    let caret = |off: usize, msg: &str| {
-        let p = match ctx {
-            shell::Ctx::Argv(n) => format!("argv[{n}]: "),
-            shell::Ctx::Line(None, n) => format!("line {n}: "),
-            shell::Ctx::Line(Some(f), n) => format!("{f}:{n}: "),
-        };
-        eprintln!("{p}{line}");
-        eprintln!("{p}{}^--- {msg}", " ".repeat(off));
-        shell::Failed
-    };
+    let a: Vec<&str> = args.words().iter().map(String::as_str).collect();
     let out = &mut io.out;
+    let now = &io.modes.now;
     match cmd {
         "parameter" => {
             match &a[1..] {
@@ -1525,138 +1588,93 @@ where
             // in its column grid.
             let pat = a.get(1).copied();
             let mut names: Vec<Vec<u8>> = Vec::new();
-            if a.len() <= 2 {
-                let mut add = |prefix: &[u8], n: &[u8]| {
-                    if n.starts_with(b"sqlite_") {
-                        return;
-                    }
-                    if let Some(p) = pat
-                        && !help::like(p.as_bytes(), n)
-                    {
-                        return;
-                    }
-                    let mut v = prefix.to_vec();
-                    v.extend_from_slice(n);
-                    names.push(v);
+            for d in &if a.len() <= 2 {
+                databases(db)
+            } else {
+                Vec::new()
+            } {
+                let sql = format!(
+                    "SELECT name FROM \"{}\".sqlite_schema WHERE type IN ('table','view')",
+                    d.replace('"', "\"\"")
+                );
+                let Ok(mut st) = db.prepare(&sql).await else {
+                    continue;
                 };
-                for t in db.tables().iter() {
-                    add(b"", t.name);
-                }
-                for v in db.views().iter() {
-                    add(b"", v.name);
-                }
-                if let Some(t) = db.temp_db() {
-                    for m in t.tables().iter() {
-                        add(b"temp.", m.name);
+                while let Ok(Step::Row) = st.step().await {
+                    let name = st.column_bytes(0).unwrap_or_default();
+                    if !help::like_esc(b"sqlite\\_%", name, Some(b'\\'))
+                        && pat.is_none_or(|p| help::like(p.as_bytes(), name))
+                    {
+                        names.push(qualified(d, name));
                     }
-                    for m in t.views().iter() {
-                        add(b"temp.", m.name);
-                    }
-                }
-                let mut i = 0;
-                while let Some((an, at)) = db.attached_db(i) {
-                    let mut pre = an.to_vec();
-                    pre.push(b'.');
-                    for m in at.tables().iter() {
-                        add(&pre, m.name);
-                    }
-                    for m in at.views().iter() {
-                        add(&pre, m.name);
-                    }
-                    i += 1;
                 }
             }
             names.sort();
             let mut b = Vec::new();
-            render::grid(&names, &mut b);
+            now.grid(b"name", names, &mut b);
             let _ = out.write_all(&b);
             Ok(())
         }
         "indexes" => {
-            // The pin's `.indexes ?PATTERN?`: the indexes on the tables
-            // LIKE the pattern; `-a` / `--all` adds the automatic ones,
-            // `--sys` shows only those, `--expr` only expression
-            // indexes.
-            let (mut all, mut sys, mut expr) = (false, false, false);
+            // The pin's `.indexes ?PATTERN?`: the indexes whose name
+            // holds the pattern; `--all` adds the automatic ones,
+            // `--sys` shows only those, `--expr` only the ones on an
+            // expression or a generated column.
+            let (mut all, mut sys, mut expr, mut debug) = (false, false, false, false);
             let mut pat: Option<&str> = None;
-            for (t, off) in &args[1..] {
-                match t.as_str() {
-                    "-a" | "-all" | "--all" => all = true,
-                    "-sys" | "--sys" => sys = true,
-                    "-expr" | "--expr" => expr = true,
-                    _ if t.starts_with('-') => return Err(caret(*off, "unknown option")),
-                    _ if pat.is_some() => return Err(caret(*off, "unknown argument")),
-                    _ => pat = Some(t),
+            for t in &a[1..] {
+                match option_name(t) {
+                    Some("a" | "all") => all = true,
+                    Some("sys") => (sys, all) = (true, false),
+                    Some("expr") => (expr, all) = (true, false),
+                    Some(_) => debug = true,
+                    None => pat = Some(t),
                 }
             }
-            let mut dbs: Vec<String> = vec!["main".into()];
-            if db.temp_db().is_some() {
-                dbs.push("temp".into());
-            }
-            let mut i = 0;
-            while let Some((an, _)) = db.attached_db(i) {
-                dbs.push(String::from_utf8_lossy(an).into_owned());
-                i += 1;
+            if debug {
+                out.console(&indexes_sql(all && !expr, sys, expr, pat));
+                return Ok(());
             }
             let mut names: Vec<Vec<u8>> = Vec::new();
-            for d in &dbs {
+            for d in &databases(db) {
                 let q = d.replace('"', "\"\"");
                 let sql = format!(
-                    "SELECT name, tbl_name, sql FROM \"{q}\".sqlite_schema WHERE type = 'index'"
+                    "SELECT name, tbl_name FROM \"{q}\".sqlite_schema WHERE type = 'index'"
                 );
-                let mut found: Vec<(Vec<u8>, Vec<u8>, bool)> = Vec::new();
+                let mut found: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
                 if let Ok(mut st) = db.prepare(&sql).await {
                     while let Ok(Step::Row) = st.step().await {
                         found.push((
                             st.column_bytes(0).unwrap_or_default().to_vec(),
                             st.column_bytes(1).unwrap_or_default().to_vec(),
-                            st.column_bytes(2).is_none(),
                         ));
                     }
                 }
-                for (name, tbl, auto) in found {
-                    if sys && !auto || !(all || sys) && auto {
+                for (name, tbl) in found {
+                    let auto = help::like_esc(b"sqlite\\_autoindex\\_%", &name, Some(b'\\'));
+                    if sys && !auto
+                        || !(all || sys) && help::like_esc(b"sqlite\\_%", &name, Some(b'\\'))
+                    {
                         continue;
                     }
-                    // (The pin's pattern, `%` appended: LIKE the index
-                    // name, or for an automatic index its table's.)
-                    if let Some(p) = pat {
-                        let p = format!("{p}%");
-                        let hit = help::like(p.as_bytes(), &name)
-                            || (auto && help::like(p.as_bytes(), &tbl));
-                        if !hit {
-                            continue;
-                        }
+                    if let Some(p) = pat
+                        && !help::like(format!("%{p}%").as_bytes(), &name)
+                    {
+                        continue;
                     }
-                    if expr {
-                        let x = format!(
-                            "PRAGMA \"{q}\".index_xinfo(\"{}\")",
-                            String::from_utf8_lossy(&name).replace('"', "\"\"")
-                        );
-                        let mut has = false;
-                        if let Ok(mut st) = db.prepare(&x).await {
-                            while let Ok(Step::Row) = st.step().await {
-                                if st.column_i64(1) == Some(-2) {
-                                    has = true;
-                                }
-                            }
-                        }
-                        if !has {
-                            continue;
-                        }
+                    if expr && !has_expression(db, &q, &name, &tbl).await {
+                        continue;
                     }
-                    let mut v = Vec::new();
-                    if d != "main" {
-                        v.extend_from_slice(d.as_bytes());
-                        v.push(b'.');
-                    }
-                    v.extend_from_slice(&name);
-                    names.push(v);
+                    names.push(qualified(d, &name));
                 }
             }
             names.sort();
             let mut b = Vec::new();
-            render::grid(&names, &mut b);
+            now.grid(
+                b"if(t.schema='main',i.name,t.schema||'.'||i.name)",
+                names,
+                &mut b,
+            );
             let _ = out.write_all(&b);
             Ok(())
         }
@@ -1668,11 +1686,13 @@ where
                 nosys: false,
                 indent: false,
             };
+            let mut debug = false;
             for t in &a[1..] {
                 match option_name(t) {
                     Some("indent") => sel.indent = true,
                     Some("nosys") => sel.nosys = true,
-                    _ => sel.pat = Some(t),
+                    Some(_) => debug = true,
+                    None => sel.pat = Some(t),
                 }
             }
             // A pattern LIKE the schema table's names shows its own
@@ -1694,16 +1714,21 @@ where
                     );
                 }
             }
-            print_schema(db, &sel, out, false, None).await;
+            if debug {
+                let _ = writeln!(out, "SQL: {};", schema_sql(db, &sel));
+                return Ok(());
+            }
+            let mut texts = Vec::new();
+            print_schema(db, &sel, &mut texts, false, None).await;
             // The TEMP database's objects follow, named `temp.`, as
             // the oracle shell prints them.
             if db.temp_db().is_some() {
-                print_schema(db, &sel, out, true, None).await;
+                print_schema(db, &sel, &mut texts, true, None).await;
             }
             // Then each attached database's (v0.16), `name.`-prefixed.
             let mut i = 0;
             while db.attached_db(i).is_some() {
-                print_schema(db, &sel, out, false, Some(i)).await;
+                print_schema(db, &sel, &mut texts, false, Some(i)).await;
                 i += 1;
             }
             // With a pattern, the eponymous virtual tables it matches,
@@ -1713,10 +1738,11 @@ where
                     if sel.keeps(name.as_bytes(), name.as_bytes())
                         && db.prepare(probe).await.is_ok()
                     {
-                        let _ = writeln!(out, "{line}");
+                        texts.push(line.as_bytes().to_vec());
                     }
                 }
             }
+            now.texts(texts, b"\n", out);
             Ok(())
         }
         "fullschema" => {
@@ -1747,11 +1773,8 @@ where
                 }
             }
             rows.sort_by_key(|r| (r.0, r.1));
-            let texts: Vec<Vec<u8>> = rows.into_iter().map(|r| r.2).collect();
-            for t in &texts {
-                let _ = out.write_all(&complete_sql(t));
-                let _ = out.write_all(b";\n");
-            }
+            let texts = rows.iter().map(|r| complete_sql(&r.2)).collect();
+            now.texts(texts, b";\n", out);
             let stats = db
                 .tables()
                 .iter()
@@ -1764,19 +1787,11 @@ where
             if db.tables().iter().any(|t| t.name == b"sqlite_stat1")
                 && let Ok(mut st) = db.prepare("SELECT * FROM sqlite_stat1").await
             {
+                let mut e = now.dump(b"sqlite_stat1".to_vec());
                 while let Ok(Step::Row) = st.step().await {
-                    let mut l = b"INSERT INTO sqlite_stat1 VALUES(".to_vec();
-                    for i in 0..st.column_count() {
-                        if i > 0 {
-                            l.push(b',');
-                        }
-                        l.extend_from_slice(&dump_literal(
-                            st.column_value(i).unwrap_or(Value::Null),
-                        ));
-                    }
-                    l.extend_from_slice(b");\n");
-                    let _ = out.write_all(&l);
+                    e.row(&row_values(&st), out);
                 }
+                e.finish(out);
             }
             let _ = out.write_all(b"ANALYZE sqlite_schema;\n");
             Ok(())
@@ -1784,66 +1799,154 @@ where
         "databases" => {
             // `name: file r/w`, `""` for a database without a file,
             // as the oracle shell prints `PRAGMA database_list`.
+            let mut names: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
             if let Ok(mut st) = db.prepare("PRAGMA database_list").await {
                 while let Ok(Step::Row) = st.step().await {
-                    let name = st.column_bytes(1).unwrap_or_default().to_vec();
-                    let file = st.column_bytes(2).unwrap_or_default().to_vec();
-                    let _ = out.write_all(&name);
-                    let _ = out.write_all(b": ");
-                    if file.is_empty() {
-                        let _ = out.write_all(b"\"\"");
-                    } else {
-                        let _ = out.write_all(&file);
-                    }
-                    let _ = out.write_all(b" r/w\n");
+                    let text = |i| st.column_bytes(i).unwrap_or_default().to_vec();
+                    names.push((text(1), text(2)));
                 }
+            }
+            for (name, file) in names {
+                let writing = match name.as_slice() {
+                    b"main" => db.in_transaction(),
+                    b"temp" => db.temp_db().is_some_and(Connection::in_transaction),
+                    n => (0..)
+                        .map_while(|i| db.attached_db(i))
+                        .any(|(a, c)| a == n && c.in_transaction()),
+                };
+                // (Each by how it was opened itself: `mode=ro`.)
+                let read_only = match name.as_slice() {
+                    b"main" => read_only,
+                    b"temp" => false,
+                    n => (0..)
+                        .map_while(|i| db.attached_db(i))
+                        .any(|(a, c)| a == n && c.storage().read_only()),
+                };
+                let line = [
+                    name.as_slice(),
+                    b": ",
+                    if file.is_empty() { b"\"\"" } else { &file },
+                    if read_only { b" r/o" } else { b" r/w" },
+                    if writing { b" write-txn" } else { b"" },
+                    b"\n",
+                ];
+                let _ = out.write_all(&line.concat());
             }
             Ok(())
         }
-        "limits" => limits(&a, out),
-        "dump" => dump(db, line, args, out, &caret).await,
+        "dump" => dump(db, args, now, out).await,
         _ => Ok(()),
     }
 }
 
-/// `.limit ?NAME?`: the pin's limits (hipp reads none of them from the
-/// database, so this needs none).
-pub fn limits(a: &[&str], out: &mut dyn Write) -> Result<(), shell::Failed> {
-    if a.len() > 3 {
-        eprintln!("Usage: .limit NAME ?NEW-VALUE?");
-        return Err(shell::Failed);
+/// Whether an index is on an expression or a virtual generated column.
+async fn has_expression<S: hipp::Storage>(
+    db: &mut Connection<S>,
+    schema: &str,
+    name: &[u8],
+    table: &[u8],
+) -> bool
+where
+    S::Error: core::fmt::Debug,
+{
+    let quoted = |n: &[u8]| String::from_utf8_lossy(n).replace('"', "\"\"");
+    let mut generated = Vec::new();
+    let sql = format!("PRAGMA \"{schema}\".table_xinfo(\"{}\")", quoted(table));
+    if let Ok(mut st) = db.prepare(&sql).await {
+        while let Ok(Step::Row) = st.step().await {
+            if st.column_i64(6) == Some(2) {
+                generated.push(st.column_i64(0));
+            }
+        }
     }
-    let Some(name) = a.get(1) else {
-        for (n, v) in LIMITS {
-            let _ = writeln!(out, "{n:>20} {v}");
+    let sql = format!("PRAGMA \"{schema}\".index_xinfo(\"{}\")", quoted(name));
+    let mut has = false;
+    if let Ok(mut st) = db.prepare(&sql).await {
+        while let Ok(Step::Row) = st.step().await {
+            let cid = st.column_i64(1);
+            has |= cid == Some(-2) || st.column_i64(5) == Some(1) && generated.contains(&cid);
         }
-        return Ok(());
-    };
-    let hits: Vec<&(&str, i64)> = LIMITS
-        .iter()
-        .filter(|(n, _)| {
-            n.len() >= name.len()
-                && n.as_bytes()[..name.len()].eq_ignore_ascii_case(name.as_bytes())
-        })
-        .collect();
-    let (n, v) = match hits.as_slice() {
-        [one] => **one,
-        [] => {
-            eprintln!("unknown limit: \"{name}\"");
-            eprintln!("enter \".limits\" with no arguments for a list.");
-            return Err(shell::Failed);
-        }
-        _ => {
-            eprintln!("ambiguous limit: \"{name}\"");
-            return Err(shell::Failed);
-        }
-    };
-    if a.len() == 3 {
-        eprintln!("Error: .limit cannot change a limit in hipp");
-        return Err(shell::Failed);
     }
-    let _ = writeln!(out, "{n:>20} {v}");
-    Ok(())
+    has
+}
+
+/// The query the pin's `.indexes` runs, which its `--debug` shows.
+fn indexes_sql(all: bool, sys: bool, expr: bool, pattern: Option<&str>) -> String {
+    let mut sql = "SELECT if(t.schema='main',i.name,t.schema||'.'||i.name)\n\
+         FROM pragma_table_list t, pragma_index_list(t.name,t.schema) i\n"
+        .to_string();
+    let mut terms: Vec<String> = Vec::new();
+    if expr {
+        terms.push(
+            "(EXISTS(SELECT 1 FROM pragma_index_xinfo(i.name) WHERE cid=-2)\n\
+             \x20      OR\n\
+             \x20      EXISTS(SELECT cid FROM pragma_table_xinfo(t.name) WHERE hidden=2 INTERSECT \
+             \x20SELECT cid FROM pragma_index_info(i.name)))"
+                .to_string(),
+        );
+    }
+    if sys {
+        terms.push("i.name LIKE 'sqlite__autoindex__%' ESCAPE '_'".to_string());
+    } else if !all {
+        terms.push("i.name NOT LIKE 'sqlite__%' ESCAPE '_'".to_string());
+    }
+    if let Some(p) = pattern {
+        terms.push(format!("i.name LIKE '%{}%'", p.replace('\'', "''")));
+    }
+    for (i, t) in terms.iter().enumerate() {
+        sql.push_str(if i == 0 { "WHERE " } else { "AND " });
+        sql.push_str(t);
+        sql.push('\n');
+    }
+    sql.push_str("ORDER BY 1;\n");
+    sql
+}
+
+/// The query the pin's `.schema` runs, which its `--debug` shows.
+fn schema_sql<S: hipp::Storage>(db: &Connection<S>, sel: &SchemaSel<'_>) -> String {
+    let names = databases(db);
+    let quoted = |s: &str| format!("'{}'", s.replace('\'', "''"));
+    let mut sql = "SELECT shell_complete_sql(sql,1) FROM".to_string();
+    for (i, n) in names.iter().enumerate() {
+        let schema = if n.eq_ignore_ascii_case("main") {
+            "NULL".to_string()
+        } else {
+            quoted(n)
+        };
+        sql.push_str(if i == 0 { "(" } else { " UNION ALL " });
+        sql.push_str(&format!(
+            "SELECT shell_format_schema(shell_add_schema(sql,{schema},name),{}) AS sql, type, \
+             tbl_name, name, rowid, {} AS snum, {} as sname FROM \"{}\".sqlite_schema",
+            u8::from(sel.indent),
+            2 * i + 2,
+            quoted(n),
+            n.replace('"', "\"\"")
+        ));
+    }
+    if sel.pat.is_some() {
+        sql.push_str(
+            " UNION ALL SELECT shell_module_schema(name), 'table', name, name, name, 9e+99, \
+             'main' FROM pragma_module_list",
+        );
+    }
+    sql.push_str(") WHERE ");
+    if let Some(p) = sel.pat {
+        sql.push_str(if p.contains('.') {
+            "lower(format('%%s.%%s',sname,tbl_name))"
+        } else {
+            "lower(tbl_name)"
+        });
+        sql.push_str(&if p.contains(['*', '?', '[']) {
+            format!(" GLOB {} AND ", quoted(p))
+        } else {
+            format!(" LIKE {} ESCAPE '\\' AND ", quoted(p))
+        });
+    }
+    if sel.nosys {
+        sql.push_str(" name NOT LIKE 'sqlite__%' ESCAPE '_' AND ");
+    }
+    sql.push_str("sql IS NOT NULL ORDER BY snum, rowid");
+    sql
 }
 
 /// How `.dump` writes one table's rows: the column list of its
@@ -1854,13 +1957,14 @@ async fn dump_rows<S: hipp::Storage>(
     sql: &[u8],
     list: &str,
     keep_rowid: bool,
-    out: &mut shell::Output,
+    now: &mode::Mode,
+    out: &mut output::Output,
 ) -> Result<(), String>
 where
     S::Error: core::fmt::Debug,
 {
     let quoted = format!("\"{}\"", String::from_utf8_lossy(name).replace('"', "\"\""));
-    let mut head = [b"INSERT INTO ".as_slice(), &dump_name(name)].concat();
+    let mut head = dump_name(name);
     let mut select = format!("SELECT {list} FROM {quoted}");
     if keep_rowid {
         // The pin's `--preserve-rowids`: the column list written out,
@@ -1920,20 +2024,42 @@ where
         head.push(b')');
         select = format!("SELECT {} FROM {quoted}", exprs.join(", "));
     }
-    head.extend_from_slice(b" VALUES(");
     let mut st = db.prepare(&select).await.map_err(|e| format!("{e}"))?;
+    let mut rows = now.dump(head);
     while let Step::Row = st.step().await.map_err(|e| format!("{e}"))? {
-        let mut line = head.clone();
-        for i in 0..st.column_count() {
-            if i > 0 {
-                line.extend_from_slice(b",");
-            }
-            line.extend_from_slice(&dump_literal(st.column_value(i).unwrap_or(Value::Null)));
-        }
-        line.extend_from_slice(b");\n");
-        let _ = out.write_all(&line);
+        rows.row(&row_values(&st), out);
     }
+    rows.finish(out);
     Ok(())
+}
+
+/// The names of the open databases, main's first.
+fn databases<S: hipp::Storage>(db: &Connection<S>) -> Vec<String> {
+    let mut names = vec!["main".to_string()];
+    if db.temp_db().is_some() {
+        names.push("temp".to_string());
+    }
+    names.extend(
+        (0..)
+            .map_while(|i| db.attached_db(i))
+            .map(|(n, _)| String::from_utf8_lossy(n).into_owned()),
+    );
+    names
+}
+
+/// An object's name as the lists show it: `aux.t` outside main.
+fn qualified(db: &str, name: &[u8]) -> Vec<u8> {
+    match db {
+        "main" => name.to_vec(),
+        _ => [db.as_bytes(), b".", name].concat(),
+    }
+}
+
+/// A row's values.
+fn row_values<S: hipp::Storage>(st: &hipp::Statement<'_, S>) -> Vec<render::Val> {
+    (0..st.column_count())
+        .map(|i| render::Val::of(st.column_value(i).unwrap_or(Value::Null)))
+        .collect()
 }
 
 /// `.dump [OPTIONS] [PATTERN...]` (v0.17: `--data-only`, `--nosys`,
@@ -1941,36 +2067,27 @@ where
 /// ignores — and LIKE patterns), byte for byte as the pin writes it.
 async fn dump<S: hipp::Storage>(
     db: &mut Connection<S>,
-    _line: &str,
-    args: &[(String, usize)],
-    out: &mut shell::Output,
-    caret: &dyn Fn(usize, &str) -> shell::Failed,
-) -> Result<(), shell::Failed>
+    args: &Args,
+    now: &mode::Mode,
+    out: &mut output::Output,
+) -> Result<(), Fault>
 where
     S::Error: core::fmt::Debug,
 {
     let (mut data_only, mut nosys, mut rowids) = (false, false, false);
     let mut pats: Vec<&str> = Vec::new();
-    for (t, off) in &args[1..] {
-        if let Some(o) = t.strip_prefix('-') {
-            match o.strip_prefix('-').unwrap_or(o) {
-                "data-only" => data_only = true,
-                "nosys" => nosys = true,
-                "preserve-rowids" => rowids = true,
-                "newlines" => {}
-                _ => return Err(caret(*off, "unknown option")),
-            }
-        } else {
-            pats.push(t);
+    for t in &args.words()[1..] {
+        match option_name(t) {
+            None => pats.push(t),
+            Some("data-only") => data_only = true,
+            Some("nosys") => nosys = true,
+            Some("preserve-rowids") => rowids = true,
+            Some(_) => {}
         }
     }
-    match dump_body(db, &pats, data_only, nosys, rowids, out).await {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            eprintln!("Error: {e}");
-            Err(shell::Failed)
-        }
-    }
+    dump_body(db, &pats, data_only, nosys, rowids, now, out)
+        .await
+        .or_else(|e| fail(format_args!("Error: {e}")))
 }
 
 async fn dump_body<S: hipp::Storage>(
@@ -1979,7 +2096,8 @@ async fn dump_body<S: hipp::Storage>(
     data_only: bool,
     nosys: bool,
     rowids: bool,
-    out: &mut shell::Output,
+    now: &mode::Mode,
+    out: &mut output::Output,
 ) -> Result<(), String>
 where
     S::Error: core::fmt::Debug,
@@ -2126,7 +2244,7 @@ where
                 break;
             }
             if data_only {
-                dump_rows(db, vn, vq, "*", rowids, out).await?;
+                dump_rows(db, vn, vq, "*", rowids, now, out).await?;
             } else {
                 if !writable {
                     let _ = out.write_all(b"PRAGMA writable_schema=ON;\n");
@@ -2162,11 +2280,11 @@ where
             let _ = out.write_all(sql);
             let _ = out.write_all(b";\n");
         }
-        dump_rows(db, name, sql, list, rowids, out).await?;
+        dump_rows(db, name, sql, list, rowids, now, out).await?;
     }
     for (vn, vq) in vtabs.iter().skip(vt_done) {
         if data_only {
-            dump_rows(db, vn, vq, "*", rowids, out).await?;
+            dump_rows(db, vn, vq, "*", rowids, now, out).await?;
             continue;
         }
         if !writable {
@@ -2232,224 +2350,6 @@ fn no_sql(sql: &str) -> bool {
     }
 }
 
-/// `-help` (v0.17): the pin shell's usage text, to stderr, byte for
-/// byte (its option list too: hipp refuses the options it does not
-/// take, `PIN_OPTIONS`, rather than reading one as a file name).
-fn usage(argv0: &str) {
-    eprintln!("Usage: {argv0} [OPTIONS] [FILENAME [SQL...]]");
-    eprint!("{}", PIN_USAGE);
-}
-
-/// The pin's `-help` text after its first line.
-const PIN_USAGE: &str = "FILENAME is the name of an SQLite database. A new database is created
-if the file does not previously exist. Defaults to :memory:.
-OPTIONS include:
-   --                   treat no subsequent arguments as options
-   -append              append the database to the end of the file
-   -ascii               set '.mode ascii'
-   -bail                stop after hitting an error
-   -batch               force batch I/O
-   -box                 set '.mode box'
-   -cmd COMMAND         run \"COMMAND\" before reading stdin
-   -cmdline-edit BOOL   enable or disable command-line editing
-   -column              set '.mode column'
-   -csv                 set '.mode csv -limits off'
-   -deserialize         open the database using sqlite3_deserialize()
-   -echo                print inputs before execution
-   -escape T            ctrl-char escape; T is one of: symbol, ascii, off
-   -init FILENAME       read/process named file
-   -[no]header          turn headers on or off
-   -help                show this message
-   -html                set '.mode html'
-   -ifexists            only open if database already exists
-   -interactive         force interactive I/O
-   -json                set '.mode json'
-   -line                set '.mode line'
-   -list                set '.mode list'
-   -lookaside SIZE N    use N entries of SZ bytes for lookaside memory
-   -markdown            set '.mode markdown'
-   -maxsize N           maximum size for a --deserialize database
-   -memtrace            trace all memory allocations and deallocations
-   -mmap N              default mmap size set to N
-   -newline SEP         set output row separator. Default: '\\n'
-   -nofollow            refuse to open symbolic links to database files
-   -noinit              Do not read the ~/.sqliterc file at startup
-   -nonce STRING        set the safe-mode escape nonce
-   -no-rowid-in-view    Disable rowid-in-view using sqlite3_config()
-   -nullvalue TEXT      set text string for NULL values. Default ''
-   -pagecache SIZE N    use N slots of SZ bytes each for page cache memory
-   -pcachetrace         trace all page cache operations
-   -quote               set '.mode quote'
-   -readonly            open the database read-only
-   -safe                enable safe-mode
-   -screenwidth N       use N as the default screenwidth 
-   -separator SEP       set output column separator. Default: '|'
-   -stats               print memory stats before each finalize
-   -table               set '.mode table'
-   -tabs                set '.mode tabs'
-   -unsafe-testing      allow unsafe commands and modes for testing
-   -version             show SQLite version
-   -vfs NAME            use NAME as the default VFS
-   -vfstrace            enable tracing of all VFS calls
-";
-/// The pin shell's other options (its `-help` list and the ones it
-/// takes unlisted) that hipp does not take: it says so rather than
-/// reading one as a file name.
-const PIN_OPTIONS: &[&str] = &[
-    "-append",
-    "-cmdline-edit",
-    "-deserialize",
-    "-escape",
-    "-heap",
-    "-ifexists",
-    "-init",
-    "-interactive",
-    "-lookaside",
-    "-maxsize",
-    "-memtrace",
-    "-mmap",
-    "-multiplex",
-    "-no-rowid-in-view",
-    "-nofollow",
-    "-nonce",
-    "-pagecache",
-    "-pcachetrace",
-    "-readonly",
-    "-safe",
-    "-screenwidth",
-    "-sorterref",
-    "-stats",
-    "-unsafe-testing",
-    "-utf8",
-    "-vfs",
-    "-vfstrace",
-];
-
-/// The command line as the pin's shell reads it (v0.17): options
-/// (`-x`, or `--x`) anywhere before `-` / `--`, which ends them; the
-/// first other argument is the database (`:memory:` when there is
-/// none), the rest SQL texts run in order, each with its index in the
-/// command line (the `argv[N]: ` of an error). `Err`: the exit status
-/// `-help`, `-version` or a bad option ends with, having printed
-/// what the pin prints (no database is opened, so no file made).
-fn parse_args(argv0: &str, args: impl Iterator<Item = String>) -> Result<Args, ExitCode> {
-    let mut file: Option<String> = None;
-    let mut cmds: Vec<(usize, String)> = Vec::new();
-    let mut pre: Vec<Pre> = Vec::new();
-    let mut opts = true;
-    let args: Vec<String> = args.collect();
-    let mut k = 0;
-    while k < args.len() {
-        let a = &args[k];
-        k += 1;
-        if !opts || !a.starts_with('-') {
-            match file {
-                None => file = Some(a.clone()),
-                Some(_) => cmds.push((k, a.clone())),
-            }
-            continue;
-        }
-        let z = if a.starts_with("--") {
-            &a[1..]
-        } else {
-            a.as_str()
-        };
-        // The options that take a value: the next argument, the pin's
-        // `missing argument` error when there is none.
-        if matches!(z, "-separator" | "-newline" | "-nullvalue" | "-cmd") {
-            let Some(v) = args.get(k) else {
-                eprintln!("{argv0}: Error: missing argument to {z}");
-                return Err(ExitCode::FAILURE);
-            };
-            k += 1;
-            pre.push(match z {
-                "-separator" => Pre::Sep(v.clone().into_bytes()),
-                "-newline" => Pre::Newline(v.clone().into_bytes()),
-                "-nullvalue" => Pre::Null(v.clone().into_bytes()),
-                _ => Pre::Cmd(k, v.clone()),
-            });
-            continue;
-        }
-        if let Some(m) = z
-            .strip_prefix('-')
-            // (The pin's mode options: not every mode has one.)
-            .filter(|m| {
-                [
-                    "ascii", "box", "column", "csv", "html", "json", "line", "list", "markdown",
-                    "psql", "quote", "table", "tabs",
-                ]
-                .contains(m)
-            })
-            .and_then(render::Mode::named)
-        {
-            pre.push(Pre::Mode(m));
-            continue;
-        }
-        match z {
-            "-header" => pre.push(Pre::Titles(render::Titles::On)),
-            "-noheader" => pre.push(Pre::Titles(render::Titles::Off)),
-            "-bail" => pre.push(Pre::Bail),
-            "-echo" => pre.push(Pre::Echo),
-            "-batch" => pre.push(Pre::Batch),
-            // (hipp reads no `~/.sqliterc`.)
-            "-noinit" => {}
-            "-" => opts = false,
-            "-help" => {
-                usage(argv0);
-                return Err(ExitCode::SUCCESS);
-            }
-            "-version" => {
-                // (v0.17: the pin's layout, with hipp's name where
-                // the pin prints its source id.)
-                println!("{}", version_line());
-                return Err(ExitCode::SUCCESS);
-            }
-            _ if PIN_OPTIONS.contains(&z) => {
-                eprintln!("{argv0}: Error: option not supported by hipp: {z}");
-                return Err(ExitCode::FAILURE);
-            }
-            _ => {
-                eprintln!("{argv0}: Error: unknown option: {z}");
-                eprintln!("Use -help for a list of options.");
-                return Err(ExitCode::FAILURE);
-            }
-        }
-    }
-    Ok((file.unwrap_or_else(|| String::from(":memory:")), cmds, pre))
-}
-
-/// The command line read: the database, the SQL / dot-command texts
-/// (each with its index in the command line) and the options that set
-/// the session up.
-type Args = (String, Vec<(usize, String)>, Vec<Pre>);
-
-/// A command-line option that sets the session up, applied in order
-/// before the input (v0.17 review fix: the pin's `-csv`, `-header`,
-/// `-separator`, `-cmd`, ...).
-pub enum Pre {
-    /// `-list`, `-csv`, `-box`, ...: `.mode`.
-    Mode(render::Mode),
-    /// `-header` / `-noheader`.
-    Titles(render::Titles),
-    /// `-separator SEP` (as written: no backslash escapes).
-    Sep(Vec<u8>),
-    /// `-newline SEP`.
-    Newline(Vec<u8>),
-    /// `-nullvalue TEXT`.
-    Null(Vec<u8>),
-    /// `-bail`.
-    Bail,
-    /// `-echo`.
-    Echo,
-    /// `-batch`: no prompts even on a terminal.
-    Batch,
-    /// `-cmd COMMAND`: a dot-command or SQL run before the input; a
-    /// failure ends the program only under `-bail`. With the command's
-    /// argument number, which names an SQL error (`Parse error in 3rd
-    /// command line argument:`).
-    Cmd(usize, String),
-}
-
 /// `-version` (v0.17): the pin's `VERSION DATE TIME SOURCE-ID
 /// (NN-bit)` with hipp's name and version in the source id's place —
 /// the first word, the SQLite version hipp is pinned to, stays the
@@ -2479,114 +2379,11 @@ fn main() -> ExitCode {
     }
 }
 
+/// Run the command line: `main`'s work.
 fn run() -> ExitCode {
-    let mut argv = std::env::args();
-    let argv0 = argv.next().unwrap_or_else(|| String::from("hipp"));
-    let (file, cmds, pre) = match parse_args(&argv0, argv) {
-        Ok(x) => x,
-        Err(code) => return code,
-    };
-    let mut sh = shell::Shell::new(file);
-    let mut batch = false;
-    let mut code = None;
-    for p in pre {
-        match p {
-            Pre::Mode(m) => sh.io.set.set_mode(m),
-            Pre::Titles(t) => sh.io.set.titles = t,
-            Pre::Sep(v) => sh.io.set.colsep = v,
-            Pre::Newline(v) => sh.io.set.rowsep = v,
-            Pre::Null(v) => sh.io.set.null = v,
-            Pre::Bail => sh.io.bail = true,
-            Pre::Echo => sh.io.echo = true,
-            Pre::Batch => batch = true,
-            Pre::Cmd(at, c) => {
-                // (The pin reports a `-cmd` dot-command error as at
-                // `line 0:`, an SQL error by the argument's number.)
-                sh.ctx = shell::Ctx::Line(None, 0);
-                sh.sql_at = shell::SqlAt::Arg(at);
-                let r = if c.starts_with('.') {
-                    match sh.meta(c.trim_end()) {
-                        Ok(shell::Flow::Continue) => Ok(()),
-                        Ok(shell::Flow::Quit | shell::Flow::Exit) => {
-                            code = Some(ExitCode::SUCCESS);
-                            break;
-                        }
-                        Ok(shell::Flow::ExitWith(n)) => {
-                            code = Some(ExitCode::from(n));
-                            break;
-                        }
-                        Err(e) => Err(e),
-                    }
-                } else {
-                    sh.sql(&c)
-                };
-                if r.is_err() && sh.io.bail {
-                    code = Some(ExitCode::from(sh.fail_code.take().unwrap_or(1)));
-                    break;
-                }
-            }
-        }
-    }
-    let code = match code {
-        Some(c) => c,
-        None => session(&mut sh, &cmds, batch),
-    };
-    sh.finish();
-    // The oracle shell closes the database however the session
-    // ended (v0.16: a WAL-mode log is checkpointed and removed).
-    if let Some(db) = sh.db.take()
-        && let Err(e) = close_db(db)
-    {
-        eprintln!("Error: {e}");
-        return ExitCode::FAILURE;
-    }
-    code
-}
-
-/// Run the one-shot arguments, or the interactive / stdin session.
-fn session(sh: &mut shell::Shell, cmds: &[(usize, String)], batch: bool) -> ExitCode {
-    // One-shot mode: run the arguments in order, stop at the first
-    // error. An argument whose first character is `.` is one
-    // dot-command; any other is SQL (possibly several statements),
-    // for which the pin opens the database even when it is blank
-    // (v0.17: a dot-command opens it only if it reads it).
-    if !cmds.is_empty() {
-        for (k, arg) in cmds {
-            sh.ctx = shell::Ctx::Argv(*k);
-            sh.sql_at = shell::SqlAt::Arg(*k);
-            sh.echo(arg);
-            let r = if arg.starts_with('.') {
-                match sh.meta(arg.trim_end()) {
-                    Ok(shell::Flow::Continue) => Ok(()),
-                    Ok(shell::Flow::Quit | shell::Flow::Exit) => return ExitCode::SUCCESS,
-                    Ok(shell::Flow::ExitWith(n)) => return ExitCode::from(n),
-                    Err(e) => Err(e),
-                }
-            } else {
-                sh.sql(arg)
-            };
-            if r.is_err() {
-                return ExitCode::from(sh.fail_code.take().unwrap_or(1));
-            }
-        }
-        return ExitCode::SUCCESS;
-    }
-
-    // Interactive / stdin-batch mode.
-    let stdin = std::io::stdin();
-    sh.interactive = !batch && stdin.is_terminal();
-    if sh.interactive {
-        println!("hipp — reads and writes SQLite database files (format pin: SQLite 3.54.1)");
-        println!("Enter SQL or dot-commands (\".help\" lists them)");
-    }
-    // A statement or dot-command failed: the script goes on (unless
-    // `.bail on`), and the shell exits 1 at its end (or at `.exit`),
-    // as the pin's `process_input` returns `errCnt > 0`.
-    sh.base = 1;
-    let (errs, flow) = sh.process(stdin.lock(), None);
-    match flow {
-        shell::Flow::ExitWith(n) => ExitCode::from(n),
-        _ if errs > 0 => ExitCode::FAILURE,
-        _ => ExitCode::SUCCESS,
-    }
+    // (An argument that is not UTF-8 is read as `Args` reads one.)
+    let argv: Vec<String> = std::env::args_os()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    ExitCode::from(options::run(&argv))
 }
