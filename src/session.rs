@@ -12,7 +12,7 @@ use alloc::boxed::Box;
 
 use crate::arena::{AVec, Arena};
 use crate::btree::{self, ScanCursor};
-use crate::error::{Error, Result, SchemaKind, Scope};
+use crate::error::{Error, Nm, Qn, Result, SchemaKind, Scope, says};
 use crate::pager::Pager;
 use crate::record::{OwnedValue, Value, apply_affinity, encode_record};
 use crate::schema::{Catalog, build_catalog};
@@ -39,23 +39,11 @@ use crate::query::{Ctx, RExpr, RowData};
 /// tiny profile's abort stays the inline two statements it was.
 macro_rules! abort_write {
     ($s:ident, $e:expr) => {{
-        // A statement of a trigger program (v0.16, `triggers`) undoes
-        // nothing itself: the statement that fired the trigger does,
-        // as the failure's resolution says (`session::trigger`).
-        // (A foreign-key action program's statements likewise.)
-        #[cfg(any(feature = "triggers", feature = "foreign_keys"))]
-        let undone = $s.conn.in_program() || $s.stmt_rollback($e).await;
-        #[cfg(all(
-            feature = "sql",
-            not(any(feature = "triggers", feature = "foreign_keys"))
-        ))]
-        let undone = $s.stmt_rollback($e).await;
+        #[cfg(feature = "sql")]
+        $s.abort_stmt($e).await;
         #[cfg(not(feature = "sql"))]
-        let undone = {
+        {
             let _ = $e;
-            false
-        };
-        if !undone {
             let _ = $s.conn.pager.rollback().await;
             $s.conn.explicit_txn = false;
         }
@@ -108,14 +96,14 @@ macro_rules! alloc_root {
         #[cfg(feature = "autovacuum")]
         let r = crate::autovac::alloc_root($pager).await?;
         #[cfg(not(feature = "autovacuum"))]
-        let (r, _) = $pager.alloc_page().await?;
+        let (r, _) = $pager.alloc_page(1).await?;
         r
     }};
     ($pager:expr, $err:expr) => {{
         #[cfg(feature = "autovacuum")]
         let r = crate::autovac::alloc_root($pager).await.map_err($err)?;
         #[cfg(not(feature = "autovacuum"))]
-        let (r, _) = $pager.alloc_page().await.map_err($err)?;
+        let (r, _) = $pager.alloc_page(1).await.map_err($err)?;
         r
     }};
 }
@@ -124,6 +112,8 @@ macro_rules! alloc_root {
 mod alter;
 #[cfg(feature = "attach")]
 mod attach;
+#[cfg(feature = "sql")]
+mod backup;
 #[cfg(feature = "sql")]
 mod colnames;
 #[cfg(feature = "sql")]
@@ -138,7 +128,11 @@ mod functions;
 /// A boxed `Connection::prepare` future (v0.16, `explain`: the
 /// EXPLAIN QUERY PLAN prepare recurses; v0.17, a TEMP trigger
 /// program prepares its statements while one runs).
-#[cfg(any(feature = "explain", feature = "temp_triggers"))]
+#[cfg(any(
+    feature = "explain",
+    feature = "temp_triggers",
+    feature = "pragma_tables"
+))]
 type Prep<'a, 'f, S> = core::pin::Pin<
     Box<dyn core::future::Future<Output = Result<Statement<'a, S>, <S as Storage>::Error>> + 'f>,
 >;
@@ -150,6 +144,8 @@ mod far;
 mod fkey;
 #[cfg(feature = "planner")]
 mod flatten;
+#[cfg(feature = "fts4")]
+mod fts3;
 #[cfg(feature = "fts5")]
 mod fts5;
 #[cfg(feature = "planner")]
@@ -164,14 +160,24 @@ mod merge;
 mod pragma;
 #[cfg(feature = "rtree")]
 mod rtree;
+#[cfg(feature = "pragma_settings")]
+pub(crate) mod settings;
+#[cfg(feature = "locking")]
+mod share;
 #[cfg(feature = "sql")]
 mod stream;
 #[cfg(feature = "sql")]
 mod temp;
 #[cfg(feature = "triggers")]
 mod trigger;
+#[cfg(feature = "pragma_settings")]
+mod trust;
+#[cfg(feature = "planner")]
+mod unfold;
 #[cfg(feature = "vtab")]
 mod vtab;
+#[cfg(all(feature = "sql", feature = "indexes"))]
+mod xfer;
 #[cfg(feature = "expr_index")]
 mod xindex;
 #[cfg(all(feature = "vm", feature = "sql"))]
@@ -888,7 +894,10 @@ enum Plan {
     /// `BEGIN IMMEDIATE | EXCLUSIVE` (v0.16, `sql`): a `Begin`
     /// that also fixes an empty database's layout.
     #[cfg(feature = "sql")]
-    BeginImmediate,
+    BeginImmediate {
+        #[cfg(feature = "locking")]
+        exclusive: bool,
+    },
     /// `COMMIT` (v0.2).
     Commit,
     /// `ROLLBACK` (v0.2).
@@ -1002,6 +1011,10 @@ enum Plan {
         /// statement runs, then inserted by `sql` (an INSERT whose
         /// VALUES row they replace; `temp::TempFeed`).
         feed: Option<Box<temp::TempFeed>>,
+        /// Another database's table a CREATE TEMP TRIGGER is on
+        /// (v0.17, #96; `TrigState::create_on`).
+        #[cfg(feature = "temp_triggers")]
+        on: Option<(u32, bool)>,
     },
     /// A statement routed to an attached database (v0.16, `attach`;
     /// `session::attach`).
@@ -1133,6 +1146,10 @@ pub(crate) struct QueryPlan {
     /// See `SubPlan::comp_sub`.
     #[cfg(feature = "sql")]
     comp_sub: bool,
+    /// The cores one flattened reader became (`SelectStmt::nest`).
+    #[cfg(feature = "planner")]
+    #[cfg_attr(not(feature = "explain"), allow(dead_code))]
+    nest: AVec<(usize, usize)>,
     /// The pin's select number (v0.16, `explain`; `SubPlan::sel`).
     #[cfg(feature = "explain")]
     sel: u32,
@@ -1142,34 +1159,45 @@ pub(crate) struct QueryPlan {
     vchain: bool,
 }
 
-#[cfg(all(feature = "vm", feature = "sql"))]
+#[cfg(feature = "sql")]
 impl QueryPlan {
-    /// A subquery's plan as a query plan, for the bytecode VM's code
-    /// generator (ADR 0005 Stage 2, unit `vm_subqueries`): the same
+    /// A subquery's plan as a query plan, for `insert_live` and the
+    /// bytecode VM's code generator (ADR 0005 Stage 2): the same
     /// sources, expressions and compound tails. What only a subquery
     /// has (its id, correlation, result column, recursion, shared
     /// materialization) stays with the `SubPlan`.
+    #[cfg(feature = "vm")]
     pub(crate) fn of_sub(p: &crate::query::SubPlan) -> QueryPlan {
+        QueryPlan::from_sub(p.clone())
+    }
+
+    /// `of_sub`, of a plan given up.
+    pub(crate) fn from_sub(p: crate::query::SubPlan) -> QueryPlan {
+        let width = p.width();
+        #[cfg_attr(not(feature = "vm"), allow(unused_mut))]
         let mut compound = AVec::new();
-        for (op, t) in p.compound.iter() {
-            compound.push((*op, Box::new(QueryPlan::of_sub(t))));
+        #[cfg(feature = "vm")]
+        for (op, t) in p.compound {
+            compound.push((op, Box::new(QueryPlan::from_sub(*t))));
         }
         QueryPlan {
-            sources: p.sources.clone(),
-            items: p.items.clone(),
-            filter: p.filter.clone(),
-            group_by: p.group_by.clone(),
-            having: p.having.clone(),
-            order_by: p.order_by.clone(),
+            sources: p.sources,
+            items: p.items,
+            filter: p.filter,
+            group_by: p.group_by,
+            having: p.having,
+            order_by: p.order_by,
             distinct: p.distinct,
-            limit: p.limit.clone(),
-            offset: p.offset.clone(),
+            limit: p.limit,
+            offset: p.offset,
             has_agg: p.has_agg,
-            width: p.width(),
+            width,
             compound,
-            values: p.values.clone(),
-            comp_order: p.comp_order.clone(),
+            values: p.values,
+            comp_order: p.comp_order,
             comp_sub: p.comp_sub,
+            #[cfg(feature = "planner")]
+            nest: p.nest.clone(),
             #[cfg(feature = "explain")]
             sel: p.sel,
             #[cfg(feature = "explain")]
@@ -1178,6 +1206,7 @@ impl QueryPlan {
     }
 
     /// The compound ORDER BY (`SubPlan::comp_order`).
+    #[cfg(feature = "vm")]
     pub(crate) fn comp_order(&self) -> &[(usize, crate::sql::SortOrder)] {
         self.comp_order.as_slice()
     }
@@ -1191,7 +1220,7 @@ impl QueryPlan {
 /// right: a bare name equal to an `AS` name matches that item;
 /// otherwise the term resolves in the core's FROM scope alone
 /// (no enclosing scopes, failures skip the core) and matches
-/// the first item that is the same reference — so after
+/// the first item that is the same expression — so after
 /// `a RIGHT JOIN b USING (id)` the term `id` is `b.id`, after a
 /// FULL join `coalesce(a.id, b.id)`.
 #[cfg(feature = "query")]
@@ -1208,13 +1237,13 @@ struct CompKeys {
 
 #[cfg(feature = "sql")]
 impl CompKeys {
-    /// The item term `table.name` (or bare `name`) matches in
-    /// this core, if any. Generic over the caller's error type only
-    /// so that it shares the resolver's instantiation (v0.17 size
-    /// pass: an `Error<()>` copy of `group_column` was compiled for
-    /// this one caller).
-    fn hit<E>(&self, table: Option<&[u8]>, name: &[u8]) -> Option<usize> {
-        if table.is_none()
+    /// The item the term `e` matches in this core, if any: an `AS`
+    /// name, else the item it resolves to.
+    fn hit<E>(&self, e: &Expr, arena: &Arena) -> Option<usize> {
+        if let Expr::Column {
+            table: None, name, ..
+        } = e
+            && let name = handle_bytes(arena, *name)
             && let Some(i) = self
                 .names
                 .iter()
@@ -1222,24 +1251,13 @@ impl CompKeys {
         {
             return Some(i);
         }
-        let r = crate::query::resolve_column_in_group::<E>(&self.scope, table, name)?.ok()?;
-        self.items.iter().position(|it| same_ref(it, &r))
-    }
-}
-
-/// Whether two resolved column references name the same thing
-/// (v0.16, compound ORDER BY): the same slot, the same rowid
-/// source, or the same function over such references (a FULL
-/// join's USING `coalesce`).
-#[cfg(feature = "sql")]
-fn same_ref(a: &RExpr, b: &RExpr) -> bool {
-    match (a, b) {
-        (RExpr::Column(x, ..), RExpr::Column(y, ..)) => x == y,
-        (RExpr::Rowid(x), RExpr::Rowid(y)) => x == y,
-        (RExpr::Scalar(f, xs), RExpr::Scalar(g, ys)) => {
-            f == g && xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(x, y)| same_ref(x, y))
-        }
-        _ => false,
+        // (No subquery matches: the pin's NC_NoSelect.)
+        let mut none = |_: &SelectStmt,
+                        _: &crate::query::ScopeGroup,
+                        _: &[crate::query::ScopeGroup]|
+         -> Result<crate::query::SubPlan, E> { Err(Error::Unsupported) };
+        let r = crate::query::resolve_lazy::<E>(e, arena, &self.scope, &mut none).ok()?;
+        self.items.iter().position(|it| group_match(it, &r))
     }
 }
 
@@ -1272,6 +1290,9 @@ struct CorePlan {
     /// `SubPlan::view_names`).
     #[cfg(feature = "planner")]
     view_names: AVec<AVec<u8>>,
+    /// `SubPlan::cols_in`.
+    #[cfg(feature = "nested_from")]
+    nest: AVec<crate::nested::Nest>,
 }
 
 /// Which clause a GROUP BY / HAVING / ORDER BY term belongs to
@@ -1327,8 +1348,12 @@ fn plan_using<E>(
                 break;
             };
             if s.natural {
-                for (c, _) in src.columns.iter() {
-                    if left.iter().any(|l| l.column_index(c.as_slice()).is_some()) {
+                for (ci, (c, _)) in src.columns.iter().enumerate() {
+                    let on_left = |l: &crate::query::SourceDesc| {
+                        l.column_index(c.as_slice())
+                            .is_some_and(|k| !l.is_hidden(k))
+                    };
+                    if !src.is_hidden(ci) && left.iter().any(on_left) {
                         names.push(c.clone());
                     }
                 }
@@ -1343,7 +1368,9 @@ fn plan_using<E>(
             for n in names.iter() {
                 let n = n.as_slice();
                 let Some(rc) = src.column_index(n) else {
-                    return Err(missing);
+                    return Err(
+                        says!(@key Schema(SchemaKind::UsingColumnMissing), missing; arena, "cannot join using column {} - column not present in both tables", Nm(n)),
+                    );
                 };
                 let rhs = src.column_ref(cur, i, rc);
                 let mut sides = left
@@ -1351,7 +1378,9 @@ fn plan_using<E>(
                     .enumerate()
                     .filter_map(|(li, l)| l.column_index(n).map(|ci| (li, l, ci)));
                 let Some((li, l, ci)) = sides.next() else {
-                    return Err(missing);
+                    return Err(
+                        says!(@key Schema(SchemaKind::UsingColumnMissing), missing; arena, "cannot join using column {} - column not present in both tables", Nm(n)),
+                    );
                 };
                 let mut lhs = l.column_ref(cur, li, ci);
                 if any_right {
@@ -1591,6 +1620,10 @@ pub struct Connection<S: Storage> {
     /// `plan_accesses`, -1 when neither estimated it.
     #[cfg(feature = "planner")]
     plan_out: core::cell::Cell<i32>,
+    /// The estimated runs of the loops around the core planned next
+    /// (v0.17, `planner`; see `QLoop`).
+    #[cfg(feature = "planner")]
+    qloop: core::cell::Cell<QLoop>,
     /// The next SELECT core to plan is a FROM subquery the query
     /// flattener merges into its reader (v0.17, `planner`): it is
     /// planned without access paths or join order, which its reader
@@ -1611,6 +1644,11 @@ pub struct Connection<S: Storage> {
     /// fix: a view over `pragma_table_list` listed itself without end).
     #[cfg(feature = "sql")]
     listing: core::cell::Cell<bool>,
+    /// A `pragma_*` function's PRAGMA is running inside a statement
+    /// (leaf `pragma_tables`): it is part of that statement, as a
+    /// trigger program's statements are.
+    #[cfg(feature = "pragma_tables")]
+    prag_nest: bool,
     /// The recursive CTEs whose recursive SELECTs are being
     /// planned (v0.16, `sql`): each one's id and column shape,
     /// which its recursive reference takes (`plan_rec_ref`). A
@@ -1644,6 +1682,10 @@ pub struct Connection<S: Storage> {
     /// (v0.16, `foreign_keys`).
     #[cfg(feature = "foreign_keys")]
     fk: fkey::FkState,
+    /// `Collations::changes` when the catalog was built: the columns in
+    /// it name the application's collations (`functions`).
+    #[cfg(feature = "functions")]
+    colls_seen: u32,
     /// The attached databases, in attach order (v0.16, `attach`;
     /// `session::attach`).
     #[cfg(feature = "attach")]
@@ -1652,6 +1694,21 @@ pub struct Connection<S: Storage> {
     /// name (v0.16, `attach`).
     #[cfg(feature = "attach")]
     alias: Option<AVec<u8>>,
+    /// This database's number among those a TEMP trigger may be on
+    /// (v0.17, #96): 0 main (and the TEMP one), an attached one's its
+    /// own for good; and the last one given out.
+    #[cfg(feature = "temp_triggers")]
+    db_id: u32,
+    #[cfg(feature = "temp_triggers")]
+    last_db_id: u32,
+    /// This attached database runs a statement in main's place
+    /// (v0.17, #96; `trigger::xdb`).
+    #[cfg(feature = "temp_triggers")]
+    rot: Option<Box<trigger::xdb::Rot<S>>>,
+    /// Where this TEMP database, running a statement, reaches main
+    /// (v0.17, #96; `trigger::xdb`).
+    #[cfg(feature = "temp_triggers")]
+    host: Option<alloc::rc::Rc<trigger::xdb::Mailbox<S>>>,
     /// Where ATTACH gets storage (v0.16, `attach`;
     /// `Connection::set_attach_hook`).
     #[cfg(feature = "attach")]
@@ -1684,6 +1741,10 @@ pub struct Connection<S: Storage> {
     /// with no `secure-delete` row, a rolled-back setting stays).
     #[cfg(feature = "fts5_delete")]
     fts_sd: AVec<(AVec<u8>, bool)>,
+    /// Per fts3 / fts4 table, its `automerge` setting once read
+    /// (`Fts3Table::nAutoincrmerge`).
+    #[cfg(feature = "fts4")]
+    ft3_auto: AVec<(AVec<u8>, i64)>,
     /// The last dropped statement's arena, when it stayed in its
     /// first chunk: the next `prepare` takes it instead of allocating
     /// (and zeroing) a new chunk (`HomedArena`).
@@ -1700,7 +1761,7 @@ impl<S: Storage> Connection<S> {
         let mut l = self.cfg.limits();
         #[cfg(feature = "temp_triggers")]
         {
-            l.temp_trigger = self.is_temp;
+            l.temp_trigger = self.is_temp || self.trig.scratch.is_some();
             l.in_trig = self.in_trigger();
         }
         l
@@ -1742,6 +1803,8 @@ impl<S: Storage> Connection<S> {
             #[cfg(feature = "planner")]
             plan_out: core::cell::Cell::new(-1),
             #[cfg(feature = "planner")]
+            qloop: core::cell::Cell::new(QLoop::NONE),
+            #[cfg(feature = "planner")]
             flat_raw: core::cell::Cell::new(false),
             #[cfg(feature = "planner")]
             flat_from: core::cell::Cell::new(false),
@@ -1749,6 +1812,8 @@ impl<S: Storage> Connection<S> {
             uncoded: core::cell::Cell::new(false),
             #[cfg(feature = "sql")]
             listing: core::cell::Cell::new(false),
+            #[cfg(feature = "pragma_tables")]
+            prag_nest: false,
             #[cfg(feature = "sql")]
             rec_scope: core::cell::Cell::new(AVec::new()),
             #[cfg(feature = "query")]
@@ -1765,10 +1830,20 @@ impl<S: Storage> Connection<S> {
             trig: trigger::TrigState::default(),
             #[cfg(feature = "foreign_keys")]
             fk: fkey::FkState::default(),
+            #[cfg(feature = "functions")]
+            colls_seen: 0,
             #[cfg(feature = "attach")]
             attached: AVec::new(),
             #[cfg(feature = "attach")]
             alias: None,
+            #[cfg(feature = "temp_triggers")]
+            db_id: 0,
+            #[cfg(feature = "temp_triggers")]
+            last_db_id: 0,
+            #[cfg(feature = "temp_triggers")]
+            rot: None,
+            #[cfg(feature = "temp_triggers")]
+            host: None,
             #[cfg(feature = "attach")]
             attach_hook: None,
             #[cfg(feature = "attach")]
@@ -1783,6 +1858,8 @@ impl<S: Storage> Connection<S> {
             fts_ver: AVec::new(),
             #[cfg(feature = "fts5_delete")]
             fts_sd: AVec::new(),
+            #[cfg(feature = "fts4")]
+            ft3_auto: AVec::new(),
             spare_arena: crate::arena::ArenaSlot::default(),
         };
         #[cfg(feature = "utf16")]
@@ -1791,6 +1868,15 @@ impl<S: Storage> Connection<S> {
         {
             conn.env.clock = conn.cfg.clock;
             conn.env.tz = conn.cfg.tz_offset;
+        }
+        // (A locked file opens too: its schema is read by the first
+        // statement that gets in.)
+        #[cfg(feature = "locking")]
+        if conn.pager.shared() {
+            return match crate::pager::share::boxed(conn.look()).await {
+                Ok(()) | Err(Error::DatabaseBusy) => Ok(conn),
+                Err(e) => Err(e),
+            };
         }
         conn.rebuild_catalog().await?;
         Ok(conn)
@@ -1816,8 +1902,22 @@ impl<S: Storage> Connection<S> {
             self.catalog = Catalog::empty(self.pager.schema_cookie().wrapping_add(1));
         }
         let lim = self.lim();
-        self.catalog = build_catalog(&mut self.pager, &self.catalog_arena, lim).await?;
-        // The TEMP database's triggers on main tables (v0.17, #57).
+        #[cfg(feature = "functions")]
+        let changes = self.env.notes.collations.changes();
+        self.catalog = build_catalog(
+            &mut self.pager,
+            &self.catalog_arena,
+            lim,
+            #[cfg(feature = "functions")]
+            &self.env.notes,
+        )
+        .await?;
+        #[cfg(feature = "functions")]
+        {
+            self.colls_seen = changes;
+        }
+        // The TEMP database's triggers that reach other databases
+        // (v0.17, #57 / #96).
         #[cfg(feature = "temp_triggers")]
         if self.is_temp {
             self.mark_foreign();
@@ -1847,7 +1947,14 @@ impl<S: Storage> Connection<S> {
     /// ([`Error::message_in`] over the statement's text).
     #[cfg(feature = "sql")]
     pub fn error_message(&self) -> alloc::string::String {
-        self.env.notes.message()
+        let m = self.env.notes.message();
+        // (The text of the default limit: `set_depth_limits` moves it.)
+        match m.strip_suffix("(maximum depth 1000)") {
+            Some(head) if head == "Expression tree is too large " => {
+                alloc::format!("{head}(maximum depth {})", self.cfg.max_expr_depth)
+            }
+            _ => m,
+        }
     }
 
     /// The byte offset in the prepared SQL that the pin's
@@ -1928,14 +2035,25 @@ impl<S: Storage> Connection<S> {
         #[cfg(not(feature = "temp_triggers"))]
         #[allow(unused_variables)]
         let nested = false;
+        #[cfg(feature = "pragma_tables")]
+        let nested = nested || self.prag_nest;
         #[cfg(feature = "datetime")]
         let clock_id = if nested {
             self.env.now_owner.get()
         } else {
             self.env.claim_clock()
         };
+        // What other connections did to the schema meanwhile.
+        #[cfg(feature = "locking")]
+        if self.any_shared() {
+            kept!(crate::pager::share::boxed(self.look()).await)?;
+        }
         if self.pager.schema_cookie() != self.catalog.cookie {
             kept!(self.rebuild_catalog().await)?;
+        }
+        #[cfg(feature = "functions")]
+        if self.env.notes.collations.changes() != 0 {
+            kept!(self.refresh_collations().await)?;
         }
         // A new statement's rows take new handles (v0.16).
         #[cfg(feature = "without_rowid")]
@@ -1969,7 +2087,10 @@ impl<S: Storage> Connection<S> {
         #[cfg(feature = "sql")]
         notes.set_base(handle_bytes(&arena, sql_text));
         #[cfg(feature = "functions")]
-        notes.set_temp(self.is_temp);
+        {
+            notes.set_temp(self.is_temp);
+            notes.set_own(&[]);
+        }
         // Every lexer reads that copy, so a name or string literal is a
         // handle into it, not a copy of its own (v0.17 review fix,
         // `Arena::handle_or_copy`).
@@ -1993,6 +2114,25 @@ impl<S: Storage> Connection<S> {
         let pre = crate::sql::parser::tokens::<S::Error>(text, &arena);
         #[cfg(all(feature = "sql", not(feature = "params")))]
         let pre_toks = pre.as_ref().ok().map(|t| t.as_slice());
+        #[cfg(feature = "temp_triggers")]
+        self.note_returning(pre_toks, &arena);
+        // (A statement routed to another database runs there as a text
+        // of its own; `text` places its names.)
+        #[cfg(feature = "error_text")]
+        macro_rules! routed {
+            ($r:expr) => {{
+                notes.set_outer(Some(text));
+                let r = $r;
+                notes.set_outer(None);
+                r
+            }};
+        }
+        #[cfg(all(feature = "sql", not(feature = "error_text")))]
+        macro_rules! routed {
+            ($r:expr) => {
+                $r
+            };
+        }
         // The routers' token copies are dead once a statement stays on
         // main (v0.17: the parse below copies its names again, so a
         // long VALUES list paid for each name three times).
@@ -2027,9 +2167,10 @@ impl<S: Storage> Connection<S> {
             }
             Some(attach::AttRoute::Main) => (None, temp::Route::Main),
             Some(attach::AttRoute::Temp(r)) => (None, r),
-            Some(attach::AttRoute::On(on)) => {
-                (Some(kept!(self.prepare_att(*on).await)?), temp::Route::Main)
-            }
+            Some(attach::AttRoute::On(on)) => (
+                Some(kept!(routed!(self.prepare_att(*on).await))?),
+                temp::Route::Main,
+            ),
             Some(attach::AttRoute::Nothing) => {
                 (Some(Plan::Maint(maint::Maint::Nothing)), temp::Route::Main)
             }
@@ -2045,7 +2186,7 @@ impl<S: Storage> Connection<S> {
                 main_as = Some(text);
                 None
             }
-            temp::Route::Temp(text) => Some(kept!(self.prepare_temp(text, &arena).await)?),
+            temp::Route::Temp(sub) => Some(kept!(routed!(self.prepare_temp(sub, &arena).await))?),
             temp::Route::TempFed(f) => Some(kept!(self.prepare_temp_fed(*f, &arena).await)?),
         };
         #[cfg(feature = "sql")]
@@ -2053,7 +2194,19 @@ impl<S: Storage> Connection<S> {
             arena.rewind(mark);
         }
         #[cfg(feature = "sql")]
-        let main_text = main_as.as_ref().map_or(text, |t| t.as_slice());
+        let main_text = match &main_as {
+            None => text,
+            // (In the arena, so that its names are handles into it.)
+            #[cfg(feature = "functions")]
+            Some(t) => {
+                let h = kept!(arena.alloc_copy_handle(t.as_slice()).map_err(Error::from))?;
+                let t = handle_bytes(&arena, h);
+                notes.set_own(t);
+                t
+            }
+            #[cfg(not(feature = "functions"))]
+            Some(t) => t.as_slice(),
+        };
         #[cfg(not(feature = "sql"))]
         let main_text = text;
         #[cfg(not(feature = "sql"))]
@@ -2063,7 +2216,10 @@ impl<S: Storage> Connection<S> {
             #[cfg(feature = "sql")]
             Some(p) => (Ast::Begin, p),
             _ => {
-                let ast = kept!(crate::sql::parse::<S::Error>(main_text, &arena, self.lim()))?;
+                #[cfg_attr(not(feature = "temp_triggers"), allow(unused_mut))]
+                let mut ast = kept!(crate::sql::parse::<S::Error>(main_text, &arena, self.lim()))?;
+                #[cfg(feature = "temp_triggers")]
+                kept!(self.bind_nested(&mut ast, &arena))?;
                 let plan = kept!(self.plan(&arena, &ast))?;
                 (ast, plan)
             }
@@ -2116,13 +2272,13 @@ impl<S: Storage> Connection<S> {
                 kept!(self.prepare_params(main_text, lexed, &arena))?
             }
         };
-        // The TEMP triggers a write of a main table may fire resolve
-        // when it is prepared, as on the pin (v0.17, #57).
+        // The programs across databases a write may run resolve when
+        // it is prepared, as on the pin (v0.17, #57).
         #[cfg(feature = "temp_triggers")]
-        if !nested && self.temp.is_some() && self.main_db() {
+        if !nested && self.main_db() {
             let v: core::pin::Pin<
                 Box<dyn core::future::Future<Output = Result<(), S::Error>> + '_>,
-            > = Box::pin(self.validate_foreign(&ast, &arena));
+            > = Box::pin(self.validate_nest(&ast, &plan, &arena));
             kept!(v.await)?;
         }
         let row_ckpt = arena.checkpoint();
@@ -2176,6 +2332,8 @@ impl<S: Storage> Connection<S> {
             ret_pos: 0,
             #[cfg(feature = "sql")]
             ret_loaded: false,
+            #[cfg(feature = "pragma_settings")]
+            count: (0, false),
             #[cfg(feature = "sql")]
             deferred: None,
             #[cfg(feature = "sql")]
@@ -2190,6 +2348,8 @@ impl<S: Storage> Connection<S> {
             fts_kept: false,
             #[cfg(feature = "sql")]
             fail_act: core::cell::Cell::new(None),
+            #[cfg(feature = "temp_triggers")]
+            ahead: core::cell::Cell::new(None),
             #[cfg(feature = "sql")]
             autoinc: None,
             #[cfg(feature = "triggers")]
@@ -2202,6 +2362,8 @@ impl<S: Storage> Connection<S> {
             fk_skip: [None; 2],
             #[cfg(feature = "vm")]
             vm: None,
+            #[cfg(feature = "locking")]
+            guards: AVec::new(),
         })
     }
 
@@ -2288,12 +2450,12 @@ impl<S: Storage> Connection<S> {
         // A TEMP trigger's statement is prepared as one there too
         // (v0.17, #57).
         #[cfg(feature = "temp_triggers")]
-        let nest = self.in_trigger().then(|| self.trig.stack.clone());
+        let (nest, on) = (self.xdb_nest(), self.trig.create_on.take());
         let c = self.temp_conn().await?;
         #[cfg(feature = "temp_triggers")]
-        if let Some(st) = &nest {
-            trigger::xdb_enter(c, st.as_slice(), None, true);
-        }
+        c.trig.create_on.set(on);
+        #[cfg(feature = "temp_triggers")]
+        let e = nest.map(|n| trigger::xdb::xdb_enter(c, n, None));
         let prep: core::pin::Pin<
             Box<
                 dyn core::future::Future<
@@ -2306,13 +2468,15 @@ impl<S: Storage> Connection<S> {
         > = Box::pin(c.prepare(t));
         let width = prep.await.map(|st| st.column_count());
         #[cfg(feature = "temp_triggers")]
-        if nest.is_some() {
-            trigger::xdb_leave(c);
+        if let Some(e) = e {
+            trigger::xdb::xdb_leave(c, e);
         }
         let width = width.map_err(temp::mem_err)?;
         Ok(Plan::Temp {
             sql: text,
             width,
+            #[cfg(feature = "temp_triggers")]
+            on,
             feed: None,
         })
     }
@@ -2336,12 +2500,15 @@ impl<S: Storage> Connection<S> {
         lexed: Option<Result<crate::sql::parser::Lexed, S::Error>>,
         arena: &Arena,
     ) -> Result<(Ast, Plan, Binds), S::Error> {
-        let (ast, table) = match lexed {
+        #[cfg_attr(not(feature = "temp_triggers"), allow(unused_mut))]
+        let (mut ast, table) = match lexed {
             Some(l) => {
                 crate::sql::parser::parse_params_lexed::<S::Error>(sql, l, arena, self.lim())?
             }
             None => crate::sql::parse_params::<S::Error>(sql, arena, self.lim())?,
         };
+        #[cfg(feature = "temp_triggers")]
+        self.bind_nested(&mut ast, arena)?;
         let plan_ckpt = arena.checkpoint();
         let mut binds = Binds {
             values: AVec::new(),
@@ -2393,7 +2560,13 @@ impl<S: Storage> Connection<S> {
             // (v0.16: or, without an OR clause, a constraint's own
             // ON CONFLICT REPLACE.)
             let replace = |c: &ConflictAction, t: &crate::arena::ABytes| {
-                self.table_replaces(handle_bytes(arena, *t), *c) && self.prag.recursive_triggers
+                let sets = match body {
+                    Ast::Update { assignments, .. } => Some(names(assignments)),
+                    _ => None,
+                };
+                let sets = sets.as_ref().map(|s| s.as_slice());
+                self.prag.recursive_triggers
+                    && self.table_replaces(handle_bytes(arena, *t), *c, sets)
             };
             match body {
                 Ast::Insert {
@@ -2504,9 +2677,11 @@ impl<S: Storage> Connection<S> {
             }
         }
         if let Some(n) = created {
-            reserved_name::<S::Error>(handle_bytes(arena, n))?;
+            reserved_name::<S::Error>(arena, handle_bytes(arena, n))?;
             #[cfg(feature = "vtab")]
-            self.shadow_name_free(handle_bytes(arena, n))?;
+            self.shadow_name_free(arena, handle_bytes(arena, n))?;
+            #[cfg(feature = "error_text")]
+            self.name_taken(arena, ast, handle_bytes(arena, n))?;
         }
         // The pin's system tables (`sqlite_*`, v0.16 fix, ungated):
         // none may be indexed or altered, and only `sqlite_stat*`
@@ -2535,9 +2710,13 @@ impl<S: Storage> Connection<S> {
                 _ => false,
             };
             if refused {
-                return Err(Error::Schema {
-                    kind: SchemaKind::SystemTable,
-                });
+                return Err(says!(
+                    arena,
+                    SystemTable,
+                    "table {} may not be {}",
+                    Nm(target_verb(ast).1.map_or(b"", |h| handle_bytes(arena, h))),
+                    target_verb(ast).0
+                ));
             }
         }
         // v0.16: `sqlite_schema` is readable, never writable; and
@@ -2562,9 +2741,12 @@ impl<S: Storage> Connection<S> {
                     return Ok(p);
                 }
                 if crate::schema::Catalog::is_schema_name(n) {
-                    return Err(Error::Schema {
-                        kind: SchemaKind::SchemaTableReadOnly,
-                    });
+                    return Err(says!(
+                        arena,
+                        SchemaTableReadOnly,
+                        "table sqlite_master may not be {}",
+                        target_verb(ast).0
+                    ));
                 }
                 // Without `foreign_keys` a table in a foreign key is
                 // not writable while the pragma is ON (never skipped
@@ -2652,9 +2834,14 @@ impl<S: Storage> Connection<S> {
                                 flex: AVec::new(),
                             });
                         }
-                        return Err(Error::Schema {
-                            kind: SchemaKind::DuplicateTable,
-                        });
+                        return Err(says!(
+                            @at tname;
+                            arena,
+                            DuplicateTable,
+                            "{} {} already exists",
+                            if cat.find_view(ca, tname).is_some() { "view" } else { "table" },
+                            Nm(as_written(arena, WHOLE, *name))
+                        ));
                     }
                     return self.plan_create_as(arena, tname, sel);
                 }
@@ -2678,6 +2865,8 @@ impl<S: Storage> Connection<S> {
                 // pin refuses at once.)
                 let mut kept = AVec::new();
                 for h in checks.iter() {
+                    #[cfg(feature = "pragma_settings")]
+                    self.trust_text(arena, handle_bytes(arena, *h))?;
                     if !crate::rules::has_big_hex::<S::Error>(
                         handle_bytes(arena, *h),
                         arena,
@@ -2725,6 +2914,14 @@ impl<S: Storage> Connection<S> {
                     .catalog
                     .find(&self.catalog_arena, tname)
                     .ok_or_else(|| {
+                        if cfg!(feature = "error_text")
+                            && self.catalog.find_view(&self.catalog_arena, tname).is_some()
+                        {
+                            return says!(arena, UnknownTable, "views may not be indexed");
+                        }
+                        #[cfg(feature = "error_text")]
+                        return says!(arena, UnknownTable, "no such table: {}", self.qn_in(tname));
+                        #[cfg(not(feature = "error_text"))]
                         crate::error::named_err!(
                             arena,
                             UnknownTable,
@@ -2760,9 +2957,9 @@ impl<S: Storage> Connection<S> {
                         // such column"); an INTEGER PRIMARY KEY
                         // column by its own name is the rowid.
                         Target::Rowid => {
-                            return Err(Error::Schema {
-                                kind: SchemaKind::UnknownColumn,
-                            });
+                            return Err(
+                                says!(@at nb; arena, UnknownColumn, "no such column: {}", Nm(nb)),
+                            );
                         }
                         Target::Col(i) => {
                             if Some(i) == t.rowid_alias {
@@ -2827,10 +3024,12 @@ impl<S: Storage> Connection<S> {
                         if *if_exists {
                             Ok(Plan::DropIndex { root: None })
                         } else {
-                            Err(crate::error::named_err!(
+                            Err(crate::error::named_q!(
                                 arena,
                                 UnknownIndex,
-                                b"no such index: ",
+                                "no such index: ",
+                                self,
+                                *name,
                                 nb
                             ))
                         }
@@ -2863,7 +3062,14 @@ impl<S: Storage> Connection<S> {
                     .catalog
                     .find(&self.catalog_arena, tname)
                     .ok_or_else(|| {
-                        crate::error::named_err!(arena, UnknownTable, b"no such table: ", tname)
+                        crate::error::named_q!(
+                            arena,
+                            UnknownTable,
+                            "no such table: ",
+                            self,
+                            *table,
+                            tname
+                        )
                     })?
                     .usable()?;
                 // v0.16, every profile: a table whose triggers this
@@ -2927,9 +3133,12 @@ impl<S: Storage> Connection<S> {
                             });
                             let tg = tg?;
                             if matches!(tg, Target::Col(i) if is_gen(i)) {
-                                return Err(Error::Schema {
-                                    kind: SchemaKind::GeneratedColumnWrite,
-                                });
+                                return Err(says!(
+                                    arena,
+                                    GeneratedColumnWrite,
+                                    "cannot INSERT into generated column \"{}\"",
+                                    Nm(nb)
+                                ));
                             }
                             targets.push(tg);
                         }
@@ -2941,9 +3150,14 @@ impl<S: Storage> Connection<S> {
                 let width = targets.len();
                 for r in rows.iter() {
                     if r.len() != width {
-                        return Err(Error::Schema {
-                            kind: SchemaKind::ColumnCountMismatch,
-                        });
+                        return Err(width_err!(
+                            arena,
+                            columns.is_some(),
+                            self.qn(arena, *table),
+                            width,
+                            r.len(),
+                            rows.as_slice(),
+                        ));
                     }
                 }
                 let mut cols = AVec::new();
@@ -3049,9 +3263,14 @@ impl<S: Storage> Connection<S> {
                         }
                         let p = self.plan_subquery(sel, arena, &[])?;
                         if p.width() != width {
-                            return Err(Error::Schema {
-                                kind: SchemaKind::ColumnCountMismatch,
-                            });
+                            return Err(width_err!(
+                                arena,
+                                columns.is_some(),
+                                self.qn(arena, *table),
+                                width,
+                                p.width(),
+                                &[] as &[AVec<Expr>],
+                            ));
                         }
                         Some(Box::new(p))
                     }
@@ -3084,7 +3303,7 @@ impl<S: Storage> Connection<S> {
                                 &mut planner,
                             )?;
                             if crate::query::has_agg(&re) {
-                                return Err(Error::Unsupported);
+                                return Err(agg_unsupported(arena, e, &[], rows.len() > 1));
                             }
                             if crate::query::has_sub(&re) {
                                 any_sub = true;
@@ -3154,7 +3373,14 @@ impl<S: Storage> Connection<S> {
                         // upsert, linked in statement order.
                         let mut plans = AVec::new();
                         for c in u.chain() {
-                            plans.push(self.plan_upsert(arena, t, tname, c)?);
+                            // (One of several clauses is numbered.)
+                            plans.push(crate::error::on_err!(
+                                self.plan_upsert(arena, t, tname, c),
+                                e @ Error::Unsupported => if u.next.is_some() {
+                                    let nth = crate::error::Nth(plans.len() + 1);
+                                    self.env.notes.within(e, format_args!("{nth} "));
+                                }
+                            )?);
                         }
                         let mut head: Option<Box<UpsertPlan>> = None;
                         while let Some(mut p) = plans.pop() {
@@ -3207,7 +3433,13 @@ impl<S: Storage> Connection<S> {
             // OP_AutoCommit: v0.17, a step error in the CLI.)
             Ast::Begin => Ok(Plan::Begin),
             #[cfg(feature = "sql")]
-            Ast::BeginImmediate => Ok(Plan::BeginImmediate),
+            Ast::BeginImmediate {
+                #[cfg(feature = "locking")]
+                exclusive,
+            } => Ok(Plan::BeginImmediate {
+                #[cfg(feature = "locking")]
+                exclusive: *exclusive,
+            }),
             Ast::Commit => Ok(Plan::Commit),
             Ast::Rollback => Ok(Plan::Rollback),
             Ast::Select(stmt) => self.plan_select(stmt, arena),
@@ -3223,12 +3455,16 @@ impl<S: Storage> Connection<S> {
                     Some(t) => t.usable()?,
                     None => {
                         if self.catalog.find_view(&self.catalog_arena, tname).is_some() {
-                            return Err(Error::Unsupported);
+                            return Err(
+                                says!(@key Unsupported, Error::Unsupported; arena, "Cannot add a column to a view"),
+                            );
                         }
-                        return Err(crate::error::named_err!(
+                        return Err(crate::error::named_q!(
                             arena,
                             UnknownTable,
-                            b"no such table: ",
+                            "no such table: ",
+                            self,
+                            *table,
                             tname
                         ));
                     }
@@ -3257,9 +3493,16 @@ impl<S: Storage> Connection<S> {
                 // (it occupies no record field); a STORED one may
                 // not ("cannot add a STORED column").
                 if column.primary_key || column.pk_desc || column.unique {
-                    return Err(Error::Schema {
-                        kind: SchemaKind::CannotAddColumn,
-                    });
+                    return Err(says!(
+                        arena,
+                        CannotAddColumn,
+                        "Cannot add a {} column",
+                        if column.unique {
+                            "UNIQUE"
+                        } else {
+                            "PRIMARY KEY"
+                        }
+                    ));
                 }
                 let mut empty_only = None;
                 // v0.16 fix (ungated): with `PRAGMA foreign_keys` ON a
@@ -3345,8 +3588,7 @@ impl<S: Storage> Connection<S> {
                 let strict_def = strict;
                 #[cfg(not(feature = "sql"))]
                 let strict_def = false;
-                #[allow(unused_mut)]
-                let mut rules = crate::rules::validate_def::<S::Error>(
+                let rules = crate::rules::validate_def::<S::Error>(
                     arena,
                     self.lim(),
                     tname,
@@ -3359,7 +3601,27 @@ impl<S: Storage> Connection<S> {
                     // CHECK when the new column has one, is a NOT NULL
                     // generated column or the table is STRICT.)
                     new_checks.is_empty() && !(column.generated && column.not_null) && !strict_def,
-                )?;
+                );
+                // (A misplaced DEFAULT is the statement's own error;
+                // these the pin finds in the table it then reads.)
+                #[cfg(feature = "error_text")]
+                if let Err(e) = &rules
+                    && !(column.generated
+                        && (column.default.is_some() || column.default_expr.is_some()))
+                    && !matches!(
+                        e,
+                        Error::Schema {
+                            kind: SchemaKind::NotConstantDefault | SchemaKind::UnknownCollation
+                        }
+                    )
+                {
+                    let t = Nm(tname);
+                    self.env
+                        .notes
+                        .within(e, format_args!("error in table {t} after add column: "));
+                }
+                #[allow(unused_mut)]
+                let mut rules = rules?;
                 // The pin re-checks the whole rewritten definition.
                 #[cfg(feature = "sql")]
                 if self.prag.like_redefined
@@ -3451,17 +3713,22 @@ impl<S: Storage> Connection<S> {
                         // The oracle refuses DROP VIEW on a table
                         // even under IF EXISTS (v0.5 probe).
                         if self.catalog.find(&self.catalog_arena, nb).is_some() {
-                            return Err(Error::Schema {
-                                kind: SchemaKind::IsTable,
-                            });
+                            return Err(says!(
+                                arena,
+                                IsTable,
+                                "use DROP TABLE to delete table {}",
+                                Nm(nb)
+                            ));
                         }
                         if *if_exists {
                             Ok(Plan::DropView { exists: false })
                         } else {
-                            Err(crate::error::named_err!(
+                            Err(crate::error::named_q!(
                                 arena,
                                 UnknownView,
-                                b"no such view: ",
+                                "no such view: ",
+                                self,
+                                *name,
                                 nb
                             ))
                         }
@@ -3519,9 +3786,12 @@ impl<S: Storage> Connection<S> {
                         // The oracle refuses DROP TABLE on a view
                         // even under IF EXISTS (v0.5 probe).
                         if self.catalog.find_view(&self.catalog_arena, nb).is_some() {
-                            return Err(Error::Schema {
-                                kind: SchemaKind::IsView,
-                            });
+                            return Err(says!(
+                                arena,
+                                IsView,
+                                "use DROP VIEW to delete view {}",
+                                Nm(nb)
+                            ));
                         }
                         if *if_exists {
                             Ok(Plan::DropTable {
@@ -3530,10 +3800,12 @@ impl<S: Storage> Connection<S> {
                                 seq: None,
                             })
                         } else {
-                            Err(crate::error::named_err!(
+                            Err(crate::error::named_q!(
                                 arena,
                                 UnknownTable,
-                                b"no such table: ",
+                                "no such table: ",
+                                self,
+                                *name,
                                 nb
                             ))
                         }
@@ -3566,6 +3838,132 @@ impl<S: Storage> Connection<S> {
         }
     }
 
+    /// Name `h` as a message gives it: with the database the statement
+    /// wrote before it, or, on the TEMP or an attached connection (which
+    /// runs the text with that cut), this one's.
+    #[inline(always)]
+    pub(crate) fn qn<'a>(&'a self, arena: &'a Arena, h: crate::arena::ABytes) -> Qn<'a> {
+        #[cfg(feature = "error_text")]
+        let db = {
+            #[cfg(feature = "attach")]
+            let own = self.alias.as_ref().map(AVec::as_slice);
+            #[cfg(not(feature = "attach"))]
+            let own: Option<&[u8]> = None;
+            let own = own.or(self.is_temp.then_some(&b"temp"[..]));
+            // (A trigger program's names are its database's.)
+            #[cfg(feature = "triggers")]
+            let prog = self.trig.fix_main.get();
+            #[cfg(not(feature = "triggers"))]
+            let prog = false;
+            match own {
+                Some(o) if prog || arena.cut_before(h).unwrap_or(!self.is_temp) => Some(o),
+                None if prog => Some(&b"main"[..]),
+                _ => arena.qualifier(h),
+            }
+        };
+        #[cfg(not(feature = "error_text"))]
+        let db = None;
+        Qn(db, handle_bytes(arena, h))
+    }
+
+    /// The pin finds the name a CREATE TABLE / INDEX / VIEW takes in
+    /// use when it prepares the statement (the step looks again: a
+    /// statement may wait while its name is taken).
+    #[cfg(feature = "error_text")]
+    fn name_taken(&self, arena: &Arena, ast: &Ast, n: &[u8]) -> Result<(), S::Error> {
+        let ca = &self.catalog_arena;
+        let (index, name, soft) = match ast {
+            Ast::CreateTable {
+                name,
+                if_not_exists,
+                ..
+            }
+            | Ast::CreateView {
+                name,
+                if_not_exists,
+                ..
+            } => (false, *name, *if_not_exists),
+            // (Its table comes first: `no such table`.)
+            Ast::CreateIndex {
+                name,
+                table,
+                if_not_exists,
+                ..
+            } if self.catalog.find(ca, handle_bytes(arena, *table)).is_some() => {
+                (true, *name, *if_not_exists)
+            }
+            _ => return Ok(()),
+        };
+        match self.catalog.taken(ca, n) {
+            None => Ok(()),
+            Some(i) if i == index && soft => Ok(()),
+            Some(true) if index => Err(says!(
+                arena,
+                DuplicateIndex,
+                "index {} already exists",
+                Nm(n)
+            )),
+            Some(true) => Err(says!(
+                arena,
+                DuplicateIndex,
+                "there is already an index named {}",
+                Nm(n)
+            )),
+            Some(false) if index => Err(says!(
+                arena,
+                DuplicateTable,
+                "there is already a table named {}",
+                Nm(n)
+            )),
+            Some(false) => Err(says!(
+                @at n;
+                arena,
+                DuplicateTable,
+                "{} {} already exists",
+                if self.catalog.find_view(ca, n).is_some() {
+                    "view"
+                } else {
+                    "table"
+                },
+                Nm(arena.written(name))
+            )),
+        }
+    }
+
+    /// `n`, an object of this database.
+    #[cfg(all(feature = "error_text", any(feature = "indexes", feature = "triggers")))]
+    fn qn_in<'a>(&'a self, n: &'a [u8]) -> Qn<'a> {
+        #[cfg(feature = "attach")]
+        if let Some(own) = &self.alias {
+            return Qn(Some(own.as_slice()), n);
+        }
+        Qn(Some(if self.is_temp { b"temp" } else { b"main" }), n)
+    }
+
+    /// `no_such_source`, with this database's name when the router cut
+    /// it.
+    #[cfg(feature = "sql")]
+    #[inline(always)]
+    fn no_such_from(&self, arena: &Arena, s: &crate::sql::FromSource) -> Error<S::Error> {
+        #[cfg(feature = "error_text")]
+        if !s.in_temp && !s.qualified {
+            let q = self.qn(arena, s.table);
+            if q.0.is_some() {
+                return says!(arena, UnknownTable, "no such table: {q}");
+            }
+        }
+        no_such_source(arena, s)
+    }
+
+    /// The view `n` names, spelled as it was created.
+    #[cfg(feature = "write")]
+    fn view_name<'a>(&'a self, arena: &'a Arena, n: &'a [u8]) -> &'a [u8] {
+        let _ = arena;
+        self.catalog
+            .find_view(&self.catalog_arena, n)
+            .map_or(n, |v| handle_bytes(&self.catalog_arena, v.name))
+    }
+
     /// The table an UPDATE/DELETE writes to: a view is refused
     /// with `IsView` (the oracle: "cannot modify ... because it
     /// is a view"), a missing name with `UnknownTable`.
@@ -3586,14 +3984,19 @@ impl<S: Storage> Connection<S> {
             Some(t) => t.usable(),
             None => {
                 if self.catalog.find_view(&self.catalog_arena, tname).is_some() {
-                    return Err(Error::Schema {
-                        kind: SchemaKind::IsView,
-                    });
+                    return Err(says!(
+                        arena,
+                        IsView,
+                        "cannot modify {} because it is a view",
+                        Nm(self.view_name(arena, tname))
+                    ));
                 }
-                Err(crate::error::named_err!(
+                Err(crate::error::named_q!(
                     arena,
                     UnknownTable,
-                    b"no such table: ",
+                    "no such table: ",
+                    self,
+                    *table,
                     tname
                 ))
             }
@@ -3811,6 +4214,10 @@ impl<S: Storage> Connection<S> {
         if self.prag.ignore_checks {
             checks.clear();
         }
+        #[cfg(feature = "pragma_settings")]
+        for c in checks.iter() {
+            self.trust_text(arena, c)?;
+        }
         #[cfg(feature = "sql")]
         let strict = t.strict;
         #[cfg(not(feature = "sql"))]
@@ -3881,6 +4288,8 @@ impl<S: Storage> Connection<S> {
         let Some(h) = c.default_expr else {
             return Ok((literal_owned(&self.catalog_arena, c.default), None));
         };
+        #[cfg(feature = "pragma_settings")]
+        self.trust_text(arena, handle_bytes(&self.catalog_arena, h))?;
         let (r, row) = crate::rules::prepare_default::<S::Error>(
             handle_bytes(&self.catalog_arena, h),
             arena,
@@ -4130,6 +4539,17 @@ impl<S: Storage> Connection<S> {
         enclosing: &[crate::query::ScopeGroup],
     ) -> Result<(crate::query::SubPlan, CompKeys), S::Error> {
         use crate::query::SubPlan;
+        #[cfg(feature = "planner")]
+        if let Some(s) = self.unfold(stmt, arena, enclosing) {
+            return match self.plan_subquery_keyed(&s, arena, enclosing) {
+                Err(_) => self.plan_subquery_keyed(&unfold::unmarked(stmt), arena, enclosing),
+                r => r,
+            };
+        }
+        #[cfg(feature = "planner")]
+        let numbered = self.numbered(stmt, arena);
+        #[cfg(feature = "planner")]
+        let stmt = numbered.as_deref().unwrap_or(stmt);
         let (base_width, base_src) = crate::query::ScopeGroup::stack_end(enclosing);
         // A VALUES core (v0.9): no sources of its own; the rows
         // resolve against the enclosing scopes alone.
@@ -4174,6 +4594,12 @@ impl<S: Storage> Connection<S> {
                 comp_order,
                 #[cfg(feature = "sql")]
                 comp_sub: comp_sub(stmt),
+                #[cfg(feature = "planner")]
+                nest: stmt.nest.clone(),
+                #[cfg(feature = "planner")]
+                written: None,
+                #[cfg(feature = "planner")]
+                backwards: false,
                 result_names,
                 result_affs,
                 result_named,
@@ -4189,6 +4615,8 @@ impl<S: Storage> Connection<S> {
                 sel: stmt.sel,
                 #[cfg(feature = "planner")]
                 view_names: AVec::new(),
+                #[cfg(feature = "nested_from")]
+                cols_in: AVec::new(),
                 #[cfg(feature = "planner")]
                 is_cte: false,
                 #[cfg(feature = "planner")]
@@ -4249,6 +4677,12 @@ impl<S: Storage> Connection<S> {
             comp_order,
             #[cfg(feature = "sql")]
             comp_sub: comp_sub(stmt),
+            #[cfg(feature = "planner")]
+            nest: stmt.nest.clone(),
+            #[cfg(feature = "planner")]
+            written: None,
+            #[cfg(feature = "planner")]
+            backwards: false,
             result_names: core.result_names,
             result_affs: core.result_affs,
             result_named: core.result_named,
@@ -4269,6 +4703,8 @@ impl<S: Storage> Connection<S> {
             sel: stmt.sel,
             #[cfg(feature = "planner")]
             view_names: core.view_names,
+            #[cfg(feature = "nested_from")]
+            cols_in: core.nest,
             #[cfg(feature = "planner")]
             is_cte: false,
             #[cfg(feature = "planner")]
@@ -4339,9 +4775,11 @@ impl<S: Storage> Connection<S> {
             match width {
                 None => width = Some(r.len()),
                 Some(w) if w != r.len() => {
-                    return Err(Error::Schema {
-                        kind: SchemaKind::ColumnCountMismatch,
-                    });
+                    return Err(says!(
+                        arena,
+                        ColumnCountMismatch,
+                        "all VALUES must have the same number of terms"
+                    ));
                 }
                 _ => {}
             }
@@ -4357,7 +4795,8 @@ impl<S: Storage> Connection<S> {
             for e in r.iter() {
                 let re = resolve_scoped::<S::Error>(e, arena, &cur, enclosing, &mut planner)?;
                 if has_agg(&re) {
-                    return Err(Error::Unsupported);
+                    // (The pin runs a lone row that aggregates.)
+                    return Err(agg_unsupported(arena, e, &[], true));
                 }
                 rr.push(re);
             }
@@ -4377,6 +4816,15 @@ impl<S: Storage> Connection<S> {
             let mut e = rows_r.as_slice().first().and_then(|r| r.as_slice().get(i));
             while let Some(RExpr::Collate(x, _)) = e {
                 e = Some(&**x);
+            }
+            // As written.
+            let mut x = stmt
+                .values
+                .as_slice()
+                .first()
+                .and_then(|r| r.as_slice().get(i));
+            while let Some(Expr::Collate(y, _)) = x {
+                x = Some(&**y);
             }
             let outer = match e {
                 Some(RExpr::Column(slot, ..)) => enclosing.iter().find_map(|g| {
@@ -4399,19 +4847,17 @@ impl<S: Storage> Connection<S> {
                                 .map(|(n, _)| n.clone())
                         })
                         .filter(|_| {
-                            let mut x = stmt
-                                .values
-                                .as_slice()
-                                .first()
-                                .and_then(|r| r.as_slice().get(i));
-                            while let Some(Expr::Collate(y, _)) = x {
-                                x = Some(&**y);
-                            }
                             matches!(x, Some(Expr::Column { name, .. })
                                 if !crate::query::is_rowid_name(handle_bytes(arena, *name)))
                         })
                         .unwrap_or_else(|| copy_vec(b"rowid")),
                 ),
+                #[cfg(any(feature = "triggers", feature = "foreign_keys"))]
+                _ => match x {
+                    Some(Expr::TrigValue(.., Some(n))) => Some(copy_vec(handle_bytes(arena, **n))),
+                    _ => None,
+                },
+                #[cfg(not(any(feature = "triggers", feature = "foreign_keys")))]
                 _ => None,
             };
             names.push(Some(outer.unwrap_or_else(|| values_col_name(i))));
@@ -4467,9 +4913,7 @@ impl<S: Storage> Connection<S> {
             #[cfg(feature = "expr_index")]
             seen_colls(&mut seen, p.items.as_slice(), p.values.as_slice());
             if p.width() != width {
-                return Err(Error::Schema {
-                    kind: SchemaKind::ColumnCountMismatch,
-                });
+                return Err(compound_width(arena, *op, !core.values.is_empty()));
             }
             tails.push((*op, Box::new(p)));
             keys.push(k);
@@ -4510,9 +4954,7 @@ impl<S: Storage> Connection<S> {
             #[cfg(feature = "expr_index")]
             seen_colls(&mut seen, p.items.as_slice(), p.values.as_slice());
             if p.width != width {
-                return Err(Error::Schema {
-                    kind: SchemaKind::ColumnCountMismatch,
-                });
+                return Err(compound_width(arena, *op, !core.values.is_empty()));
             }
             tails.push((*op, Box::new(p)));
             keys.push(k);
@@ -4585,6 +5027,8 @@ impl<S: Storage> Connection<S> {
                 }
                 // The pin refuses `t.*` in RETURNING (v0.16 review
                 // fix: hipp used to expand it).
+                #[cfg(feature = "nested_from")]
+                SelectItem::Nested => {}
                 SelectItem::TableStar(_) => {
                     return Err(Error::Schema {
                         kind: SchemaKind::ReturningTableStar,
@@ -4593,7 +5037,7 @@ impl<S: Storage> Connection<S> {
                 SelectItem::Expr(e, _, _) => {
                     let r = resolve_scoped::<S::Error>(e, arena, &cur, &[], &mut planner)?;
                     if has_agg(&r) {
-                        return Err(Error::Unsupported);
+                        return Err(agg_unsupported(arena, e, &[], false));
                     }
                     out.push(r);
                 }
@@ -4637,7 +5081,7 @@ impl<S: Storage> Connection<S> {
                 let mut planner = self.sub_planner(arena);
                 let r = resolve_scoped::<S::Error>(tf, arena, &cur, &[], &mut planner)?;
                 if has_agg(&r) {
-                    return Err(Error::Unsupported);
+                    return Err(agg_unsupported(arena, tf, &[], false));
                 }
                 Some(r)
             }
@@ -4707,7 +5151,9 @@ impl<S: Storage> Connection<S> {
             #[cfg(feature = "expr_index")]
             let matches_index = matches_index || target_root.is_some();
             if !is_rowid && !matches_index {
-                return Err(Error::Unsupported);
+                return Err(
+                    says!(@key Unsupported, Error::Unsupported; arena, "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint"),
+                );
             }
             Some(cols)
         };
@@ -4750,9 +5196,12 @@ impl<S: Storage> Connection<S> {
                     let target = canon(self, handle_bytes(arena, *colname))?;
                     if matches!(target, Target::Col(i) if t.columns.as_slice()[i].gen_expr.is_some())
                     {
-                        return Err(Error::Schema {
-                            kind: SchemaKind::GeneratedColumnWrite,
-                        });
+                        return Err(says!(
+                            arena,
+                            GeneratedColumnWrite,
+                            "cannot UPDATE generated column \"{}\"",
+                            Nm(handle_bytes(arena, *colname))
+                        ));
                     }
                     let r = resolve_scoped::<S::Error>(
                         e,
@@ -4762,7 +5211,7 @@ impl<S: Storage> Connection<S> {
                         &mut planner,
                     )?;
                     if has_agg(&r) {
-                        return Err(Error::Unsupported);
+                        return Err(agg_unsupported(arena, e, &[], false));
                     }
                     sets.push((target, r));
                 }
@@ -4777,7 +5226,7 @@ impl<S: Storage> Connection<S> {
                             &mut planner,
                         )?;
                         if has_agg(&r) {
-                            return Err(Error::Unsupported);
+                            return Err(agg_unsupported(arena, e, &[], false));
                         }
                         Some(r)
                     }
@@ -4871,9 +5320,12 @@ impl<S: Storage> Connection<S> {
                     _ => false,
                 }
         }) {
-            return Err(Error::Schema {
-                kind: SchemaKind::UpdateTargetInFrom,
-            });
+            return Err(says!(
+                arena,
+                UpdateTargetInFrom,
+                "target object/alias may not appear in FROM clause: {}",
+                Nm(alias_b.unwrap_or(tname))
+            ));
         }
         let mut fscope = crate::query::ScopeGroup::new(fdescs, foffsets, 1);
         let using = plan_using::<S::Error>(from.as_slice(), arena, &mut fscope)?;
@@ -4897,13 +5349,16 @@ impl<S: Storage> Connection<S> {
             let target = self.resolve_target(arena, t, handle_bytes(arena, *colname), false)?;
             // v0.16: a generated column is never assigned.
             if matches!(target, Target::Col(i) if t.columns.as_slice()[i].gen_expr.is_some()) {
-                return Err(Error::Schema {
-                    kind: SchemaKind::GeneratedColumnWrite,
-                });
+                return Err(says!(
+                    arena,
+                    GeneratedColumnWrite,
+                    "cannot UPDATE generated column \"{}\"",
+                    Nm(handle_bytes(arena, *colname))
+                ));
             }
             let r = resolve_scoped::<S::Error>(e, arena, &cur, &[], &mut planner)?;
             if has_agg(&r) {
-                return Err(Error::Unsupported);
+                return Err(agg_unsupported(arena, e, &[], false));
             }
             sets.push((target, r));
         }
@@ -4912,10 +5367,18 @@ impl<S: Storage> Connection<S> {
             Some(e) => {
                 let r = resolve_scoped::<S::Error>(e, arena, &cur, &[], &mut planner)?;
                 if has_agg(&r) {
-                    return Err(Error::Unsupported);
+                    return Err(agg_unsupported(arena, e, &[], false));
                 }
                 Some(and_expr(hoisted, r))
             }
+        };
+        #[cfg(feature = "json")]
+        let filter = {
+            let mut f = filter;
+            // (The pin's FROM clause of several sources is a subquery,
+            // which hides the columns: not told apart here.)
+            json_tvf::plan_json_cons(from_plans.as_mut_slice(), &fscope, (0, 0), &mut f)?;
+            f
         };
         // (A row-value IN on the target's index: the pin's vector IN
         // loop, `mark_in_loops`.)
@@ -5093,6 +5556,10 @@ impl<S: Storage> Connection<S> {
             flat: false,
             #[cfg(feature = "planner")]
             vflat: false,
+            #[cfg(feature = "planner")]
+            uflat: false,
+            #[cfg(feature = "json")]
+            merged: false,
         };
         let mut descs = AVec::new();
         let mut offs = AVec::new();
@@ -5207,25 +5674,52 @@ impl<S: Storage> Connection<S> {
         })
     }
 
-    /// Whether a write of `t` under the statement action `stmt` may
+    /// Whether a write of `name` under the statement action `stmt` may
     /// delete rows to resolve a conflict (v0.16, `sql`): OR REPLACE,
     /// or, without an OR clause, a rowid or UNIQUE / PRIMARY KEY
     /// constraint declared `ON CONFLICT REPLACE` (a NOT NULL one
-    /// substitutes its default and deletes nothing).
+    /// substitutes its default and deletes nothing). The write must
+    /// check such a constraint: an INSERT every one, an UPDATE those on
+    /// the columns it assigns (`sets`; v0.17: OR REPLACE alone counted).
     #[cfg(feature = "triggers")]
-    pub(super) fn table_replaces(&self, name: &[u8], stmt: ConflictAction) -> bool {
+    pub(super) fn table_replaces(
+        &self,
+        name: &[u8],
+        stmt: ConflictAction,
+        sets: Option<&[AVec<u8>]>,
+    ) -> bool {
         let r = Some(ConflictAction::Replace);
         let ca = &self.catalog_arena;
-        match stmt {
-            ConflictAction::Replace => true,
-            ConflictAction::Unset => {
-                self.catalog
-                    .find(ca, name)
-                    .is_some_and(|t| t.ipk_conflict == r)
-                    || self.catalog.indexes_for(ca, name).any(|i| i.conflict == r)
+        let (Some(t), ConflictAction::Replace | ConflictAction::Unset) =
+            (self.catalog.find(ca, name), stmt)
+        else {
+            return false;
+        };
+        let acts = |own: Option<ConflictAction>| stmt == ConflictAction::Replace || own == r;
+        let assigns = |c: Option<usize>| {
+            let (Some(sets), Some(c)) = (sets, c) else {
+                return true;
+            };
+            let n = t.columns.as_slice().get(c).map(|c| c.name);
+            n.is_none_or(|n| {
+                sets.iter()
+                    .any(|s| eq_ci(s.as_slice(), handle_bytes(ca, n)))
+            })
+        };
+        let rowid = match sets {
+            None => t.rowid_alias.is_some(),
+            Some(s) => {
+                (t.rowid_alias.is_some() && assigns(t.rowid_alias))
+                    || s.iter().any(|n| crate::query::is_rowid_name(n.as_slice()))
             }
-            _ => false,
-        }
+        };
+        (rowid && acts(t.ipk_conflict))
+            || self.catalog.indexes_for(ca, name).any(|i| {
+                // (An expression or partial index may read any column.)
+                i.unique
+                    && acts(i.conflict)
+                    && (!i.plain() || i.columns.iter().any(|c| assigns(c.col)))
+            })
     }
 
     /// Plan a DELETE (v0.5; RETURNING is v0.7).
@@ -5255,7 +5749,7 @@ impl<S: Storage> Connection<S> {
             Some(e) => {
                 let r = resolve_scoped::<S::Error>(e, arena, &cur, &[], &mut planner)?;
                 if has_agg(&r) {
-                    return Err(Error::Unsupported);
+                    return Err(agg_unsupported(arena, e, &[], false));
                 }
                 Some(r)
             }
@@ -5270,9 +5764,17 @@ impl<S: Storage> Connection<S> {
         }
         #[cfg(feature = "sql")]
         let returning_r = self.plan_returning(arena, t, tname, returning)?;
+        #[cfg(feature = "expr_index")]
+        let mut access = self.plan_write_access(arena, t, filter.as_ref(), None, hint)?;
+        #[cfg(feature = "expr_index")]
+        if let Some(a) = access.as_mut() {
+            a.one_pass = returning_r.is_empty()
+                && !filter.as_ref().is_some_and(crate::query::has_sub)
+                && !self.delete_programs(arena, t);
+        }
         Ok(Plan::Delete {
             #[cfg(feature = "expr_index")]
-            access: self.plan_write_access(arena, t, filter.as_ref(), None, hint)?,
+            access,
             root: t.root,
             rowid_alias: t.rowid_alias,
             ncols: t.columns.len(),
@@ -5318,7 +5820,13 @@ impl<S: Storage> Connection<S> {
     /// simple shape whose only legacy failure is `Unsupported`
     /// (a general WHERE predicate) also falls through to it.
     fn plan_select(&self, stmt: &SelectStmt, arena: &Arena) -> Result<Plan, S::Error> {
-        if select_is_simple(stmt) {
+        // (`PRAGMA reverse_unordered_selects`: the general planner
+        // reads a table backwards.)
+        #[cfg(feature = "pragma_settings")]
+        let plain = !self.setting(settings::Flag::ReverseUnordered);
+        #[cfg(not(feature = "pragma_settings"))]
+        let plain = true;
+        if plain && select_is_simple(stmt) {
             match self.plan_legacy_select(stmt, arena) {
                 Ok(p) => return Ok(p),
                 Err(e) => {
@@ -5371,7 +5879,7 @@ impl<S: Storage> Connection<S> {
                     return Err(Error::Unsupported);
                 }
                 #[cfg(feature = "sql")]
-                return Err(no_such_source(arena, &stmt.from.as_slice()[0]));
+                return Err(self.no_such_from(arena, &stmt.from.as_slice()[0]));
                 #[cfg(not(feature = "sql"))]
                 return Err(Error::Schema {
                     kind: SchemaKind::UnknownTable,
@@ -5503,6 +6011,19 @@ impl<S: Storage> Connection<S> {
         stmt: &SelectStmt,
         arena: &Arena,
     ) -> Result<(QueryPlan, CompKeys), S::Error> {
+        // (A statement whose rewriting does not plan is planned as
+        // written: `session::unfold`.)
+        #[cfg(feature = "planner")]
+        if let Some(s) = self.unfold(stmt, arena, &[]) {
+            return match self.plan_query_keyed(&s, arena) {
+                Err(_) => self.plan_query_keyed(&unfold::unmarked(stmt), arena),
+                r => r,
+            };
+        }
+        #[cfg(feature = "planner")]
+        let numbered = self.numbered(stmt, arena);
+        #[cfg(feature = "planner")]
+        let stmt = numbered.as_deref().unwrap_or(stmt);
         // A VALUES core (v0.9): no sources; rows resolve
         // against the empty scope.
         #[cfg(feature = "sql")]
@@ -5538,6 +6059,8 @@ impl<S: Storage> Connection<S> {
                 comp_order,
                 #[cfg(feature = "sql")]
                 comp_sub: comp_sub(stmt),
+                #[cfg(feature = "planner")]
+                nest: stmt.nest.clone(),
                 #[cfg(feature = "explain")]
                 sel: stmt.sel,
                 #[cfg(feature = "explain")]
@@ -5584,6 +6107,8 @@ impl<S: Storage> Connection<S> {
             comp_order,
             #[cfg(feature = "sql")]
             comp_sub: comp_sub(stmt),
+            #[cfg(feature = "planner")]
+            nest: stmt.nest.clone(),
             #[cfg(feature = "explain")]
             sel: stmt.sel,
             #[cfg(feature = "explain")]
@@ -5626,6 +6151,16 @@ impl<S: Storage> Connection<S> {
         Ok((plan, core.keys))
     }
 
+    /// Plan the next subqueries as run by `q`'s loops, keeping what
+    /// the plan has learnt so far (`QLoop::sens`).
+    #[cfg(feature = "planner")]
+    fn enter_loops(&self, q: QLoop) {
+        self.qloop.set(QLoop {
+            sens: self.qloop.get().sens,
+            ..q
+        });
+    }
+
     /// The shared core planner (v0.16: the common body of
     /// `plan_query` and `plan_subquery`, formerly duplicated):
     /// FROM sources and their join constraints, result items,
@@ -5634,8 +6169,71 @@ impl<S: Storage> Connection<S> {
     /// every slot / source of `enclosing` (nearest first);
     /// derived tables plan against `enclosing` only — SQLite has
     /// no LATERAL, so a FROM subquery never sees its siblings.
+    ///
+    /// Under `planner` a subquery in one of the core's expressions is
+    /// planned for the rows the core's own loops give it (`QLoop`),
+    /// which only the core's plan tells: the core is planned once to
+    /// learn them, and again when such a subquery's plan depends on
+    /// them.
     #[cfg(feature = "query")]
     fn plan_core(
+        &self,
+        stmt: &SelectStmt,
+        arena: &Arena,
+        enclosing: &[crate::query::ScopeGroup],
+    ) -> Result<CorePlan, S::Error> {
+        #[cfg(feature = "planner")]
+        {
+            let was = self.qloop.get();
+            // (A body its reader merges runs in its reader's loops.)
+            if self.flat_raw.get() {
+                let r = self.plan_core_in(stmt, arena, enclosing);
+                self.qloop.set(was);
+                return r;
+            }
+            let mut q = was;
+            q.inner = was.outer;
+            if was.probe || !core_has_sub(stmt) {
+                self.qloop.set(q);
+                let r = self.plan_core_in(stmt, arena, enclosing);
+                self.qloop.set(QLoop {
+                    sens: self.qloop.get().sens,
+                    ..was
+                });
+                return r;
+            }
+            let merge = self.merge_core.take();
+            self.merge_core.set(merge.clone());
+            self.qloop.set(QLoop {
+                outer: was.outer,
+                inner: QLoop::UNKNOWN,
+                probe: true,
+                sens: false,
+            });
+            let mut r = self.plan_core_in(stmt, arena, enclosing);
+            if r.is_ok() && self.qloop.get().sens {
+                let mut out = self.plan_out.get();
+                if out != -1 {
+                    if stmt.distinct && !cte::core_is_agg(stmt, arena) {
+                        out -= 30;
+                    }
+                    q.inner = was.outer + out;
+                }
+                self.merge_core.set(merge);
+                self.qloop.set(q);
+                r = self.plan_core_in(stmt, arena, enclosing);
+            }
+            self.qloop.set(was);
+            r
+        }
+        #[cfg(not(feature = "planner"))]
+        self.plan_core_in(stmt, arena, enclosing)
+    }
+
+    /// `plan_core`, its expressions' subqueries run `QLoop::inner`
+    /// times.
+    #[cfg(feature = "query")]
+    fn plan_core_in(
         &self,
         stmt: &SelectStmt,
         arena: &Arena,
@@ -5682,6 +6280,20 @@ impl<S: Storage> Connection<S> {
             cur.win.ok.set(true);
         }
         let using = plan_using::<S::Error>(stmt.from.as_slice(), arena, &mut cur)?;
+        // The subqueries of the clauses the pin codes inside the
+        // core's loops; an aggregate core's result list, HAVING and
+        // ORDER BY come after them.
+        #[cfg(feature = "planner")]
+        let (before, after, inside) = {
+            let q = self.qloop.get();
+            let i = QLoop {
+                outer: q.inner,
+                ..q
+            };
+            (q, if cte::core_is_agg(stmt, arena) { q } else { i }, i)
+        };
+        #[cfg(feature = "planner")]
+        self.enter_loops(after);
         let mut planner = self.sub_planner(arena);
         // Items, with star expansion (USING-aware, v0.16);
         // aliases are remembered for term resolution.
@@ -5690,6 +6302,8 @@ impl<S: Storage> Connection<S> {
         let mut result_names: AVec<AVec<u8>> = AVec::new();
         let mut result_affs: AVec<Option<crate::record::Affinity>> = AVec::new();
         let mut result_named: AVec<bool> = AVec::new();
+        #[cfg(feature = "nested_from")]
+        let mut nest: AVec<crate::nested::Nest> = AVec::new();
         for it in stmt.items.iter() {
             let qual = match it {
                 SelectItem::Expr(e, alias, text) => {
@@ -5701,6 +6315,8 @@ impl<S: Storage> Connection<S> {
                     item_aliases.push(alias.map(|a| copy_vec(handle_bytes(arena, a))));
                     continue;
                 }
+                #[cfg(feature = "nested_from")]
+                SelectItem::Nested => None,
                 SelectItem::Star => None,
                 SelectItem::TableStar(q) => Some(handle_bytes(arena, *q)),
             };
@@ -5716,11 +6332,22 @@ impl<S: Storage> Connection<S> {
                 crate::query::trace_star(&cur, *q, arena);
             }
             let mut expanded = AVec::new();
+            #[cfg(feature = "nested_from")]
+            let hit = if matches!(it, SelectItem::Nested) {
+                nest = crate::nested::expand::<S::Error>(&cur, &mut expanded)?;
+                true
+            } else {
+                crate::query::expand_star::<S::Error>(&cur, qual, &mut expanded)?
+            };
+            #[cfg(not(feature = "nested_from"))]
             let hit = crate::query::expand_star::<S::Error>(&cur, qual, &mut expanded)?;
             if !hit && qual.is_some() {
-                return Err(Error::Schema {
-                    kind: SchemaKind::UnknownColumn,
-                });
+                return Err(says!(
+                    arena,
+                    UnknownColumn,
+                    "no such table: {}",
+                    Nm(qual.unwrap_or_default())
+                ));
             }
             for (r, nm) in expanded.iter() {
                 result_affs.push(item_result_affinity(r));
@@ -5762,6 +6389,8 @@ impl<S: Storage> Connection<S> {
                 cur.aliases.push((a.clone(), r.clone()));
             }
         }
+        #[cfg(feature = "planner")]
+        self.enter_loops(inside);
         let hoisted = self.plan_on(
             stmt.from.as_slice(),
             arena,
@@ -5784,13 +6413,23 @@ impl<S: Storage> Connection<S> {
                 let aggregates =
                     !stmt.group_by.is_empty() || items.iter().any(crate::query::has_result_agg);
                 if crate::query::where_agg(&r, aggregates) {
-                    return Err(Error::Schema {
-                        kind: SchemaKind::MisusedAggregate,
-                    });
+                    return Err(crate::query::agg_misuse(
+                        arena,
+                        e,
+                        stmt.items.as_slice(),
+                        aggregates,
+                    ));
                 }
                 Some(and_expr(hoisted, r))
             }
         };
+        #[cfg(feature = "json")]
+        json_tvf::plan_json_cons(
+            sources.as_mut_slice(),
+            &cur,
+            (base_width, cur.first_src),
+            &mut filter,
+        )?;
         // v0.17 (`planner`): a join the planner orders asks its
         // virtual tables' xBestIndex once the order is known (below).
         #[cfg(all(feature = "vtab", feature = "planner"))]
@@ -5858,7 +6497,10 @@ impl<S: Storage> Connection<S> {
                 &cur,
                 enclosing,
                 &mut planner,
-            )?;
+            );
+            #[cfg(feature = "error_text")]
+            nth_term(&r, arena, group_by.len(), "GROUP", items.len());
+            let r = r?;
             // A window call there (through an ordinal or alias):
             // the pin's "misuse of window function" (v0.16,
             // `window`).
@@ -5872,9 +6514,11 @@ impl<S: Storage> Connection<S> {
             // the GROUP BY clause" (directly, or through an
             // ordinal / alias naming an aggregate item).
             if has_agg(&r) {
-                return Err(Error::Schema {
-                    kind: SchemaKind::MisusedAggregate,
-                });
+                return Err(says!(
+                    arena,
+                    MisusedAggregate,
+                    "aggregate functions are not allowed in the GROUP BY clause"
+                ));
             }
             #[cfg(feature = "sql")]
             crate::query::key_coll::<S::Error>(
@@ -5893,6 +6537,8 @@ impl<S: Storage> Connection<S> {
                 )?;
             }
         }
+        #[cfg(feature = "planner")]
+        self.enter_loops(after);
         #[cfg_attr(not(feature = "planner"), allow(unused_mut))]
         let mut having = match &stmt.having {
             None => None,
@@ -5952,7 +6598,10 @@ impl<S: Storage> Connection<S> {
                     &cur,
                     enclosing,
                     &mut planner,
-                )?;
+                );
+                #[cfg(feature = "error_text")]
+                nth_term(&r, arena, order_by.len(), "ORDER", items.len());
+                let r = r?;
                 #[cfg(feature = "window")]
                 order_refs.push(order_ref(
                     e,
@@ -6013,7 +6662,13 @@ impl<S: Storage> Connection<S> {
                 .chain(having.iter())
                 .chain(order_by.iter().map(|(e, _)| e))
                 .any(|e| {
-                    crate::query::any_scalar(e, &|f| matches!(f, crate::query::ScalarFn::Fts5(_)))
+                    crate::query::any_scalar(e, &|f| {
+                        #[cfg(feature = "fts4")]
+                        if matches!(f, crate::query::ScalarFn::Fts3(_)) {
+                            return true;
+                        }
+                        matches!(f, crate::query::ScalarFn::Fts5(_))
+                    })
                 })
         {
             return Err(Error::Schema {
@@ -6027,9 +6682,7 @@ impl<S: Storage> Connection<S> {
         // and failed on a term that errors or aggregates).
         let free = sources.is_empty() && !has_agg && stmt.compound.is_empty();
         if !has_agg && !free && order_by.iter().any(|(e, _)| crate::query::has_agg(e)) {
-            return Err(Error::Schema {
-                kind: SchemaKind::MisusedAggregate,
-            });
+            return Err(misused_agg(arena, stmt));
         }
         // An aggregate inside another's arguments (`sum(max(a))`,
         // or one of this query's inside a subquery argument).
@@ -6039,9 +6692,7 @@ impl<S: Storage> Connection<S> {
                 .iter()
                 .any(|(e, _)| crate::query::has_nested_agg(e))
         {
-            return Err(Error::Schema {
-                kind: SchemaKind::MisusedAggregate,
-            });
+            return Err(misused_agg(arena, stmt));
         }
         // An aggregate query without GROUP BY makes one row: the pin
         // drops its ORDER BY (`sSort.pOrderBy = 0`), only the
@@ -6051,6 +6702,20 @@ impl<S: Storage> Connection<S> {
         // keeps it (the pin's rewrite sorts the outer query).
         #[cfg(feature = "window")]
         let plain = crate::window::calls(items.as_slice(), order_by.as_slice()).is_empty();
+        // The pin's rewrite moves a window query's own aggregates into
+        // an inner query, but none of those a nested subquery holds
+        // outside the window calls: "misuse of aggregate".
+        #[cfg(feature = "window")]
+        if !plain
+            && items
+                .iter()
+                .chain(order_by.iter().map(|(e, _)| e))
+                .any(crate::window::strands_agg)
+        {
+            return Err(Error::Schema {
+                kind: SchemaKind::MisusedAggregate,
+            });
+        }
         #[cfg(not(feature = "window"))]
         let plain = true;
         // A core over no table keeps only the enclosing queries'
@@ -6097,8 +6762,33 @@ impl<S: Storage> Connection<S> {
         if exists {
             order_by.clear();
         }
+        #[cfg(feature = "planner")]
+        self.enter_loops(before);
         #[cfg_attr(not(feature = "planner"), allow(unused_mut))]
         let mut limit = self.plan_limit(stmt.limit.as_deref(), arena)?;
+        // The unread columns that only read subqueries about to be
+        // merged (`flatten::replan_pruned`).
+        #[cfg(feature = "planner")]
+        let mut unread: AVec<usize> = AVec::new();
+        #[cfg(feature = "planner")]
+        for c in stmt.unread.iter() {
+            let kept = |(i, f): (usize, &crate::sql::FromSource)| {
+                let o = cur.offsets.as_slice().get(i).copied().unwrap_or(0);
+                let n = sources.as_slice().get(i).map_or(0, |s| s.ncols);
+                let r = crate::query::RefRange {
+                    w: (o, o.saturating_add(n)),
+                    s: (cur.first_src + i, cur.first_src + i + 1),
+                };
+                !f.flat
+                    && items
+                        .as_slice()
+                        .get(*c)
+                        .is_some_and(|e| crate::query::expr_refs_range(e, &r))
+            };
+            if !stmt.from.iter().enumerate().any(kept) {
+                unread.push(*c);
+            }
+        }
         // v0.17 (`planner`): the pin's query flattener, WHERE
         // push-down, unused subquery columns and EXISTS-to-join
         // (`session::flatten`), before the join is planned.
@@ -6125,6 +6815,12 @@ impl<S: Storage> Connection<S> {
         )?;
         #[cfg(feature = "planner")]
         cur.aliases.clear();
+        #[cfg(feature = "planner")]
+        for c in unread.iter() {
+            if let Some(it) = items.as_mut_slice().get_mut(*c) {
+                *it = RExpr::Literal(OwnedValue::Null);
+            }
+        }
         // v0.16 (`expr_index`): each table source's index access
         // path, the pin's choice (`xplan`).
         // A merged compound member's loop delivers the merge key if
@@ -6132,18 +6828,15 @@ impl<S: Storage> Connection<S> {
         #[cfg(feature = "expr_index")]
         let merge_key: AVec<(RExpr, crate::sql::SortOrder)> = match merge {
             Some((terms, rest, colls)) if order_by.is_empty() && !has_agg => {
-                let key = |j: usize, desc: bool, nulls_first: bool| {
+                let key = |j: usize, desc: bool, nulls_first: bool, c: Option<_>| {
                     items.as_slice().get(j).map(|e| {
                         (
                             e.clone(),
                             crate::sql::SortOrder {
                                 desc,
                                 nulls_first,
-                                coll: colls
-                                    .as_slice()
-                                    .get(j)
-                                    .copied()
-                                    .flatten()
+                                coll: c
+                                    .or_else(|| colls.as_slice().get(j).copied().flatten())
                                     .or_else(|| crate::query::expr_coll(e))
                                     .unwrap_or_default(),
                             },
@@ -6151,15 +6844,15 @@ impl<S: Storage> Connection<S> {
                     })
                 };
                 let mut out: AVec<(RExpr, crate::sql::SortOrder)> = AVec::new();
-                for (j, d, n) in terms.iter() {
-                    if let Some(k) = key(*j, *d, *n) {
+                for (j, d, n, c) in terms.iter() {
+                    if let Some(k) = key(*j, *d, *n, *c) {
                         out.push(k);
                     }
                 }
                 for j in 0..items.len() {
                     if rest
                         && !terms.iter().any(|t| t.0 == j)
-                        && let Some(k) = key(j, false, true)
+                        && let Some(k) = key(j, false, true, None)
                     {
                         out.push(k);
                     }
@@ -6174,13 +6867,21 @@ impl<S: Storage> Connection<S> {
         // order then keep the pin's order).
         #[cfg(all(feature = "expr_index", feature = "window"))]
         let win_key = if !has_agg && group_by.is_empty() {
-            crate::window::class_keys(items.as_slice(), None)
+            crate::window::class_keys(items.as_slice(), order_by.as_slice(), None)
         } else {
             None
         };
         // (A window core's key replaces its ORDER BY even when empty,
         // `OVER ()`: its rows are read in their natural order — v0.16
         // review fix.)
+        #[cfg(feature = "planner")]
+        let own_key = !merge_key.is_empty();
+        #[cfg(all(feature = "planner", not(feature = "window")))]
+        let windowed = false;
+        #[cfg(all(feature = "planner", feature = "window"))]
+        let windowed = win_key.is_some();
+        #[cfg(feature = "planner")]
+        let own_key = own_key || windowed;
         #[cfg(all(feature = "expr_index", feature = "window"))]
         let (keyed, merge_key, info_limit) = match win_key {
             Some(k) => (true, k, None),
@@ -6196,16 +6897,56 @@ impl<S: Storage> Connection<S> {
         let one = RExpr::Literal(OwnedValue::Integer(1));
         #[cfg(feature = "expr_index")]
         let info_limit = match (stmt.first_row, stmt.limit.as_deref()) {
+            // (A merged compound's LIMIT is not its members'.)
+            _ if !stmt.compound.is_empty() && !stmt.order_by.is_empty() => None,
             (0, _) => info_limit,
             (_, None | Some(Expr::Literal(Literal::Integer(1)))) => Some(&one),
             (_, Some(_)) => None,
         };
         #[cfg(feature = "planner")]
         self.plan_out.set(-1);
+        #[cfg(feature = "pragma_settings")]
+        self.reverse_subqueries(
+            sources.as_mut_slice(),
+            &xindex::CoreInfo {
+                items: items.as_slice(),
+                filter: None,
+                group_by: group_by.as_slice(),
+                having: having.as_ref(),
+                order_by: if keyed {
+                    merge_key.as_slice()
+                } else {
+                    order_by.as_slice()
+                },
+                has_agg,
+                distinct: stmt.distinct && !exists,
+                limit: None,
+                also_reads: &[],
+            },
+        );
         // v0.17 (`planner`): a join of tables in the pin's order
         // (`session::join`), the core laid out in it.
         #[cfg(feature = "planner")]
-        let joined = !keyed
+        let mut join_key = if own_key {
+            merge_key.clone()
+        } else {
+            AVec::new()
+        };
+        // (A window query's own ORDER BY is read by its outer select, so
+        // it goes along as result columns.)
+        #[cfg(feature = "planner")]
+        let nitems = items.len();
+        #[cfg(feature = "planner")]
+        if own_key {
+            for (e, _) in order_by.iter() {
+                items.push(e.clone());
+            }
+        }
+        // (A merged compound member's join is planned for the merge
+        // key, and a window query's for its innermost sort, as the
+        // ORDER BY it is on the pin.)
+        #[cfg(feature = "planner")]
+        let joined = (!keyed || own_key && sources.len() > 1)
             && !raw
             && self.plan_join(
                 arena,
@@ -6216,13 +6957,24 @@ impl<S: Storage> Connection<S> {
                 &mut filter,
                 &mut group_by,
                 &mut having,
-                &mut order_by,
+                if own_key {
+                    &mut join_key
+                } else {
+                    &mut order_by
+                },
                 has_agg,
-                stmt.distinct && !exists,
+                stmt.distinct && !exists && !windowed,
                 info_limit,
                 // (The flattener simplified the LEFT JOINs.)
                 true,
             )?;
+        #[cfg(feature = "planner")]
+        while items.len() > nitems {
+            let Some(e) = items.pop() else { break };
+            if let Some(t) = order_by.as_mut_slice().get_mut(items.len() - nitems) {
+                t.0 = e;
+            }
+        }
         #[cfg(not(feature = "planner"))]
         let joined = false;
         // v0.17 (`planner`): the deferred xBestIndex calls, in the
@@ -6235,6 +6987,10 @@ impl<S: Storage> Connection<S> {
         #[cfg(all(feature = "json", feature = "planner"))]
         json_tvf::fix_tvf_order::<S::Error>(sources.as_mut_slice(), &cur, &mut filter, joined)
             .map_err(|_| Error::Unsupported)?;
+        #[cfg(feature = "planner")]
+        if !joined && !raw && stmt.from.iter().any(|f| f.flat) {
+            join::settle_ons(sources.as_mut_slice(), &cur, &mut filter);
+        }
         #[cfg(feature = "expr_index")]
         if !joined && !raw {
             self.plan_accesses(
@@ -6314,20 +7070,43 @@ impl<S: Storage> Connection<S> {
             } else {
                 // (Its WHERE's constant columns too: `sub_sat`; a part
                 // it delivers is EXPLAIN QUERY PLAN's to show.)
+                #[cfg(feature = "planner")]
+                let co = flatten::is_coroutine(sources.as_slice(), 0);
                 #[cfg(feature = "sql")]
-                if let Some(d) = sp.derived.as_deref() {
+                if let Some(SourcePlan {
+                    derived: Some(d),
+                    ncols,
+                    ..
+                }) = sources.as_mut_slice().first_mut()
+                {
                     let base = cur.offsets.as_slice().first().copied().unwrap_or(0);
                     let band = crate::query::RefRange {
-                        w: (base, base.saturating_add(sp.ncols)),
+                        w: (base, base.saturating_add(*ncols)),
                         s: (cur.first_src, cur.first_src.saturating_add(1)),
                     };
-                    let k = sub_sat(
-                        d,
-                        cur.offsets.as_slice(),
-                        order_by.as_slice(),
-                        filter.as_ref(),
-                        &band,
-                    );
+                    let sat = |d: &crate::query::SubPlan| {
+                        sub_sat(
+                            d,
+                            cur.offsets.as_slice(),
+                            order_by.as_slice(),
+                            filter.as_ref(),
+                            &band,
+                        )
+                    };
+                    let k = sat(d);
+                    // A materialization is read backwards when that
+                    // delivers more (`wherePathMatchSubqueryOB`).
+                    #[cfg(feature = "planner")]
+                    let k = {
+                        if !co {
+                            d.backwards = true;
+                            let r = sat(d);
+                            d.backwards = r > k;
+                            r.max(k)
+                        } else {
+                            k
+                        }
+                    };
                     if k >= order_by.len() {
                         order_by.clear();
                     }
@@ -6336,6 +7115,28 @@ impl<S: Storage> Connection<S> {
                         s.eqp.natural = s.eqp.natural.max(k);
                     }
                 }
+            }
+        }
+        // A materialization whose order is the ORDER BY's reversed is
+        // read backwards (`wherePathMatchSubqueryOB`).
+        #[cfg(feature = "planner")]
+        if plain
+            && !joined
+            && !keyed
+            && !group_by.is_empty()
+            && !order_by.is_empty()
+            && sources.len() == 1
+            && !flatten::is_coroutine(sources.as_slice(), 0)
+            && let Some(d) = sources
+                .as_mut_slice()
+                .first_mut()
+                .and_then(|s| s.derived.as_deref_mut())
+        {
+            let at = cur.offsets.as_slice();
+            let (o, g) = (order_by.as_slice(), group_by.as_slice());
+            if ob_grp(g, o) && sub_delivers(d, at, &[], g) && !sub_delivers(d, at, o, &[]) {
+                d.backwards = true;
+                d.backwards = sub_delivers(d, at, o, &[]);
             }
         }
         // The groups a lone FROM subquery's order delivers come in
@@ -6354,6 +7155,33 @@ impl<S: Storage> Connection<S> {
             && sub_delivers(d, cur.offsets.as_slice(), order_by.as_slice(), &[])
         {
             order_by.clear();
+        }
+        // v0.17 (`json`): the pin stores the rows of a window query, and
+        // of a GROUP BY its loops do not deliver, which keep no JSON
+        // subtype.
+        #[cfg(feature = "json")]
+        {
+            #[cfg(feature = "window")]
+            let win = !crate::window::calls(items.as_slice(), order_by.as_slice()).is_empty();
+            #[cfg(not(feature = "window"))]
+            let win = false;
+            let sorted = !group_by.is_empty()
+                && !groups_delivered(sources.as_slice(), group_by.as_slice(), &cur);
+            if win || sorted {
+                let band = crate::query::RefRange {
+                    w: (base_width, cur.end().0),
+                    s: (0, 0),
+                };
+                for e in items
+                    .as_mut_slice()
+                    .iter_mut()
+                    .chain(group_by.as_mut_slice())
+                    .chain(having.iter_mut())
+                    .chain(order_by.as_mut_slice().iter_mut().map(|(e, _)| e))
+                {
+                    crate::jsub::drop_subtypes(e, band, win, sorted);
+                }
+            }
         }
         // v0.16 (`json`, `vtab`): what a lateral `json_each` or
         // virtual table may drop from the rows it joins onto; and
@@ -6404,6 +7232,8 @@ impl<S: Storage> Connection<S> {
             keys,
             #[cfg(feature = "planner")]
             view_names,
+            #[cfg(feature = "nested_from")]
+            nest,
         })
     }
 
@@ -6432,18 +7262,21 @@ impl<S: Storage> Connection<S> {
         let exists =
             self.catalog.find_readable(ca, n).is_some() || self.catalog.find_view(ca, n).is_some();
         if exists && s.args.is_some() {
-            return Err(Error::Schema {
-                kind: SchemaKind::UnknownFunction,
-            });
+            return Err(says!(
+                arena,
+                UnknownFunction,
+                "'{}' is not a function",
+                Nm(n)
+            ));
         }
         if exists {
             return Ok(None);
         }
         match self.pragma_source(arena, n, s.args.as_ref())? {
             Some(sel) => Ok(Some(Box::new(sel))),
-            None if s.args.is_some() => Err(Error::Schema {
-                kind: SchemaKind::UnknownFunction,
-            }),
+            None if s.args.is_some() => {
+                Err(says!(arena, UnknownFunction, "no such table: {}", Nm(n)))
+            }
             None => Ok(None),
         }
     }
@@ -6499,6 +7332,10 @@ impl<S: Storage> Connection<S> {
             dplan.lazy = c.lazy && dplan.mat != 0;
             dplan.grp = if dplan.uncorrelated { c.grp } else { 0 };
         }
+        #[cfg(feature = "planner")]
+        if !s.flat && flatten::over_merged(d) {
+            dplan.written = Some(Box::new(s.clone()));
+        }
         #[cfg(feature = "sql")]
         if s.cte.as_ref().is_some_and(|c| c.view) {
             dplan.result_names =
@@ -6538,7 +7375,11 @@ impl<S: Storage> Connection<S> {
             // its cores, as on the pin (ungated fix: `(SELECT
             // text_col ... UNION ALL SELECT 5)` compared as
             // TEXT).
-            let aff = derived_col_affinity(&dplan, i, *aff);
+            let mut aff = derived_col_affinity(&dplan, i, *aff);
+            // (A table-valued function's is a typeless table column.)
+            if s.derived.is_none() && aff == crate::record::Affinity::None {
+                aff = crate::record::Affinity::Blob;
+            }
             if realify && aff == crate::record::Affinity::Real {
                 real_cols.push(i);
             }
@@ -6588,6 +7429,10 @@ impl<S: Storage> Connection<S> {
                 1
             };
         }
+        #[cfg(feature = "temp_triggers")]
+        if let Some(dbs) = &self.trig.scratch {
+            alter::texts::scratch_source(&mut desc, handle_bytes(arena, s.table), dbs.as_slice());
+        }
         // v0.16: a derived column compares by its
         // leftmost core's item collation (BINARY when
         // the item has none — still a column's).
@@ -6604,6 +7449,19 @@ impl<S: Storage> Connection<S> {
         {
             desc.colls
                 .push(crate::query::expr_coll(v).unwrap_or_default());
+        }
+        #[cfg(feature = "json")]
+        {
+            if json_tvf::wants_reader_cons(&dplan) {
+                return Err(Error::Unsupported);
+            }
+            if s.merged {
+                desc.marked = crate::jsub::mark_derived(&mut dplan);
+            }
+        }
+        #[cfg(feature = "nested_from")]
+        {
+            desc.nest = dplan.cols_in.clone();
         }
         descs.push(desc);
         #[cfg(feature = "planner")]
@@ -6729,9 +7587,15 @@ impl<S: Storage> Connection<S> {
                 // index", v0.16); NOT INDEXED asks for none and is
                 // accepted (v0.16 review fix).
                 if matches!(s.indexed, Some(crate::sql::IndexHint::By(_))) {
-                    return Err(Error::Schema {
-                        kind: SchemaKind::UnknownIndex,
-                    });
+                    return Err(says!(
+                        arena,
+                        UnknownIndex,
+                        "no such index: {}",
+                        match s.indexed {
+                            Some(crate::sql::IndexHint::By(h)) => Nm(handle_bytes(arena, h)),
+                            _ => Nm(b""),
+                        }
+                    ));
                 }
                 // v0.17 (`planner`): a subquery the flattener merges
                 // into this core is planned for it (`flat_raw`).
@@ -6778,7 +7642,7 @@ impl<S: Storage> Connection<S> {
                         return Err(Error::Unsupported);
                     }
                     #[cfg(feature = "sql")]
-                    return Err(no_such_source(arena, s));
+                    return Err(self.no_such_from(arena, s));
                     #[cfg(not(feature = "sql"))]
                     return Err(Error::Schema {
                         kind: SchemaKind::UnknownTable,
@@ -6787,7 +7651,13 @@ impl<S: Storage> Connection<S> {
             };
             #[cfg(feature = "sql")]
             #[allow(unused_variables)]
-            let hint = self.index_hint(arena, t, s.indexed)?;
+            let hint = {
+                let by = s.indexed;
+                // (An ALTER TABLE's scratch copy has no index.)
+                #[cfg(feature = "temp_triggers")]
+                let by = by.filter(|_| self.trig.scratch.is_none());
+                self.index_hint(arena, t, by)?
+            };
             let mut cols = AVec::new();
             let mut affs = AVec::new();
             let mut defaults = AVec::new();
@@ -6821,6 +7691,10 @@ impl<S: Storage> Connection<S> {
             #[cfg(feature = "sql")]
             if self.is_temp && desc.schema_table {
                 desc.qualifier = copy_vec(b"sqlite_temp_master");
+            }
+            #[cfg(feature = "temp_triggers")]
+            if let Some(dbs) = &self.trig.scratch {
+                alter::texts::scratch_source(&mut desc, tname, dbs.as_slice());
             }
             // An ALTER TABLE tracing references to its table (v0.16).
             #[cfg(feature = "sql")]
@@ -6945,9 +7819,29 @@ impl<S: Storage> Connection<S> {
             }
             let mut cond = using.next().cloned().flatten();
             if let Some(on) = &s.on {
+                // (The pin's ON nodes keep their join where others keep
+                // their offset, so only a subquery's error is placed.)
+                #[cfg(feature = "error_text")]
+                let r = {
+                    let mut inner = false;
+                    let mut sub = |s: &SelectStmt, c: &_, e: &[_]| {
+                        let p = planner(s, c, e);
+                        inner = p.is_err();
+                        p
+                    };
+                    let r = resolve_scoped::<S::Error>(on, arena, cur, enclosing, &mut sub);
+                    if r.is_err() && !inner {
+                        self.env.notes.unplace();
+                    }
+                    r?
+                };
+                #[cfg(not(feature = "error_text"))]
                 let r = resolve_scoped::<S::Error>(on, arena, cur, enclosing, &mut *planner)?;
                 if has_agg(&r) {
-                    return Err(Error::Unsupported);
+                    let e = agg_unsupported(arena, on, &[], false);
+                    #[cfg(feature = "error_text")]
+                    self.env.notes.unplace();
+                    return Err(e);
                 }
                 let later = RefRange {
                     w: (
@@ -6987,9 +7881,7 @@ impl<S: Storage> Connection<S> {
         let mut planner = self.sub_planner(arena);
         let r = crate::query::resolve_scoped::<S::Error>(e, arena, &empty, &[], &mut planner)?;
         if crate::query::has_agg(&r) {
-            return Err(Error::Schema {
-                kind: SchemaKind::MisusedAggregate,
-            });
+            return Err(crate::query::agg_misuse(arena, e, &[], false));
         }
         Ok(Some(r))
     }
@@ -7071,6 +7963,16 @@ impl<S: Storage> Connection<S> {
         }
         // (The pin places a column it resolves as an expression, not
         // an UPDATE target or an INSERT column list: `placed`.)
+        #[cfg(feature = "error_text")]
+        if placed && arena.quoted_name(name) {
+            return Err(says!(
+                @at name;
+                arena,
+                UnknownColumn,
+                "no such column: \"{}\" - should this be a string literal in single-quotes?",
+                Nm(name)
+            ));
+        }
         #[cfg(feature = "sql")]
         if placed {
             return Err(crate::error::named_err!(
@@ -7116,6 +8018,8 @@ impl<S: Storage> Connection<S> {
         // The resumed transaction is committed, which closes any
         // explicit bracket that contained it (v0.2).
         self.explicit_txn = false;
+        #[cfg(feature = "locking")]
+        crate::pager::share::boxed(self.settle()).await;
         Ok(true)
     }
 
@@ -7146,14 +8050,16 @@ impl<S: Storage> Connection<S> {
 
     /// Roll back the connection's open transaction, if any.
     pub async fn rollback(&mut self) -> Result<(), S::Error> {
-        #[cfg(feature = "fts5_delete")]
+        #[cfg(any(feature = "fts5_delete", feature = "fts4"))]
         let ck0 = self.pager.schema_cookie();
         self.pager.rollback().await?;
-        #[cfg(feature = "fts5_delete")]
+        #[cfg(any(feature = "fts5_delete", feature = "fts4"))]
         if self.pager.schema_cookie() != ck0 {
             self.fts5_schema_reset();
         }
         self.explicit_txn = false;
+        #[cfg(feature = "locking")]
+        crate::pager::share::boxed(self.settle()).await;
         Ok(())
     }
 
@@ -7485,6 +8391,10 @@ pub struct Statement<'c, S: Storage> {
     sql_text: crate::arena::ABytes,
     ast: Ast,
     plan: Plan,
+    /// The read transactions this execution holds open (`locking`;
+    /// `session::share`).
+    #[cfg(feature = "locking")]
+    guards: AVec<crate::lock::ReadUse>,
     /// The result columns' names and declared types (v0.17, `sql`;
     /// `session::colnames`), worked out on the first call that asks.
     #[cfg(feature = "sql")]
@@ -7557,6 +8467,11 @@ pub struct Statement<'c, S: Storage> {
     ret_pos: usize,
     #[cfg(feature = "sql")]
     ret_loaded: bool,
+    /// `PRAGMA count_changes` (leaf `pragma_settings`): how far the
+    /// pin's count of this write is from `changes()`, and whether its
+    /// row has been returned.
+    #[cfg(feature = "pragma_settings")]
+    count: (i64, bool),
     /// An error to report after the rows already produced (v0.16,
     /// `sql`: an integrity check that met a corrupt page).
     #[cfg(feature = "sql")]
@@ -7593,6 +8508,11 @@ pub struct Statement<'c, S: Storage> {
     /// action applies (a CHECK, or no constraint failed).
     #[cfg(feature = "sql")]
     fail_act: core::cell::Cell<Option<ConflictAction>>,
+    /// Which AFTER triggers the next `fire` runs (v0.17,
+    /// `Statement::fire_ahead`): the TEMP database's, the others, or
+    /// (`None`) all.
+    #[cfg(feature = "temp_triggers")]
+    ahead: core::cell::Cell<Option<bool>>,
     /// The running INSERT's AUTOINCREMENT state (v0.16, `sql`).
     #[cfg(feature = "sql")]
     autoinc: Option<Autoinc>,
@@ -7639,13 +8559,213 @@ struct Autoinc {
     orig: Option<i64>,
 }
 
+/// The whole text a handle lies in (`as_written` for a planner, which
+/// has no statement text of its own).
+#[cfg(feature = "sql")]
+const WHOLE: crate::arena::ABytes = crate::arena::ABytes {
+    pos: 0,
+    len: u32::MAX,
+};
+
+/// The constraint error of a write that conflicts on its rowid
+/// (`$ipk`) or on the UNIQUE index rooted at `$ix`, naming its columns
+/// under `error_text` (`errname`).
+#[cfg(feature = "sql")]
+macro_rules! conflict_failed {
+    ($self:ident, $ipk:expr, $root:expr, $ix:expr) => {{
+        #[cfg(feature = "error_text")]
+        let e = if $ipk {
+            $self.conn.rowid_failed(&$self.arena, $root)
+        } else {
+            $self
+                .conn
+                .unique_failed(&$self.arena, $ix, SchemaKind::UniqueViolation)
+        };
+        #[cfg(not(feature = "error_text"))]
+        let e = Error::Schema {
+            kind: if $ipk {
+                SchemaKind::DuplicateRowid
+            } else {
+                SchemaKind::UniqueViolation
+            },
+        };
+        e
+    }};
+}
+
+/// What `ast` does to its table (`dropped`, `indexed`, ...), and the
+/// table's name.
+#[cfg(any(feature = "indexes", feature = "query"))]
+fn target_verb(ast: &Ast) -> (&'static str, Option<crate::arena::ABytes>) {
+    match ast {
+        #[cfg(feature = "indexes")]
+        Ast::CreateIndex { table, .. } => ("indexed", Some(*table)),
+        Ast::AlterAddColumn { table, .. } => ("altered", Some(*table)),
+        Ast::DropTable { name, .. } => ("dropped", Some(*name)),
+        _ => ("modified", None),
+    }
+}
+
+/// "unknown database q", placed at `q` in the statement.
+#[cfg(feature = "sql")]
+#[inline(always)]
+fn unknown_db<E>(arena: &Arena, q: &[u8]) -> Error<E> {
+    says!(@at q; arena, UnknownDatabase, "unknown database {}", Nm(q))
+}
+
+/// `insert_width`'s error: without `error_text`, its arguments cost
+/// nothing.
+macro_rules! width_err {
+    ($($a:expr),+ $(,)?) => {{
+        #[cfg(feature = "error_text")]
+        let e = insert_width($($a),+);
+        #[cfg(not(feature = "error_text"))]
+        let e = {
+            if false {
+                let _ = ($($a),+);
+            }
+            Error::Schema {
+                kind: SchemaKind::ColumnCountMismatch,
+            }
+        };
+        e
+    }};
+}
+use width_err;
+
+/// A row of `got` values for the `want` columns an INSERT into `table`
+/// writes: `named` when it lists them. `rows` are its VALUES rows (the
+/// pin's parser compares their widths first).
+#[cfg(feature = "error_text")]
+fn insert_width<E>(
+    arena: &Arena,
+    named: bool,
+    table: Qn<'_>,
+    want: usize,
+    got: usize,
+    rows: &[AVec<Expr>],
+) -> Error<E> {
+    let first = rows.first().map_or(got, |r| r.len());
+    if rows.iter().any(|r| r.len() != first) {
+        return says!(
+            arena,
+            ColumnCountMismatch,
+            "all VALUES must have the same number of terms"
+        );
+    }
+    if named {
+        return says!(
+            arena,
+            ColumnCountMismatch,
+            "{got} values for {want} columns"
+        );
+    }
+    says!(
+        arena,
+        ColumnCountMismatch,
+        "table {table} has {want} columns but {got} values were supplied"
+    )
+}
+
+/// Column `c` of virtual table `t`, which write `ast` names, is none of
+/// it.
+#[cfg(any(feature = "rtree", feature = "fts5"))]
+#[inline(always)]
+fn no_such_col<E>(arena: &Arena, ast: &Ast, t: &[u8], c: &[u8]) -> Error<E> {
+    if cfg!(feature = "error_text") && matches!(ast, Ast::Insert { .. }) {
+        says!(
+            arena,
+            UnknownColumn,
+            "table {} has no column named {}",
+            Nm(t),
+            Nm(c)
+        )
+    } else {
+        says!(arena, UnknownColumn, "no such column: {}", Nm(c))
+    }
+}
+
+/// A compound's core, joined by `op`, of another width than the first.
+#[cfg(feature = "sql")]
+#[inline(always)]
+fn compound_width<E>(arena: &Arena, op: crate::sql::CompoundOp, values: bool) -> Error<E> {
+    use crate::sql::CompoundOp;
+    if cfg!(feature = "error_text") && values {
+        return says!(
+            arena,
+            ColumnCountMismatch,
+            "all VALUES must have the same number of terms"
+        );
+    }
+    says!(
+        arena,
+        ColumnCountMismatch,
+        "SELECTs to the left and right of {} do not have the same number of result columns",
+        match op {
+            CompoundOp::Union => "UNION",
+            CompoundOp::UnionAll => "UNION ALL",
+            CompoundOp::Intersect => "INTERSECT",
+            CompoundOp::Except => "EXCEPT",
+        }
+    )
+}
+
+/// Note `resolve_term`'s `TermOutOfRange` for the `k`th (from 0) term
+/// of `clause` over `width` result columns.
+#[cfg(feature = "error_text")]
+fn nth_term<E>(r: &Result<RExpr, E>, arena: &Arena, k: usize, clause: &str, width: usize) {
+    if let Err(Error::Schema {
+        kind: SchemaKind::TermOutOfRange,
+    }) = r
+    {
+        let _: Error<E> = says!(
+            arena,
+            TermOutOfRange,
+            "{} {clause} BY term out of range - should be between 1 and {width}",
+            crate::error::Nth(k + 1)
+        );
+    }
+}
+
+/// `Unsupported` for an aggregate call in `e`, where the pin allows
+/// none (`query::agg_misuse`).
+#[cfg(feature = "query")]
+#[inline(always)]
+#[cfg_attr(not(feature = "error_text"), allow(unused_variables))]
+fn agg_unsupported<E>(
+    arena: &Arena,
+    e: &Expr,
+    items: &[crate::sql::SelectItem],
+    coded: bool,
+) -> Error<E> {
+    #[cfg(feature = "error_text")]
+    crate::query::note_misuse(arena, crate::error::Key::Unsupported, e, items, coded);
+    Error::Unsupported
+}
+
+/// `MisusedAggregate` for `stmt`: an aggregate in another's arguments,
+/// else one in the ORDER BY of a query that does not aggregate.
+#[cfg(feature = "query")]
+#[inline(always)]
+#[cfg_attr(not(feature = "error_text"), allow(unused_variables))]
+fn misused_agg<E>(arena: &Arena, stmt: &SelectStmt) -> Error<E> {
+    #[cfg(feature = "error_text")]
+    crate::query::note_stmt_misuse(arena, stmt);
+    Error::Schema {
+        kind: SchemaKind::MisusedAggregate,
+    }
+}
+
 /// Refuse a new object name the pin reserves (`sqlite_` prefix,
 /// ASCII case-insensitive): `SchemaKind::ReservedName`.
-fn reserved_name<E>(name: &[u8]) -> Result<(), E> {
+fn reserved_name<E>(arena: &Arena, name: &[u8]) -> Result<(), E> {
     match name.get(..7) {
-        Some(p) if eq_ci(p, b"sqlite_") => Err(Error::Schema {
-            kind: SchemaKind::ReservedName,
-        }),
+        Some(p) if eq_ci(p, b"sqlite_") => Err(says!(
+            arena,
+            ReservedName,
+            "object name reserved for internal use: {}",
+            Nm(name)
+        )),
         _ => Ok(()),
     }
 }
@@ -7692,6 +8812,10 @@ impl<S: Storage> Connection<S> {
     /// TABLE's inline DELETE) is running: its statements commit,
     /// roll back and check nothing themselves.
     pub(super) fn in_program(&self) -> bool {
+        #[cfg(feature = "pragma_tables")]
+        if self.prag_nest {
+            return true;
+        }
         #[cfg(feature = "triggers")]
         if self.in_trigger() {
             return true;
@@ -7729,6 +8853,8 @@ fn literal_owned(arena: &Arena, lit: Option<Literal>) -> OwnedValue {
     match lit {
         None | Some(Literal::Null) => OwnedValue::Null,
         Some(Literal::Integer(i)) => OwnedValue::Integer(i),
+        #[cfg(feature = "query")]
+        Some(Literal::Bool(b)) => OwnedValue::Integer(i64::from(b)),
         Some(Literal::Real(f)) => OwnedValue::Real(f),
         Some(Literal::Text(h)) => OwnedValue::Text(copy_vec(handle_bytes(arena, h))),
         Some(Literal::Blob(h)) => OwnedValue::Blob(copy_vec(handle_bytes(arena, h))),
@@ -7969,6 +9095,44 @@ fn ix_key<E>(
 
 /// Encode an index key payload: the record of key values with
 /// the rowid appended (SQFMT §2.6).
+/// The `sqlite_schema` record of a table being created: five NULLs.
+#[cfg(any(feature = "write", feature = "indexes"))]
+const NO_SCHEMA_ROW: [u8; 6] = [6, 0, 0, 0, 0, 0];
+
+/// A `sqlite_schema` record.
+fn schema_record(
+    ty: &[u8],
+    name: &[u8],
+    tbl_name: &[u8],
+    root: u32,
+    sql: Option<&[u8]>,
+) -> AVec<u8> {
+    let vals = [
+        Value::Text(ty),
+        Value::Text(name),
+        Value::Text(tbl_name),
+        Value::Integer(i64::from(root)),
+        sql.map_or(Value::Null, Value::Text),
+    ];
+    let mut rec = AVec::new();
+    encode_record(&vals, &mut rec);
+    rec
+}
+
+/// The rowid of the next `sqlite_schema` row.
+async fn schema_rowid<S: Storage>(pager: &mut Pager<S>) -> Result<i64, S::Error> {
+    // At the largest rowid: `sql` takes an unused one, as the pin
+    // does; without it the insert fails as a duplicate (v0.16
+    // review fix: the next rowid was computed unchecked).
+    #[cfg(feature = "sql")]
+    return btree::new_rowid(pager, 1).await;
+    #[cfg(not(feature = "sql"))]
+    Ok(match btree::seek_max_rowid(pager, 1).await? {
+        Some(m) => m.saturating_add(1),
+        None => 1,
+    })
+}
+
 #[cfg(feature = "indexes")]
 fn encode_index_payload(key: &[OwnedValue], rowid: i64) -> AVec<u8> {
     let mut vals: AVec<Value<'_>> = AVec::new();
@@ -8432,7 +9596,8 @@ macro_rules! row_delete_fn {
     (#[$m:meta] $name:ident) => {
         /// Delete one row and every index entry it owns (v0.7): the
         /// shared tail of OR REPLACE and upsert conflict handling. A
-        /// rowid that is already gone is a no-op.
+        /// rowid that is already gone is a no-op. Without `whole`
+        /// the row itself stays, for the new one to overwrite.
         #[$m]
         async fn $name(
             &mut self,
@@ -8441,6 +9606,7 @@ macro_rules! row_delete_fn {
             ncols: usize,
             defaults: &[OwnedValue],
             rowid: i64,
+            whole: bool,
         ) -> Result<(), S::Error> {
             #[cfg(feature = "indexes")]
             {
@@ -8486,7 +9652,9 @@ macro_rules! row_delete_fn {
             {
                 let _ = (rowid_alias, ncols, defaults);
             }
-            btree::btree_delete(&mut self.conn.pager, root, rowid).await?;
+            if whole {
+                btree::btree_delete(&mut self.conn.pager, root, rowid).await?;
+            }
             Ok(())
         }
     };
@@ -8563,6 +9731,8 @@ impl<'c, S: Storage> Statement<'c, S> {
             ret_pos: 0,
             #[cfg(feature = "sql")]
             ret_loaded: false,
+            #[cfg(feature = "pragma_settings")]
+            count: (0, false),
             #[cfg(feature = "sql")]
             deferred: None,
             #[cfg(feature = "sql")]
@@ -8577,6 +9747,8 @@ impl<'c, S: Storage> Statement<'c, S> {
             fts_kept: false,
             #[cfg(feature = "sql")]
             fail_act: core::cell::Cell::new(None),
+            #[cfg(feature = "temp_triggers")]
+            ahead: core::cell::Cell::new(None),
             #[cfg(feature = "sql")]
             autoinc: None,
             #[cfg(feature = "triggers")]
@@ -8589,6 +9761,8 @@ impl<'c, S: Storage> Statement<'c, S> {
             fk_skip: [None; 2],
             #[cfg(feature = "vm")]
             vm: None,
+            #[cfg(feature = "locking")]
+            guards: AVec::new(),
         }
     }
 }
@@ -8669,6 +9843,18 @@ impl<'c, S: Storage> Statement<'c, S> {
                 $r
             };
         }
+        // The row `PRAGMA count_changes` adds was the last.
+        #[cfg(feature = "pragma_settings")]
+        let counting = {
+            if self.phase == Phase::Fresh {
+                self.count = (0, false);
+            }
+            if self.count.1 {
+                self.current.clear();
+                return Ok(Step::Done);
+            }
+            self.count_label().is_some()
+        };
         // An EXPLAIN QUERY PLAN returns its rows and nothing else.
         #[cfg(feature = "explain")]
         if matches!(self.plan, Plan::Explain(_)) {
@@ -8709,6 +9895,23 @@ impl<'c, S: Storage> Statement<'c, S> {
         // once another statement has run in between.
         #[cfg(feature = "datetime")]
         self.conn.env.own_clock(self.clock_id);
+        // The locks of the files it uses (`locking`). (A program's
+        // statements run under the one that fired them.)
+        #[cfg(feature = "locking")]
+        let shared = self.conn.any_shared() && {
+            #[cfg(any(feature = "triggers", feature = "foreign_keys"))]
+            {
+                !self.conn.in_program()
+            }
+            #[cfg(not(any(feature = "triggers", feature = "foreign_keys")))]
+            {
+                true
+            }
+        };
+        #[cfg(feature = "locking")]
+        if shared && self.phase == Phase::Fresh {
+            kept!(crate::pager::share::boxed(self.enter_dbs()).await)?;
+        }
         #[cfg(feature = "params")]
         if !self.binds.started {
             kept!(self.replan().await)?;
@@ -8747,7 +9950,8 @@ impl<'c, S: Storage> Statement<'c, S> {
             };
             if (writes && self.conn.storage().read_only())
                 || (self.conn.prag.query_only
-                    && (writes || matches!(self.plan, Plan::BeginImmediate | Plan::Maint(_)))
+                    && (writes
+                        || matches!(self.plan, Plan::BeginImmediate { .. } | Plan::Maint(_)))
                     && !self.query_only_ok())
             {
                 return kept!(Err(Error::Schema {
@@ -8759,7 +9963,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         let was_txn = self.conn.explicit_txn;
         // The schema cookie the statement starts from: a rollback that
         // moves it back undid a schema change (v0.17, `fts5_delete`).
-        #[cfg(feature = "fts5_delete")]
+        #[cfg(any(feature = "fts5_delete", feature = "fts4"))]
         let ck0 = self.conn.pager.schema_cookie();
         let ddl_or_txn = matches!(self.plan, Plan::CreateTable | Plan::Commit | Plan::Rollback)
             || {
@@ -8933,7 +10137,7 @@ impl<'c, S: Storage> Statement<'c, S> {
             Plan::Scan { .. } => self.step_scan().await,
             Plan::Begin => self.step_begin().await,
             #[cfg(feature = "sql")]
-            Plan::BeginImmediate => {
+            Plan::BeginImmediate { .. } => {
                 let s = kept!(self.step_begin().await)?;
                 self.conn.pager.fix_layout();
                 self.conn.pager.begin_unborn();
@@ -8995,7 +10199,11 @@ impl<'c, S: Storage> Statement<'c, S> {
         let r = if self.conn.in_program() {
             r
         } else {
-            let keep = core::mem::take(&mut self.conn.trig.xdb_keep);
+            let keep = self.conn.trig.xdb_keep;
+            // (Elsewhere `trigger::xdb::xdb_leave` reads it, for main.)
+            if self.conn.main_db() {
+                self.conn.trig.xdb_keep = false;
+            }
             if self.conn.trig.xdb.is_empty() {
                 r
             } else {
@@ -9023,7 +10231,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         }
         // A statement after which the pin reloads its schema forgets
         // the fts5 tables' connection state (v0.17 review fix).
-        #[cfg(feature = "fts5_delete")]
+        #[cfg(any(feature = "fts5_delete", feature = "fts4"))]
         if self.reloads_schema(r.is_ok(), was_txn, ck0) {
             self.conn.fts5_schema_reset();
         }
@@ -9033,7 +10241,7 @@ impl<'c, S: Storage> Statement<'c, S> {
             && matches!(
                 self.plan,
                 Plan::Begin
-                    | Plan::BeginImmediate
+                    | Plan::BeginImmediate { .. }
                     | Plan::Commit
                     | Plan::Rollback
                     | Plan::Maint(maint::Maint::Savepoint(_))
@@ -9076,6 +10284,19 @@ impl<'c, S: Storage> Statement<'c, S> {
             }
             kept!(self.conn.rebuild_catalog().await)?;
         }
+        #[cfg(feature = "pragma_settings")]
+        if counting && matches!(r, Ok(Step::Done)) {
+            let n = match &self.plan {
+                #[cfg(feature = "triggers")]
+                Plan::Instead(_) => 0,
+                _ => self.conn.env.changes.get(),
+            };
+            self.current.clear();
+            self.current
+                .push(OwnedValue::Integer(n.saturating_add(self.count.0)));
+            self.count.1 = true;
+            return Ok(Step::Row);
+        }
         // A UTF-16 database's result text is what the pin's
         // `sqlite3_column_text` shows (v0.16, `utf16`): an unpaired
         // surrogate combines with the unit after it (`utf16::view`).
@@ -9089,6 +10310,10 @@ impl<'c, S: Storage> Statement<'c, S> {
                     *v = OwnedValue::Text(x);
                 }
             }
+        }
+        #[cfg(feature = "locking")]
+        if shared {
+            crate::pager::share::boxed(self.leave_dbs(&r)).await;
         }
         r
     }
@@ -9269,9 +10494,17 @@ impl<'c, S: Storage> Statement<'c, S> {
         self.binds.started = false;
         self.binds.stale = true;
         self.phase = Phase::Fresh;
+        #[cfg(feature = "locking")]
+        self.guards.clear();
         // Another database's rows are read again (v0.16, `attach`).
         #[cfg(feature = "attach")]
         self.forget_ext_rows();
+        #[cfg(feature = "temp_triggers")]
+        self.ahead.set(None);
+        #[cfg(feature = "sql")]
+        {
+            self.deferred = None;
+        }
         self.cursor = None;
         self.row_buf.clear();
         self.current.clear();
@@ -9513,18 +10746,21 @@ impl<'c, S: Storage> Statement<'c, S> {
             .catalog
             .taken(&self.conn.catalog_arena, name_b.as_slice());
         if taken == Some(true) {
-            return Err(Error::Schema {
-                kind: SchemaKind::DuplicateIndex,
-            });
+            return Err(says!(
+                self.arena,
+                DuplicateIndex,
+                "there is already an index named {}",
+                Nm(name_b.as_slice())
+            ));
         }
         if taken.is_some() {
             if *if_not_exists {
                 self.phase = Phase::Done;
                 return Ok(Step::Done);
             }
-            return Err(Error::Schema {
-                kind: SchemaKind::DuplicateTable,
-            });
+            return Err(
+                says!(@at handle_bytes(&self.arena, *name); self.arena, DuplicateTable, "table {} already exists", Nm(as_written(&self.arena, self.sql_text, *name))),
+            );
         }
         let r = self.exec_create_as(name_b.as_slice()).await;
         match r {
@@ -9556,11 +10792,12 @@ impl<'c, S: Storage> Statement<'c, S> {
             } => (select.clone(), sql.clone(), affs.clone(), flex.clone()),
             _ => return Err(Error::Unsupported),
         };
-        let rows = self.exec_subplan(&select, &RowData::empty()).await?;
         let root = alloc_root!(&mut self.conn.pager);
         btree::create_empty_root(&mut self.conn.pager, root).await?;
-        self.insert_schema_row(b"table", name, name, root, Some(sql.as_slice()))
-            .await?;
+        // The held row is the pin's `sqlite3StartTable`'s, which the
+        // SELECT sees.
+        let row = self.hold_schema_row().await?;
+        let rows = self.exec_subplan(&select, &RowData::empty()).await?;
         let mut rowid = 0i64;
         for row in rows.iter() {
             rowid = rowid.checked_add(1).ok_or(Error::Schema {
@@ -9576,6 +10813,8 @@ impl<'c, S: Storage> Statement<'c, S> {
             let bytes = crate::rules::encode_rec(rec.as_slice(), None, None);
             btree::btree_insert(&mut self.conn.pager, root, rowid, bytes.as_slice()).await?;
         }
+        self.fill_schema_row(row, b"table", name, name, root, Some(sql.as_slice()))
+            .await?;
         self.conn.pager.bump_schema_cookie();
         if !self.conn.explicit_txn {
             auto_commit!(self.conn)?;
@@ -9593,29 +10832,44 @@ impl<'c, S: Storage> Statement<'c, S> {
         root: u32,
         sql: Option<&[u8]>,
     ) -> Result<(), S::Error> {
-        let pager = &mut self.conn.pager;
-        // At the largest rowid: `sql` takes an unused one, as the pin
-        // does; without it the insert fails as a duplicate (v0.16
-        // review fix: the next rowid was computed unchecked).
-        #[cfg(feature = "sql")]
-        let rowid = btree::new_rowid(pager, 1).await?;
-        #[cfg(not(feature = "sql"))]
-        let rowid = match btree::seek_max_rowid(pager, 1).await? {
-            Some(m) => m.saturating_add(1),
-            None => 1,
-        };
-        let mut vals: AVec<Value<'_>> = AVec::new();
-        vals.push(Value::Text(ty));
-        vals.push(Value::Text(name));
-        vals.push(Value::Text(tbl_name));
-        vals.push(Value::Integer(i64::from(root)));
-        match sql {
-            Some(s) => vals.push(Value::Text(s)),
-            None => vals.push(Value::Null),
+        #[cfg(any(feature = "write", feature = "indexes"))]
+        if ty != b"index" && ty != b"trigger" {
+            let row = self.hold_schema_row().await?;
+            return self
+                .fill_schema_row(row, ty, name, tbl_name, root, sql)
+                .await;
         }
-        let mut rec = AVec::new();
-        encode_record(vals.as_slice(), &mut rec);
+        let rec = schema_record(ty, name, tbl_name, root, sql);
+        let pager = &mut self.conn.pager;
+        let rowid = schema_rowid(pager).await?;
         btree::btree_insert(pager, 1, rowid, rec.as_slice()).await
+    }
+
+    /// Give a new table or view its schema row, five NULLs until
+    /// `fill_schema_row`: the pin's `sqlite3StartTable`. The page is
+    /// laid out by both writes, so both are made.
+    #[cfg(any(feature = "write", feature = "indexes"))]
+    async fn hold_schema_row(&mut self) -> Result<i64, S::Error> {
+        let pager = &mut self.conn.pager;
+        let rowid = schema_rowid(pager).await?;
+        btree::btree_insert(pager, 1, rowid, &NO_SCHEMA_ROW).await?;
+        Ok(rowid)
+    }
+
+    /// Write the schema row `hold_schema_row` made room for (the pin's
+    /// `sqlite3EndTable`).
+    #[cfg(any(feature = "write", feature = "indexes"))]
+    async fn fill_schema_row(
+        &mut self,
+        rowid: i64,
+        ty: &[u8],
+        name: &[u8],
+        tbl_name: &[u8],
+        root: u32,
+        sql: Option<&[u8]>,
+    ) -> Result<(), S::Error> {
+        let rec = schema_record(ty, name, tbl_name, root, sql);
+        btree::btree_replace(&mut self.conn.pager, 1, rowid, rec.as_slice()).await
     }
 
     async fn exec_create(
@@ -9634,13 +10888,19 @@ impl<'c, S: Storage> Statement<'c, S> {
         }
         #[cfg(not(feature = "without_rowid"))]
         btree::create_empty_root(&mut self.conn.pager, root).await?;
-        self.insert_schema_row(b"table", name, name, root, Some(sql_text))
-            .await?;
         // Implicit indexes for the table's UNIQUE / PK constraint
         // sets (v0.3), in statement order, exactly as SQLite
-        // creates them.
+        // creates them: while the table's own row is still held.
         #[cfg(feature = "indexes")]
-        self.create_auto_indexes(name).await?;
+        {
+            let row = self.hold_schema_row().await?;
+            self.create_auto_indexes(name).await?;
+            self.fill_schema_row(row, b"table", name, name, root, Some(sql_text))
+                .await?;
+        }
+        #[cfg(not(feature = "indexes"))]
+        self.insert_schema_row(b"table", name, name, root, Some(sql_text))
+            .await?;
         // The first AUTOINCREMENT table brings `sqlite_sequence`
         // (v0.16, `sql`): its schema row follows the table's
         // automatic indexes, with the pin's text, as on the pin.
@@ -9843,10 +11103,6 @@ impl<'c, S: Storage> Statement<'c, S> {
             Plan::CreateIndex { ext, .. } => ext.clone(),
             _ => None,
         };
-        let mut desc = AVec::new();
-        for c in cols.iter() {
-            desc.push(c.order());
-        }
         // An index on a WITHOUT ROWID table holds the table's key
         // columns (v0.16): lay it out before it is populated.
         #[cfg(feature = "without_rowid")]
@@ -9860,71 +11116,108 @@ impl<'c, S: Storage> Statement<'c, S> {
                 .wr
                 .add_index(table_root, root, lay.as_slice());
         }
-        let mut cursor = ScanCursor::new(table_root);
-        let mut buf = AVec::new();
-        while let Some(rowid) = cursor.next_row_into(&mut self.conn.pager, &mut buf).await? {
-            let Some(key) = index_key_for_row(
+        let unique = self
+            .fill_index(
+                root,
+                table_root,
                 cols.as_slice(),
                 #[cfg(feature = "expr_index")]
                 ext.as_deref(),
                 rowid_alias,
                 defaults.as_slice(),
-                buf.as_slice(),
                 ncols,
-                rowid,
                 #[cfg(feature = "query")]
                 gcols.as_deref(),
-                #[cfg(feature = "expr_index")]
-                Some(&self.conn.env),
-            )?
-            else {
-                continue;
-            };
-            if unique && key_has_no_null(key.as_slice()) {
-                let probe: AVec<OwnedValue> = key.clone();
-                if btree::index_first_with_prefix(
-                    &mut self.conn.pager,
-                    root,
-                    desc.as_slice(),
-                    probe.as_slice(),
-                )
-                .await?
-                .is_some()
-                {
-                    // The pin's message names the key (v0.17, #54).
-                    #[cfg(feature = "sql")]
-                    {
-                        let mut kc = AVec::new();
-                        for c in cols.iter() {
-                            kc.push(c.col);
-                        }
-                        return Err(self.conn.new_index_failed(
-                            &self.arena,
-                            table_root,
-                            name_b.as_slice(),
-                            kc.as_slice(),
-                        ));
-                    }
-                    #[cfg(not(feature = "sql"))]
-                    return Err(Error::Schema {
-                        kind: SchemaKind::UniqueViolation,
-                    });
-                }
-            }
-            let payload = encode_index_payload(key.as_slice(), rowid);
-            btree::index_insert(
-                &mut self.conn.pager,
-                root,
-                payload.as_slice(),
-                desc.as_slice(),
+                unique,
             )
             .await?;
+        if !unique {
+            // The pin's message names the key (v0.17, #54).
+            #[cfg(feature = "sql")]
+            {
+                let mut kc = AVec::new();
+                for c in cols.iter() {
+                    kc.push(c.col);
+                }
+                return Err(self.conn.new_index_failed(
+                    &self.arena,
+                    table_root,
+                    name_b.as_slice(),
+                    kc.as_slice(),
+                ));
+            }
+            #[cfg(not(feature = "sql"))]
+            return Err(Error::Schema {
+                kind: SchemaKind::UniqueViolation,
+            });
         }
         self.conn.pager.bump_schema_cookie();
         if !self.conn.explicit_txn {
             auto_commit!(self.conn)?;
         }
         Ok(())
+    }
+
+    /// Fill the empty index rooted at `root` from the table rooted at
+    /// `table_root`, in key order as the pin does. `false` when it is to
+    /// be `unique` and two rows agree on its key.
+    #[cfg(feature = "indexes")]
+    #[allow(clippy::too_many_arguments)]
+    async fn fill_index(
+        &mut self,
+        root: u32,
+        table_root: u32,
+        cols: &[IdxColPlan],
+        #[cfg(feature = "expr_index")] ext: Option<&xindex::IdxExt>,
+        rowid_alias: Option<usize>,
+        defaults: &[OwnedValue],
+        ncols: usize,
+        #[cfg(feature = "query")] gcols: Option<&crate::rules::GenCols>,
+        unique: bool,
+    ) -> Result<bool, S::Error> {
+        let mut desc = AVec::new();
+        for c in cols {
+            desc.push(c.order());
+        }
+        // Past this the table is read again (see `Sorter`).
+        let cap = if cfg!(feature = "std") {
+            1 << 26
+        } else {
+            self.conn.cfg.stmt_max
+        };
+        let mut sorter = btree::Sorter::new(&self.conn.pager, root, desc.as_slice(), cap);
+        loop {
+            let mut cursor = ScanCursor::new(table_root);
+            let mut buf = AVec::new();
+            while let Some(rowid) = cursor.next_row_into(&mut self.conn.pager, &mut buf).await? {
+                let Some(key) = index_key_for_row(
+                    cols,
+                    #[cfg(feature = "expr_index")]
+                    ext,
+                    rowid_alias,
+                    defaults,
+                    buf.as_slice(),
+                    ncols,
+                    rowid,
+                    #[cfg(feature = "query")]
+                    gcols,
+                    #[cfg(feature = "expr_index")]
+                    Some(&self.conn.env),
+                )?
+                else {
+                    continue;
+                };
+                let payload = encode_index_payload(key.as_slice(), rowid);
+                sorter.add(&self.conn.pager, payload.as_slice())?;
+            }
+            match sorter
+                .store(&mut self.conn.pager, unique.then_some(cols.len()))
+                .await?
+            {
+                Some(false) => {}
+                done => return Ok(done.is_some()),
+            }
+        }
     }
 
     /// `DROP INDEX` (v0.3): free every page of the index B-tree
@@ -9980,30 +11273,11 @@ impl<'c, S: Storage> Statement<'c, S> {
                 kind: SchemaKind::UnknownIndex,
             });
         };
-        self.clear_stat_rows(1, stored.as_slice()).await?;
-        // Collect first, then free: freeing rewrites the freelist
-        // linkage the traversal is not using, but the traversal
-        // must see the intact tree.
-        // An auto-vacuum file (v0.16, `autovacuum`): the schema row
-        // first, then the tree, the largest root moving into its slot.
-        #[cfg(feature = "autovacuum")]
-        if self.conn.pager.autovac() {
-            btree::btree_delete(&mut self.conn.pager, 1, schema_rowid).await?;
-            let moved = crate::autovac::drop_tree(&mut self.conn.pager, root).await?;
-            if moved != 0 {
-                crate::autovac::schema_set_root(&mut self.conn.pager, moved, root).await?;
-            }
-            self.conn.pager.bump_schema_cookie();
-            if !self.conn.explicit_txn {
-                auto_commit!(self.conn)?;
-            }
-            return Ok(());
-        }
-        let pages = btree::collect_index_pages(&mut self.conn.pager, root).await?;
-        for p in pages.iter() {
-            self.conn.pager.free_page(*p).await?;
-        }
+        // The pin's order: the schema row, the statistics, the tree (in
+        // an auto-vacuum file the largest root then moves into its slot).
         btree::btree_delete(&mut self.conn.pager, 1, schema_rowid).await?;
+        self.clear_stat_rows(1, stored.as_slice()).await?;
+        self.drop_root(root).await?;
         self.conn.pager.bump_schema_cookie();
         if !self.conn.explicit_txn {
             auto_commit!(self.conn)?;
@@ -10034,7 +11308,12 @@ impl<'c, S: Storage> Statement<'c, S> {
         let step = self.serve_returning();
         #[cfg(feature = "foreign_keys")]
         if step == Step::Done && core::mem::take(&mut self.conn.fk.late) {
-            self.conn.env.finish(false);
+            // (Its changes, counted when it ran, do not count.)
+            let env = &self.conn.env;
+            let n = env.changes.get();
+            env.total_changes
+                .set(env.total_changes.get().saturating_sub(n));
+            env.finish(false);
             let _ = self.conn.pager.rollback().await;
             self.conn.explicit_txn = false;
             return Err(Error::Schema {
@@ -10136,6 +11415,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         ncols: usize,
         defaults: &[OwnedValue],
         rowid: i64,
+        whole: bool,
     ) -> Result<(), S::Error> {
         // v0.16 (`foreign_keys`): a REPLACE victim's keys, as a
         // DELETE's (the pin deletes it through `GenerateRowDelete`).
@@ -10144,7 +11424,7 @@ impl<'c, S: Storage> Statement<'c, S> {
             None => self.fk.clone(),
         };
         let r = self
-            .delete_victim(root, rowid_alias, ncols, defaults, rowid)
+            .delete_victim(root, rowid_alias, ncols, defaults, rowid, whole)
             .await;
         self.fk = fk_main;
         r
@@ -10160,6 +11440,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         ncols: usize,
         defaults: &[OwnedValue],
         rowid: i64,
+        whole: bool,
     ) -> Result<(), S::Error> {
         let fk_old = if self.fk_active() {
             let Some(r) = self.reload_write_row(root, ncols, defaults, rowid).await? else {
@@ -10172,7 +11453,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         } else {
             None
         };
-        self.delete_row_raw(root, rowid_alias, ncols, defaults, rowid)
+        self.delete_row_raw(root, rowid_alias, ncols, defaults, rowid, whole)
             .await?;
         if let Some(lrow) = &fk_old {
             self.fk_actions(lrow.as_slice(), None, None).await?;
@@ -10397,6 +11678,23 @@ impl<'c, S: Storage> Statement<'c, S> {
         Ok(false)
     }
 
+    /// `abort_write!`'s work, once for its many callers.
+    #[cfg(feature = "sql")]
+    async fn abort_stmt(&mut self, e: &Error<S::Error>) {
+        // A statement of a trigger program (v0.16, `triggers`) undoes
+        // nothing itself: the statement that fired the trigger does,
+        // as the failure's resolution says (`session::trigger`).
+        // (A foreign-key action program's statements likewise.)
+        #[cfg(any(feature = "triggers", feature = "foreign_keys"))]
+        if self.conn.in_program() {
+            return;
+        }
+        if !self.stmt_rollback(e).await {
+            let _ = self.conn.pager.rollback().await;
+            self.conn.explicit_txn = false;
+        }
+    }
+
     async fn exec_insert(&mut self) -> Result<(), S::Error> {
         #[cfg(feature = "sql")]
         self.conn.env.pending.set(0);
@@ -10427,65 +11725,29 @@ impl<'c, S: Storage> Statement<'c, S> {
         #[cfg(all(feature = "sql", not(feature = "triggers")))]
         let staged = false;
         #[cfg(feature = "sql")]
-        let lazy = match &self.plan {
-            Plan::Insert {
-                rows_r: Some(rows_r),
-                select: None,
-                ..
-            } if !staged
-                && (rows_r.iter().any(|r| r.iter().any(reads_last_rowid))
-                    || !rows_r.iter().any(|r| r.iter().any(crate::query::has_sub))) =>
-            {
-                Some(rows_r.clone())
-            }
-            _ => None,
-        };
-        #[cfg(feature = "sql")]
-        if let Some(rows_r) = lazy {
-            let empty = RowData::empty();
-            for rr in rows_r.iter() {
-                let mut rv = AVec::new();
-                for e in rr.iter() {
-                    rv.push(self.eval_row_sub(e, &empty).await?);
-                }
-                self.exec_insert_row(rv).await?;
+        {
+            // A copy between tables of one shape has no rows to make.
+            #[cfg(feature = "indexes")]
+            let copied = self.transfer().await?;
+            #[cfg(not(feature = "indexes"))]
+            let copied = false;
+            let mut src = self.insert_rows(staged);
+            while !copied && let Some(values) = self.insert_next(&mut src).await? {
+                self.exec_insert_row(values).await?;
             }
             self.autoinc_end().await?;
-            #[cfg(feature = "foreign_keys")]
-            self.fk_end_commit().await?;
-            #[cfg(not(feature = "foreign_keys"))]
-            if !self.conn.explicit_txn {
-                auto_commit_all!(self.conn)?;
+            // The rows a trigger program's INSERT ... SELECT streamed
+            // before its SELECT failed stay (`insert_prefix`).
+            #[cfg(feature = "triggers")]
+            if let Some(e) = src.failed {
+                return Err(self.failed_part_way(e));
             }
-            self.conn.env.finish(true);
-            return Ok(());
         }
-        // The full row source is materialised BEFORE the first
-        // row is inserted (v0.8): an INSERT ... SELECT reading
-        // its own target terminates on the pre-statement rows,
-        // and subqueries in VALUES observe the pre-statement
-        // table for every row — both oracle-probed.
-        #[cfg(feature = "triggers")]
-        let (rows, failed) = match self.insert_source_rows().await {
-            Ok(r) => (r, None),
-            Err(e) => match self.insert_prefix().await? {
-                Some((p, true)) => (p, Some(e)),
-                Some((p, false)) => (p, None),
-                None => return Err(e),
-            },
-        };
-        #[cfg(not(feature = "triggers"))]
+        #[cfg(not(feature = "sql"))]
         let rows = self.insert_source_rows().await?;
+        #[cfg(not(feature = "sql"))]
         for values in rows.iter() {
             self.exec_insert_row(values.clone()).await?;
-        }
-        #[cfg(feature = "sql")]
-        self.autoinc_end().await?;
-        // The rows a trigger program's INSERT ... SELECT streamed
-        // before its SELECT failed stay (`insert_prefix`).
-        #[cfg(feature = "triggers")]
-        if let Some(e) = failed {
-            return Err(self.failed_part_way(e));
         }
         #[cfg(feature = "foreign_keys")]
         self.fk_end_commit().await?;
@@ -10563,10 +11825,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         }
         let pager = &mut self.conn.pager;
         let rowid = match ai.seq_rowid {
-            Some(r) => {
-                btree::btree_delete(pager, ai.seq_root, r).await?;
-                r
-            }
+            Some(r) => r,
             None => btree::new_rowid(pager, ai.seq_root).await?,
         };
         let mut vals: AVec<Value<'_>> = AVec::new();
@@ -10574,44 +11833,13 @@ impl<'c, S: Storage> Statement<'c, S> {
         vals.push(Value::Integer(ai.counter));
         let mut rec = AVec::new();
         encode_record(vals.as_slice(), &mut rec);
-        btree::btree_insert(pager, ai.seq_root, rowid, rec.as_slice()).await
+        btree::btree_replace(pager, ai.seq_root, rowid, rec.as_slice()).await
     }
 
-    /// Produce every row an INSERT will insert, as raw value
-    /// rows parallel to the plan's `targets` (v0.8). VALUES rows
-    /// were folded at plan time, except rows containing
-    /// subqueries, which evaluate here against the empty row;
-    /// an INSERT ... SELECT source executes its subquery plan
-    /// against the empty outer row.
+    /// Every row an INSERT without `sql` inserts, as raw value rows
+    /// parallel to the plan's `targets`: folded at plan time.
+    #[cfg(not(feature = "sql"))]
     async fn insert_source_rows(&mut self) -> Result<AVec<AVec<OwnedValue>>, S::Error> {
-        #[cfg(feature = "sql")]
-        {
-            let select = match &self.plan {
-                Plan::Insert { select, .. } => select.clone(),
-                _ => unreachable!(),
-            };
-            if let Some(plan) = select {
-                let empty = RowData::empty();
-                self.dest = DEST_MEM;
-                return self.exec_subplan(&plan, &empty).await;
-            }
-            let rows_r = match &self.plan {
-                Plan::Insert { rows_r, .. } => rows_r.clone(),
-                _ => unreachable!(),
-            };
-            if let Some(rows_r) = rows_r {
-                let empty = RowData::empty();
-                let mut out = AVec::new();
-                for rr in rows_r.iter() {
-                    let mut rv = AVec::new();
-                    for e in rr.iter() {
-                        rv.push(self.eval_row_sub(e, &empty).await?);
-                    }
-                    out.push(rv);
-                }
-                return Ok(out);
-            }
-        }
         match &self.plan {
             Plan::Insert { rows_v, .. } => Ok(rows_v.clone()),
             _ => unreachable!(),
@@ -10995,9 +12223,9 @@ impl<'c, S: Storage> Statement<'c, S> {
             (&mut self.conn.pager, root)
         };
         #[cfg(feature = "foreign_keys")]
-        let ins = btree::btree_insert(pager, root, rowid, rec.as_slice()).await;
+        let ins = btree::row_slot(pager, root, rowid, rec.as_slice(), false).await;
         #[cfg(not(feature = "foreign_keys"))]
-        let ins = btree::btree_insert(pager, *root, rowid, rec.as_slice()).await;
+        let ins = btree::row_slot(pager, *root, rowid, rec.as_slice(), false).await;
         // The pin's message names the rowid's column (v0.17, #54).
         #[cfg(feature = "sql")]
         if let Err(Error::Schema {
@@ -11009,19 +12237,36 @@ impl<'c, S: Storage> Statement<'c, S> {
             #[cfg(not(feature = "foreign_keys"))]
             return Err(self.conn.rowid_failed(&self.arena, *root));
         }
-        ins?;
-        #[cfg(all(feature = "indexes", any(feature = "foreign_keys", feature = "sql")))]
+        #[cfg_attr(not(feature = "without_rowid"), allow(unused_mut))]
+        let mut slot = ins?;
+        #[cfg(any(feature = "foreign_keys", feature = "sql"))]
         let pager = &mut self.conn.pager;
+        #[cfg(all(feature = "without_rowid", feature = "foreign_keys"))]
+        let table_root = root;
+        #[cfg(all(feature = "without_rowid", not(feature = "foreign_keys")))]
+        let table_root = *root;
         // v0.3 index work, part 2: maintain every index.
         #[cfg(feature = "indexes")]
         for (ix_root, desc, key) in pending_keys.iter() {
+            #[cfg(feature = "without_rowid")]
+            btree::store_in_turn(pager, table_root, *ix_root, rec.as_slice(), &mut slot).await?;
             let payload = encode_index_payload(key.as_slice(), rowid);
             btree::index_insert(pager, *ix_root, payload.as_slice(), desc.as_slice()).await?;
         }
+        // The row goes in after its index entries, as on the pin: the
+        // order decides which pages each tree gets.
+        #[cfg(feature = "foreign_keys")]
+        btree::store_row(pager, root, rowid, rec.as_slice(), slot).await?;
+        #[cfg(not(feature = "foreign_keys"))]
+        btree::store_row(pager, *root, rowid, rec.as_slice(), slot).await?;
         #[cfg(feature = "foreign_keys")]
         self.conn.note_insert(root, rowid);
         #[cfg(all(feature = "sql", not(feature = "foreign_keys")))]
         self.conn.note_insert(*root, rowid);
+        #[cfg(feature = "temp_triggers")]
+        if !self.insert_ahead(row.as_slice(), rowid).await? {
+            return Ok(());
+        }
         #[cfg(feature = "sql")]
         self.push_insert_returning(row.as_slice(), rowid).await?;
         #[cfg(feature = "triggers")]
@@ -11052,6 +12297,24 @@ impl<'c, S: Storage> Statement<'c, S> {
         )
         .await?;
         Ok(())
+    }
+
+    /// `after_insert`'s part before the row's RETURNING values
+    /// (`fire_ahead`).
+    #[cfg(feature = "temp_triggers")]
+    async fn insert_ahead(&mut self, row: &[OwnedValue], rowid: i64) -> Result<bool, S::Error> {
+        use crate::sql::ast::{TrigEvent, TrigTime};
+        if !self.has_returning() || !self.fires(TrigTime::After, TrigEvent::Insert) {
+            return Ok(true);
+        }
+        let mut nrow = AVec::new();
+        nrow.extend_from_slice(row);
+        if let Some(g) = self.plan_rules().and_then(|r| r.gcols) {
+            g.fill::<S::Error>(nrow.as_mut_slice(), rowid, true)?;
+        }
+        let new = Some((nrow.as_slice(), rowid));
+        self.fire_ahead(TrigEvent::Insert, None, None, new, false)
+            .await
     }
 
     /// Buffer one inserted (or upsert-updated) row's RETURNING
@@ -11088,6 +12351,27 @@ impl<'c, S: Storage> Statement<'c, S> {
         Ok(())
     }
 
+    /// Whether a row REPLACE finds in the new row's way is overwritten
+    /// rather than deleted first: the row at its rowid (`at_rowid`), or
+    /// at the key of a WITHOUT ROWID table with no other index. Foreign
+    /// keys need it deleted.
+    #[cfg(feature = "sql")]
+    fn overwrites(&self, root: u32, at_rowid: bool) -> bool {
+        #[cfg(feature = "foreign_keys")]
+        if self.fk_active() {
+            return false;
+        }
+        #[cfg(feature = "without_rowid")]
+        if self.conn.pager.wr.table_of(root).is_some() {
+            return match &self.plan {
+                Plan::Insert { indexes, .. } | Plan::Update { indexes, .. } => indexes.len() == 1,
+                _ => false,
+            };
+        }
+        let _ = root;
+        at_rowid
+    }
+
     /// Insert one fully-built row with no conflict handling
     /// (v0.7): record encode, B-tree insert, index maintenance.
     /// Callers have already resolved every conflict.
@@ -11106,9 +12390,20 @@ impl<'c, S: Storage> Statement<'c, S> {
         };
         let rules = self.plan_rules();
         let rec = crate::rules::encode_rec(row, rowid_alias, rules.as_ref().and_then(|r| r.virt()));
-        btree::btree_insert(&mut self.conn.pager, root, rowid, rec.as_slice()).await?;
+        #[cfg_attr(not(feature = "without_rowid"), allow(unused_mut))]
+        let mut slot =
+            btree::row_slot(&mut self.conn.pager, root, rowid, rec.as_slice(), true).await?;
         #[cfg(feature = "indexes")]
         for ix in indexes.iter() {
+            #[cfg(feature = "without_rowid")]
+            btree::store_in_turn(
+                &mut self.conn.pager,
+                root,
+                ix.root,
+                rec.as_slice(),
+                &mut slot,
+            )
+            .await?;
             let Some(key) = ix_key::<S::Error>(
                 ix,
                 row,
@@ -11129,6 +12424,7 @@ impl<'c, S: Storage> Statement<'c, S> {
             )
             .await?;
         }
+        btree::store_row(&mut self.conn.pager, root, rowid, rec.as_slice(), slot).await?;
         #[cfg(feature = "sql")]
         self.conn.note_insert(root, rowid);
         Ok(())
@@ -11151,7 +12447,6 @@ impl<'c, S: Storage> Statement<'c, S> {
     ) -> Result<(), S::Error> {
         #[cfg(not(feature = "indexes"))]
         let _ = old_rec;
-        let _ = changed;
         #[cfg(feature = "indexes")]
         let indexes: AVec<IndexPlan> = match &self.plan {
             Plan::Insert { indexes, .. } => indexes.clone(),
@@ -11280,22 +12575,30 @@ impl<'c, S: Storage> Statement<'c, S> {
             )
             .await?;
         }
-        let rec_bytes =
-            crate::rules::encode_rec(new_rec, rowid_alias, rules.as_ref().and_then(|r| r.virt()));
-        #[cfg(feature = "wal")]
-        let same_row = !key_set
-            && new_rowid == old_rowid
-            && btree::btree_overwrite(&mut self.conn.pager, root, old_rowid, rec_bytes.as_slice())
-                .await?;
+        // A row whose key is assigned leaves the table before the new
+        // index entries go in, and comes back after them; any other is
+        // replaced where it is (the pin's `sqlite3Update`).
         #[cfg(not(feature = "wal"))]
-        let same_row = false;
-        if !same_row {
+        let key_set = changed.1;
+        if key_set || new_rowid != old_rowid {
             btree::btree_delete(&mut self.conn.pager, root, old_rowid).await?;
-            btree::btree_insert(&mut self.conn.pager, root, new_rowid, rec_bytes.as_slice())
-                .await?;
         }
+        let rec =
+            crate::rules::encode_rec(new_rec, rowid_alias, rules.as_ref().and_then(|r| r.virt()));
+        let pager = &mut self.conn.pager;
+        #[cfg_attr(not(feature = "without_rowid"), allow(unused_mut))]
+        let mut slot = btree::row_slot(pager, root, new_rowid, rec.as_slice(), true).await?;
         #[cfg(feature = "indexes")]
         for (i, ix) in indexes.iter().enumerate() {
+            #[cfg(feature = "without_rowid")]
+            btree::store_in_turn(
+                &mut self.conn.pager,
+                root,
+                ix.root,
+                rec.as_slice(),
+                &mut slot,
+            )
+            .await?;
             #[cfg(feature = "wal")]
             if keep.as_slice().get(i).copied().unwrap_or(false) {
                 continue;
@@ -11322,7 +12625,7 @@ impl<'c, S: Storage> Statement<'c, S> {
             )
             .await?;
         }
-        Ok(())
+        btree::store_row(&mut self.conn.pager, root, new_rowid, rec.as_slice(), slot).await
     }
 
     /// One INSERT row under a non-default conflict clause or an
@@ -11382,7 +12685,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         let mut acts: AVec<ConflictAction> = AVec::new();
         // The index each conflict is on (v0.16, `expr_index`: an
         // expression or partial index arbitrates by identity).
-        #[cfg(feature = "expr_index")]
+        #[cfg(any(feature = "expr_index", feature = "error_text"))]
         let mut conflict_roots: AVec<u32> = AVec::new();
         if btree::seek_rowid(&mut self.conn.pager, root, rowid)
             .await?
@@ -11390,7 +12693,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         {
             conflicts.push((rowid, true, None));
             acts.push(ipk_act);
-            #[cfg(feature = "expr_index")]
+            #[cfg(any(feature = "expr_index", feature = "error_text"))]
             conflict_roots.push(0);
         }
         #[cfg(feature = "indexes")]
@@ -11420,7 +12723,7 @@ impl<'c, S: Storage> Statement<'c, S> {
             {
                 conflicts.push((other, false, Some(index_keyset(ix, rowid_alias))));
                 acts.push(ix.act);
-                #[cfg(feature = "expr_index")]
+                #[cfg(any(feature = "expr_index", feature = "error_text"))]
                 conflict_roots.push(ix.root);
             }
         }
@@ -11431,6 +12734,10 @@ impl<'c, S: Storage> Statement<'c, S> {
                 self.fk_new_row(lrow.as_slice(), rowid, None, None).await?;
             }
             self.insert_row_raw(row.as_slice(), rowid).await?;
+            #[cfg(feature = "temp_triggers")]
+            if !self.insert_ahead(row.as_slice(), rowid).await? {
+                return Ok(());
+            }
             self.push_insert_returning(row.as_slice(), rowid).await?;
             #[cfg(feature = "triggers")]
             self.after_insert(row.as_slice(), rowid).await?;
@@ -11441,9 +12748,9 @@ impl<'c, S: Storage> Statement<'c, S> {
         // clause of its own (or a non-REPLACE action) decides.
         if let Some(up) = &upsert {
             let clauses: AVec<&UpsertPlan> = up.chain().collect();
-            #[cfg(feature = "expr_index")]
+            #[cfg(any(feature = "expr_index", feature = "error_text"))]
             let roots = conflict_roots.as_slice();
-            #[cfg(not(feature = "expr_index"))]
+            #[cfg(not(any(feature = "expr_index", feature = "error_text")))]
             let roots: &[u32] = &[];
             let order = upsert_check_order(clauses.as_slice(), conflicts.as_slice(), roots);
             for &i in order.iter() {
@@ -11488,13 +12795,7 @@ impl<'c, S: Storage> Statement<'c, S> {
                     ConflictAction::Ignore => return Ok(()),
                     a => {
                         self.fail_act.set(Some(a));
-                        return Err(Error::Schema {
-                            kind: if c.1 {
-                                SchemaKind::DuplicateRowid
-                            } else {
-                                SchemaKind::UniqueViolation
-                            },
-                        });
+                        return Err(conflict_failed!(self, c.1, root, croot));
                     }
                 }
             }
@@ -11509,6 +12810,12 @@ impl<'c, S: Storage> Statement<'c, S> {
             .iter()
             .zip(acts.iter())
             .find(|(_, a)| **a != ConflictAction::Replace);
+        #[cfg(feature = "error_text")]
+        let droot = acts
+            .iter()
+            .position(|a| *a != ConflictAction::Replace)
+            .and_then(|i| conflict_roots.as_slice().get(i).copied())
+            .unwrap_or(0);
         match decides {
             Some((_, ConflictAction::Ignore)) => Ok(()),
             None => {
@@ -11519,17 +12826,18 @@ impl<'c, S: Storage> Statement<'c, S> {
                 let defer = conflict_action != ConflictAction::Replace && !indexes.is_empty();
                 #[cfg(not(feature = "indexes"))]
                 let defer = false;
-                let mut victims: AVec<i64> = AVec::new();
+                // An overwritten row only gives up its index entries.
+                let mut victims: AVec<(i64, bool)> = AVec::new();
                 for pass in [false, true] {
                     for c in conflicts.iter() {
-                        if (c.1 && defer) == pass && !victims.iter().any(|v| *v == c.0) {
-                            victims.push(c.0);
+                        if (c.1 && defer) == pass && !victims.iter().any(|v| v.0 == c.0) {
+                            victims.push((c.0, !self.overwrites(root, c.1)));
                         }
                     }
                 }
                 #[cfg(feature = "triggers")]
                 let mut triggered = false;
-                for v in victims.iter() {
+                for (v, whole) in victims.iter() {
                     #[cfg(feature = "triggers")]
                     {
                         let kind = if conflicts.iter().any(|c| c.0 == *v && c.1) {
@@ -11542,8 +12850,15 @@ impl<'c, S: Storage> Statement<'c, S> {
                             continue;
                         }
                     }
-                    self.delete_row_completely(root, rowid_alias, ncols, defaults.as_slice(), *v)
-                        .await?;
+                    self.delete_row_completely(
+                        root,
+                        rowid_alias,
+                        ncols,
+                        defaults.as_slice(),
+                        *v,
+                        *whole,
+                    )
+                    .await?;
                 }
                 // DELETE triggers may have written the table: the pin
                 // checks the row again, under ABORT.
@@ -11561,6 +12876,10 @@ impl<'c, S: Storage> Statement<'c, S> {
                     self.fk_new_row(lrow.as_slice(), rowid, None, None).await?;
                 }
                 self.insert_row_raw(row.as_slice(), rowid).await?;
+                #[cfg(feature = "temp_triggers")]
+                if !self.insert_ahead(row.as_slice(), rowid).await? {
+                    return Ok(());
+                }
                 self.push_insert_returning(row.as_slice(), rowid).await?;
                 #[cfg(feature = "triggers")]
                 self.after_insert(row.as_slice(), rowid).await?;
@@ -11569,13 +12888,7 @@ impl<'c, S: Storage> Statement<'c, S> {
             // ABORT, FAIL, ROLLBACK: the statement fails.
             Some((c, a)) => {
                 self.fail_act.set(Some(*a));
-                Err(Error::Schema {
-                    kind: if c.1 {
-                        SchemaKind::DuplicateRowid
-                    } else {
-                        SchemaKind::UniqueViolation
-                    },
-                })
+                Err(conflict_failed!(self, c.1, root, droot))
             }
         }
     }
@@ -11598,6 +12911,8 @@ impl<'c, S: Storage> Statement<'c, S> {
                 .await?
                 .is_some()
         {
+            #[cfg(feature = "error_text")]
+            let _ = self.conn.rowid_failed::<S::Error>(&self.arena, root);
             return Ok(Some(SchemaKind::DuplicateRowid));
         }
         #[cfg(not(feature = "indexes"))]
@@ -11637,6 +12952,12 @@ impl<'c, S: Storage> Statement<'c, S> {
                 .await?
                 && own != Some(other)
             {
+                #[cfg(feature = "error_text")]
+                let _ = self.conn.unique_failed::<S::Error>(
+                    &self.arena,
+                    ix.root,
+                    SchemaKind::UniqueViolation,
+                );
                 return Ok(Some(SchemaKind::UniqueViolation));
             }
         }
@@ -11819,7 +13140,20 @@ impl<'c, S: Storage> Statement<'c, S> {
                         acts: &[],
                         failed: &self.fail_act,
                     },
-                )?;
+                )
+                .inspect_err(|_| {
+                    #[cfg(feature = "error_text")]
+                    if let Some(c) = errname::not_null_column(
+                        new_rec.as_slice(),
+                        nn.as_slice(),
+                        defaults,
+                        rowid_alias,
+                        &[],
+                        ConflictAction::Abort,
+                    ) {
+                        let _: Error<S::Error> = self.conn.not_null_failed(&self.arena, root, c);
+                    }
+                })?;
             }
         }
         // The update itself must not collide with a third row.
@@ -11828,9 +13162,7 @@ impl<'c, S: Storage> Statement<'c, S> {
                 .await?
                 .is_some()
         {
-            return Err(Error::Schema {
-                kind: SchemaKind::DuplicateRowid,
-            });
+            return Err(conflict_failed!(self, true, root, 0));
         }
         #[cfg(feature = "indexes")]
         for ix in indexes.iter() {
@@ -11858,9 +13190,7 @@ impl<'c, S: Storage> Statement<'c, S> {
                 .await?
                 && other != crowid
             {
-                return Err(Error::Schema {
-                    kind: SchemaKind::UniqueViolation,
-                });
+                return Err(conflict_failed!(self, false, root, ix.root));
             }
         }
         // v0.16 (`foreign_keys`): the update's keys, as an UPDATE's.
@@ -11896,7 +13226,25 @@ impl<'c, S: Storage> Statement<'c, S> {
             .await?;
         }
         #[cfg(feature = "sql")]
+        // (The pin's `count_changes` leaves an upsert's updates out.)
+        #[cfg(feature = "pragma_settings")]
+        {
+            self.count.0 -= 1;
+        }
         self.conn.env.note_change();
+        #[cfg(feature = "temp_triggers")]
+        if !self
+            .fire_ahead(
+                crate::sql::ast::TrigEvent::Update,
+                Some((up_assigned.as_slice(), up_rowid_set)),
+                Some((orec.as_slice(), crowid)),
+                Some((new_rec.as_slice(), new_rowid)),
+                true,
+            )
+            .await?
+        {
+            return Ok(());
+        }
         self.push_insert_returning(new_rec.as_slice(), new_rowid)
             .await?;
         #[cfg(feature = "triggers")]
@@ -11929,15 +13277,12 @@ impl<'c, S: Storage> Statement<'c, S> {
         &mut self,
         j: &FromJoin,
     ) -> Result<(AVec<RowData>, AVec<(i64, usize)>), S::Error> {
-        let src_rows = self
-            .materialise_sources_sub(j.sources.as_slice(), &RowData::empty(), None)
-            .await?;
         let mut joined: AVec<RowData> = AVec::new();
-        self.join_sources(
+        self.join_rows(
             j.sources.as_slice(),
             j.filter.as_ref(),
-            src_rows.as_slice(),
             &RowData::empty(),
+            None,
             &mut joined,
         )
         .await?;
@@ -12729,10 +14074,19 @@ impl<'c, S: Storage> Statement<'c, S> {
                         }
                     }
                 }
-                if let Some(v) = rowid_victim
-                    && !conflict_rows.iter().any(|r| *r == v)
-                {
-                    conflict_rows.push(v);
+                // The row at the new rowid is overwritten, unless an
+                // index conflict deleted it before the rowid's turn.
+                #[cfg(feature = "sql")]
+                let mut over = true;
+                if let Some(v) = rowid_victim {
+                    if !conflict_rows.iter().any(|r| *r == v) {
+                        conflict_rows.push(v);
+                    } else {
+                        #[cfg(feature = "sql")]
+                        {
+                            over = false;
+                        }
+                    }
                 }
                 let first_err = violated.as_slice().first().map(|(r, _, _)| {
                     if *r {
@@ -12775,6 +14129,7 @@ impl<'c, S: Storage> Statement<'c, S> {
                                         ncols,
                                         defaults.as_slice(),
                                         *v,
+                                        !(over && self.overwrites(root, *v == new_rowid)),
                                     )
                                     .await?;
                                 }
@@ -12856,6 +14211,13 @@ impl<'c, S: Storage> Statement<'c, S> {
                     (assigned.as_slice(), rowid_set),
                 )
                 .await?;
+                // (Counted before its AFTER triggers: a RAISE(FAIL) of
+                // theirs keeps the row, as on the pin.)
+                #[cfg(feature = "sql")]
+                if !applied {
+                    self.conn.env.note_change();
+                }
+                applied = true;
                 stale |= new_rowid != cur_rowid;
                 #[cfg(feature = "foreign_keys")]
                 if let Some((lold, lnew)) = &fk_rows {
@@ -12867,9 +14229,25 @@ impl<'c, S: Storage> Statement<'c, S> {
                     .await?;
                     stale = true;
                 }
-                // RETURNING reads the row before its AFTER triggers
-                // run (v0.16 review fix: the pin's RETURNING program
-                // is the first of them, as for INSERT and DELETE).
+                // RETURNING reads the row before the table's own AFTER
+                // triggers run (v0.16 review fix: the pin's RETURNING
+                // program comes before them, as for INSERT and
+                // DELETE), and after the TEMP database's.
+                #[cfg(feature = "temp_triggers")]
+                if !self
+                    .fire_ahead(
+                        crate::sql::ast::TrigEvent::Update,
+                        Some((assigned.as_slice(), rowid_set)),
+                        Some((wrow.rec.as_slice(), wrow.rowid)),
+                        Some((new_rec.as_slice(), new_rowid)),
+                        false,
+                    )
+                    .await?
+                {
+                    cur_rec = new_rec;
+                    cur_rowid = new_rowid;
+                    continue;
+                }
                 #[cfg(feature = "sql")]
                 if !returning.is_empty() {
                     let rd =
@@ -12894,11 +14272,6 @@ impl<'c, S: Storage> Statement<'c, S> {
                 }
                 cur_rec = new_rec;
                 cur_rowid = new_rowid;
-                applied = true;
-            }
-            #[cfg(feature = "sql")]
-            if applied {
-                self.conn.env.note_change();
             }
             let _ = applied;
         }
@@ -12947,9 +14320,20 @@ impl<'c, S: Storage> Statement<'c, S> {
             Plan::Delete { indexes, .. } => indexes.clone(),
             _ => unreachable!(),
         };
+        #[cfg(feature = "foreign_keys")]
+        self.fk_load(fkey::Event::Delete, true)?;
+        // Every row, with nothing to do for each: the trees are emptied
+        // whole (the pin's truncate optimization).
+        let each = filter.is_some();
+        #[cfg(feature = "sql")]
+        let each = each || self.has_returning();
+        #[cfg(feature = "triggers")]
+        let each = each || self.trig.is_some();
+        #[cfg(feature = "foreign_keys")]
+        let each = each || self.fk_active();
         let mut rows = AVec::new();
-        let scanned = self
-            .scan_write_rows_into(
+        let scanned = if each {
+            self.scan_write_rows_into(
                 root,
                 rowid_alias,
                 ncols,
@@ -12958,7 +14342,20 @@ impl<'c, S: Storage> Statement<'c, S> {
                 &filter,
                 &mut rows,
             )
-            .await;
+            .await
+        } else {
+            let n = self
+                .clear_table(
+                    root,
+                    #[cfg(feature = "indexes")]
+                    indexes.as_slice(),
+                )
+                .await?;
+            #[cfg(feature = "sql")]
+            self.conn.env.pending.set(n);
+            let _ = n;
+            Ok(())
+        };
         #[cfg(not(feature = "triggers"))]
         scanned?;
         #[cfg(feature = "sql")]
@@ -12966,8 +14363,6 @@ impl<'c, S: Storage> Statement<'c, S> {
             Plan::Delete { returning, .. } => returning.clone(),
             _ => unreachable!(),
         };
-        #[cfg(feature = "foreign_keys")]
-        self.fk_load(fkey::Event::Delete, true)?;
         // A trigger program's one-pass DELETE keeps the rows its
         // WHERE passed before failing (`one_pass`).
         #[cfg(feature = "triggers")]
@@ -12985,6 +14380,17 @@ impl<'c, S: Storage> Statement<'c, S> {
             }
             Err(e) => return Err(e),
         };
+        // The index a one-pass DELETE walks gives up a row's entry last,
+        // after the row itself (the pin's `iIdxNoSeek`).
+        #[cfg(feature = "expr_index")]
+        let walked = match &self.plan {
+            Plan::Delete {
+                access: Some(a), ..
+            } if a.one_pass => a.root,
+            _ => 0,
+        };
+        #[cfg(all(feature = "indexes", not(feature = "expr_index")))]
+        let walked = 0;
         for snap_row in rows.iter() {
             // v0.16 (`triggers`): with triggers each row is read again
             // when its turn comes (gone: skipped), BEFORE DELETE
@@ -13058,6 +14464,8 @@ impl<'c, S: Storage> Statement<'c, S> {
                 (wrow, None)
             };
             #[cfg(feature = "indexes")]
+            let mut held: Option<(&IndexPlan, AVec<u8>)> = None;
+            #[cfg(feature = "indexes")]
             for ix in indexes.iter() {
                 let Some(key) = ix_key::<S::Error>(
                     ix,
@@ -13071,6 +14479,10 @@ impl<'c, S: Storage> Statement<'c, S> {
                     continue;
                 };
                 let payload = encode_index_payload(key.as_slice(), wrow.rowid);
+                if ix.root == walked {
+                    held = Some((ix, payload));
+                    continue;
+                }
                 btree::index_delete(
                     &mut self.conn.pager,
                     ix.root,
@@ -13080,6 +14492,16 @@ impl<'c, S: Storage> Statement<'c, S> {
                 .await?;
             }
             btree::btree_delete(&mut self.conn.pager, root, wrow.rowid).await?;
+            #[cfg(feature = "indexes")]
+            if let Some((ix, payload)) = held {
+                btree::index_delete(
+                    &mut self.conn.pager,
+                    ix.root,
+                    payload.as_slice(),
+                    ix.desc.as_slice(),
+                )
+                .await?;
+            }
             #[cfg(feature = "sql")]
             self.conn.env.note_change();
             #[cfg(feature = "foreign_keys")]
@@ -13090,6 +14512,20 @@ impl<'c, S: Storage> Statement<'c, S> {
             // subqueries the table with this row (and every
             // earlier one) gone — the pin evaluates it after the
             // row's delete (v0.16 review fix: it ran before).
+            // (The row the BEFORE triggers were given, whatever they
+            // did to it: the pin does not read it again.)
+            #[cfg(feature = "triggers")]
+            let wrow = old_row.as_ref().unwrap_or(wrow);
+            #[cfg(feature = "temp_triggers")]
+            if let Some(o) = &old_row {
+                let old = Some((o.rec.as_slice(), o.rowid));
+                if !self
+                    .fire_ahead(crate::sql::ast::TrigEvent::Delete, None, old, None, false)
+                    .await?
+                {
+                    continue;
+                }
+            }
             #[cfg(feature = "sql")]
             if !returning.is_empty() {
                 let rd = row_data_for(
@@ -13129,9 +14565,44 @@ impl<'c, S: Storage> Statement<'c, S> {
         if !self.conn.explicit_txn {
             auto_commit_all!(self.conn)?;
         }
+        // (`PRAGMA count_changes` counts the rows the WHERE found.)
+        #[cfg(feature = "pragma_settings")]
+        if each {
+            self.count.0 = rows.len() as i64 - self.conn.env.pending.get();
+        }
         #[cfg(feature = "sql")]
         self.conn.env.finish(true);
         Ok(())
+    }
+
+    /// Empty the table rooted at `root` and its indexes, in the pin's
+    /// order; how many rows it held.
+    #[cfg(feature = "write")]
+    async fn clear_table(
+        &mut self,
+        root: u32,
+        #[cfg(feature = "indexes")] indexes: &[IndexPlan],
+    ) -> Result<i64, S::Error> {
+        let pager = &mut self.conn.pager;
+        let mut n = 0;
+        // A WITHOUT ROWID table (v0.16) is one of its own indexes.
+        #[cfg(feature = "without_rowid")]
+        let rows = pager.wr.table_of(root).is_none() || !indexes.iter().any(|ix| ix.root == root);
+        #[cfg(not(feature = "without_rowid"))]
+        let rows = true;
+        if rows {
+            n = btree::clear_tree(pager, root, false).await?;
+        }
+        #[cfg(feature = "indexes")]
+        for ix in indexes {
+            let held = btree::clear_tree(pager, ix.root, false).await?;
+            if ix.root == root {
+                n = held;
+            }
+        }
+        #[cfg(feature = "without_rowid")]
+        pager.wr.kill_all(root);
+        Ok(n)
     }
 
     /// Delete the statistics rows of a dropped table (`col` 0, the
@@ -13153,18 +14624,26 @@ impl<'c, S: Storage> Statement<'c, S> {
                 continue;
             };
             let root = t.root;
-            let mut gone = AVec::new();
-            let mut cursor = ScanCursor::new(root);
-            let mut buf = AVec::new();
-            while let Some(rowid) = cursor.next_row_into(&mut self.conn.pager, &mut buf).await? {
-                let values = crate::record::decode_record::<S::Error>(buf.as_slice(), col + 1)?;
-                if matches!(values.as_slice().get(col), Some(Value::Text(n)) if *n == name) {
-                    gone.push(rowid);
-                }
+            self.delete_stats(root, col, name).await?;
+        }
+        Ok(())
+    }
+
+    /// Delete the rows of the statistics table at `root` whose column
+    /// `col` is exactly `name`.
+    #[cfg(any(feature = "write", feature = "indexes"))]
+    async fn delete_stats(&mut self, root: u32, col: usize, name: &[u8]) -> Result<(), S::Error> {
+        let mut gone = AVec::new();
+        let mut cursor = ScanCursor::new(root);
+        let mut buf = AVec::new();
+        while let Some(rowid) = cursor.next_row_into(&mut self.conn.pager, &mut buf).await? {
+            let values = crate::record::decode_record::<S::Error>(buf.as_slice(), col + 1)?;
+            if matches!(values.as_slice().get(col), Some(Value::Text(n)) if *n == name) {
+                gone.push(rowid);
             }
-            for r in gone.iter() {
-                btree::btree_delete(&mut self.conn.pager, root, *r).await?;
-            }
+        }
+        for r in gone.iter() {
+            btree::btree_delete(&mut self.conn.pager, root, *r).await?;
         }
         Ok(())
     }
@@ -13200,6 +14679,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         // Schema rowids: the table's own row plus every index
         // row it owns (explicit and implicit alike).
         let mut schema_rowids = AVec::new();
+        let mut trigger_rowids = AVec::new();
         let mut stored: Option<AVec<u8>> = None;
         {
             let mut cursor = ScanCursor::new(1);
@@ -13222,65 +14702,65 @@ impl<'c, S: Storage> Statement<'c, S> {
                     let is_index_row = is_index_row
                         && !matches!(&values.as_slice()[1], Value::Text(n) if self.conn.is_foreign_trigger(n));
                     if is_table_row || is_index_row {
-                        schema_rowids.push(rowid);
+                        if matches!(&values.as_slice()[0], Value::Text(t) if eq_ci(t, b"trigger")) {
+                            trigger_rowids.push(rowid);
+                        } else {
+                            schema_rowids.push(rowid);
+                        }
                     }
                 }
             }
         }
-        // Before any page is freed: the table may be a statistics
-        // table itself.
+        // The pin's order: the statistics (the table may be one of
+        // theirs), the triggers' schema rows, newest first, the
+        // AUTOINCREMENT row, the other schema rows, then each tree,
+        // largest root first.
         if let Some(n) = &stored {
             self.clear_stat_rows(0, n.as_slice()).await?;
         }
-        // An auto-vacuum file (v0.16, `autovacuum`) drops as the pin
-        // does: the AUTOINCREMENT row and the schema rows first, then
-        // each tree, largest root first, the largest root moving into
-        // a freed slot (its schema row following it).
-        #[cfg(feature = "autovacuum")]
-        if self.conn.pager.autovac() {
-            if let Some((sroot, tname)) = &seq {
-                self.drop_seq_row(*sroot, tname.as_slice()).await?;
-            }
-            for r in schema_rowids.iter() {
-                btree::btree_delete(&mut self.conn.pager, 1, *r).await?;
-            }
-            let mut roots: AVec<u32> = AVec::new();
-            roots.push(root);
-            for ir in index_roots.iter() {
-                if *ir != root {
-                    roots.push(*ir);
-                }
-            }
-            crate::arena::sort_by(roots.as_mut_slice(), &mut |a, b| b.cmp(a));
-            for r in roots.iter() {
-                let moved = crate::autovac::drop_tree(&mut self.conn.pager, *r).await?;
-                if moved != 0 {
-                    crate::autovac::schema_set_root(&mut self.conn.pager, moved, *r).await?;
-                }
-            }
-            return self.drop_table_end().await;
-        }
-        let mut pages = btree::collect_table_pages(&mut self.conn.pager, root).await?;
-        for ir in index_roots.iter() {
-            // A WITHOUT ROWID table's key is the table's tree (v0.16).
-            if *ir == root {
-                continue;
-            }
-            let ipages = btree::collect_index_pages(&mut self.conn.pager, *ir).await?;
-            for p in ipages.iter() {
-                pages.push(*p);
-            }
-        }
-        for p in pages.iter() {
-            self.conn.pager.free_page(*p).await?;
-        }
-        for r in schema_rowids.iter() {
-            btree::btree_delete(&mut self.conn.pager, 1, *r).await?;
+        while let Some(r) = trigger_rowids.pop() {
+            btree::btree_delete(&mut self.conn.pager, 1, r).await?;
         }
         if let Some((sroot, tname)) = &seq {
             self.drop_seq_row(*sroot, tname.as_slice()).await?;
         }
+        for r in schema_rowids.iter() {
+            btree::btree_delete(&mut self.conn.pager, 1, *r).await?;
+        }
+        let mut roots: AVec<u32> = AVec::new();
+        roots.push(root);
+        for ir in index_roots.iter() {
+            // A WITHOUT ROWID table's key is the table's tree (v0.16).
+            if *ir != root {
+                roots.push(*ir);
+            }
+        }
+        crate::arena::sort_by(roots.as_mut_slice(), &mut |a, b| b.cmp(a));
+        for r in roots.iter() {
+            self.drop_root(*r).await?;
+        }
         self.drop_table_end().await
+    }
+
+    /// Free the tree rooted at `root`. In an auto-vacuum file (v0.16,
+    /// `autovacuum`) the largest root moves into its slot, its schema
+    /// row following it.
+    #[cfg(any(feature = "write", feature = "indexes"))]
+    async fn drop_root(&mut self, root: u32) -> Result<(), S::Error> {
+        let pager = &mut self.conn.pager;
+        #[cfg(feature = "autovacuum")]
+        {
+            let moved = crate::autovac::drop_tree(pager, root).await?;
+            if moved != 0 {
+                crate::autovac::schema_set_root(pager, moved, root).await?;
+            }
+            Ok(())
+        }
+        #[cfg(not(feature = "autovacuum"))]
+        {
+            btree::clear_tree(pager, root, true).await?;
+            Ok(())
+        }
     }
 
     /// Remove a dropped AUTOINCREMENT table's `sqlite_sequence` row.
@@ -13813,6 +15293,13 @@ impl<'c, S: Storage> Statement<'c, S> {
                     // `need` bounds the first source only (the outer
                     // loop the reader stops early).
                     let need = if src_rows.is_empty() { need } else { None };
+                    #[cfg(feature = "planner")]
+                    let back = d.backwards;
+                    #[cfg(not(feature = "planner"))]
+                    let back = false;
+                    #[cfg(feature = "pragma_settings")]
+                    let back = back || xindex::flipped(sp);
+                    let need = if back { None } else { need };
                     let inner = if d.mat != 0 {
                         self.shared_rows(d, outer, need).await?
                     } else {
@@ -13823,6 +15310,9 @@ impl<'c, S: Storage> Statement<'c, S> {
                         let mut r = r.clone();
                         crate::rules::real_row(r.as_mut_slice(), d.real_cols.as_slice());
                         rows.push((r, None));
+                    }
+                    if back {
+                        rows.as_mut_slice().reverse();
                     }
                     src_rows.push(rows);
                     continue;
@@ -13912,59 +15402,43 @@ impl<'c, S: Storage> Statement<'c, S> {
                 ((0, 0), seen),
             )
         };
-        let (hcap, hpre) = bounds(qp, 0);
         // (Each core's top-N sorter: `arm_keys`.)
         let lim = window.0.saturating_add(window.1);
         let ops: AVec<crate::sql::CompoundOp> = qp.compound.iter().map(|(op, _)| *op).collect();
-        let sorted_head = arm_keys(
-            qp.items.as_slice(),
-            !qp.distinct,
-            qp.comp_order.as_slice(),
-            ops.as_slice(),
-            (0, lim),
-        )
-        .map(|keys| {
-            let mut c = (*qp).clone();
-            c.order_by = keys;
-            Box::new(c)
-        });
-        let head = match &sorted_head {
-            Some(c) => {
-                self.exec_qp_core_values(c, hcap, (0, usize::MAX, lim))
-                    .await?
-            }
-            None => self.exec_qp_core_values(qp, hcap, hpre).await?,
-        };
-        let mut seen = head.len();
+        let mut head = AVec::new();
+        let mut seen = 0usize;
         let mut tails = AVec::new();
         let mut cores = AVec::new();
-        cores.push(core_colls(qp.items.as_slice(), qp.values.as_slice()));
-        for (k, (op, tail)) in qp.compound.iter().enumerate() {
-            let (tcap, tpre) = bounds(tail, seen);
+        let tail = qp.compound.iter().map(|(op, c)| (Some(*op), &**c));
+        for (k, (op, core)) in core::iter::once((None, qp)).chain(tail).enumerate() {
+            let (cap, pre) = bounds(core, seen);
             let sorted = arm_keys(
-                tail.items.as_slice(),
-                !tail.distinct,
+                core.items.as_slice(),
+                !core.distinct,
                 qp.comp_order.as_slice(),
                 ops.as_slice(),
-                (k + 1, lim),
+                (k, lim),
             )
             .map(|keys| {
-                let mut c = (**tail).clone();
+                let mut c = core.clone();
                 c.order_by = keys;
                 Box::new(c)
             });
-            let (tail, tpre) = match &sorted {
+            let (run, pre) = match &sorted {
                 Some(c) => (&**c, (0, usize::MAX, lim)),
-                None => (&**tail, tpre),
+                None => (core, pre),
             };
-            let rows = if tcap == Some(0) {
+            let rows = if op.is_some() && cap == Some(0) {
                 AVec::new()
             } else {
-                self.exec_qp_core_values(tail, tcap, tpre).await?
+                self.exec_qp_core_values(run, cap, pre).await?
             };
             seen = seen.saturating_add(rows.len());
-            tails.push((*op, rows));
-            cores.push(core_colls(tail.items.as_slice(), tail.values.as_slice()));
+            cores.push(core_colls(core.items.as_slice(), core.values.as_slice()));
+            match op {
+                None => head = rows,
+                Some(op) => tails.push((op, rows)),
+            }
         }
         let rows = run_compound(
             head,
@@ -14260,15 +15734,12 @@ impl<'c, S: Storage> Statement<'c, S> {
             }
             return Ok(out);
         }
-        let src_rows = self
-            .materialise_sources_sub(qp.sources.as_slice(), &RowData::empty(), None)
-            .await?;
         let mut rows: AVec<RowData> = AVec::new();
-        self.join_sources(
+        self.join_rows(
             qp.sources.as_slice(),
             qp.filter.as_ref(),
-            src_rows.as_slice(),
             &RowData::empty(),
+            None,
             &mut rows,
         )
         .await?;
@@ -14358,23 +15829,16 @@ impl<'c, S: Storage> Statement<'c, S> {
         let mut n = if grow { target.max(1) } else { 0 };
         let mut rows: AVec<RowData> = AVec::new();
         loop {
-            let src_rows = self
-                .materialise_sources_sub(
+            rows.clear();
+            let first = self
+                .join_rows(
                     qp.sources.as_slice(),
+                    qp.filter.as_ref(),
                     &RowData::empty(),
                     if grow { Some(n) } else { need },
+                    &mut rows,
                 )
                 .await?;
-            rows.clear();
-            self.join_sources(
-                qp.sources.as_slice(),
-                qp.filter.as_ref(),
-                src_rows.as_slice(),
-                &RowData::empty(),
-                &mut rows,
-            )
-            .await?;
-            let first = src_rows.as_slice().first().map_or(0, |r| r.len());
             if !grow || rows.len() >= target || first < n {
                 break;
             }
@@ -14435,7 +15899,11 @@ impl<'c, S: Storage> Statement<'c, S> {
                     self.conn.pager.text_enc(),
                     self.conn.env.calls(),
                 )
-                .map_err(|kind| Error::Schema { kind })?;
+                .map_err(|kind| {
+                    #[cfg(feature = "error_text")]
+                    crate::window::note_fault(&self.conn.env.notes, wins.as_slice(), kind);
+                    Error::Schema { kind }
+                })?;
                 let empty = AVec::new();
                 let v = vals.as_slice().first().unwrap_or(&empty);
                 for e in r {
@@ -14587,31 +16055,24 @@ impl<'c, S: Storage> Statement<'c, S> {
         // fix: `(SELECT max(t.a) FROM u)` over t): fold each over
         // the group and substitute the value into the subquery
         // plan before anything executes it.
+        // (v0.17: the arguments' own subqueries run per row, as those
+        // of an aggregate written at this level do; refused before.)
         if crate::query::has_owned_sub_agg(e) {
+            // One walk lists them, the next puts the values in: the
+            // same walk, which reads access paths' copies too.
+            let mut owned: AVec<RExpr> = AVec::new();
+            crate::query::subst_owned_aggs::<S::Error>(&mut e.clone(), 0, &mut |a| {
+                owned.push(a.clone());
+                Ok(OwnedValue::Null)
+            })?;
+            let mut values: AVec<OwnedValue> = AVec::new();
+            for a in owned.iter() {
+                values.push(self.eval_agg_async(a, rows).await?);
+            }
             let mut e2 = e.clone();
-            crate::query::subst_owned_aggs::<S::Error>(&mut e2, 0, &mut |a| {
-                let RExpr::Agg { args, .. } = a else {
-                    return Err(Error::Unsupported);
-                };
-                if args.iter().any(crate::query::has_sub) {
-                    return Err(Error::Unsupported);
-                }
-                let Some(p) = crate::query::agg_parts(a) else {
-                    return Err(Error::Unsupported);
-                };
-                let mut arg_rows: AVec<AVec<OwnedValue>> = AVec::new();
-                for r in rows {
-                    let ctx = Ctx::of(r).with(&self.conn.env);
-                    if let Some(vs) = crate::query::agg_row::<S::Error>(&p, &ctx)? {
-                        arg_rows.push(vs);
-                    }
-                }
-                crate::agg::fold::<S::Error>(
-                    &p,
-                    arg_rows,
-                    self.conn.pager.text_enc(),
-                    self.conn.env.calls(),
-                )
+            let mut next = values.into_iter();
+            crate::query::subst_owned_aggs::<S::Error>(&mut e2, 0, &mut |_| {
+                next.next().ok_or(Error::Unsupported)
             })?;
             return Box::pin(self.eval_group_sub(&e2, rows, rep)).await;
         }
@@ -14662,7 +16123,14 @@ impl<'c, S: Storage> Statement<'c, S> {
             return Err(Error::Unsupported);
         };
         let mut arg_rows: AVec<AVec<OwnedValue>> = AVec::new();
+        let sub = p.end != (0, 0) && crate::query::sub_in_agg_args(agg);
+        let mut long;
         for r in rows {
+            let mut r = r;
+            if sub {
+                long = r.extended(p.end);
+                r = &long;
+            }
             // The FILTER first: a row it rejects is not stepped,
             // and nothing else of it is evaluated.
             if let Some(f) = p.filter
@@ -14676,12 +16144,7 @@ impl<'c, S: Storage> Statement<'c, S> {
             }
             arg_rows.push(vs);
         }
-        crate::agg::fold::<S::Error>(
-            &p,
-            arg_rows,
-            self.conn.pager.text_enc(),
-            self.conn.env.calls(),
-        )
+        crate::query::fold_named(&p, arg_rows, self.conn.pager.text_enc(), &self.conn.env)
     }
 
     /// The representative row for a top-level query's group
@@ -14751,12 +16214,13 @@ impl<'c, S: Storage> Statement<'c, S> {
         let mut best: Option<OwnedValue> = None;
         let mut rep = first;
         for r in grows {
+            let long = r.extended(m.end);
             if let Some(f) = m.filter
-                && !self.cond_row_sub(f, r).await?
+                && !self.cond_row_sub(f, &long).await?
             {
                 continue;
             }
-            let v = self.eval_row_sub(m.arg, r).await?;
+            let v = self.eval_row_sub(m.arg, &long).await?;
             if extremum_step(m.kind, coll, &mut best, v, self.conn.pager.text_enc()) {
                 rep = r;
             }
@@ -15178,18 +16642,22 @@ impl<'c, S: Storage> Statement<'c, S> {
         #[cfg(feature = "sql")]
         let ops: AVec<crate::sql::CompoundOp> = plan.compound.iter().map(|(op, _)| *op).collect();
         #[cfg(feature = "sql")]
-        let sorted_head = arm_keys(
-            plan.items.as_slice(),
-            !plan.distinct,
-            plan.comp_order.as_slice(),
-            ops.as_slice(),
-            (0, lim),
-        )
-        .map(|keys| {
-            let mut c = plan.clone();
-            c.order_by = keys;
-            Box::new(c)
-        });
+        let sorted_arm = |c: &crate::query::SubPlan, k: usize| {
+            arm_keys(
+                c.items.as_slice(),
+                !c.distinct,
+                plan.comp_order.as_slice(),
+                ops.as_slice(),
+                (k, lim),
+            )
+            .map(|keys| {
+                let mut c = c.clone();
+                c.order_by = keys;
+                Box::new(c)
+            })
+        };
+        #[cfg(feature = "sql")]
+        let sorted_head = sorted_arm(plan, 0);
         #[cfg(feature = "sql")]
         let (plan_h, head_pre) = match &sorted_head {
             Some(c) if !unions(0) => (&**c, (0, usize::MAX, lim)),
@@ -15227,18 +16695,7 @@ impl<'c, S: Storage> Statement<'c, S> {
             let mut seen = head.len();
             for (k, (op, tail)) in plan.compound.iter().enumerate() {
                 let (tcap, tpre) = bounds(tail, seen);
-                let sorted = arm_keys(
-                    tail.items.as_slice(),
-                    !tail.distinct,
-                    plan.comp_order.as_slice(),
-                    ops.as_slice(),
-                    (k + 1, lim),
-                )
-                .map(|keys| {
-                    let mut c = (**tail).clone();
-                    c.order_by = keys;
-                    Box::new(c)
-                });
+                let sorted = sorted_arm(tail, k + 1);
                 let (tail, tpre) = match &sorted {
                     _ if unions(k) => (&**tail, none),
                     Some(c) => (&**c, (0, usize::MAX, lim)),
@@ -15343,19 +16800,16 @@ impl<'c, S: Storage> Statement<'c, S> {
         // Materialise the subquery's own sources (a derived
         // table's rows are its subplan's result for this outer
         // row; they carry no rowid).
-        let src_rows = self
-            .materialise_sources_sub(plan.sources.as_slice(), outer, need)
-            .await?;
-        let first = src_rows.as_slice().first().map_or(0, |r| r.len());
         let mut joined: AVec<RowData> = AVec::new();
-        self.join_sources(
-            plan.sources.as_slice(),
-            plan.filter.as_ref(),
-            src_rows.as_slice(),
-            outer,
-            &mut joined,
-        )
-        .await?;
+        let first = self
+            .join_rows(
+                plan.sources.as_slice(),
+                plan.filter.as_ref(),
+                outer,
+                need,
+                &mut joined,
+            )
+            .await?;
         let mut produced = self
             .sub_project(plan, outer, joined.as_slice(), cap, pre)
             .await?;
@@ -15372,6 +16826,34 @@ impl<'c, S: Storage> Statement<'c, S> {
             );
         }
         Ok((produced, first))
+    }
+
+    /// Read `sources` for `outer` (`need` as in
+    /// `materialise_sources_sub`) and join them (`join_sources`);
+    /// returns how many rows the first had. When the WHERE clause's
+    /// constant terms are false no source is read, so no FROM subquery
+    /// is computed (v0.17 fix, ungated: `SELECT 1 FROM (<failing
+    /// subquery>) WHERE 0` raised its error; the pin has no rows).
+    #[cfg(feature = "sql")]
+    async fn join_rows(
+        &mut self,
+        sources: &[SourcePlan],
+        filter: Option<&RExpr>,
+        outer: &RowData,
+        need: Option<usize>,
+        out: &mut AVec<RowData>,
+    ) -> Result<usize, S::Error> {
+        if !crate::query::join_constants_hold::<S::Error>(
+            filter,
+            sources,
+            &Ctx::of(outer).with(&self.conn.env),
+        )? {
+            return Ok(0);
+        }
+        let src_rows = Box::pin(self.materialise_sources_sub(sources, outer, need)).await?;
+        self.join_sources(sources, filter, src_rows.as_slice(), outer, out)
+            .await?;
+        Ok(src_rows.as_slice().first().map_or(0, |r| r.len()))
     }
 
     /// The nested-loop join of `sources` onto `outer` (v0.6
@@ -15396,15 +16878,6 @@ impl<'c, S: Storage> Statement<'c, S> {
         outer: &RowData,
         out: &mut AVec<RowData>,
     ) -> Result<(), S::Error> {
-        // The WHERE clause's constant terms, once, first (v0.16
-        // review fix): false, and no row joins.
-        if !crate::query::join_constants_hold::<S::Error>(
-            filter,
-            sources,
-            &Ctx::of(outer).with(&self.conn.env),
-        )? {
-            return Ok(());
-        }
         let mut st = JoinState {
             matched: right_match_flags(sources, src_rows),
             #[cfg(feature = "planner")]
@@ -16277,14 +17750,19 @@ impl<'c, S: Storage> Statement<'c, S> {
         } else {
             AVec::new()
         };
-        let (order, vals, ti, to) = win_results::<S::Error>(
+        let res = win_results::<S::Error>(
             wins,
             &mut units,
             items,
             order_by,
             self.conn.pager.text_enc(),
             self.conn.env.calls(),
-        )?;
+        );
+        #[cfg(feature = "error_text")]
+        if let Err(Error::Schema { kind }) = &res {
+            crate::window::note_fault(&self.conn.env.notes, wins, *kind);
+        }
+        let (order, vals, ti, to) = res?;
         let empty = RowData::empty();
         let mut out = AVec::with_capacity(order.len());
         let (mut top, enc) = (TopN::new(pre.2), self.conn.pager.text_enc());
@@ -16409,6 +17887,23 @@ impl<'c, S: Storage> Statement<'c, S> {
                 .await?
                 .is_some()
             {
+                #[cfg(feature = "error_text")]
+                if let Ast::AlterAddColumn { column: c, .. } = &self.ast
+                    && kind == SchemaKind::CannotAddColumn
+                {
+                    let _: Error<S::Error> = says!(
+                        self.arena,
+                        CannotAddColumn,
+                        "{}",
+                        if c.generated {
+                            "cannot add a STORED column"
+                        } else if c.default_expr.is_some() {
+                            "Cannot add a column with non-constant default"
+                        } else {
+                            "Cannot add a NOT NULL column with default value NULL"
+                        }
+                    );
+                }
                 return Err(Error::Schema { kind });
             }
         }
@@ -16438,8 +17933,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         vals.push(Value::Text(new_sql.as_slice()));
         let mut rec = AVec::new();
         encode_record(vals.as_slice(), &mut rec);
-        btree::btree_delete(&mut self.conn.pager, 1, srowid).await?;
-        btree::btree_insert(&mut self.conn.pager, 1, srowid, rec.as_slice()).await?;
+        btree::btree_replace(&mut self.conn.pager, 1, srowid, rec.as_slice()).await?;
         // v0.16: verify existing rows under the new definition
         // (NOT NULL, STRICT, CHECK — ABORT semantics, as the
         // pin's post-ADD check raises); any failure rolls the
@@ -16475,6 +17969,8 @@ impl<'c, S: Storage> Statement<'c, S> {
             }
         }
         self.conn.pager.bump_schema_cookie();
+        #[cfg(feature = "temp_triggers")]
+        self.conn.alter_rebind().await?;
         if !self.conn.explicit_txn {
             auto_commit!(self.conn)?;
         }
@@ -16601,6 +18097,9 @@ impl<'c, S: Storage> Statement<'c, S> {
             unreachable!()
         };
         let name_b = copy_vec(handle_bytes(&self.arena, *name));
+        // The TEMP triggers on it go with it too (v0.17, #96).
+        #[cfg(feature = "temp_triggers")]
+        self.conn.drop_foreign(name_b.as_slice()).await?;
         let mut cursor = ScanCursor::new(1);
         let mut buf = AVec::new();
         let mut found = None;
@@ -16612,6 +18111,11 @@ impl<'c, S: Storage> Statement<'c, S> {
                 && matches!(&values.as_slice()[0], Value::Text(t) if eq_ci(t, b"trigger"))
                 && matches!(&values.as_slice()[2], Value::Text(n) if eq_ci(n, name_b.as_slice()))
             {
+                #[cfg(feature = "temp_triggers")]
+                if matches!(&values.as_slice()[1], Value::Text(n) if self.conn.is_foreign_trigger(n))
+                {
+                    continue;
+                }
                 trigs.push(rowid);
             }
             if values.len() >= 2
@@ -16627,10 +18131,10 @@ impl<'c, S: Storage> Statement<'c, S> {
                 kind: SchemaKind::UnknownView,
             });
         };
-        btree::btree_delete(&mut self.conn.pager, 1, srowid).await?;
-        for r in trigs.iter() {
-            btree::btree_delete(&mut self.conn.pager, 1, *r).await?;
+        while let Some(r) = trigs.pop() {
+            btree::btree_delete(&mut self.conn.pager, 1, r).await?;
         }
+        btree::btree_delete(&mut self.conn.pager, 1, srowid).await?;
         self.conn.pager.bump_schema_cookie();
         if !self.conn.explicit_txn {
             auto_commit!(self.conn)?;
@@ -16644,6 +18148,10 @@ impl<'c, S: Storage> Statement<'c, S> {
     /// (see `Connection::prepare`) reports 0 until it is
     /// stepped.
     pub fn column_count(&self) -> usize {
+        #[cfg(feature = "pragma_settings")]
+        if self.count_label().is_some() {
+            return 1;
+        }
         match &self.plan {
             Plan::Scan { out, .. } => out.len(),
             #[cfg(feature = "query")]
@@ -16832,6 +18340,8 @@ fn item_name(
     let h = match (alias, e) {
         (Some(a), _) => *a,
         (None, Expr::Column { name, .. }) => *name,
+        #[cfg(any(feature = "triggers", feature = "foreign_keys"))]
+        (None, Expr::TrigValue(.., Some(name))) => **name,
         _ => *text,
     };
     copy_vec(handle_bytes(arena, h))
@@ -16921,6 +18431,70 @@ fn count_of_view(stmt: &SelectStmt, arena: &Arena, depth: usize) -> bool {
     }
 }
 
+/// How often the loops around a SELECT core run it (v0.17, `planner`):
+/// the pin's `Parse.nQueryLoop`, to which each `sqlite3WhereBegin` adds
+/// its output row estimate while its loops' bodies are coded. A
+/// subquery coded there starts its own path solver at that many rows
+/// (at most 28), so its automatic indexes pay sooner.
+#[cfg(feature = "planner")]
+#[derive(Debug, Clone, Copy)]
+struct QLoop {
+    /// `nQueryLoop` where the core is coded (a LogEst), or `UNKNOWN`.
+    outer: i32,
+    /// `nQueryLoop` inside the core's own loops.
+    inner: i32,
+    /// The core is planned for its row estimate: the subqueries of its
+    /// expressions are planned once, their loops' count unknown.
+    probe: bool,
+    /// A core planned with `outer` unknown would have used it.
+    sens: bool,
+}
+
+#[cfg(feature = "planner")]
+impl QLoop {
+    const UNKNOWN: i32 = i32::MIN;
+    /// A statement's own core.
+    const NONE: QLoop = QLoop {
+        outer: 0,
+        inner: 0,
+        probe: false,
+        sens: false,
+    };
+
+    /// The path solver's first row estimate.
+    fn start(self) -> i32 {
+        if self.outer == Self::UNKNOWN {
+            0
+        } else {
+            self.outer.min(48)
+        }
+    }
+}
+
+/// Whether an expression of core `s`, or of a FROM subquery merged into
+/// it, holds a subquery.
+#[cfg(feature = "planner")]
+fn core_has_sub(s: &SelectStmt) -> bool {
+    let sub = |e: &Expr| {
+        crate::rules::expr_any(e, &mut |x| {
+            matches!(
+                x,
+                Expr::ScalarSubquery(_) | Expr::ExistsSubquery(_) | Expr::InSubquery(..)
+            )
+        })
+    };
+    s.items
+        .iter()
+        .any(|it| matches!(it, SelectItem::Expr(e, ..) if sub(e)))
+        || s.filter.iter().chain(s.having.iter()).any(sub)
+        || s.group_by.iter().any(sub)
+        || s.order_by.iter().any(|(e, _)| sub(e))
+        || s.from.iter().any(|f| {
+            f.on.as_ref().is_some_and(sub)
+                || (f.flat && f.derived.as_deref().is_some_and(core_has_sub))
+        })
+}
+
 /// `SubPlan::comp_sub` for `stmt`.
 #[cfg(feature = "sql")]
 fn comp_sub(stmt: &SelectStmt) -> bool {
@@ -16936,10 +18510,9 @@ fn comp_sub(stmt: &SelectStmt) -> bool {
 /// Resolve a compound SELECT's ORDER BY terms (v0.9) to
 /// output-column indices. The pin's rule
 /// (`resolveCompoundOrderBy`): a term is an output ordinal, or
-/// a (possibly qualified) column name that some constituent
-/// core matches — the head first, then each tail (see
-/// `CompKeys::hit`); anything else ("ORDER BY a+0", a
-/// constant, a name no core matches) fails prepare with
+/// a name or an expression that some constituent core matches —
+/// the head first, then each tail (see `CompKeys::hit`); anything
+/// else fails prepare with
 /// "ORDER BY term does not match any column in the result
 /// set", mirrored here as `SchemaKind::UnknownColumn`.
 #[cfg(feature = "sql")]
@@ -16989,14 +18562,10 @@ fn resolve_compound_order<E>(
             Expr::Literal(Literal::Integer(n)) if *n >= 1 && (*n as usize) <= width => {
                 Some(*n as usize - 1)
             }
-            Expr::Column { table, name, .. } => {
-                let nb = handle_bytes(arena, *name);
-                let qb = table.map(|h| handle_bytes(arena, h));
-                core::iter::once(head)
-                    .chain(tails.iter())
-                    .find_map(|k| k.hit::<E>(qb, nb))
-            }
-            _ => None,
+            Expr::Literal(Literal::Integer(_)) => None,
+            _ => core::iter::once(head)
+                .chain(tails.iter())
+                .find_map(|k| k.hit::<E>(e, arena)),
         };
         match idx {
             Some(i) => {
@@ -17012,13 +18581,32 @@ fn resolve_compound_order<E>(
                 out.push((i, o));
             }
             None => {
-                return Err(Error::Schema {
-                    kind: SchemaKind::UnknownColumn,
-                });
+                return Err(says!(
+                    arena,
+                    UnknownColumn,
+                    "{} ORDER BY term {}",
+                    crate::error::Nth(out.len() + 1),
+                    TermFault(matches!(e, Expr::Literal(Literal::Integer(_))).then_some(width))
+                ));
             }
         }
     }
     Ok(out)
+}
+
+/// What is wrong with a compound's ORDER BY term: a number past the
+/// result's width (given), or an expression that is no result column.
+#[cfg(feature = "sql")]
+struct TermFault(Option<usize>);
+
+#[cfg(feature = "sql")]
+impl core::fmt::Display for TermFault {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.0 {
+            Some(w) => write!(f, "out of range - should be between 1 and {w}"),
+            None => f.write_str("does not match any column in the result set"),
+        }
+    }
 }
 
 /// A core's per-column collations (v0.16): each result item's
@@ -17272,14 +18860,14 @@ pub(crate) fn run_compound(
 
 /// The merge key a compound member is read for (v0.16,
 /// `expr_index`; `Connection::merge_core`): `(result column, DESC,
-/// NULLS FIRST)` terms, then (when the flag says so) every other
+/// NULLS FIRST, its COLLATE)` terms, then (when the flag says so) every other
 /// column ascending; per column, the collation an earlier core gave
 /// it (the merge key's, the pin's `multiSelectCollSeq`; v0.17 fix:
 /// the member's own was used, so a BINARY index was read for a
 /// NOCASE key and UNION kept another row of a NOCASE-equal group).
 #[cfg(feature = "expr_index")]
 type MergeSpec = (
-    AVec<(usize, bool, bool)>,
+    AVec<(usize, bool, bool, Option<crate::record::Coll>)>,
     bool,
     AVec<Option<crate::record::Coll>>,
 );
@@ -17288,36 +18876,37 @@ type MergeSpec = (
 /// by (see `run_compound`), as the pin's `multiSelectOrderBy` keys
 /// its members: without an ORDER BY, every column of a core at or
 /// left of the last operator other than UNION ALL; under an ORDER BY
-/// of result-column numbers, those columns, then the others unless
-/// the last operator is UNION ALL. `None`: not merged, or an ORDER
+/// of result-column numbers, those columns, then the others for the
+/// same cores. `None`: not merged, or an ORDER
 /// BY by name or expression (planned without a key).
 #[cfg(feature = "expr_index")]
 fn merge_member(stmt: &SelectStmt, k: usize) -> Option<MergeSpec> {
     use crate::sql::CompoundOp::UnionAll;
-    if stmt.order_by.is_empty() {
+    // Whether core `k` is under an operator that compares every column.
+    let rest = stmt
+        .compound
+        .iter()
+        .rposition(|(op, _)| *op != UnionAll)
+        .is_some_and(|l| k <= l + 1);
+    // (A COLLATE sorts another compound than a UNION ALL afterwards.)
+    if stmt.order_by.is_empty() || comp_sub(stmt) {
         // (The LIMIT-1 shortcut's UNIONs are UNION ALL ones already:
         // the parser's `union_limit_one`.)
-        return stmt
-            .compound
-            .iter()
-            .rposition(|(op, _)| *op != UnionAll)
-            .filter(|l| k <= l + 1)
-            .map(|_| (AVec::new(), true, AVec::new()));
+        return rest.then(|| (AVec::new(), true, AVec::new()));
     }
     let mut terms = AVec::new();
     for (e, o) in stmt.order_by.iter() {
+        let (e, coll) = match e {
+            Expr::Collate(x, c) => (&**x, Some(*c)),
+            e => (e, None),
+        };
         match e {
             Expr::Literal(crate::sql::Literal::Integer(n)) if *n >= 1 => {
-                terms.push((usize::try_from(*n - 1).ok()?, o.desc, o.nulls_first));
+                terms.push((usize::try_from(*n - 1).ok()?, o.desc, o.nulls_first, coll));
             }
             _ => return None,
         }
     }
-    let rest = stmt
-        .compound
-        .as_slice()
-        .last()
-        .is_some_and(|(op, _)| *op != UnionAll);
     Some((terms, rest, AVec::new()))
 }
 
@@ -17988,7 +19577,7 @@ pub(crate) fn sub_spec(d: &crate::query::SubPlan) -> AVec<(Option<usize>, crate:
     // has none on the pin: `sqlite3WindowRewrite` drops it, the
     // window's subquery sorting (v0.17 review fix).
     #[cfg(feature = "window")]
-    if crate::window::class_keys(d.items.as_slice(), Some(0)).is_some_and(|k| {
+    if crate::window::class_keys(d.items.as_slice(), &[], Some(0)).is_some_and(|k| {
         d.order_by.len() <= k.len()
             && d.order_by.iter().zip(k.iter()).all(|((e, o), (x, ko))| {
                 same_expr(e, x) && o.desc == ko.desc && o.nulls_first == ko.nulls_first
@@ -18033,6 +19622,13 @@ pub(crate) fn sub_spec(d: &crate::query::SubPlan) -> AVec<(Option<usize>, crate:
                     ));
                 }
             }
+        }
+    }
+    #[cfg(feature = "planner")]
+    if d.backwards {
+        for (_, o) in spec.as_mut_slice() {
+            o.desc = !o.desc;
+            o.nulls_first = !o.nulls_first;
         }
     }
     spec
@@ -18089,10 +19685,16 @@ fn sub_sat(
     filter: Option<&RExpr>,
     band: &crate::query::RefRange,
 ) -> usize {
+    let base = offsets.first().copied().unwrap_or(0);
+    let aff = |slot: usize| {
+        let c = slot.checked_sub(base)?;
+        let a = d.result_affs.as_slice().get(c).copied().flatten();
+        crate::rules::compound_affinity(a, d, d.compound.as_slice(), c)
+    };
     let fixed = |k: usize| {
         order
             .get(k)
-            .is_some_and(|(e, _)| where_fixed(filter, e, band))
+            .is_some_and(|(e, _)| where_fixed(filter, e, band, &aff))
     };
     let mut k = (0..order.len()).take_while(|i| fixed(*i)).count();
     k += sub_match(d, offsets, order.get(k..).unwrap_or(&[]), &[]);
@@ -18107,18 +19709,27 @@ fn sub_sat(
 /// `wherePathSatisfiesOrderBy` first pass, v0.17): an AND term `col
 /// IS NULL`, or `col = x`, `col IS x` or `col IN (x)` whose `x` reads
 /// no column of the source (an outer query's or a subquery's value is
-/// fixed), compared under the term's collation.
+/// fixed), compared under the term's collation and without converting
+/// the column (`aff`: its affinity by slot, `holds_unconverted`).
 #[cfg(feature = "sql")]
-fn where_fixed(filter: Option<&RExpr>, e: &RExpr, band: &crate::query::RefRange) -> bool {
+fn where_fixed(
+    filter: Option<&RExpr>,
+    e: &RExpr,
+    band: &crate::query::RefRange,
+    aff: &dyn Fn(usize) -> Option<crate::record::Affinity>,
+) -> bool {
     let col = skip_coll(e);
-    let (RExpr::Column(..), Some(f)) = (col, filter) else {
+    let (RExpr::Column(slot, ..), Some(f)) = (col, filter) else {
         return false;
     };
     if !crate::query::expr_refs_range(col, band) {
         return false;
     }
     let coll = crate::query::expr_coll(e).unwrap_or_default();
-    let free = |x: &RExpr| !crate::query::expr_refs_range(x, band);
+    let aff = aff(*slot);
+    let free = |x: &RExpr| {
+        !crate::query::expr_refs_range(x, band) && crate::query::holds_unconverted(aff, x)
+    };
     let same = |x: &RExpr| crate::query::same_expr(x, col);
     let mut terms = AVec::new();
     crate::query::and_terms(f, &mut terms);
@@ -18493,6 +20104,48 @@ fn groups_adjacent(sources: &[SourcePlan], group_by: &[RExpr], base: usize) -> b
         return true;
     }
     groups_arrive_ordered(sources)
+}
+
+/// Whether the pin's loops over `sources` deliver the GROUP BY without
+/// a sorter (v0.17, `json`), as far as the plan says: `groups_adjacent`,
+/// a natural order EXPLAIN QUERY PLAN knows of, or (without the join
+/// planner) the first table's rowid with columns of that table after
+/// it.
+#[cfg(feature = "json")]
+fn groups_delivered(
+    sources: &[SourcePlan],
+    group_by: &[RExpr],
+    cur: &crate::query::ScopeGroup,
+) -> bool {
+    let base = cur.offsets.as_slice().first().copied().unwrap_or(0);
+    if groups_adjacent(sources, group_by, base) {
+        return true;
+    }
+    let Some(s) = sources.first() else {
+        return true;
+    };
+    #[cfg(feature = "planner")]
+    let known = sources.len() == 1 || s.eqp.joined;
+    #[cfg(not(feature = "planner"))]
+    let known = sources.len() == 1;
+    #[cfg(feature = "explain")]
+    if known && s.eqp.natural >= group_by.len() {
+        return true;
+    }
+    let rowid = |e: &RExpr| match skip_coll(e) {
+        RExpr::Rowid(r) => *r == cur.first_src,
+        _ => false,
+    };
+    let rest = crate::query::RefRange {
+        w: (base + s.ncols, cur.end().0),
+        s: (cur.first_src + 1, cur.first_src + sources.len()),
+    };
+    !known
+        && s.derived.is_none()
+        && group_by.first().is_some_and(rowid)
+        && !group_by
+            .iter()
+            .any(|e| crate::query::expr_refs_range(e, &rest))
 }
 
 /// Whether a query's rows arrive in its GROUP BY order
@@ -19190,6 +20843,8 @@ pub(crate) fn rep_minmax<'x>(
             kind: p.kind,
             arg: p.args.first()?,
             filter: p.filter,
+            #[cfg(feature = "sql")]
+            end: p.end,
         })
     })
 }
@@ -19230,6 +20885,9 @@ pub(crate) struct MinMaxRep<'x> {
     pub(crate) kind: crate::query::AggKind,
     pub(crate) arg: &'x RExpr,
     pub(crate) filter: Option<&'x RExpr>,
+    /// `RExpr::Agg::end`.
+    #[cfg(feature = "sql")]
+    pub(crate) end: (u32, u32),
 }
 
 #[cfg(feature = "sql")]
@@ -19346,8 +21004,9 @@ fn pick_rep_sub<E>(
 
 /// A derived table's column `i` comparison affinity (v0.9; the
 /// compound demotion since v0.16): the result item's, demoted
-/// across a compound's cores (`rules::compound_affinity`); BLOB for
-/// none.
+/// across a compound's cores (`rules::compound_affinity`), or none
+/// (#89: BLOB, which never made a comparison with a TEXT column
+/// TEXT).
 #[cfg(feature = "sql")]
 fn derived_col_affinity(
     plan: &crate::query::SubPlan,
@@ -19355,5 +21014,5 @@ fn derived_col_affinity(
     aff: Option<crate::record::Affinity>,
 ) -> crate::record::Affinity {
     crate::rules::compound_affinity(aff, plan, plan.compound.as_slice(), i)
-        .unwrap_or(crate::record::Affinity::Blob)
+        .unwrap_or(crate::record::Affinity::None)
 }

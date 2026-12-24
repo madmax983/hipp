@@ -440,6 +440,138 @@ impl<E> SidecarFile for MemJournal<E> {
     }
 }
 
+/// A pager over its parts, with an empty cache. (A macro, not a
+/// function: that cost the smaller profiles 180 B.)
+macro_rules! assemble {
+    (
+        $storage:expr, $header:expr, $reserved_bytes:expr, $ptrmaps:expr, $sidecar:expr,
+        $wal:expr, $cache_cap:expr, $nonce_seed:expr, $txn_arena:expr, $is_new:expr
+    ) => {{
+        #[cfg(feature = "journal_modes")]
+        let memdb = $storage.is_memory();
+        let frames = (0..$cache_cap)
+            .map(|_| Frame {
+                #[cfg(any(feature = "write", feature = "indexes"))]
+                skip: false,
+                page: 0,
+                data: alloc::vec![0u8; $header.page_size as usize],
+                dirty: false,
+                clock_ref: true,
+            })
+            .collect();
+        Pager {
+            storage: $storage,
+            header: $header,
+            reserved_bytes: $reserved_bytes,
+            ptrmaps: $ptrmaps,
+            #[cfg(feature = "autovacuum")]
+            av_mode: if $ptrmaps { $header.auto_vacuum } else { 0 },
+            frames,
+            cache_cap: $cache_cap,
+            sidecar: $sidecar,
+            stage: $crate::pager::CommitStage::Idle,
+            spilled: false,
+            txn_header: None,
+            orig_page_count: $header.page_count,
+            #[cfg(any(feature = "write", feature = "indexes"))]
+            kept: Vec::new(),
+            #[cfg(any(feature = "write", feature = "indexes"))]
+            kept_max: 0,
+            dirty: Vec::new(),
+            journaled: Vec::new(),
+            journal_len: 0,
+            nonce: 0,
+            nonce_counter: 0,
+            nonce_seed: $nonce_seed,
+            txn_arena: $txn_arena,
+            #[cfg(feature = "sql")]
+            created: $is_new,
+            #[cfg(feature = "sql")]
+            layout_fixed: false,
+            #[cfg(feature = "sql")]
+            unborn: false,
+            #[cfg(feature = "utf16")]
+            schema_changed: false,
+            #[cfg(feature = "sql")]
+            sp: AVec::new(),
+            #[cfg(feature = "sql")]
+            sub: AVec::new(),
+            #[cfg(feature = "sql")]
+            sub_off: 0,
+            #[cfg(feature = "without_rowid")]
+            wr: crate::wr::WrState::default(),
+            #[cfg(feature = "fts5")]
+            txn_gen: 0,
+            #[cfg(feature = "wal")]
+            wal: $wal,
+            #[cfg(feature = "wal")]
+            wal_cfg: $crate::pager::WalCfg::default(),
+            #[cfg(feature = "wal")]
+            sp_file: false,
+            #[cfg(feature = "wal")]
+            touched: false,
+            #[cfg(feature = "wal")]
+            wal_fresh: false,
+            #[cfg(feature = "attach")]
+            super_name: None,
+            #[cfg(feature = "attach")]
+            hold: false,
+            #[cfg(feature = "journal_modes")]
+            jmode: if memdb {
+                $crate::pager::JournalMode::Memory
+            } else {
+                $crate::pager::JournalMode::Delete
+            },
+            #[cfg(feature = "journal_modes")]
+            mem_j: None,
+            #[cfg(feature = "journal_modes")]
+            exclusive: false,
+            #[cfg(feature = "journal_modes")]
+            kept_len: 0,
+            #[cfg(feature = "sql")]
+            max_pages: $crate::pager::MAX_PAGE_COUNT,
+            #[cfg(feature = "sql")]
+            secure_delete: 0,
+            #[cfg(feature = "sql")]
+            query_only: false,
+            #[cfg(feature = "sql")]
+            data_version: 1,
+            #[cfg(feature = "locking")]
+            share: $crate::pager::share::Share::default(),
+        }
+    }};
+}
+
+// (Below the macro it uses.)
+#[cfg(feature = "locking")]
+pub mod share;
+
+/// Roll back the hot journal `$sidecar`, or delete it unplayed when
+/// its multi-database commit completed: whether it was played. (A
+/// macro: one more future around it cost the smaller profiles 300 B.)
+#[cfg(feature = "sql")]
+macro_rules! roll_back_hot {
+    ($storage:expr, $sidecar:expr, $jlen:expr) => {{
+        let sup = read_super($sidecar, $jlen).await?;
+        let hot = match &sup {
+            None => true,
+            Some(n) => $storage
+                .open_named(n.as_slice())
+                .await
+                .map_err(Error::Storage)?
+                .is_none_or(|f| f.existed()),
+        };
+        if !hot {
+            $sidecar.delete().await.map_err(Error::Storage)?;
+        }
+        let recovered = hot && replay_journal($storage, $sidecar, $jlen).await?;
+        if recovered && let Some(n) = &sup {
+            del_super($storage, n.as_slice()).await?;
+        }
+        recovered
+    }};
+}
+
 /// The journal file a pager method reads and writes (v0.17,
 /// `journal_modes`): the MEMORY-mode buffer while there is one, else
 /// the rollback-journal sidecar. Expands to field accesses, so the
@@ -564,6 +696,10 @@ struct Frame {
     data: Vec<u8>,
     dirty: bool,
     clock_ref: bool,
+    /// A dirty page freed since it was last written to, whose bytes no
+    /// commit needs (the pin's `PGHDR_DONT_WRITE`).
+    #[cfg(any(feature = "write", feature = "indexes"))]
+    skip: bool,
 }
 
 /// One savepoint level (v0.16, `sql`): a named `SAVEPOINT`, or
@@ -632,6 +768,14 @@ pub struct Pager<S: Storage> {
     /// re-reads the header from page 1 instead.)
     txn_header: Option<DbHeader>,
     orig_page_count: u32,
+    /// The freelist leaves this transaction freed, a bit each, for the
+    /// pages up to `kept_max` (0: none freed yet): the pin's
+    /// `pHasContent`. Such a page comes back from `alloc_page` with its
+    /// old bytes; any other leaf comes back zeroed.
+    #[cfg(any(feature = "write", feature = "indexes"))]
+    kept: Vec<u8>,
+    #[cfg(any(feature = "write", feature = "indexes"))]
+    kept_max: u32,
     dirty: Vec<u32>,
     journaled: Vec<u32>,
     journal_len: u64,
@@ -741,10 +885,13 @@ pub struct Pager<S: Storage> {
     #[cfg(feature = "sql")]
     pub query_only: bool,
     /// `PRAGMA data_version` (v0.17, `sql`): the pin's counter, which
-    /// moves when the pager resets its cache (here: on entering WAL
-    /// mode; no other connection's commit is ever seen).
+    /// moves when the pager resets its cache (on entering WAL mode,
+    /// and with `locking` when another connection has committed).
     #[cfg(feature = "sql")]
     pub data_version: u32,
+    /// The locks that let other connections use the file (`locking`).
+    #[cfg(feature = "locking")]
+    pub share: share::Share,
 }
 
 impl<S: Storage> Pager<S> {
@@ -788,6 +935,18 @@ impl<S: Storage> Pager<S> {
         nonce_seed: u64,
         txn_arena: Arena,
     ) -> Result<(Pager<S>, bool), S::Error> {
+        #[cfg(feature = "locking")]
+        if let Some(l) = storage.locks() {
+            return share::boxed(Pager::open_shared(
+                storage,
+                l,
+                cache_cap,
+                new_page_size,
+                nonce_seed,
+                txn_arena,
+            ))
+            .await;
+        }
         let file_len = storage.len().await.map_err(Error::Storage)?;
         let mut is_new = false;
         // Without `wal`, a non-empty log beside the file is refused
@@ -850,25 +1009,7 @@ impl<S: Storage> Pager<S> {
             // super-journal deleted once no journal names it (v0.16,
             // `sql`; below it every hot journal is rolled back).
             #[cfg(feature = "sql")]
-            let recovered = {
-                let sup = read_super(&mut sidecar, jlen).await?;
-                let hot = match &sup {
-                    None => true,
-                    Some(n) => storage
-                        .open_named(n.as_slice())
-                        .await
-                        .map_err(Error::Storage)?
-                        .is_none_or(|f| f.existed()),
-                };
-                if !hot {
-                    sidecar.delete().await.map_err(Error::Storage)?;
-                }
-                let recovered = hot && replay_journal(&mut storage, &mut sidecar, jlen).await?;
-                if recovered && let Some(n) = &sup {
-                    del_super(&mut storage, n.as_slice()).await?;
-                }
-                recovered
-            };
+            let recovered = roll_back_hot!(&mut storage, &mut sidecar, jlen);
             #[cfg(not(feature = "sql"))]
             let recovered = replay_journal(&mut storage, &mut sidecar, jlen).await?;
             if recovered {
@@ -892,8 +1033,6 @@ impl<S: Storage> Pager<S> {
         #[cfg(not(feature = "wal"))]
         let in_log = false;
         let ptrmaps = probe[52..56] != [0; 4];
-        #[cfg(feature = "journal_modes")]
-        let memdb = storage.is_memory();
         // A header that claims more pages than the file holds is
         // the pin's "malformed" (v0.16, `sql`: hipp read past the
         // end as empty pages, which integrity_check reported).
@@ -905,89 +1044,19 @@ impl<S: Storage> Pager<S> {
         }
         let _ = in_log;
 
-        let frames = (0..cache_cap)
-            .map(|_| Frame {
-                page: 0,
-                data: alloc::vec![0u8; header.page_size as usize],
-                dirty: false,
-                clock_ref: true,
-            })
-            .collect();
         Ok((
-            Pager {
+            assemble!(
                 storage,
                 header,
                 reserved_bytes,
                 ptrmaps,
-                #[cfg(feature = "autovacuum")]
-                av_mode: if ptrmaps { header.auto_vacuum } else { 0 },
-                frames,
+                Some(sidecar),
+                wal,
                 cache_cap,
-                sidecar: Some(sidecar),
-                stage: CommitStage::Idle,
-                spilled: false,
-                txn_header: None,
-                orig_page_count: header.page_count,
-                dirty: Vec::new(),
-                journaled: Vec::new(),
-                journal_len: 0,
-                nonce: 0,
-                nonce_counter: 0,
                 nonce_seed,
                 txn_arena,
-                #[cfg(feature = "sql")]
-                created: is_new,
-                #[cfg(feature = "sql")]
-                layout_fixed: false,
-                #[cfg(feature = "sql")]
-                unborn: false,
-                #[cfg(feature = "utf16")]
-                schema_changed: false,
-                #[cfg(feature = "sql")]
-                sp: AVec::new(),
-                #[cfg(feature = "sql")]
-                sub: AVec::new(),
-                #[cfg(feature = "sql")]
-                sub_off: 0,
-                #[cfg(feature = "without_rowid")]
-                wr: crate::wr::WrState::default(),
-                #[cfg(feature = "fts5")]
-                txn_gen: 0,
-                #[cfg(feature = "wal")]
-                wal,
-                #[cfg(feature = "wal")]
-                wal_cfg: WalCfg::default(),
-                #[cfg(feature = "wal")]
-                sp_file: false,
-                #[cfg(feature = "wal")]
-                touched: false,
-                #[cfg(feature = "wal")]
-                wal_fresh: false,
-                #[cfg(feature = "attach")]
-                super_name: None,
-                #[cfg(feature = "attach")]
-                hold: false,
-                #[cfg(feature = "journal_modes")]
-                jmode: if memdb {
-                    JournalMode::Memory
-                } else {
-                    JournalMode::Delete
-                },
-                #[cfg(feature = "journal_modes")]
-                mem_j: None,
-                #[cfg(feature = "journal_modes")]
-                exclusive: false,
-                #[cfg(feature = "journal_modes")]
-                kept_len: 0,
-                #[cfg(feature = "sql")]
-                max_pages: MAX_PAGE_COUNT,
-                #[cfg(feature = "sql")]
-                secure_delete: 0,
-                #[cfg(feature = "sql")]
-                query_only: false,
-                #[cfg(feature = "sql")]
-                data_version: 1,
-            },
+                is_new
+            ),
             is_new,
         ))
     }
@@ -1007,6 +1076,12 @@ impl<S: Storage> Pager<S> {
     /// return its frame index. Frames are addressed by index, never
     /// by pointer, so pins survive everything (SPEC §5.2).
     pub async fn load(&mut self, page: u32) -> Result<usize, S::Error> {
+        // Every statement opens its read transaction itself
+        // (`share::enter`); this is for a read outside one.
+        #[cfg(feature = "locking")]
+        if !self.reading() {
+            share::boxed(self.enter(share::Access::Read)).await?;
+        }
         self.check_page(page)?;
         #[cfg(feature = "wal")]
         {
@@ -1066,6 +1141,8 @@ impl<S: Storage> Pager<S> {
         };
         #[cfg(not(feature = "wal"))]
         let from_log = false;
+        #[cfg(feature = "locking")]
+        let from_log = from_log || self.virgin_page(page, vi);
         // Disjoint field borrows (frames vs storage): the read lands
         // directly in the frame — no copy, no allocation (SPEC §5.2).
         if !from_log {
@@ -1076,6 +1153,10 @@ impl<S: Storage> Pager<S> {
         }
         self.frames[vi].page = page;
         self.frames[vi].dirty = false;
+        #[cfg(any(feature = "write", feature = "indexes"))]
+        {
+            self.frames[vi].skip = false;
+        }
         self.frames[vi].clock_ref = true;
         Ok(vi)
     }
@@ -1108,6 +1189,12 @@ impl<S: Storage> Pager<S> {
             self.frames[i].dirty = false;
             return Ok(Some(i));
         }
+        // Readers of the file keep a page from being spilled: the
+        // cache grows instead, as the pin's does.
+        #[cfg(feature = "locking")]
+        if !self.may_spill() {
+            return self.grow_pool().map(Some);
+        }
         let off = u64::from(page - 1) * u64::from(self.header.page_size);
         self.storage
             .write_at(off, &self.frames[i].data)
@@ -1115,6 +1202,8 @@ impl<S: Storage> Pager<S> {
             .map_err(Error::Storage)?;
         self.frames[i].dirty = false;
         self.spilled = true;
+        #[cfg(feature = "locking")]
+        self.note_spill(page);
         Ok(Some(i))
     }
 
@@ -1122,13 +1211,6 @@ impl<S: Storage> Pager<S> {
     pub fn frame_data(&self, idx: usize) -> &[u8] {
         &self.frames[idx].data
     }
-    /// Mark an already-loaded frame dirty without journalling —
-    /// for pages freshly allocated by `alloc_page` (they have no
-    /// on-disk original worth preserving; rollback truncates them).
-    pub fn mark_frame_dirty(&mut self, idx: usize) {
-        self.frames[idx].dirty = true;
-    }
-
     pub fn frame_data_mut(&mut self, idx: usize) -> &mut [u8] {
         &mut self.frames[idx].data
     }
@@ -1195,6 +1277,10 @@ impl<S: Storage> Pager<S> {
                 kind: crate::error::SchemaKind::ReadOnlyDatabase,
             });
         }
+        #[cfg(feature = "locking")]
+        if self.shared() {
+            share::boxed(self.lock_write()).await?;
+        }
         // Charge the transaction arena for per-txn bookkeeping
         // (dirty/journal lists sized by the page pool) — this is the
         // A9 enforcement point for the transaction scope (SPEC
@@ -1211,13 +1297,24 @@ impl<S: Storage> Pager<S> {
         let mut x = self.nonce_seed ^ self.nonce_counter.wrapping_mul(0x9e37_79b1_85eb_ca87);
         x ^= x >> 33;
         self.nonce = (x as u32) | 1;
+        #[cfg(any(feature = "write", feature = "indexes"))]
+        {
+            self.kept_max = 0;
+        }
         self.orig_page_count = self.header.page_count;
+        // Nothing on file yet: page 1 has no original.
+        #[cfg(feature = "locking")]
+        if self.share.virgin {
+            self.orig_page_count = 0;
+        }
         // WAL mode (v0.16, `wal`): no rollback journal — the log's
         // frames past the last commit frame are the transaction.
         #[cfg(feature = "wal")]
         if self.wal.is_some() {
             self.txn_header = Some(self.header);
             self.stage = CommitStage::Writing;
+            #[cfg(feature = "locking")]
+            self.note_stage();
             return Ok(());
         }
         // Journal header sector: magic, page-count = -1 (single
@@ -1248,6 +1345,8 @@ impl<S: Storage> Pager<S> {
         self.journal_len = u64::from(SECTOR_SIZE);
         self.txn_header = Some(self.header);
         self.stage = CommitStage::Writing;
+        #[cfg(feature = "locking")]
+        self.note_stage();
         Ok(())
     }
 
@@ -1315,6 +1414,10 @@ impl<S: Storage> Pager<S> {
         let idx = self.load(page).await?;
         #[cfg(feature = "sql")]
         self.sp_note(page, idx).await?;
+        #[cfg(any(feature = "write", feature = "indexes"))]
+        {
+            self.frames[idx].skip = false;
+        }
         if !self.frames[idx].dirty {
             self.journal_original(page, idx).await?;
             self.frames[idx].dirty = true;
@@ -1329,10 +1432,33 @@ impl<S: Storage> Pager<S> {
         (self.usable() - 8) / 4
     }
 
+    /// Whether freed bytes are zeroed (`PRAGMA secure_delete` ON or
+    /// FAST).
+    pub(crate) fn wipes(&self) -> bool {
+        #[cfg(feature = "sql")]
+        return self.secure_delete != 0;
+        #[cfg(not(feature = "sql"))]
+        false
+    }
+
+    /// Whether the file has pointer maps (auto-vacuum).
+    pub(crate) fn maps(&self) -> bool {
+        #[cfg(feature = "autovacuum")]
+        return self.ptrmaps;
+        #[cfg(not(feature = "autovacuum"))]
+        false
+    }
+
     /// Allocate a page: pop the freelist first (consuming foreign
     /// freelist pages correctly), else grow the file (SPEC §5.4).
-    /// The returned frame is zeroed, dirty, and NOT journaled (a new
-    /// page has no original; rollback truncates it away).
+    /// The returned frame is dirty; a page new to the file is NOT
+    /// journaled (it has no original; rollback truncates it away).
+    ///
+    /// Of the first trunk's leaves the one nearest to `near` is taken
+    /// (0: the first), as the pin's `allocateBtreePage` does, and the
+    /// last takes its slot. The frame is zeroed unless the pin's would
+    /// not be (a trunk page, or a leaf freed by this transaction): the
+    /// caller writes a header and does not count on the rest.
     ///
     /// Freelist hardening (v0.3): every value read out of a trunk
     /// page is untrusted input (RISKS R1/R8) — the leaf count is
@@ -1342,7 +1468,7 @@ impl<S: Storage> Pager<S> {
     /// page out twice and silently corrupt two B-trees), and a
     /// trunk chain link being followed is validated end to end
     /// (range, no cycles, per-trunk counts) before it is trusted.
-    pub async fn alloc_page(&mut self) -> Result<(u32, usize), S::Error> {
+    pub async fn alloc_page(&mut self, near: u32) -> Result<(u32, usize), S::Error> {
         self.begin_write().await?;
         if self.header.freelist_count > 0 {
             let trunk = self.header.freelist_trunk;
@@ -1358,34 +1484,28 @@ impl<S: Storage> Pager<S> {
                 return Err(Error::CorruptPage { page: trunk });
             }
             if leaf_count > 0 {
-                let leaf_off = 8 + 4 * (leaf_count as usize - 1);
-                let leaf = {
-                    let d = &self.frames[ti].data;
-                    if leaf_off + 4 > d.len() {
-                        return Err(Error::CorruptPage { page: trunk });
+                // (`leaf_count` is within the trunk's capacity.)
+                let last_off = 8 + 4 * (leaf_count as usize - 1);
+                let d = &self.frames[ti].data;
+                let moved = be_u32(d, last_off);
+                let (mut leaf_off, mut leaf, mut seen) = (8, be_u32(d, 8), 1u32);
+                for o in (12..=last_off).step_by(4) {
+                    let l = be_u32(d, o);
+                    if near > 0 && l.abs_diff(near) < leaf.abs_diff(near) {
+                        (leaf_off, leaf, seen) = (o, l, 1);
+                    } else if l == leaf {
+                        seen += 1;
                     }
-                    be_u32(d, leaf_off)
-                };
-                if leaf < 2 || leaf > self.header.page_count || leaf == trunk {
-                    return Err(Error::CorruptPage { page: leaf });
                 }
                 // The leaf must appear exactly once in this trunk's
                 // array (see the hardening note above).
-                {
-                    let d = &self.frames[ti].data;
-                    let mut seen = 0usize;
-                    for k in 0..leaf_count as usize {
-                        if be_u32(d, 8 + 4 * k) == leaf {
-                            seen += 1;
-                        }
-                    }
-                    if seen != 1 {
-                        return Err(Error::CorruptPage { page: leaf });
-                    }
+                if seen != 1 || leaf < 2 || leaf > self.header.page_count || leaf == trunk {
+                    return Err(Error::CorruptPage { page: leaf });
                 }
                 // Decrement the trunk's leaf count (a journaled,
                 // dirtying write to the trunk page).
                 let ti = self.dirty_page(trunk).await?;
+                put_be_u32(&mut self.frames[ti].data, leaf_off, moved);
                 put_be_u32(&mut self.frames[ti].data, 4, leaf_count - 1);
                 self.header.freelist_count -= 1;
                 // A leaf freed earlier in this transaction still
@@ -1398,8 +1518,8 @@ impl<S: Storage> Pager<S> {
                 #[cfg(any(feature = "write", feature = "indexes"))]
                 if leaf <= self.orig_page_count || self.dirty.contains(&leaf) {
                     let li = self.dirty_page(leaf).await?;
-                    for b in self.frames[li].data.iter_mut() {
-                        *b = 0;
+                    if !self.keeps(leaf) {
+                        self.frames[li].data.fill(0);
                     }
                     return Ok((leaf, li));
                 }
@@ -1450,9 +1570,6 @@ impl<S: Storage> Pager<S> {
             self.header.freelist_count -= 1;
             // Journal its trunk image before overwriting.
             let ti = self.dirty_page(trunk).await?;
-            for b in self.frames[ti].data.iter_mut() {
-                *b = 0;
-            }
             return Ok((trunk, ti));
         }
         // An auto-vacuum file skips its pointer-map pages (v0.16).
@@ -1466,6 +1583,27 @@ impl<S: Storage> Pager<S> {
         self.check_max_page(page)?;
         self.header.page_count = page;
         self.fresh_frame(page).await
+    }
+
+    /// Note that `page`, now a freelist leaf, has content a rollback
+    /// needs (`btreeSetHasContent`).
+    #[cfg(any(feature = "write", feature = "indexes"))]
+    fn note_freed(&mut self, page: u32) {
+        if self.kept_max == 0 {
+            self.kept_max = self.header.page_count;
+            self.kept.clear();
+            self.kept.resize(self.kept_max as usize / 8 + 1, 0);
+        }
+        if page <= self.kept_max {
+            self.kept[page as usize / 8] |= 1 << (page % 8);
+        }
+    }
+
+    /// `btreeGetHasContent`.
+    #[cfg(any(feature = "write", feature = "indexes"))]
+    fn keeps(&self, page: u32) -> bool {
+        self.kept_max != 0
+            && (page > self.kept_max || self.kept[page as usize / 8] & (1 << (page % 8)) != 0)
     }
 
     /// Return `page` to the freelist (SQFMT §1.3.8; v0.3 — the
@@ -1530,6 +1668,20 @@ impl<S: Storage> Pager<S> {
             put_be_u32(&mut self.frames[ti].data, 8 + 4 * leaf_count as usize, page);
             put_be_u32(&mut self.frames[ti].data, 4, leaf_count + 1);
             self.header.freelist_count += 1;
+            #[cfg(any(feature = "write", feature = "indexes"))]
+            self.note_freed(page);
+            // A named savepoint may still bring the page back. (So may a
+            // failing statement: `sp_rollback` then drops the marks.)
+            #[cfg(any(feature = "write", feature = "indexes"))]
+            {
+                #[cfg(feature = "sql")]
+                let hold = self.secure_delete == 1 || self.sp.iter().any(|m| m.name.is_some());
+                #[cfg(not(feature = "sql"))]
+                let hold = false;
+                if !hold && let Some(i) = self.find_frame(page) {
+                    self.frames[i].skip = self.frames[i].dirty;
+                }
+            }
             return Ok(());
         }
         // Trunk is full: the freed page becomes the new trunk.
@@ -1578,6 +1730,10 @@ impl<S: Storage> Pager<S> {
         }
         self.frames[idx].page = page;
         self.frames[idx].dirty = true;
+        #[cfg(any(feature = "write", feature = "indexes"))]
+        {
+            self.frames[idx].skip = false;
+        }
         self.frames[idx].clock_ref = true;
         if !self.dirty.contains(&page) {
             self.dirty.push(page);
@@ -1755,15 +1911,22 @@ impl<S: Storage> Pager<S> {
             return Err(Error::Unsupported);
         }
         let img = initial_page1(page_size);
-        self.storage
-            .set_len(u64::from(page_size))
-            .await
-            .map_err(Error::Storage)?;
-        self.storage
-            .write_at(0, &img)
-            .await
-            .map_err(Error::Storage)?;
-        self.storage.sync().await.map_err(Error::Storage)?;
+        // (With `locking` the file is still empty.)
+        #[cfg(feature = "locking")]
+        let write = !self.share.virgin;
+        #[cfg(not(feature = "locking"))]
+        let write = true;
+        if write {
+            self.storage
+                .set_len(u64::from(page_size))
+                .await
+                .map_err(Error::Storage)?;
+            self.storage
+                .write_at(0, &img)
+                .await
+                .map_err(Error::Storage)?;
+            self.storage.sync().await.map_err(Error::Storage)?;
+        }
         #[cfg(feature = "utf16")]
         let enc = self.header.text_enc;
         self.header = parse_db_header::<S::Error>(&img, u64::from(page_size))?;
@@ -1819,6 +1982,14 @@ impl<S: Storage> Pager<S> {
         #[cfg(feature = "sql")]
         if core::mem::take(&mut self.unborn) && self.stage == CommitStage::Idle {
             self.dirty_page(1).await?;
+        }
+        // The readers of the file must be gone first, even when nothing
+        // was written (as the pin's `vdbeCommit` has it). While they are
+        // not, the transaction stays as it is, and the commit can be
+        // tried again.
+        #[cfg(feature = "locking")]
+        if self.shared() {
+            share::boxed(self.lock_commit()).await?;
         }
         match self.stage {
             CommitStage::Idle => return Ok(()),
@@ -1894,6 +2065,10 @@ impl<S: Storage> Pager<S> {
                         if sync {
                             w.sync().await?;
                         }
+                        #[cfg(feature = "locking")]
+                        if w.is_shared() {
+                            share::boxed(w.publish(n_page)).await?;
+                        }
                         w.committed(n_page, limit).await;
                     }
                     // Commit point passed. Clean up.
@@ -1930,6 +2105,11 @@ impl<S: Storage> Pager<S> {
                     // its on-disk image is current (the spill
                     // wrote it, and nothing else writes the main
                     // file during a transaction).
+                    #[cfg(any(feature = "write", feature = "indexes"))]
+                    if self.frames.iter().any(|f| f.page == page && f.skip) {
+                        self.stage = CommitStage::WritePages { next: next + 1 };
+                        continue;
+                    }
                     let idx = self.load(page).await?;
                     let ps = self.header.page_size as u64;
                     let off = u64::from(page - 1) * ps;
@@ -2004,6 +2184,8 @@ impl<S: Storage> Pager<S> {
                     self.txn_arena.reset();
                     #[cfg(feature = "sql")]
                     self.sp_clear();
+                    #[cfg(feature = "locking")]
+                    self.write_over(true);
                     return Ok(());
                 }
                 CommitStage::Idle | CommitStage::Writing => unreachable!(),
@@ -2086,6 +2268,16 @@ impl<S: Storage> Pager<S> {
             return old;
         }
         self.jmode = mode;
+        // (Another connection may be using the journal: it is deleted
+        // under the write lock, or left.)
+        #[cfg(feature = "locking")]
+        if self.shared()
+            && share::boxed(self.enter(share::Access::Write))
+                .await
+                .is_err()
+        {
+            self.sidecar = None;
+        }
         if !self.exclusive
             && matches!(old, JournalMode::Persist | JournalMode::Truncate)
             && matches!(mode, JournalMode::Delete | JournalMode::Memory)
@@ -2117,6 +2309,10 @@ impl<S: Storage> Pager<S> {
             return true;
         }
         if let Some(x) = set {
+            #[cfg(feature = "locking")]
+            if !self.set_locking(x) {
+                return self.exclusive;
+            }
             if !x {
                 self.drop_kept_journal().await;
             }
@@ -2302,13 +2498,24 @@ impl<S: Storage> Pager<S> {
                     }
                 }
                 // Restore header counters from the rolled-back page 1.
-                let mut probe = [0u8; 100];
-                let fl = self.storage.len().await.map_err(Error::Storage)?;
-                self.storage
-                    .read_at(0, &mut probe)
-                    .await
-                    .map_err(Error::Storage)?;
-                self.header = parse_db_header::<S::Error>(&probe, fl)?;
+                // (With `locking` the file may be empty again.)
+                #[cfg(feature = "locking")]
+                let virgin = self.share.virgin;
+                #[cfg(not(feature = "locking"))]
+                let virgin = false;
+                if virgin {
+                    if let Some(h) = self.txn_header {
+                        self.header = h;
+                    }
+                } else {
+                    let mut probe = [0u8; 100];
+                    let fl = self.storage.len().await.map_err(Error::Storage)?;
+                    self.storage
+                        .read_at(0, &mut probe)
+                        .await
+                        .map_err(Error::Storage)?;
+                    self.header = parse_db_header::<S::Error>(&probe, fl)?;
+                }
                 self.txn_header = None;
             }
         }
@@ -2322,6 +2529,8 @@ impl<S: Storage> Pager<S> {
         self.spilled = false;
         self.stage = CommitStage::Idle;
         self.txn_arena.reset();
+        #[cfg(feature = "locking")]
+        self.write_over(false);
         Ok(())
     }
 
@@ -2504,6 +2713,9 @@ impl<S: Storage> Pager<S> {
     /// the transaction's start.
     #[cfg(feature = "sql")]
     pub async fn sp_rollback(&mut self, level: usize) -> Result<(), S::Error> {
+        for f in &mut self.frames {
+            f.skip = false;
+        }
         let Some(m) = self.sp.as_slice().get(level) else {
             return Ok(());
         };
@@ -2553,6 +2765,7 @@ impl<S: Storage> Pager<S> {
             f.data.copy_from_slice(buf.as_slice());
             f.page = page;
             f.dirty = true;
+            f.skip = false;
             f.clock_ref = true;
             if !self.dirty.contains(&page) {
                 self.dirty.push(page);
@@ -2620,6 +2833,11 @@ impl<S: Storage> Pager<S> {
             return self.replace_image_wal(img, new_header).await;
         }
         self.begin_write().await?;
+        #[cfg(feature = "locking")]
+        if let Err(e) = share::boxed(self.lock_commit()).await {
+            let _ = self.rollback().await;
+            return Err(e);
+        }
         for page in 1..=self.orig_page_count {
             let idx = self.load(page).await?;
             self.journal_original(page, idx).await?;
@@ -2654,6 +2872,8 @@ impl<S: Storage> Pager<S> {
         self.stage = CommitStage::Idle;
         self.txn_arena.reset();
         self.sp_clear();
+        #[cfg(feature = "locking")]
+        self.write_over(true);
         Ok(())
     }
 
@@ -2849,6 +3069,8 @@ impl<S: Storage> Pager<S> {
         self.txn_arena.reset();
         self.sp_clear();
         self.drop_sp_file().await;
+        #[cfg(feature = "locking")]
+        self.write_over(true);
     }
 
     /// The automatic checkpoint after a commit (v0.16, `wal`): a
@@ -2860,6 +3082,13 @@ impl<S: Storage> Pager<S> {
     async fn auto_checkpoint(&mut self) {
         let n = self.wal_cfg.autocheckpoint;
         if n > 0 && self.wal.as_ref().is_some_and(|w| w.mx_frame >= n) {
+            // A shared log's checkpoint waits until this connection
+            // reads it no more (`share::settle`).
+            #[cfg(feature = "locking")]
+            if self.shared() && self.wal.as_ref().is_some_and(crate::wal::Wal::is_shared) {
+                self.share.ckpt_due = true;
+                return;
+            }
             let _ = self.checkpoint(Checkpoint::Passive).await;
         }
     }
@@ -2940,6 +3169,13 @@ impl<S: Storage> Pager<S> {
             return Err(e);
         }
         let limit = self.wal_cfg.size_limit;
+        #[cfg(feature = "locking")]
+        if let Some(w) = self.wal.as_mut().filter(|w| w.is_shared())
+            && let Err(e) = share::boxed(w.publish(n)).await
+        {
+            let _ = self.rollback().await;
+            return Err(e);
+        }
         if let Some(w) = self.wal.as_mut() {
             w.committed(n, limit).await;
         }
@@ -3008,6 +3244,10 @@ impl<S: Storage> Pager<S> {
         }
         if self.stage != CommitStage::Idle {
             return Err(Error::OperationInFlight);
+        }
+        #[cfg(feature = "locking")]
+        if self.shared() {
+            return share::boxed(self.enter_wal_shared()).await;
         }
         if !self.storage.claim_wal() {
             return Err(Error::DatabaseBusy);
@@ -3084,6 +3324,10 @@ impl<S: Storage> Pager<S> {
         if self.stage != CommitStage::Idle {
             return Err(Error::OperationInFlight);
         }
+        #[cfg(feature = "locking")]
+        if self.shared() {
+            return share::boxed(self.leave_wal_shared()).await;
+        }
         if self.retire_wal().await? {
             self.set_file_version(1).await?;
         }
@@ -3097,6 +3341,12 @@ impl<S: Storage> Pager<S> {
     pub async fn close_wal(&mut self) -> Result<(), S::Error> {
         if self.stage != CommitStage::Idle {
             self.rollback().await?;
+        }
+        #[cfg(feature = "locking")]
+        if self.shared() {
+            #[cfg(feature = "journal_modes")]
+            self.drop_kept_journal().await;
+            return share::boxed(self.close_shared()).await;
         }
         self.retire_wal().await.map(|_| ())
     }
@@ -3326,6 +3576,16 @@ async fn read_super<F: crate::storage::SidecarFile>(
     Ok(if name.is_empty() { None } else { Some(name) })
 }
 
+/// [`roll_back_hot!`] for `share`.
+#[cfg(feature = "locking")]
+async fn roll_back_hot<S: Storage>(
+    storage: &mut S,
+    sidecar: &mut S::Sidecar,
+    jlen: u64,
+) -> Result<bool, S::Error> {
+    Ok(roll_back_hot!(storage, sidecar, jlen))
+}
+
 /// Delete super-journal `name` unless a journal it lists still points
 /// at it (the pin's `pager_delsuper`, after a rollback).
 #[cfg(feature = "sql")]
@@ -3488,7 +3748,7 @@ mod tests {
                     Err(Error::AutoVacuumUnsupported)
                 ));
                 assert!(matches!(
-                    p.alloc_page().await,
+                    p.alloc_page(0).await,
                     Err(Error::AutoVacuumUnsupported)
                 ));
             });

@@ -29,6 +29,7 @@
 
 use super::*;
 use crate::arena::ABytes;
+use crate::error::{Nm, Qn, says};
 use crate::pager::{be_u32, put_be_u32};
 #[cfg(feature = "indexes")]
 use crate::record::compare_coll;
@@ -64,7 +65,15 @@ pub(super) enum Reindex {
     /// table).
     Table(AVec<u8>),
     Index(AVec<u8>),
+    /// `REINDEX EXPRESSIONS` (v0.17): every index with an expression
+    /// column, and those of a table or index of that name.
+    #[cfg(feature = "expr_index")]
+    Exprs,
 }
+
+/// The name `REINDEX` reads as "every expression index".
+#[cfg(feature = "expr_index")]
+const EXPRESSIONS: &[u8] = b"expressions";
 
 /// What an ANALYZE measures.
 #[derive(Debug, Clone)]
@@ -100,6 +109,16 @@ fn ends_transaction<E>(e: &Error<E>) -> bool {
                 kind: SchemaKind::DatabaseFull
             }
     )
+}
+
+/// Write the schema row of the table VACUUM has just created.
+async fn close_row<E>(dst: &mut Pager<MemStorage>, row: Option<(i64, AVec<u8>)>) -> Result<(), E> {
+    if let Some((rowid, rec)) = row {
+        btree::btree_replace(dst, 1, rowid, rec.as_slice())
+            .await
+            .map_err(mem_err)?;
+    }
+    Ok(())
 }
 
 /// An in-memory pager's error, under the connection's storage
@@ -153,7 +172,7 @@ impl<S: Storage> Connection<S> {
             Ast::Vacuum { schema, into } => {
                 let temp = match schema {
                     None => false,
-                    Some(h) => self.schema_is_temp(handle_bytes(arena, *h))?,
+                    Some(h) => self.schema_is_temp(arena, *h)?,
                 };
                 match (temp, into) {
                     // (The pin ignores an INTO too: no file is made.)
@@ -184,15 +203,14 @@ impl<S: Storage> Connection<S> {
 
     /// `main` → false, `temp` → true, anything else the pin's
     /// "unknown database".
-    fn schema_is_temp(&self, s: &[u8]) -> Result<bool, S::Error> {
+    fn schema_is_temp(&self, arena: &Arena, s: ABytes) -> Result<bool, S::Error> {
+        let s = handle_bytes(arena, s);
         if eq_ci(s, b"main") {
             Ok(false)
         } else if eq_ci(s, b"temp") {
             Ok(true)
         } else {
-            Err(Error::Schema {
-                kind: SchemaKind::UnknownDatabase,
-            })
+            Err(unknown_db(arena, s))
         }
     }
 
@@ -222,11 +240,22 @@ impl<S: Storage> Connection<S> {
         };
         let n = handle_bytes(arena, name);
         match schema {
-            Some(s) if !eq_ci(handle_bytes(arena, s), b"main") => return Err(fail),
+            Some(s) if !eq_ci(handle_bytes(arena, s), b"main") => {
+                let s = handle_bytes(arena, s);
+                return Err(if eq_ci(s, b"temp") {
+                    fail
+                } else {
+                    unknown_db(arena, s)
+                });
+            }
             Some(_) => {}
             None => {
-                if let Some(c) = Coll::named(n) {
+                if let Some(c) = Coll::lookup(n, arena) {
                     return Ok(Reindex::Coll(c));
+                }
+                #[cfg(feature = "expr_index")]
+                if eq_ci(n, EXPRESSIONS) {
+                    return Ok(Reindex::Exprs);
                 }
             }
         }
@@ -259,10 +288,13 @@ impl<S: Storage> Connection<S> {
             // here, they are the TEMP database's own statements.
             None if eq_ci(n, b"temp") => return Err(Error::Unsupported),
             None => {}
-            Some(s) if self.schema_is_temp(handle_bytes(arena, s))? => {
-                return Err(Error::Schema {
-                    kind: SchemaKind::UnknownTable,
-                });
+            Some(s) if self.schema_is_temp(arena, s)? => {
+                return Err(says!(
+                    arena,
+                    UnknownTable,
+                    "no such table: {}",
+                    Qn(Some(b"temp"), n)
+                ));
             }
             Some(_) => {}
         }
@@ -278,10 +310,12 @@ impl<S: Storage> Connection<S> {
         } else if Catalog::is_schema_name(n) {
             Ok(Analyze::Table(copy_vec(b"sqlite_master")))
         } else {
-            Err(crate::error::named_err!(
+            Err(crate::error::named_q!(
                 arena,
                 UnknownTable,
-                b"no such table: ",
+                "no such table: ",
+                self,
+                name,
                 n
             ))
         }
@@ -321,7 +355,7 @@ impl<S: Storage> Statement<'_, S> {
             Plan::Query(_)
             | Plan::Scan { .. }
             | Plan::Begin
-            | Plan::BeginImmediate
+            | Plan::BeginImmediate { .. }
             | Plan::Commit
             | Plan::Rollback => false,
             Plan::Maint(m) => matches!(m, Maint::Reindex(_) | Maint::Analyze(_)),
@@ -422,6 +456,17 @@ impl<S: Storage> Statement<'_, S> {
                             }
                         );
                 }
+                #[cfg(feature = "fts4")]
+                super::vtab::VtPlan::Fts5Write(w)
+                    if matches!(
+                        e,
+                        Error::Schema {
+                            kind: SchemaKind::Fts4Constraint,
+                        }
+                    ) =>
+                {
+                    return w.conflict == ConflictAction::Rollback;
+                }
                 // An fts5 table's content conflict (v0.17 review fix).
                 #[cfg(feature = "fts5")]
                 super::vtab::VtPlan::Fts5Write(w) => {
@@ -499,15 +544,17 @@ impl<S: Storage> Statement<'_, S> {
                 let name = match self.eval_row_sub(&e, &RowData::empty()).await? {
                     OwnedValue::Text(t) => t,
                     _ => {
-                        return Err(Error::Schema {
-                            kind: SchemaKind::VacuumTarget,
-                        });
+                        return Err(says!(
+                            self.conn.env.notes,
+                            VacuumTarget,
+                            "non-text filename"
+                        ));
                     }
                 };
                 self.vacuum(Some(name.as_slice())).await?
             }
             Maint::Reindex(r) => {
-                let every = matches!(r, Reindex::All | Reindex::Coll(_));
+                let every = !matches!(r, Reindex::Table(_) | Reindex::Index(_));
                 let r = self.reindex(&r).await;
                 self.finish_write(r).await?;
                 // A plain `REINDEX` (or one of a collation) rebuilds
@@ -550,10 +597,13 @@ impl<S: Storage> Statement<'_, S> {
         Ok(())
     }
 
-    fn no_such_savepoint() -> Error<S::Error> {
-        Error::Schema {
-            kind: SchemaKind::NoSuchSavepoint,
-        }
+    fn no_such_savepoint(&self, name: &[u8]) -> Error<S::Error> {
+        says!(
+            self.conn.env.notes,
+            NoSuchSavepoint,
+            "no such savepoint: {}",
+            Nm(name)
+        )
     }
 
     /// `RELEASE name`: closes the newest savepoint so named and
@@ -565,7 +615,7 @@ impl<S: Storage> Statement<'_, S> {
             .conn
             .pager
             .sp_find(name)
-            .ok_or_else(Self::no_such_savepoint)?;
+            .ok_or_else(|| self.no_such_savepoint(name))?;
         if level == 0 && self.conn.pager.sp_starts_txn(0) {
             // Outstanding deferred foreign-key violations fail it,
             // everything staying open (`foreign_keys`).
@@ -597,7 +647,7 @@ impl<S: Storage> Statement<'_, S> {
             .conn
             .pager
             .sp_find(name)
-            .ok_or_else(Self::no_such_savepoint)?;
+            .ok_or_else(|| self.no_such_savepoint(name))?;
         if let Err(e) = self.conn.pager.sp_rollback(level).await {
             let _ = self.conn.pager.rollback().await;
             self.conn.explicit_txn = false;
@@ -847,9 +897,15 @@ impl<S: Storage> Statement<'_, S> {
         let mut rowid = 0i64;
         // (source root, new root, is a table, schema index)
         let mut copies: AVec<(u32, u32, bool, usize)> = AVec::new();
+        // The table being created: its row is written once its automatic
+        // indexes have theirs, as CREATE TABLE does.
+        let mut open: Option<(i64, AVec<u8>)> = None;
         for &i in order.iter() {
             let r = &rs[i];
             let table = r.is(b"table");
+            if table || r.sql.is_some() {
+                close_row(&mut dst, open.take()).await?;
+            }
             let root = alloc_root!(&mut dst, mem_err);
             // A WITHOUT ROWID table's tree, and its indexes, are copied
             // as raw records (v0.16).
@@ -893,29 +949,35 @@ impl<S: Storage> Statement<'_, S> {
             let mut rec = AVec::new();
             encode_record(vals.as_slice(), &mut rec);
             rowid += 1;
-            btree::btree_insert(&mut dst, 1, rowid, rec.as_slice())
-                .await
-                .map_err(mem_err)?;
+            if table {
+                btree::btree_insert(&mut dst, 1, rowid, &super::NO_SCHEMA_ROW)
+                    .await
+                    .map_err(mem_err)?;
+                open = Some((rowid, rec));
+            } else {
+                btree::btree_insert(&mut dst, 1, rowid, rec.as_slice())
+                    .await
+                    .map_err(mem_err)?;
+            }
         }
-        for &i in tail.iter() {
-            rowid += 1;
-            btree::btree_insert(&mut dst, 1, rowid, rs[i].raw.as_slice())
-                .await
-                .map_err(mem_err)?;
-        }
+        close_row(&mut dst, open.take()).await?;
+        // Each table's rows, then its indexes in the pin's list order (a
+        // WITHOUT ROWID table is one of them).
+        let mut left = copies.clone();
         for &(src, root, table, i) in copies.iter() {
-            let r = &rs[i];
-            #[cfg(feature = "without_rowid")]
-            if let Some(orders) = self.conn.pager.wr.orders_of(src) {
-                let keys = btree::index_payloads(&mut self.conn.pager, src).await?;
-                for k in keys.iter() {
-                    btree::index_insert_core(&mut dst, root, k.as_slice(), orders.as_slice())
-                        .await
-                        .map_err(mem_err)?;
-                }
+            if !table {
                 continue;
             }
-            if table {
+            let r = &rs[i];
+            #[cfg(feature = "without_rowid")]
+            let rows = !self.conn.pager.wr.is_raw(src);
+            #[cfg(not(feature = "without_rowid"))]
+            let rows = true;
+            if rows {
+                left.as_mut_slice()
+                    .iter_mut()
+                    .filter(|c| c.0 == src)
+                    .for_each(|c| c.0 = 0);
                 let keep = keep_rowids
                     || rs
                         .iter()
@@ -934,11 +996,35 @@ impl<S: Storage> Statement<'_, S> {
                         .await
                         .map_err(mem_err)?;
                 }
-            } else {
-                #[cfg(feature = "indexes")]
-                self.copy_index(&mut dst, src, root, r.name.as_slice())
-                    .await?;
             }
+            #[cfg(feature = "indexes")]
+            {
+                let mut list: AVec<u32> = AVec::new();
+                for ix in self.conn.table_indexes(r.name.as_slice()).iter() {
+                    list.push(ix.root);
+                }
+                for ir in list.iter() {
+                    let Some(c) = left.as_mut_slice().iter_mut().find(|c| c.0 == *ir) else {
+                        continue;
+                    };
+                    let (ix_root, i) = (c.1, c.3);
+                    c.0 = 0;
+                    self.copy_index(&mut dst, *ir, ix_root, rs[i].name.as_slice())
+                        .await?;
+                }
+            }
+            #[cfg(not(feature = "indexes"))]
+            let _ = root;
+        }
+        // An index hipp does not know as one of a table's.
+        if left.iter().any(|c| c.0 != 0) {
+            return Err(Error::Unsupported);
+        }
+        for &i in tail.iter() {
+            rowid += 1;
+            btree::btree_insert(&mut dst, 1, rowid, rs[i].raw.as_slice())
+                .await
+                .map_err(mem_err)?;
         }
         dst.bump_schema_cookie();
         dst.drive_commit().await.map_err(mem_err)?;
@@ -958,27 +1044,37 @@ impl<S: Storage> Statement<'_, S> {
         root: u32,
         name: &[u8],
     ) -> Result<(), S::Error> {
-        let ca = &self.conn.catalog_arena;
-        let ix = self
-            .conn
-            .catalog
-            .find_index(ca, name)
-            .ok_or(Error::Unsupported)?;
-        if ix.opaque {
-            // An index hipp cannot order (expressions, partial):
-            // refused rather than mis-copied.
-            return Err(Error::Unsupported);
-        }
-        let mut desc = AVec::new();
-        for c in ix.columns.iter() {
-            desc.push(crate::record::KeyOrder {
-                desc: c.desc,
-                coll: c.coll,
-            });
-        }
+        #[cfg(feature = "without_rowid")]
+        let raw = self.conn.pager.wr.orders_of(src);
+        #[cfg(not(feature = "without_rowid"))]
+        let raw = None;
+        let orders = match raw {
+            Some(o) => o,
+            None => {
+                let ca = &self.conn.catalog_arena;
+                let ix = self
+                    .conn
+                    .catalog
+                    .find_index(ca, name)
+                    .ok_or(Error::Unsupported)?;
+                if ix.opaque {
+                    // An index hipp cannot order (expressions, partial):
+                    // refused rather than mis-copied.
+                    return Err(Error::Unsupported);
+                }
+                let mut desc = AVec::new();
+                for c in ix.columns.iter() {
+                    desc.push(crate::record::KeyOrder {
+                        desc: c.desc,
+                        coll: c.coll,
+                    });
+                }
+                desc
+            }
+        };
         let keys = btree::index_payloads(&mut self.conn.pager, src).await?;
         for k in keys.iter() {
-            btree::index_insert(dst, root, k.as_slice(), desc.as_slice())
+            btree::index_put(dst, root, k.as_slice(), orders.as_slice(), None, true)
                 .await
                 .map_err(mem_err)?;
         }
@@ -995,15 +1091,30 @@ impl<S: Storage> Statement<'_, S> {
         }
         let ca = &self.conn.catalog_arena;
         let mut names: AVec<AVec<u8>> = AVec::new();
-        for ix in self.conn.catalog.indexes.iter() {
-            let hit = match target {
-                Reindex::All => true,
-                Reindex::Coll(c) => ix.columns.iter().any(|k| k.col.is_some() && k.coll == *c),
-                Reindex::Table(t) => eq_ci(handle_bytes(ca, ix.table), t.as_slice()),
-                Reindex::Index(n) => eq_ci(handle_bytes(ca, ix.name), n.as_slice()),
+        // The pin's order: its schema hash table's, and each table's
+        // index list.
+        for o in self.conn.hash_order().iter() {
+            let super::pragma::Obj::Table(t) = o else {
+                continue;
             };
-            if hit {
-                names.push(copy_vec(handle_bytes(ca, ix.name)));
+            for ix in self.conn.table_indexes(handle_bytes(ca, t.name)).iter() {
+                let hit = match target {
+                    Reindex::All => true,
+                    Reindex::Coll(c) => ix.columns.iter().any(|k| k.col.is_some() && k.coll == *c),
+                    Reindex::Table(t) => eq_ci(handle_bytes(ca, ix.table), t.as_slice()),
+                    Reindex::Index(n) => eq_ci(handle_bytes(ca, ix.name), n.as_slice()),
+                    #[cfg(feature = "expr_index")]
+                    Reindex::Exprs => {
+                        ix.ext
+                            .as_ref()
+                            .is_some_and(|e| e.exprs.iter().any(Option::is_some))
+                            || eq_ci(handle_bytes(ca, ix.table), EXPRESSIONS)
+                            || eq_ci(handle_bytes(ca, ix.name), EXPRESSIONS)
+                    }
+                };
+                if hit {
+                    names.push(copy_vec(handle_bytes(ca, ix.name)));
+                }
             }
         }
         #[cfg(feature = "indexes")]
@@ -1044,15 +1155,12 @@ impl<S: Storage> Statement<'_, S> {
             .usable()?
             .clone();
         let mut cols = AVec::new();
-        let mut desc = AVec::new();
         for c in ix.columns.iter() {
-            let p = IdxColPlan {
+            cols.push(IdxColPlan {
                 col: c.col,
                 desc: c.desc,
                 coll: c.coll,
-            };
-            desc.push(p.order());
-            cols.push(p);
+            });
         }
         let mut defaults = AVec::new();
         for c in t.columns.iter() {
@@ -1070,56 +1178,25 @@ impl<S: Storage> Statement<'_, S> {
         // computes its keys (resolved before anything is freed).
         #[cfg(feature = "expr_index")]
         let ext = self.conn.index_ext(&self.arena, &t, &ix)?;
-        let pages = btree::collect_index_pages(&mut self.conn.pager, ix.root).await?;
-        for &p in pages.iter() {
-            if p != ix.root {
-                self.conn.pager.free_page(p).await?;
-            }
-        }
-        self.conn.pager.dirty_page(ix.root).await?;
-        btree::create_empty_index_root(&mut self.conn.pager, ix.root).await?;
-        let mut cursor = ScanCursor::new(t.root);
-        let mut buf = AVec::new();
-        while let Some(rowid) = cursor.next_row_into(&mut self.conn.pager, &mut buf).await? {
-            let Some(key) = index_key_for_row(
+        btree::clear_tree(&mut self.conn.pager, ix.root, false).await?;
+        let unique = self
+            .fill_index(
+                ix.root,
+                t.root,
                 cols.as_slice(),
                 #[cfg(feature = "expr_index")]
                 ext.as_deref(),
                 t.rowid_alias,
                 defaults.as_slice(),
-                buf.as_slice(),
                 t.columns.len(),
-                rowid,
                 gcols.as_deref(),
-                #[cfg(feature = "expr_index")]
-                Some(&self.conn.env),
-            )?
-            else {
-                continue;
-            };
-            if ix.unique
-                && key_has_no_null(key.as_slice())
-                && btree::index_first_with_prefix(
-                    &mut self.conn.pager,
-                    ix.root,
-                    desc.as_slice(),
-                    key.as_slice(),
-                )
-                .await?
-                .is_some()
-            {
-                return Err(Error::Schema {
-                    kind: SchemaKind::UniqueViolation,
-                });
-            }
-            let payload = encode_index_payload(key.as_slice(), rowid);
-            btree::index_insert(
-                &mut self.conn.pager,
-                ix.root,
-                payload.as_slice(),
-                desc.as_slice(),
+                ix.unique,
             )
             .await?;
+        if !unique {
+            return Err(Error::Schema {
+                kind: SchemaKind::UniqueViolation,
+            });
         }
         Ok(())
     }
@@ -1234,22 +1311,19 @@ impl<S: Storage> Statement<'_, S> {
         // Old rows for what was measured go (all of them for a
         // whole-database ANALYZE), compared exactly as the pin's
         // `tbl = name` / `idx = name` do.
-        let mut gone: AVec<i64> = AVec::new();
-        let mut cur = ScanCursor::new(root);
-        while let Some((id, payload)) = cur.next_row(&mut self.conn.pager).await? {
-            let vals = decode_record::<S::Error>(payload.as_slice(), 3)?;
-            let v = vals.as_slice();
-            let hit = match target {
-                Analyze::All => true,
-                Analyze::Table(n) => text_of(v.first()).is_some_and(|t| t == *n),
-                Analyze::Index(n) => text_of(v.get(1)).is_some_and(|t| t == *n),
+        // So do those of another build's `sqlite_stat3` and `stat4`.
+        for stat in [&b"sqlite_stat1"[..], b"sqlite_stat4", b"sqlite_stat3"] {
+            let old = match self.conn.catalog.find(&self.conn.catalog_arena, stat) {
+                Some(t) => t.root,
+                None => continue,
             };
-            if hit {
-                gone.push(id);
+            match target {
+                Analyze::All => {
+                    btree::clear_tree(&mut self.conn.pager, old, false).await?;
+                }
+                Analyze::Table(n) => self.delete_stats(old, 0, n.as_slice()).await?,
+                Analyze::Index(n) => self.delete_stats(old, 1, n.as_slice()).await?,
             }
-        }
-        for &id in gone.iter() {
-            btree::btree_delete(&mut self.conn.pager, root, id).await?;
         }
         for (tn, ixn, stat) in out.iter() {
             let next = btree::new_rowid(&mut self.conn.pager, root).await?;

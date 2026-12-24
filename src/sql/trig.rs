@@ -126,6 +126,19 @@ struct Walker<'x> {
     found: Option<AVec<(ABytes, ABytes)>>,
 }
 
+/// Note the reference `unknown` refused.
+#[cfg(feature = "error_text")]
+pub(crate) fn note_unknown(arena: &Arena, q: &[u8], name: &[u8]) {
+    use crate::error::Nm;
+    let _: Error<()> = crate::error::says!(
+        arena,
+        UnknownColumn,
+        "no such column: {}.{}",
+        Nm(q),
+        Nm(name)
+    );
+}
+
 fn unknown<E>() -> Error<E> {
     Error::Schema {
         kind: SchemaKind::UnknownColumn,
@@ -151,16 +164,25 @@ impl Walker<'_> {
 
     /// The value `q.name` stands for, when `q` is `new` / `old` and
     /// no source shadows it; `Ok(None)` for any other reference.
-    fn value<E>(&self, q: &[u8], name: &[u8]) -> Result<Option<Expr>, E> {
+    fn value<E>(&self, q: &[u8], name: ABytes) -> Result<Option<Expr>, E> {
         if self.shadowed(q) {
             return Ok(None);
         }
-        let Some(r) = ref_value::<E>(self.b, q, name)? else {
+        let n = handle_bytes(self.arena, name);
+        let r = ref_value::<E>(self.b, q, n);
+        #[cfg(feature = "error_text")]
+        if r.is_err() {
+            note_unknown(self.arena, q, n);
+        }
+        let Some(r) = r? else {
             return Ok(None);
         };
+        let name = Some(alloc::boxed::Box::new(name));
         Ok(Some(match r {
-            Ref::Rowid(i) => Expr::TrigValue(Literal::Integer(i), Some(Affinity::Integer), None),
-            Ref::Col(v, coll) => Expr::TrigValue(self.literal::<E>(v)?, None, coll),
+            Ref::Rowid(i) => {
+                Expr::TrigValue(Literal::Integer(i), Some(Affinity::Integer), None, name)
+            }
+            Ref::Col(v, coll) => Expr::TrigValue(self.literal::<E>(v)?, None, coll, name),
         }))
     }
 
@@ -268,7 +290,6 @@ impl Walker<'_> {
                 ..
             } => {
                 let qb = handle_bytes(self.arena, *q);
-                let nb = handle_bytes(self.arena, *name);
                 if let Some(f) = &mut self.found {
                     if (eq_ci(qb, b"new") || eq_ci(qb, b"old"))
                         && !self
@@ -278,7 +299,7 @@ impl Walker<'_> {
                     {
                         f.push((*q, *name));
                     }
-                } else if let Some(v) = self.value::<E>(qb, nb)? {
+                } else if let Some(v) = self.value::<E>(qb, *name)? {
                     *e = v;
                 }
             }

@@ -154,6 +154,22 @@ async fn triggers(db: &mut Db) {
         &["42"],
     )
     .await;
+    // UPDATE ... FROM writes a view the same way.
+    exec_all(
+        db,
+        &[
+            "CREATE TRIGGER totals_upd INSTEAD OF UPDATE ON totals
+             BEGIN INSERT INTO sales (region, month, amount) VALUES (NEW.region, 0, NEW.total - OLD.total); END",
+            "WITH goal(r, t) AS (VALUES ('west', 50)) UPDATE totals SET total = t FROM goal WHERE r = region",
+        ],
+    )
+    .await;
+    check(
+        db,
+        "SELECT total FROM totals WHERE region = 'west'",
+        &["50"],
+    )
+    .await;
     exec_all(db, &["DROP TRIGGER sales_ins", "DROP TRIGGER sales_upd"]).await;
 }
 
@@ -233,6 +249,14 @@ async fn json(db: &mut Db) {
         db,
         "SELECT hex(jsonb('[1,\"a\"]')), json(jsonb('[1,\"a\"]'))",
         &["4B13311761|[1,\"a\"]"],
+    )
+    .await;
+    // A nested JSON value stays JSON through a subquery, an aggregate
+    // or a compound, as `subtype()` shows.
+    check(
+        db,
+        "SELECT json_array(max(v)), subtype(max(v)), subtype('[1]') FROM (SELECT value v FROM json_each('[[1],[2]]'))",
+        &["[[2]]|74|0"],
     )
     .await;
 }

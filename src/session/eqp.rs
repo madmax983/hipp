@@ -162,6 +162,33 @@ pub(super) fn values_clause(n: usize) -> AVec<u8> {
     v
 }
 
+/// ` VIRTUAL TABLE INDEX n:str`, xBestIndex's choice for a table of
+/// module `m`.
+#[cfg(feature = "vtab")]
+fn vt_index(m: crate::vtab::Module, idx: i32, z: &[u8], out: &mut AVec<u8>) {
+    let hex = matches!(m, crate::vtab::Module::Series | crate::vtab::Module::Dbstat);
+    out.extend_from_slice(b" VIRTUAL TABLE INDEX ");
+    if idx < 0 && !hex && idx != i32::MIN {
+        out.push(b'-');
+    }
+    // hipp's fts5 order flags (1 rank, 2 rowid, 4 DESC) are the pin's
+    // FTS5_BI_ORDER_RANK / _ROWID / _DESC (0x20, 0x40, 0x80).
+    #[cfg(feature = "fts5")]
+    let idx = if m == crate::vtab::Module::Fts5 {
+        (idx & 7) << 5
+    } else {
+        idx
+    };
+    let n = if hex {
+        u64::from(idx as u32)
+    } else {
+        u64::from(idx.unsigned_abs())
+    };
+    num(out, n, hex);
+    out.push(b':');
+    out.extend_from_slice(z);
+}
+
 /// Append `n` in decimal (or `0x` hex) to `out`.
 fn num(out: &mut AVec<u8>, n: u64, hex: bool) {
     let mut buf = [0u8; 20];
@@ -205,9 +232,60 @@ struct Core<'x> {
 /// A select statement: its cores and their compound operators.
 struct Sel<'x> {
     cores: AVec<(CompoundOp, Core<'x>)>,
+    /// The ranges of cores one flattened reader became
+    /// (`SelectStmt::nest`, `planner`).
+    nest: &'x [(usize, usize)],
     comp_order: usize,
+    /// How many of the `comp_order` terms name a column an earlier one
+    /// did (each is a term of the merge key all the same).
+    dups: usize,
+    /// `SubPlan::comp_sub`: the pin sorts it as a FROM subquery, whose
+    /// merge delivers this many of the ORDER BY's terms.
+    sub: Option<usize>,
     limit: Option<&'x RExpr>,
     offset: Option<&'x RExpr>,
+}
+
+impl Sel<'_> {
+    /// The members of the compound of cores `lo..=hi`: the widest
+    /// groups inside it, and the cores in none.
+    fn members(&self, lo: usize, hi: usize) -> AVec<(usize, usize)> {
+        let mut out = AVec::new();
+        let mut a = lo;
+        while a <= hi {
+            let b = self
+                .nest
+                .iter()
+                .filter(|(x, y)| *x == a && *y <= hi && (*x, *y) != (lo, hi))
+                .map(|(_, y)| *y)
+                .max()
+                .unwrap_or(a);
+            out.push((a, b));
+            a = b + 1;
+        }
+        out
+    }
+
+    /// The operator before member `j` of `ms`: a flattened reader's own
+    /// members are joined by UNION ALL, whatever joins the reader.
+    fn op(&self, range: (usize, usize), ms: &[(usize, usize)], j: usize) -> CompoundOp {
+        if range != (0, self.cores.len().saturating_sub(1)) {
+            return CompoundOp::UnionAll;
+        }
+        ms.get(j)
+            .and_then(|(a, _)| self.cores.as_slice().get(*a))
+            .map_or(CompoundOp::UnionAll, |(op, _)| *op)
+    }
+}
+
+/// A compound operator as EXPLAIN QUERY PLAN names it.
+fn op_name(op: CompoundOp) -> &'static [u8] {
+    match op {
+        CompoundOp::Union => b"UNION",
+        CompoundOp::UnionAll => b"UNION ALL",
+        CompoundOp::Intersect => b"INTERSECT",
+        CompoundOp::Except => b"EXCEPT",
+    }
 }
 
 fn core_of_sub(p: &SubPlan) -> Core<'_> {
@@ -234,10 +312,41 @@ fn sel_of_sub(p: &SubPlan) -> Sel<'_> {
     }
     Sel {
         cores,
+        #[cfg(feature = "planner")]
+        nest: p.nest.as_slice(),
+        #[cfg(not(feature = "planner"))]
+        nest: &[],
         comp_order: p.comp_order.len(),
+        dups: if p.comp_sub {
+            0
+        } else {
+            repeated(p.comp_order.as_slice())
+        },
+        sub: p.comp_sub.then(|| merged_terms(p.comp_order.as_slice())),
         limit: p.limit.as_ref(),
         offset: p.offset.as_ref(),
     }
+}
+
+/// How many leading terms of `order` a merge by every column, left to
+/// right, delivers.
+fn merged_terms(order: &[(usize, crate::sql::SortOrder)]) -> usize {
+    order
+        .iter()
+        .enumerate()
+        .take_while(|(i, (c, o))| {
+            i == c && !o.desc && o.nulls_first && o.coll == crate::record::Coll::Binary
+        })
+        .count()
+}
+
+/// How many terms of `order` name a column an earlier one did.
+fn repeated(order: &[(usize, crate::sql::SortOrder)]) -> usize {
+    order
+        .iter()
+        .enumerate()
+        .filter(|(i, t)| order.iter().take(*i).any(|u| u.0 == t.0))
+        .count()
 }
 
 fn core_of_qp(p: &QueryPlan) -> Core<'_> {
@@ -264,7 +373,17 @@ fn sel_of_qp(p: &QueryPlan) -> Sel<'_> {
     }
     Sel {
         cores,
+        #[cfg(feature = "planner")]
+        nest: p.nest.as_slice(),
+        #[cfg(not(feature = "planner"))]
+        nest: &[],
         comp_order: p.comp_order.len(),
+        dups: if p.comp_sub {
+            0
+        } else {
+            repeated(p.comp_order.as_slice())
+        },
+        sub: p.comp_sub.then(|| merged_terms(p.comp_order.as_slice())),
         limit: p.limit.as_ref(),
         offset: p.offset.as_ref(),
     }
@@ -520,6 +639,14 @@ pub(super) struct Walk<'a> {
     win: u32,
     /// Subqueries already shown, and shared materializations.
     seen: AVec<usize>,
+    /// The subqueries an earlier loop of the join probed with, by a
+    /// term it took through an equivalence: the term itself, coded at
+    /// its own table's loop, runs them again (`planner`).
+    #[cfg(feature = "planner")]
+    again: AVec<usize>,
+    /// Where the compound just shown left the pin's explain stack, when
+    /// not at its caller's node (`compound`).
+    leak: Option<i64>,
     mats: AVec<u32>,
     /// The statement is an `UPDATE ... FROM` (the pin's co-routine rule).
     update_from: bool,
@@ -555,6 +682,9 @@ impl<'a> Walk<'a> {
             all: 0,
             win: 0,
             seen: AVec::new(),
+            #[cfg(feature = "planner")]
+            again: AVec::new(),
+            leak: None,
             mats: AVec::new(),
             update_from: false,
             probing: false,
@@ -644,6 +774,7 @@ impl<'a> Walk<'a> {
 
     fn select(&mut self, s: &Sel<'_>, parent: i64) {
         let bloom = core::mem::take(&mut self.bloom);
+        self.leak = None;
         for e in s.limit.iter().chain(s.offset.iter()) {
             self.exprs(core::slice::from_ref(*e), parent, &[]);
         }
@@ -677,19 +808,31 @@ impl<'a> Walk<'a> {
             self.blooms(bloom, parent, self.rows.len(), n);
             return;
         }
-        // The pin merges the compound up to its last operator other
-        // than UNION ALL (all of it under an ORDER BY), as hipp's
-        // executor does (`session::run_compound`); the UNION ALL
-        // members after that are appended.
-        let last = if s.comp_order > 0 {
-            n - 1
-        } else {
-            s.cores
-                .iter()
-                .rposition(|(op, _)| *op != CompoundOp::UnionAll)
-                .unwrap_or(0)
-        };
-        self.chain(s, (n - 1, bloom), last, parent);
+        // (A COLLATE in the ORDER BY: `convertCompoundSelectToSubquery`.)
+        let mut name = AVec::new();
+        let mut under = parent;
+        if s.sub.is_some() {
+            let sel = s.cores.as_slice().last().map_or(0, |(_, c)| c.sel);
+            name.extend_from_slice(b"(subquery-");
+            let n = self.shown(sel);
+            num(&mut name, u64::from(n), false);
+            name.push(b')');
+            under = self.add(parent, &[b"CO-ROUTINE ", name.as_slice()]);
+        }
+        let merged = s.comp_order > 0 && s.sub.is_none();
+        let at = self.compound(
+            s,
+            (0, n - 1),
+            (merged, false),
+            bloom && s.sub.is_none(),
+            under,
+        );
+        if let Some(done) = s.sub {
+            self.add(parent, &[b"SCAN ", name.as_slice()]);
+            self.sorter(parent, s.comp_order, done);
+            return;
+        }
+        self.leak = Some(at).filter(|at| *at != self.up(parent));
     }
 
     /// The IN operator's Bloom filter lines under `parent` (`bloom`:
@@ -730,77 +873,114 @@ impl<'a> Walk<'a> {
         }
     }
 
-    /// Cores `0..=k` of a compound; returns the parent its later
-    /// members go under. `bloom`: the compound fills an IN operator's
-    /// set with a Bloom filter (`blooms`).
-    fn chain(&mut self, s: &Sel<'_>, (k, bloom): (usize, bool), last: usize, parent: i64) -> i64 {
-        let Some((op, c)) = s.cores.as_slice().get(k) else {
-            return parent;
+    /// The compound of cores `lo..=hi`, all of them (`merged`: under
+    /// the statement's ORDER BY) or those one flattened reader became;
+    /// returns the parent what follows it goes under. The pin merges
+    /// it up to its last operator other than UNION ALL (all of it under
+    /// an ORDER BY), as hipp's executor does (`session::run_compound`);
+    /// the UNION ALL members after that are appended. `bloom`: it fills
+    /// an IN operator's set with a Bloom filter (`blooms`).
+    ///
+    /// The node returned is the one the pin's explain stack is left at:
+    /// it pops the compound's node and its caller's once the compound's
+    /// last member is coded, but not for a flattened reader that other
+    /// members follow (`next`: its last select has a `pNext`), whose
+    /// node then stays open around them.
+    fn compound(
+        &mut self,
+        s: &Sel<'_>,
+        (lo, hi): (usize, usize),
+        (merged, next): (bool, bool),
+        bloom: bool,
+        parent: i64,
+    ) -> i64 {
+        let ms = s.members(lo, hi);
+        let ops = |j: usize| s.op((lo, hi), ms.as_slice(), j);
+        let last = if merged {
+            ms.len().saturating_sub(1)
+        } else {
+            (1..ms.len())
+                .rev()
+                .find(|j| ops(*j) != CompoundOp::UnionAll)
+                .unwrap_or(0)
         };
-        if k == 0 {
-            self.core(c, parent, true);
-            return parent;
-        }
-        let name: &[u8] = match op {
-            CompoundOp::Union => b"UNION",
-            CompoundOp::UnionAll => b"UNION ALL",
-            CompoundOp::Intersect => b"INTERSECT",
-            CompoundOp::Except => b"EXCEPT",
+        let ms = ms.as_slice();
+        let mut up = parent;
+        let Some(first) = ms.first() else {
+            return up;
         };
-        if k <= last && last > 0 {
+        if last > 0 {
             // The merge key's length: the ORDER BY terms, and every
             // other column under an operator other than UNION ALL
             // (each merge node's own, `multiSelectByMerge`).
-            let klen = if s.comp_order == 0 {
+            let klen = if s.comp_order == 0 || s.sub.is_some() {
                 usize::MAX
             } else {
                 s.comp_order
             };
-            self.merge_node(s, (0, k), klen, bloom, parent);
-            return parent;
-        }
-        let up = if k == 1 {
-            let h = self.add(parent, &[b"COMPOUND QUERY"]);
-            let l = self.add(h, &[b"LEFT-MOST SUBQUERY"]);
-            if let Some((_, c0)) = s.cores.as_slice().first() {
-                let from = self.rows.len();
-                self.core(c0, l, true);
-                self.blooms(bloom, l, from, 1);
+            self.merge_node(s, (lo, hi), ms.get(..=last).unwrap_or(&[]), klen, bloom, up);
+            if last + 1 == ms.len() {
+                return if next { up } else { self.up(up) };
             }
-            h
         } else {
-            self.chain(s, (k - 1, bloom), last, parent)
-        };
-        let u = self.add(up, &[name]);
-        let from = self.rows.len();
-        self.core(c, u, true);
-        self.blooms(bloom, u, from, 1);
-        up
+            up = self.add(up, &[b"COMPOUND QUERY"]);
+            let l = self.add(up, &[b"LEFT-MOST SUBQUERY"]);
+            up = self.member(s, *first, true, bloom, l);
+        }
+        for (j, m) in ms.iter().enumerate().skip(last + 1) {
+            let u = self.add(up, &[op_name(ops(j))]);
+            up = self.member(s, *m, next || j + 1 < ms.len(), bloom, u);
+        }
+        if next { up } else { self.up(self.up(up)) }
     }
 
-    /// The merge of cores `lo..=hi` under `parent` (the pin's
-    /// `multiSelectByMerge` on core `hi`; v0.17, #58): its key is
-    /// `klen` terms long, every column under an operator other than
-    /// UNION ALL. A chain of more than three cores joined by one
+    /// The node `id` is under.
+    fn up(&self, id: i64) -> i64 {
+        usize::try_from(id - 1)
+            .ok()
+            .and_then(|i| self.rows.as_slice().get(i))
+            .map_or(0, |r| r.1)
+    }
+
+    /// Member `lo..=hi` of an unmerged compound under its node
+    /// `parent`; returns the node what follows goes under (`compound`).
+    fn member(
+        &mut self,
+        s: &Sel<'_>,
+        (lo, hi): (usize, usize),
+        next: bool,
+        bloom: bool,
+        parent: i64,
+    ) -> i64 {
+        if lo < hi {
+            return self.compound(s, (lo, hi), (false, next), bloom, parent);
+        }
+        if let Some((_, c)) = s.cores.as_slice().get(lo) {
+            let from = self.rows.len();
+            self.core(c, parent, true);
+            self.blooms(bloom, parent, from, 1);
+        }
+        self.up(parent)
+    }
+
+    /// The merge of members `ms` of compound `range` under `parent`
+    /// (the pin's `multiSelectByMerge` on the last; v0.17, #58): its
+    /// key is `klen` terms long, every column under an operator other
+    /// than UNION ALL. A chain of more than three members joined by one
     /// UNION / UNION ALL splits in the middle (`SQLITE_BalancedMerge`).
     fn merge_node(
         &mut self,
         s: &Sel<'_>,
-        (lo, hi): (usize, usize),
+        range: (usize, usize),
+        ms: &[(usize, usize)],
         klen: usize,
         bloom: bool,
         parent: i64,
     ) {
-        let Some((op, _)) = s.cores.as_slice().get(hi) else {
+        let Some(hi) = ms.len().checked_sub(1) else {
             return;
         };
-        let op = *op;
-        let name: &[u8] = match op {
-            CompoundOp::Union => b"UNION",
-            CompoundOp::UnionAll => b"UNION ALL",
-            CompoundOp::Intersect => b"INTERSECT",
-            CompoundOp::Except => b"EXCEPT",
-        };
+        let op = s.op(range, ms, hi);
         let klen = if op == CompoundOp::UnionAll {
             klen
         } else {
@@ -808,26 +988,28 @@ impl<'a> Walk<'a> {
         };
         let mut count = 1usize;
         if matches!(op, CompoundOp::Union | CompoundOp::UnionAll) {
-            let mut j = hi;
-            while j > lo && s.cores.as_slice().get(j).is_some_and(|(o, _)| *o == op) {
-                count += 1;
-                j -= 1;
-            }
+            count += (1..=hi)
+                .rev()
+                .take_while(|j| s.op(range, ms, *j) == op)
+                .count();
         }
         let split = if count <= 3 { hi } else { hi - (count - 1) / 2 };
-        let m = self.add(parent, &[b"MERGE (", name, b")"]);
-        for (side, (a, b)) in [
-            (&b"LEFT"[..], (lo, split - 1)),
-            (&b"RIGHT"[..], (split, hi)),
-        ] {
+        let m = self.add(parent, &[b"MERGE (", op_name(op), b")"]);
+        let (left, right) = ms.split_at(split.min(ms.len()));
+        for (side, part) in [(&b"LEFT"[..], left), (&b"RIGHT"[..], right)] {
             let at = self.add(m, &[side]);
-            if a == b {
-                if let Some((_, c)) = s.cores.as_slice().get(a) {
-                    self.core(c, at, false);
-                    self.merge_sort(c, at, klen);
+            match part {
+                [(a, b)] if a == b => {
+                    if let Some((_, c)) = s.cores.as_slice().get(*a) {
+                        self.core(c, at, false);
+                        self.merge_sort(c, at, (klen, s.dups));
+                    }
                 }
-            } else {
-                self.merge_node(s, (a, b), klen, false, at);
+                [(a, b)] => {
+                    let inner = s.members(*a, *b);
+                    self.merge_node(s, (*a, *b), inner.as_slice(), klen, false, at);
+                }
+                _ => self.merge_node(s, range, part, klen, false, at),
             }
         }
         let outs = match op {
@@ -838,13 +1020,17 @@ impl<'a> Walk<'a> {
     }
 
     /// A merged compound member's sort (hipp sorts each member).
-    fn merge_sort(&mut self, c: &Core<'_>, parent: i64, klen: usize) {
+    fn merge_sort(&mut self, c: &Core<'_>, parent: i64, (klen, dups): (usize, usize)) {
         // (A VALUES core's width is its rows'.)
         let width = match c.values.first() {
             Some(r) if c.items.is_empty() => r.len(),
             _ => c.items.len(),
         };
-        let klen = klen.min(width);
+        let klen = if klen == usize::MAX {
+            width + dups
+        } else {
+            klen
+        };
         // (An aggregate without GROUP BY is one row: v0.17 fix.)
         if (c.values.len() <= 1 && c.sources.is_empty()) || (c.has_agg && c.group_by.is_empty()) {
             return;
@@ -861,6 +1047,10 @@ impl<'a> Walk<'a> {
             return;
         }
         let lone = c.sources.first().filter(|_| c.sources.len() == 1);
+        // (A member the join planner laid out knows what its loops
+        // deliver of the key.)
+        #[cfg(feature = "planner")]
+        let lone = lone.or_else(|| c.sources.first().filter(|s| s.eqp.joined));
         #[cfg(feature = "expr_index")]
         let done = lone
             .and_then(|s| s.access.as_deref())
@@ -961,22 +1151,41 @@ impl<'a> Walk<'a> {
             vchain: false,
         };
         self.body(&inner, p, false, c);
-        // The innermost class's keys, which the loop may deliver.
-        let keys = crate::window::class_keys(c.items, None).unwrap_or_default();
+        // The innermost class's keys, which the loops may deliver.
         let first = c
             .sources
             .first()
-            .filter(|_| c.sources.len() == 1 && !c.has_agg && c.group_by.is_empty());
+            .filter(|_| !c.has_agg && c.group_by.is_empty())
+            .filter(|_s| {
+                #[cfg(feature = "planner")]
+                let joined = _s.eqp.joined;
+                #[cfg(not(feature = "planner"))]
+                let joined = false;
+                c.sources.len() == 1 || joined
+            });
         #[cfg(feature = "expr_index")]
-        let mut delivered = first
+        let done = first
             .and_then(|s| s.access.as_deref())
-            .is_some_and(|a| a.eqp.0 >= keys.len());
+            .map_or(0, |a| a.eqp.0);
         #[cfg(not(feature = "expr_index"))]
-        let mut delivered = false;
-        delivered |= !keys.is_empty() && self.natural(first) >= keys.len();
-        for ((outer, n), (_, sorts)) in stack.iter().rev().zip(classes.iter().rev()) {
-            if *sorts && !core::mem::take(&mut delivered) {
-                self.add(p, &[b"USE TEMP B-TREE FOR ORDER BY"]);
+        let done = 0;
+        let mut done = done.max(self.natural(first));
+        // (An outer class reads the class inside it in that one's order.)
+        let mut inner: AVec<(RExpr, crate::sql::SortOrder)> = AVec::new();
+        for ((outer, n), (k, sorts)) in stack.iter().rev().zip(classes.iter().rev()) {
+            let done = core::mem::take(&mut done);
+            if *sorts {
+                let keys =
+                    crate::window::class_keys(c.items, c.order_by, Some(*k)).unwrap_or_default();
+                // (All of its keys or none: `sqlite3WindowRewrite`.)
+                let done = match leading(keys.as_slice(), inner.as_slice()) {
+                    k if k == keys.len() => k,
+                    _ => done,
+                };
+                self.sorter(p, keys.len(), done);
+                inner = keys;
+            } else {
+                inner = AVec::new();
             }
             let mut d = AVec::new();
             d.extend_from_slice(b"SCAN (subquery-");
@@ -995,15 +1204,9 @@ impl<'a> Walk<'a> {
             // the pin knows satisfies an ORDER BY of its leading keys.
             let k0 = classes
                 .first()
-                .and_then(|(k, _)| crate::window::class_keys(c.items, Some(*k)))
+                .and_then(|(k, _)| crate::window::class_keys(c.items, c.order_by, Some(*k)))
                 .unwrap_or_default();
-            let sorted = c.order_by.len() <= k0.len()
-                && c.order_by.iter().zip(k0.iter()).all(|((a, x), (b, y))| {
-                    x.desc == y.desc
-                        && x.nulls_first == y.nulls_first
-                        && crate::query::same_expr(a, b)
-                });
-            if !sorted {
+            if leading(c.order_by, k0.as_slice()) < c.order_by.len() {
                 self.add(parent, &[b"USE TEMP B-TREE FOR ORDER BY"]);
             }
         }
@@ -1109,7 +1312,7 @@ impl<'a> Walk<'a> {
     /// A core's loops, subqueries and sorters; `aggs`: the core whose
     /// aggregates these loops feed (`c` itself, or the core a window
     /// co-routine computes).
-    fn body(&mut self, c: &Core<'_>, parent: i64, own_order: bool, aggs: &Core<'_>) {
+    fn body(&mut self, c: &Core<'_>, mut parent: i64, own_order: bool, aggs: &Core<'_>) {
         // The aggregates' sorters open before the loop without a GROUP
         // BY, and with one where each group's accumulators are reset:
         // after the loop, the GROUP BY sorter and the result columns
@@ -1182,7 +1385,10 @@ impl<'a> Walk<'a> {
                     let split = r.split.min(s.cores.len());
                     let mut steps = Sel {
                         cores: AVec::new(),
+                        nest: &[],
                         comp_order: 0,
+                        dups: 0,
+                        sub: None,
                         limit: None,
                         offset: None,
                     };
@@ -1191,13 +1397,16 @@ impl<'a> Walk<'a> {
                             steps.cores.insert(0, c);
                         }
                     }
-                    s.comp_order = 0;
+                    (s.comp_order, s.dups) = (0, 0);
                     let st = self.add(id, &[b"SETUP"]);
                     self.select(&s, st);
                     let rs = self.add(id, &[b"RECURSIVE STEP"]);
                     self.select(&steps, rs);
                 }
-                None => self.select_sub(d, id),
+                None => {
+                    self.select_sub(d, id);
+                    parent = self.leak.take().unwrap_or(parent);
+                }
             }
         }
         let count_of = self.simple_count(c);
@@ -1217,7 +1426,7 @@ impl<'a> Walk<'a> {
                 for (j, sj) in c.sources.iter().enumerate() {
                     let band = crate::query::RefRange {
                         w: (sj.eqp.base, sj.eqp.base + sj.ncols),
-                        s: (0, 0),
+                        s: (sj.eqp.src_end.saturating_sub(1), sj.eqp.src_end),
                     };
                     if crate::query::expr_refs_range(p, &band) {
                         at = j;
@@ -1235,10 +1444,18 @@ impl<'a> Walk<'a> {
             && count_of.is_none()
             && crate::xmulti::minmax(c.items, c.order_by, !c.group_by.is_empty(), &|_| true)
                 .is_some();
+        #[cfg(feature = "planner")]
+        let first_seen = self.seen.len();
         for (i, sp) in c.sources.iter().enumerate() {
             #[cfg(feature = "planner")]
             if sp.eqp.omit {
                 continue;
+            }
+            #[cfg(feature = "planner")]
+            let mut shown_before: AVec<usize> = AVec::new();
+            #[cfg(feature = "planner")]
+            for id in self.seen.iter().skip(first_seen) {
+                shown_before.push(*id);
             }
             let mut line = AVec::new();
             self.loop_line(sp, &mut line, &mut probes);
@@ -1322,6 +1539,19 @@ impl<'a> Walk<'a> {
             }
             #[cfg(not(feature = "planner"))]
             let _ = (id, multi);
+            // An OR of full-text constraints: a filter per branch.
+            #[cfg(feature = "fts5")]
+            if let Some(v) = sp.vt.as_deref() {
+                for (n, b) in (1u64..).zip(v.ors.iter()) {
+                    let mut h = copy_vec(b"INDEX ");
+                    num(&mut h, n, false);
+                    let ix = self.add(id, &[h.as_slice()]);
+                    let mut l = copy_vec(b"SCAN ");
+                    self.scan_name(sp, &mut l);
+                    vt_index(v.tab.module, b.0, b.1.as_slice(), &mut l);
+                    self.add(ix, &[l.as_slice()]);
+                }
+            }
             #[cfg(feature = "expr_index")]
             if let Some(a) = sp.access.as_deref() {
                 self.probe_subs(a, parent);
@@ -1345,10 +1575,14 @@ impl<'a> Walk<'a> {
                 self.exprs(core::slice::from_ref(on), parent, probes.as_slice());
             }
             #[cfg(feature = "planner")]
-            for (p, at) in wterms.iter() {
-                if *at == i {
-                    self.exprs(core::slice::from_ref(*p), parent, probes.as_slice());
+            {
+                self.again = shown_before;
+                for (p, at) in wterms.iter() {
+                    if *at == i {
+                        self.exprs(core::slice::from_ref(*p), parent, probes.as_slice());
+                    }
                 }
+                self.again = AVec::new();
             }
         }
         for (i, sp) in c.sources.iter().enumerate() {
@@ -1510,6 +1744,10 @@ impl<'a> Walk<'a> {
             let consumed = match v.tab.module {
                 #[cfg(feature = "fts5")]
                 crate::vtab::Module::Fts5 => v.idx_num & 3 != 0,
+                #[cfg(feature = "fts4")]
+                crate::vtab::Module::Fts3 { .. } => !v.idx_str.is_empty(),
+                #[cfg(feature = "fts4")]
+                crate::vtab::Module::Fts4aux => v.ordered,
                 crate::vtab::Module::Series => v.idx_num & 0x18 != 0,
                 _ => false,
             };
@@ -1540,7 +1778,17 @@ impl<'a> Walk<'a> {
             self.shown(sel);
             out.extend_from_slice(b"0-ROW VALUES CLAUSE");
         } else if name.is_empty() {
-            out.extend_from_slice(b"(subquery-");
+            out.extend_from_slice(b"(");
+            // A parenthesised join (v0.17).
+            #[cfg(feature = "nested_from")]
+            out.extend_from_slice(if d.cols_in.is_empty() {
+                b"subquery"
+            } else {
+                b"join"
+            });
+            #[cfg(not(feature = "nested_from"))]
+            out.extend_from_slice(b"subquery");
+            out.push(b'-');
             let n = self.shown(sel);
             num(out, u64::from(n), false);
             out.push(b')');
@@ -1587,30 +1835,13 @@ impl<'a> Walk<'a> {
         self.scan_name(sp, out);
         #[cfg(feature = "vtab")]
         if let Some(v) = sp.vt.as_deref() {
-            let hex = matches!(
-                v.tab.module,
-                crate::vtab::Module::Series | crate::vtab::Module::Dbstat
-            );
-            out.extend_from_slice(b" VIRTUAL TABLE INDEX ");
-            if v.idx_num < 0 && !hex && v.idx_num != i32::MIN {
-                out.push(b'-');
-            }
-            let mut i = v.idx_num;
-            // hipp's fts5 order flags (1 rank, 2 rowid, 4 DESC) are the
-            // pin's FTS5_BI_ORDER_RANK / _ROWID / _DESC (0x20, 0x40,
-            // 0x80).
             #[cfg(feature = "fts5")]
-            if v.tab.module == crate::vtab::Module::Fts5 {
-                i = (i & 7) << 5;
+            if !v.ors.is_empty() {
+                out.clear();
+                out.extend_from_slice(b"MULTI-INDEX OR");
+                return;
             }
-            let n = if hex {
-                u64::from(i as u32)
-            } else {
-                u64::from(i.unsigned_abs())
-            };
-            num(out, n, hex);
-            out.push(b':');
-            out.extend_from_slice(v.idx_str.as_slice());
+            vt_index(v.tab.module, v.idx_num, v.idx_str.as_slice(), out);
             return;
         }
         #[cfg(any(feature = "json", feature = "vtab"))]
@@ -2024,7 +2255,13 @@ impl<'a> Walk<'a> {
                 RExpr::InSub(_, p, _) => (p, true),
                 _ => continue,
             };
-            if skip.contains(&p.id) || (p.id != 0 && self.seen.iter().any(|x| *x == p.id)) {
+            #[cfg(feature = "planner")]
+            let again = p.id != 0 && p.uncorrelated && self.again.iter().any(|x| *x == p.id);
+            #[cfg(not(feature = "planner"))]
+            let again = false;
+            if !again
+                && (skip.contains(&p.id) || (p.id != 0 && self.seen.iter().any(|x| *x == p.id)))
+            {
                 continue;
             }
             self.seen.push(p.id);
@@ -2040,6 +2277,16 @@ impl<'a> Walk<'a> {
                 continue;
             }
             let mut d = AVec::new();
+            if again {
+                d.extend_from_slice(if list {
+                    b"REUSE LIST SUBQUERY "
+                } else {
+                    b"REUSE SUBQUERY "
+                });
+                num(&mut d, u64::from(n), false);
+                self.add(parent, &[d.as_slice()]);
+                continue;
+            }
             if !p.uncorrelated {
                 d.extend_from_slice(b"CORRELATED ");
             }
@@ -2175,14 +2422,26 @@ fn placeholder(name: &[u8]) -> SubSource {
     }
 }
 
+/// How many leading terms of `keys` rows sorted by `by` come in.
+#[cfg(feature = "window")]
+fn leading(
+    keys: &[(RExpr, crate::sql::SortOrder)],
+    by: &[(RExpr, crate::sql::SortOrder)],
+) -> usize {
+    keys.iter()
+        .zip(by.iter())
+        .take_while(|((a, x), (b, y))| {
+            x.desc == y.desc && x.nulls_first == y.nulls_first && crate::query::same_expr(a, b)
+        })
+        .count()
+}
+
 /// The window classes of `es` (v0.16, `window`): per class, whether
 /// it sorts (has PARTITION BY or ORDER BY terms).
 #[cfg(feature = "window")]
 fn win_classes(es: &[RExpr], out: &mut AVec<(usize, bool)>) {
     for e in es.iter() {
-        if let RExpr::Win(call, _) = e
-            && !call.copy
-        {
+        if let RExpr::Win(call, _) = e {
             let sorts = call.npart > 0 || !call.order.is_empty();
             match out
                 .as_mut_slice()
@@ -2357,31 +2616,18 @@ pub(super) fn describe<S: Storage>(
             returning,
             ..
         } => {
-            #[cfg(feature = "triggers")]
-            let complex = table(*root).is_some_and(|t| {
-                let n = handle_bytes(ca, t.name);
-                conn.catalog
-                    .triggers_on(ca, n)
-                    .any(|tr| tr.event == crate::sql::ast::TrigEvent::Delete)
-                    || super::trigger::foreign_fires(conn, n, crate::sql::ast::TrigEvent::Delete)
-            });
-            #[cfg(not(feature = "triggers"))]
-            let complex = false;
-            // (RETURNING is a trigger.)
-            let complex = complex || !returning.is_empty();
-            #[cfg(feature = "expr_index")]
-            let complex = complex || table(*root).is_some_and(|t| conn.fk_required(arena, t, None));
-            // With no WHERE and none of these the pin clears the B-trees
-            // whole: no loop.
-            if filter.is_none() && !complex {
+            // With no WHERE, trigger (RETURNING is one) or foreign key the
+            // pin clears the B-trees whole: no loop.
+            let programs = table(*root).is_some_and(|t| conn.delete_programs(arena, t));
+            if filter.is_none() && returning.is_empty() && !programs {
                 return;
             }
             // The pin deletes in one pass, reading whole rows, unless
-            // they or a WHERE subquery make it collect the rowids first.
+            // triggers, foreign keys or a WHERE subquery make it collect the rowids first.
             #[cfg(feature = "expr_index")]
             let access = access.as_deref().map(|a| {
                 let mut a = a.clone();
-                a.eqp.1 &= complex || filter.as_ref().is_some_and(crate::query::has_sub);
+                a.eqp.1 &= !a.one_pass;
                 a
             });
             w.write(
@@ -2734,6 +2980,17 @@ impl<S: Storage> Statement<'_, S> {
         #[cfg(feature = "attach")]
         if let Plan::Att(p) = &self.plan {
             let (db, t) = (p.db, text(p.sql.as_slice()));
+            // One whose table has TEMP triggers runs in main's place, and
+            // is explained there (v0.17, #96).
+            #[cfg(feature = "temp_triggers")]
+            if self.conn.att_crosses(db, p.sql.as_slice()).0 {
+                let mut lent = self.conn.lend_names(p.ext.as_slice())?;
+                let g = super::trigger::xdb::RotIn::new(self.conn, db);
+                let fut: core::pin::Pin<
+                    Box<dyn core::future::Future<Output = Result<EqpRows, S::Error>> + '_>,
+                > = Box::pin(collect_lent(&mut *g.0, &mut lent, t.as_slice()));
+                return fut.await;
+            }
             let mut lent = self.conn.lend_tabs(p.ext.as_slice(), false).await?;
             let Some((target, mut host)) = self.conn.apart(db, &lent) else {
                 return Err(Error::Schema {

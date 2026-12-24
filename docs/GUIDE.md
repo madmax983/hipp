@@ -44,7 +44,7 @@ choose a profile:
 | store and scan records, rowid lookups, transactions | *(none)*: the **tiny** profile | ≤ 128 KiB |
 | real SQL: WHERE, joins, aggregates, indexes, UPDATE / DELETE, views, parameters | `["full"]` | ≤ 512 KiB |
 | window functions, triggers, foreign keys, JSON, FTS5, WAL, date / time, ... | `["max"]` | ≤ 1 MiB |
-| SQLite's join planner and other optimisations | `["xl"]` | ≤ 1.25 MiB |
+| SQLite's join planner and other optimisations | `["xl"]` | ≤ 1.5 MiB |
 
 ```toml
 hipp = { git = "https://github.com/madmax983/hipp", default-features = false, features = ["full"] }
@@ -133,7 +133,7 @@ Sidecars are named as SQLite names them: `app.db-journal`, and with `wal`
 `app.db-wal`. `FileStorage::anonymous(memory)` is a private temporary file.
 `FileStorage::open_read_only(path)` opens an existing file for reading: a
 statement that writes to it fails with `SQLITE_READONLY` before it starts, and
-TEMP tables still work.
+TEMP tables still work. The files it attaches are read-only too.
 See [`examples/file_db.rs`](../examples/file_db.rs).
 
 ### Your own
@@ -276,6 +276,21 @@ db.create_window_function("product", 1, FunctionFlags::DETERMINISTIC, Product::d
 The [xl example](profiles/xl.md#application-defined-functions-functions)
 runs all of these.
 
+`create_collation` defines a collating sequence: how two strings compare,
+wherever a column or a `COLLATE` names it.
+
+```rust
+let number = |s: &[u8]| s.iter().filter(|c| c.is_ascii_digit())
+    .fold(0_u64, |n, c| n.saturating_mul(10).saturating_add(u64::from(c - b'0')));
+db.create_collation("by_number", move |a, b| number(a).cmp(&number(b)).then(a.cmp(b)))?;
+// SELECT tag FROM release ORDER BY tag COLLATE by_number     -- v9 before v10
+```
+
+The comparison gets UTF-8 and must be a total order that never changes,
+because an index keeps its rows in that order in the file. Define it again
+each time you open a file that uses it. Until then its tables are refused with
+"no such collation sequence".
+
 ## 5. Bound parameters
 
 Feature `params` (in `full` and up; it also works on top of tiny). Prepare
@@ -365,6 +380,33 @@ query, as in SQLite's defensive shell.
 `Schema { kind: ReadOnlyDatabase }`. `PRAGMA max_page_count` caps the file,
 and a write past the cap fails with `Schema { kind: DatabaseFull }`.
 
+### Sharing a database (feature `locking`)
+
+With `locking` (in `xl`, the default) any number of connections may open the
+same file, in one process or many, and SQLite may be among them. Open a second
+connection as you opened the first:
+
+```rust
+let mut db = Connection::open(FileStorage::open("app.db")?, Config::default()).await?;
+db.set_busy_timeout(5_000);   // or: PRAGMA busy_timeout = 5000
+```
+
+- One connection writes at a time, and a reader never sees half a commit.
+  When a lock is held elsewhere, `prepare` or `step` fails with
+  `Error::DatabaseBusy`. Nothing has happened then: `reset` and try again. A
+  `COMMIT` that fails so leaves its transaction open, so commit again.
+- `set_busy_timeout(ms)` waits first. `set_busy_handler(|tries| ...)` asks you
+  each time whether to go on. Each replaces the other.
+- A transaction that began with a read and then writes may find that another
+  connection got there first. Waiting cannot help, so it fails at once: roll
+  back and start over, or begin with `BEGIN IMMEDIATE`.
+- A statement holds its read lock until it is `Done`, reset or dropped. In
+  rollback mode that keeps writers from committing, so do not leave one
+  half-read.
+- `FileStorage` waits by sleeping, which blocks the thread. On an async runtime
+  implement [`Storage::busy_wait`](#10-implementing-storage) with its timer.
+- Without `locking`, or on storage without locks, open each file once.
+
 ## 7. Errors
 
 Every fallible call returns `Result<T, hipp::Error<E>>`, where `E` is your
@@ -416,13 +458,18 @@ sees the same thing:
   constraint failed: t.a`, `CHECK constraint failed: a > 0`, `table t
   already exists`), or `not an error` after a call that succeeded.
   `Statement::error_message()` is the same text while the statement
-  still borrows the connection. Where hipp does not know a name (a
-  schema qualifier it dropped, `main.t`), the message is the error's own
-  text, never another object's name.
+  still borrows the connection. With `error_text` (`xl`) every other error
+  reads as SQLite's too (`table t has 2 columns but 1 values were
+  supplied`, `no such table: main.t`, a trigger's `RAISE()` message).
+  Without it, where hipp does not know a name (a schema qualifier it
+  dropped, `main.t`), the message is the error's own text, never another
+  object's name.
 - `db.error_offset()` (`full` and up) is SQLite's `sqlite3_error_offset()`:
   the byte offset in the prepared SQL of a parse error's token, or of the
   function or column name `prepare` could not resolve (`no such
-  function: f`, `no such column: t.b`), else `None`.
+  function: f`, `no such column: t.b`), else `None`. With `error_text`
+  (`xl`) every error SQLite places has its offset, also in a statement
+  that runs on the TEMP or an attached database.
 - `e.message()`, and `Display` (`{e}`), are the error's own text: the
   errors carry no strings (they are plain values, in every profile), so
   where SQLite names an object they stop before the name (`no such
@@ -493,6 +540,9 @@ How memory works:
   shows the error). Bind large values as parameters, or raise the maximum.
 - **The page pool** holds `cache_pages` pages. A statement that needs more
   pages pinned at once than the pool holds fails with `CacheExhausted`.
+- **Index builds:** `CREATE INDEX` and `REINDEX` sort the index's entries in
+  memory: up to 64 MiB with `std`, else up to the statement arena's maximum.
+  A larger index takes more passes over the table, not more memory.
 - **Watching usage:** `db.arena_stats()` returns catalog / transaction high
   water marks, the pool size and the database's page count.
   `statement.arena_high_water()` gives the high-water mark of one statement.
@@ -501,7 +551,9 @@ How memory works:
   `max_expr_depth`, `max_parser_depth`, `max_nesting` (views / CTEs) and
   `max_trigger_depth`. The defaults fit a 2 MiB thread in a release build.
   `Config::stack_budget(bytes)` derives limits from the stack you have.
-  `depth_limits(expr, parser)` sets them directly.
+  `depth_limits(expr, parser)` sets them directly, and
+  `db.set_depth_limits(expr, parser, trigger)` changes them on an open
+  connection (feature `sql`).
 - `max_vtab_rows` (feature `vtab`) caps how many virtual-table rows a
   statement may hold in memory at once (so `generate_series(1)` cannot
   exhaust the heap).
@@ -574,7 +626,7 @@ pub trait Storage {
     async fn sync(&mut self) -> Result<(), Self::Error>;
     async fn sidecar(&mut self, kind: Sidecar) -> Result<Self::Sidecar, Self::Error>;
     // ...plus methods with defaults: file_name, log_beside, is_memory, read_only,
-    // open_attached, open_named, claim_wal / release_wal
+    // open_attached, open_named, claim_wal / release_wal, locks, busy_wait
 }
 
 pub trait SidecarFile {   // the -journal (and -wal / -shm with `wal`)
@@ -621,7 +673,13 @@ Optional methods worth knowing:
 - `open_named(name)`: a named sidecar, used for the super-journal of a
   multi-database commit.
 - `claim_wal` / `release_wal` (feature `wal`): refuse WAL mode when another
-  process holds the database.
+  process holds the database. Not used when `locks` gives some.
+- `locks()` (feature `locking`): byte-range locks (`FileLocks`) on the
+  database file, which let several connections share it. `SidecarFile::locks`
+  gives the same for the `-shm` file, and `sidecar(kind)` must then look at the
+  medium afresh every time. The default has none.
+- `busy_wait(ms)` (feature `locking`): wait before a held lock is tried again.
+  The default does not wait, so it fails at once.
 
 ## 11. Embedded (`no_std`) targets
 
@@ -677,6 +735,13 @@ let cfg = Config::default()
 - `Config::vacuum_into(writer)` (feature `sql`) is called with the target
   name and the finished image when `VACUUM INTO 'name'` runs. Under `std` the
   default writes a new file and refuses one that already holds data.
+- **Backup** (feature `sql`): `db.backup_image(b"main")` returns the bytes of
+  the database file as last committed, WAL included, and
+  `db.restore_image(b"main", bytes)` replaces a database with such an image in
+  one crash-safe transaction. The two connections may have different storage,
+  so this also moves a database between a file and memory. Both take an
+  attached name, and both fail with `Error::OperationInFlight` inside a
+  transaction.
 - **ATTACH** (feature `attach`): `db.set_attach_hook(|target| ...)` maps the
   name in `ATTACH 'name' AS x` (`AttachTarget::File(name)`, `Memory`,
   `Temporary`) to storage of the main database's type, or returns `None` for
@@ -700,7 +765,27 @@ let temp = db.temp_db();               // the TEMP database, once created (featu
 From SQL (feature `sql`): `sqlite_schema`, `PRAGMA table_info / index_list /
 index_info / index_xinfo / foreign_key_list / database_list / ...` and their
 table-valued forms (`SELECT * FROM pragma_table_info('t')`),
-`PRAGMA integrity_check`, and with `vtab` the `dbstat` table.
+`PRAGMA integrity_check`, and with `vtab` the `dbstat` table. With
+`pragma_tables` (in xl) those forms are ordinary table sources: `SELECT
+m.name, c.name FROM sqlite_schema m JOIN pragma_table_info(m.name) c`.
+
+### Files from an untrusted source
+
+A database file carries views, triggers, CHECKs and DEFAULTs that run when
+you use its tables. With `pragma_settings` (in xl), turn off trust in them
+before reading such a file:
+
+```rust
+db.set_trusted_schema(false);          // or PRAGMA trusted_schema = OFF
+```
+
+A schema object that then uses a function or virtual table SQLite does not
+mark innocuous fails with `SchemaKind::UnsafeFunction` ("unsafe use of
+median()") or `SchemaKind::UnsafeVirtualTable`. A function you define
+counts as innocuous when it is registered with
+`FunctionFlags::INNOCUOUS`. Your own statements and TEMP
+objects are not affected. The default is on, as in SQLite's library. The CLI
+turns it off, as SQLite's does.
 
 ## 14. Interoperating with SQLite
 
@@ -710,8 +795,9 @@ table-valued forms (`SELECT * FROM pragma_table_info('t')`),
 - hipp opens files SQLite writes, as far as the build's features cover the
   file's format ([§1](#1-add-the-dependency-and-choose-a-profile)).
 - A rollback journal hipp leaves behind is recovered by SQLite, and SQLite's
-  is recovered by hipp. With `wal`, the same holds for the `-wal` log, as long
-  as only one process has the database open.
+  is recovered by hipp. With `wal`, the same holds for the `-wal` log.
+- With `locking` both may have the file open at once
+  ([§6](#sharing-a-database-feature-locking)). Without it, only one may.
 - SQL behaves as on SQLite 3.54.1: the same answers, the same type affinity
   and collation rules, the same row order where SQLite defines one. Error
   values are hipp's own enum rather than SQLite's messages. The CLI prints

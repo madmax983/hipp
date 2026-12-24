@@ -114,5 +114,6 @@ an example instead of stopping at the first. That helps when you edit one.
   a panic. Avoid `unwrap()` / `expect()` in library code. Where one stays,
   the invariant it relies on should be evident from the code or a comment.
 - `unsafe` is confined to `arena` (and the no-op waker in
-  `storage::block_on`). `#![deny(unsafe_code)]` holds everywhere else.
+  `storage::block_on`), plus the three lock functions `oslock` declares
+  (ADR 0012; no `unsafe` block). `#![deny(unsafe_code)]` holds everywhere else.
 - Doc comments on public items.

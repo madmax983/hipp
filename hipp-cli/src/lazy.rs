@@ -30,16 +30,20 @@ pub struct LazyFile {
     /// `BEGIN IMMEDIATE; COMMIT;`, `PRAGMA incremental_vacuum`): the
     /// image reaches the file however it stands (v0.17 review fix).
     keep: std::cell::Cell<bool>,
+    /// Opened `--readonly`: a temporary database too, whose file is
+    /// not (v0.17, #65).
+    read_only: bool,
 }
 
 impl LazyFile {
-    pub fn new(fs: FileStorage) -> LazyFile {
+    pub fn new(fs: FileStorage, read_only: bool) -> LazyFile {
         let fresh = hipp::storage::block_on(fs.len()).is_ok_and(|n| n == 0);
         LazyFile {
             fs,
             pending: None,
             fresh,
             keep: std::cell::Cell::new(false),
+            read_only,
         }
     }
 
@@ -172,6 +176,14 @@ impl Storage for LazyFile {
         self.fs.file_name()
     }
 
+    fn locks(&self) -> Option<std::rc::Rc<dyn hipp::storage::FileLocks>> {
+        self.fs.locks()
+    }
+
+    async fn busy_wait(&self, ms: u32) -> bool {
+        self.fs.busy_wait(ms).await
+    }
+
     fn log_beside(&self) -> bool {
         self.fs.log_beside()
     }
@@ -184,12 +196,18 @@ impl Storage for LazyFile {
         self.fs.release_wal()
     }
 
+    fn read_only(&self) -> bool {
+        self.read_only || self.fs.read_only()
+    }
+
     fn is_memory(&self) -> bool {
         self.fs.is_memory()
     }
 
     fn open_attached(&self, target: AttachTarget<'_>) -> Option<LazyFile> {
-        self.fs.open_attached(target).map(LazyFile::new)
+        self.fs
+            .open_attached(target)
+            .map(|fs| LazyFile::new(fs, self.read_only()))
     }
 
     async fn open_named(&mut self, name: &[u8]) -> Result<Option<FileSidecar>, FileError> {

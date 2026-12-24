@@ -21,7 +21,8 @@
 
 use super::vtab::VtPlan;
 use super::*;
-use crate::fts5::aux::{AuxRow, AuxTab};
+use crate::error::{Nm, says};
+use crate::fts5::aux::{AuxRow, AuxTab, Slot};
 use crate::fts5::config::{Config, Content, Runtime};
 use crate::fts5::expr::Expr as FtExpr;
 use crate::fts5::{Detail, Hash, Op as FtOp, Store};
@@ -29,11 +30,11 @@ use crate::record::KeyOrder;
 use crate::vtab::{VTab, VtSrc};
 use alloc::rc::Rc;
 
-fn ft_err<E>(kind: SchemaKind) -> Error<E> {
+pub(super) fn ft_err<E>(kind: SchemaKind) -> Error<E> {
     Error::Schema { kind }
 }
 
-fn corrupt<E>() -> Error<E> {
+pub(super) fn corrupt<E>() -> Error<E> {
     ft_err(SchemaKind::VtabCorrupt)
 }
 
@@ -49,7 +50,7 @@ pub(super) struct FtState {
     nrows: u64,
     /// `nTotalRow` and `aTotalSize[]`, while loaded.
     totals: Option<(i64, AVec<i64>)>,
-    sp: usize,
+    pub(super) sp: usize,
     /// The pager's rollback count when the state began: a rollback
     /// since makes it stale.
     epoch: u64,
@@ -61,6 +62,10 @@ pub(super) struct FtState {
     /// `nContentlessDelete`.
     #[cfg(feature = "fts5_delete")]
     ncdel: u64,
+    /// An fts3 / fts4 table's pending terms (which has none of the
+    /// above but the name, depth and epoch).
+    #[cfg(feature = "fts4")]
+    pub(super) three: Option<Box<super::fts3::Ft3>>,
 }
 
 impl FtState {
@@ -78,6 +83,8 @@ impl FtState {
             pstruct: None,
             #[cfg(feature = "fts5_delete")]
             ncdel: 0,
+            #[cfg(feature = "fts4")]
+            three: None,
         }
     }
 
@@ -89,6 +96,10 @@ impl FtState {
         {
             self.pstruct = None;
             self.ncdel = 0;
+        }
+        #[cfg(feature = "fts4")]
+        if let Some(t) = self.three.as_deref_mut() {
+            t.clear();
         }
     }
 
@@ -165,7 +176,20 @@ pub(super) struct FtWrite {
     pub returning: AVec<RExpr>,
 }
 
-fn quote_sq(name: &[u8], out: &mut AVec<u8>) {
+impl FtWrite {
+    /// The column `PRAGMA count_changes` gives this write: none for
+    /// an UPDATE, which the pin does not count in a virtual table.
+    #[cfg(feature = "pragma_settings")]
+    pub(super) fn count_label(&self) -> Option<&'static str> {
+        match &self.kind {
+            FtKind::Insert { .. } => Some("rows inserted"),
+            FtKind::Change { sets: Some(_), .. } => None,
+            FtKind::Change { .. } => Some("rows deleted"),
+        }
+    }
+}
+
+pub(super) fn quote_sq(name: &[u8], out: &mut AVec<u8>) {
     out.push(b'\'');
     for b in name.iter() {
         if *b == b'\'' {
@@ -176,7 +200,7 @@ fn quote_sq(name: &[u8], out: &mut AVec<u8>) {
     out.push(b'\'');
 }
 
-fn quote_dq(name: &[u8], out: &mut AVec<u8>) {
+pub(super) fn quote_dq(name: &[u8], out: &mut AVec<u8>) {
     out.push(b'"');
     for b in name.iter() {
         if *b == b'"' {
@@ -187,7 +211,7 @@ fn quote_dq(name: &[u8], out: &mut AVec<u8>) {
     out.push(b'"');
 }
 
-fn binary_orders(n: usize) -> AVec<KeyOrder> {
+pub(super) fn binary_orders(n: usize) -> AVec<KeyOrder> {
     let mut o = AVec::new();
     for _ in 0..n {
         o.push(KeyOrder::default());
@@ -245,11 +269,15 @@ fn decode_totals(b: &[u8], ncol: usize) -> (i64, AVec<i64>) {
 
 /// Whether `e` is `rowid = <expr>` (the pin's one-pass UPDATE /
 /// DELETE, which opens no statement savepoint).
-fn rowid_eq(arena: &Arena, e: Option<&Expr>) -> bool {
+/// `docid`: an fts3 / fts4 table, whose rowid is its docid too.
+fn rowid_eq(arena: &Arena, e: Option<&Expr>, docid: bool) -> bool {
     let is_rowid = |x: &Expr| match x {
         Expr::Column { name, .. } => {
             let n = handle_bytes(arena, *name);
-            eq_ci(n, b"rowid") || eq_ci(n, b"oid") || eq_ci(n, b"_rowid_")
+            eq_ci(n, b"rowid")
+                || eq_ci(n, b"oid")
+                || eq_ci(n, b"_rowid_")
+                || (docid && eq_ci(n, b"docid"))
         }
         _ => false,
     };
@@ -273,8 +301,9 @@ fn rowid_eq(arena: &Arena, e: Option<&Expr>) -> bool {
 }
 
 /// One row of an fts5 write: the old rowid (a delete), and the new
-/// row (rowid, columns, the hidden command column, rank).
-type Work = (
+/// row (rowid, columns, the hidden command column, rank; of an fts3 /
+/// fts4 table the columns are all of the declared ones).
+pub(super) type Work = (
     Option<i64>,
     Option<(OwnedValue, AVec<OwnedValue>, OwnedValue, OwnedValue)>,
 );
@@ -290,9 +319,13 @@ impl<S: Storage> Connection<S> {
     ) -> Result<Plan, S::Error> {
         use crate::query::{ScopeGroup, has_agg, resolve_scoped};
         let ncol = tab.visible();
+        #[cfg(feature = "fts4")]
+        let three = tab.fts3.is_some();
+        #[cfg(not(feature = "fts4"))]
+        let three = false;
         let col_of = |n: &[u8]| -> Result<Target, S::Error> {
             if let Some(i) = tab.cols.iter().position(|c| eq_ci(c.name.as_slice(), n)) {
-                return Ok(if i < ncol {
+                return Ok(if i < ncol || three {
                     Target::Col(i)
                 } else if i == ncol {
                     Target::Cmd
@@ -303,7 +336,7 @@ impl<S: Storage> Connection<S> {
             if eq_ci(n, b"rowid") || eq_ci(n, b"oid") || eq_ci(n, b"_rowid_") {
                 return Ok(Target::Rowid);
             }
-            Err(ft_err(SchemaKind::UnknownColumn))
+            Err(no_such_col(arena, ast, name, n))
         };
         let mut ret = AVec::new();
         let (conflict, kind, multi) = match ast {
@@ -337,13 +370,20 @@ impl<S: Storage> Connection<S> {
                 let mut planner = self.sub_planner(arena);
                 for row in rows.iter() {
                     if row.len() != targets.len() && !(row.is_empty() && columns.is_none()) {
-                        return Err(ft_err(SchemaKind::ColumnCountMismatch));
+                        return Err(width_err!(
+                            arena,
+                            columns.is_some(),
+                            Qn(None, name),
+                            targets.len(),
+                            row.len(),
+                            rows.as_slice(),
+                        ));
                     }
                     let mut out = AVec::new();
                     for e in row.iter() {
                         let r = resolve_scoped::<S::Error>(e, arena, &cur, &[], &mut planner)?;
                         if has_agg(&r) {
-                            return Err(ft_err(SchemaKind::MisusedAggregate));
+                            return Err(agg_unsupported(arena, e, &[], false));
                         }
                         out.push(r);
                     }
@@ -353,7 +393,14 @@ impl<S: Storage> Connection<S> {
                     Some(s) => {
                         let p = self.plan_subquery(s, arena, &[])?;
                         if p.result_names.len() != targets.len() {
-                            return Err(ft_err(SchemaKind::ColumnCountMismatch));
+                            return Err(width_err!(
+                                arena,
+                                columns.is_some(),
+                                Qn(None, name),
+                                targets.len(),
+                                p.result_names.len(),
+                                &[] as &[AVec<crate::sql::Expr>],
+                            ));
                         }
                         Some(Box::new(p))
                     }
@@ -398,12 +445,28 @@ impl<S: Storage> Connection<S> {
                 let mut sets = AVec::new();
                 let mut extra = AVec::new();
                 extra.push(rowid_expr(arena)?);
+                // (An fts3 / fts4 row keeps its language id.)
+                #[cfg(feature = "fts4")]
+                if let Some(c) = tab.cols.as_slice().get(ncol + 2).filter(|_| three) {
+                    extra.push(Expr::Column {
+                        table: None,
+                        name: arena.alloc_copy_handle(c.name.as_slice())?,
+                        schema: None,
+                    });
+                }
                 for (c, e) in assignments.iter() {
                     sets.push(col_of(handle_bytes(arena, *c))?);
                     extra.push(e.clone());
                 }
-                let multi = !from.is_empty() || !rowid_eq(arena, filter.as_ref());
-                let sel = self.ft_change_select(arena, ast, *alias, filter.clone(), extra)?;
+                let multi = !from.is_empty() || !rowid_eq(arena, filter.as_ref(), three);
+                let sel = self.ft_change_select(
+                    arena,
+                    ast,
+                    *alias,
+                    filter.clone(),
+                    extra,
+                    1 + usize::from(three),
+                )?;
                 (
                     *conflict,
                     FtKind::Change {
@@ -421,8 +484,8 @@ impl<S: Storage> Connection<S> {
                 }
                 let mut extra = AVec::new();
                 extra.push(rowid_expr(arena)?);
-                let multi = !rowid_eq(arena, filter.as_ref());
-                let mut sel = self.ft_change_select(arena, ast, None, filter.clone(), extra)?;
+                let multi = !rowid_eq(arena, filter.as_ref(), three);
+                let mut sel = self.ft_change_select(arena, ast, None, filter.clone(), extra, 1)?;
                 // A DELETE reads only the rowid (the pin's xUpdate gets
                 // no old values).
                 if let Some(v) = sel
@@ -459,6 +522,7 @@ impl<S: Storage> Connection<S> {
         })))))
     }
 
+    /// (`own`: how many of `extra` are the table's own columns.)
     fn ft_change_select(
         &self,
         arena: &Arena,
@@ -466,6 +530,7 @@ impl<S: Storage> Connection<S> {
         alias: Option<crate::arena::ABytes>,
         filter: Option<Expr>,
         extra: AVec<Expr>,
+        own: usize,
     ) -> Result<crate::query::SubPlan, S::Error> {
         let (Ast::Update { table, .. } | Ast::Delete { table, .. }) = ast else {
             return Err(Error::Unsupported);
@@ -482,10 +547,10 @@ impl<S: Storage> Connection<S> {
             if let Some(it) = sel.items.as_mut_slice().first_mut() {
                 *it = SelectItem::TableStar(q);
             }
-            if let Some(SelectItem::Expr(Expr::Column { table: t, .. }, ..)) =
-                sel.items.as_mut_slice().get_mut(1)
-            {
-                *t = Some(q);
+            for it in sel.items.as_mut_slice().iter_mut().skip(1).take(own) {
+                if let SelectItem::Expr(Expr::Column { table: t, .. }, ..) = it {
+                    *t = Some(q);
+                }
             }
             let mut srcs = from.clone();
             for mut f in core::mem::take(&mut sel.from).into_iter() {
@@ -529,7 +594,7 @@ impl<S: Storage> Connection<S> {
     /// Take table `name`'s transaction state out of the connection
     /// (a fresh one at savepoint depth `sp` when it has none, or a
     /// stale one).
-    fn ft_take(&mut self, name: &[u8], detail: Detail, sp: usize) -> FtState {
+    pub(super) fn ft_take(&mut self, name: &[u8], detail: Detail, sp: usize) -> FtState {
         let epoch = self.pager.txn_gen;
         if let Some(i) = self.fts.iter().position(|s| eq_ci(s.name.as_slice(), name))
             && let Some(s) = self.fts.remove_at(i)
@@ -591,11 +656,15 @@ impl<S: Storage> Connection<S> {
     }
 
     /// Replace (or insert) row `k` of the rowid table at `root`.
-    async fn ft_put(&mut self, root: u32, k: i64, vals: &[Value<'_>]) -> Result<(), S::Error> {
+    pub(super) async fn ft_put(
+        &mut self,
+        root: u32,
+        k: i64,
+        vals: &[Value<'_>],
+    ) -> Result<(), S::Error> {
         let mut rec = AVec::new();
         encode_record(vals, &mut rec);
-        btree::btree_delete(&mut self.pager, root, k).await?;
-        btree::btree_insert(&mut self.pager, root, k, rec.as_slice()).await
+        btree::btree_replace(&mut self.pager, root, k, rec.as_slice()).await
     }
 
     /// Apply an index operation's writes, in order.
@@ -940,6 +1009,11 @@ impl<S: Storage> Connection<S> {
             if st.epoch != epoch {
                 continue;
             }
+            #[cfg(feature = "fts4")]
+            if let Some(three) = st.three.as_deref_mut() {
+                self.ft3_sync(st.name.as_slice(), three, true).await?;
+                continue;
+            }
             if let Some((t, rt)) = self.ft_resolve(st.name.clone().as_slice()).await? {
                 self.ft_sync(&t, &rt, &mut st).await?;
                 self.ft_leave(&st);
@@ -964,6 +1038,18 @@ impl<S: Storage> Connection<S> {
         let mut kept = AVec::new();
         for mut st in states.into_iter() {
             if st.epoch != epoch {
+                continue;
+            }
+            #[cfg(feature = "fts4")]
+            if let Some(three) = st.three.as_deref_mut() {
+                // (`INSERT INTO t(t) VALUES('flush')`.)
+                if three.dirty() {
+                    self.ft3_sync(st.name.as_slice(), three, false).await?;
+                    self.env.nested(1);
+                    self.env.last_rowid.set(0);
+                }
+                st.sp = level + 1;
+                kept.push(st);
                 continue;
             }
             if let Some((t, rt)) = self.ft_resolve(st.name.clone().as_slice()).await? {
@@ -992,6 +1078,12 @@ impl<S: Storage> Connection<S> {
         let mut kept = AVec::new();
         for mut st in states.into_iter() {
             if st.epoch != epoch {
+                continue;
+            }
+            #[cfg(feature = "fts4")]
+            if st.three.is_some() {
+                st.sp = level;
+                kept.push(st);
                 continue;
             }
             if level + 1 < st.sp {
@@ -1048,9 +1140,13 @@ impl<S: Storage> Connection<S> {
     /// `Fts5Config` is built afresh, so a rolled-back `secure-delete`
     /// setting the connection kept is gone (v0.17 review fix: hipp
     /// kept it and went on doing secure deletes).
-    #[cfg(feature = "fts5_delete")]
+    /// (And an fts3 / fts4 table's `automerge` setting is read again.)
+    #[cfg(any(feature = "fts5_delete", feature = "fts4"))]
     pub(super) fn fts5_schema_reset(&mut self) {
+        #[cfg(feature = "fts5_delete")]
         self.fts_sd.clear();
+        #[cfg(feature = "fts4")]
+        self.ft3_auto.clear();
     }
 
     /// Table `old` was renamed `new`: its pending terms follow it.
@@ -1071,10 +1167,16 @@ impl<S: Storage> Connection<S> {
                 r.0 = copy_vec(new);
             }
         }
+        #[cfg(feature = "fts4")]
+        for r in self.ft3_auto.as_mut_slice().iter_mut() {
+            if eq_ci(r.0.as_slice(), old) {
+                r.0 = copy_vec(new);
+            }
+        }
     }
 
     /// The pending terms of table `name` in this transaction, if any.
-    fn ft_pending(&self, name: &[u8]) -> Option<&FtState> {
+    pub(super) fn ft_pending(&self, name: &[u8]) -> Option<&FtState> {
         let epoch = self.pager.txn_gen;
         self.fts
             .iter()
@@ -1085,7 +1187,7 @@ impl<S: Storage> Connection<S> {
 /// `rowid op v` as the pin compares it (the rowid's INTEGER affinity
 /// applied to `v`; NULL is never true, text and blobs sort above
 /// numbers).
-fn rowid_cmp(r: i64, v: &OwnedValue, op: crate::vtab::Op) -> bool {
+pub(super) fn rowid_cmp(r: i64, v: &OwnedValue, op: crate::vtab::Op) -> bool {
     use crate::vtab::Op;
     use core::cmp::Ordering;
     let n = match v {
@@ -1123,7 +1225,7 @@ fn rowid_expr<E>(arena: &Arena) -> Result<Expr, E> {
 }
 
 /// The field `i` of a record as an owned value (NULL past its end).
-fn field<E>(payload: &[u8], i: usize) -> Result<OwnedValue, E> {
+pub(super) fn field<E>(payload: &[u8], i: usize) -> Result<OwnedValue, E> {
     let vals = crate::record::decode_record::<E>(payload, i + 1)?;
     Ok(vals
         .as_slice()
@@ -1138,7 +1240,7 @@ impl<S: Storage> Statement<'_, S> {
     /// successful ALTER TABLE or VACUUM (INTO too), or a rollback —
     /// ROLLBACK, ROLLBACK TO, a failure that ended the transaction —
     /// that moved the cookie back.
-    #[cfg(feature = "fts5_delete")]
+    #[cfg(any(feature = "fts5_delete", feature = "fts4"))]
     pub(super) fn reloads_schema(&self, ok: bool, was_txn: bool, ck0: u32) -> bool {
         use super::maint::Maint;
         let back = self.conn.pager.schema_cookie() != ck0;
@@ -1169,7 +1271,7 @@ impl<S: Storage> Statement<'_, S> {
     // -----------------------------------------------------------
 
     /// One shadow table: its schema row and empty root.
-    async fn ft_shadow(
+    pub(super) async fn ft_shadow(
         &mut self,
         name: &[u8],
         sfx: &[u8],
@@ -1200,12 +1302,18 @@ impl<S: Storage> Statement<'_, S> {
             Some(sql.as_slice()),
         )
         .await?;
+        // A CREATE TABLE statement of its own on the pin.
+        self.conn.pager.bump_schema_cookie();
         Ok(root)
     }
 
     /// xCreate: the shadow tables in the pin's order, the empty
     /// averages and structure records and the `version` row.
     pub(super) async fn fts5_create(&mut self, name: &[u8], tab: &VTab) -> Result<(), S::Error> {
+        #[cfg(feature = "fts4")]
+        if let Some(cfg) = &tab.fts3 {
+            return self.ft3_create(name, cfg).await;
+        }
         // Boxed: the statement and trigger futures that await this
         // (re-entered once per trigger level) stay small.
         Box::pin(self.fts5_create_impl(name, tab)).await
@@ -1277,6 +1385,13 @@ impl<S: Storage> Statement<'_, S> {
     /// The shadow tables xDestroy drops, in the pin's order.
     pub(super) fn fts5_shadows(tab: &VTab) -> AVec<&'static [u8]> {
         let mut v: AVec<&'static [u8]> = AVec::new();
+        #[cfg(feature = "fts4")]
+        if let Some(cfg) = &tab.fts3 {
+            v.extend_from_slice(&crate::vtab::FTS3_SHADOWS);
+            if cfg.content.is_some() {
+                v.pop();
+            }
+        }
         if let Some(cfg) = tab.fts.as_deref() {
             v.push(b"_data");
             v.push(b"_idx");
@@ -1293,6 +1408,8 @@ impl<S: Storage> Statement<'_, S> {
 
     /// A dropped table's pending terms go with it.
     pub(super) fn fts5_forget(&mut self, name: &[u8]) {
+        #[cfg(feature = "fts4")]
+        self.conn.ft3_auto_forget(name);
         if let Some(i) = self
             .conn
             .fts
@@ -1330,6 +1447,18 @@ impl<S: Storage> Statement<'_, S> {
     /// multi-row INSERT / UPDATE of a table with constraints.
     pub(super) fn fts_journal(&self) -> bool {
         let arena = &self.arena;
+        let ca = &self.conn.catalog_arena;
+        #[cfg(feature = "fts4")]
+        let three = match &self.ast {
+            Ast::Update { table, .. } | Ast::Delete { table, .. } => self
+                .conn
+                .catalog
+                .find_vtab(ca, handle_bytes(arena, *table))
+                .is_some_and(|v| v.tab.as_ref().is_ok_and(|t| t.fts3.is_some())),
+            _ => false,
+        };
+        #[cfg(not(feature = "fts4"))]
+        let three = false;
         let (table, multi, kind) = match &self.ast {
             Ast::Insert {
                 table,
@@ -1344,19 +1473,20 @@ impl<S: Storage> Statement<'_, S> {
                 ..
             } => (
                 *table,
-                !from.is_empty() || !rowid_eq(arena, filter.as_ref()),
+                !from.is_empty() || !rowid_eq(arena, filter.as_ref(), three),
                 1,
             ),
-            Ast::Delete { table, filter, .. } => (*table, !rowid_eq(arena, filter.as_ref()), 2),
-            _ => return false,
+            Ast::Delete { table, filter, .. } => {
+                (*table, !rowid_eq(arena, filter.as_ref(), three), 2)
+            }
+            _ => return self.ddl_journal(),
         };
         let name = handle_bytes(arena, table);
-        let ca = &self.conn.catalog_arena;
         if self
             .conn
             .catalog
             .find_vtab(ca, name)
-            .is_some_and(|v| v.tab.as_ref().is_ok_and(|t| t.fts.is_some()))
+            .is_some_and(|v| v.tab.as_ref().is_ok_and(VTab::is_fts))
         {
             return multi;
         }
@@ -1370,8 +1500,54 @@ impl<S: Storage> Statement<'_, S> {
         let may_abort = t.rowid_alias.is_some()
             || t.columns.iter().any(|c| c.not_null)
             || !t.checks.is_empty()
-            || self.conn.catalog.indexes_for(ca, name).next().is_some();
+            || self.conn.catalog.indexes_for(ca, name).any(|i| i.unique);
         multi && may_abort && kind != 2
+    }
+
+    /// `fts_journal` for a schema change (and REINDEX and ANALYZE):
+    /// the pin writes several rows for each that does anything, but
+    /// for a trigger's or DROP VIEW (v0.17 fix, #62: none flushed the
+    /// pending terms).
+    fn ddl_journal(&self) -> bool {
+        let taken = |h: crate::arena::ABytes| {
+            self.conn
+                .catalog
+                .taken(&self.conn.catalog_arena, handle_bytes(&self.arena, h))
+                .is_some()
+        };
+        match &self.ast {
+            Ast::CreateTable {
+                name,
+                if_not_exists,
+                ..
+            }
+            | Ast::CreateVirtual {
+                name,
+                if_not_exists,
+                ..
+            }
+            | Ast::CreateView {
+                name,
+                if_not_exists,
+                ..
+            } => !(*if_not_exists && taken(*name)),
+            #[cfg(feature = "indexes")]
+            Ast::CreateIndex {
+                name,
+                if_not_exists,
+                ..
+            } => !(*if_not_exists && taken(*name)),
+            #[cfg(feature = "indexes")]
+            Ast::DropIndex { name, .. } => taken(*name),
+            Ast::DropTable { name, .. } => taken(*name),
+            Ast::AlterAddColumn { .. }
+            | Ast::AlterRename { .. }
+            | Ast::AlterRenameColumn { .. }
+            | Ast::AlterDropColumn { .. }
+            | Ast::Reindex { .. }
+            | Ast::Analyze { .. } => true,
+            _ => false,
+        }
     }
 
     // -----------------------------------------------------------
@@ -1379,7 +1555,7 @@ impl<S: Storage> Statement<'_, S> {
     // -----------------------------------------------------------
 
     /// Run SQL text `sql` (a SELECT) and return its rows.
-    async fn ft_sql(&mut self, sql: &[u8]) -> Result<AVec<AVec<OwnedValue>>, S::Error> {
+    pub(super) async fn ft_sql(&mut self, sql: &[u8]) -> Result<AVec<AVec<OwnedValue>>, S::Error> {
         let arena = Arena::new(crate::error::Scope::Statement, 0, 1 << 20)
             .with_functions(&self.conn.env.notes);
         let ast = crate::sql::parse::<S::Error>(sql, &arena, self.conn.lim())?;
@@ -1725,7 +1901,11 @@ impl<S: Storage> Statement<'_, S> {
                 .await?
                 .is_some()
             {
-                return Err(ft_err(SchemaKind::UniqueViolation));
+                return Err(says!(
+                    self.conn.env.notes,
+                    UniqueViolation,
+                    "constraint failed"
+                ));
             }
             let mut v = AVec::new();
             v.push(Value::Null);
@@ -1770,7 +1950,7 @@ impl<S: Storage> Statement<'_, S> {
     /// xUpdate (an integral REAL or numeric text becomes an integer;
     /// v0.16 review fix: `7.0` was refused), then
     /// [`Self::ft_rowid_value`].
-    fn ft_insert_rowid(v: &OwnedValue) -> Result<OwnedValue, S::Error> {
+    pub(super) fn ft_insert_rowid(v: &OwnedValue) -> Result<OwnedValue, S::Error> {
         let n = match v {
             OwnedValue::Text(b) => crate::record::text_to_number(b.as_slice()).unwrap_or(v.clone()),
             _ => v.clone(),
@@ -1811,6 +1991,14 @@ impl<S: Storage> Statement<'_, S> {
             w.multi,
             w.returning.clone(),
         );
+        #[cfg(feature = "fts4")]
+        if let Some(cfg) = &tab.fts3 {
+            let ncol = cfg.cols.len();
+            let work = self.ft_work(kind, ncol, ncol + 3).await?;
+            return self
+                .ft3_exec(name.as_slice(), cfg, work, conflict, multi, ret.as_slice())
+                .await;
+        }
         let cfg = tab.fts.as_deref().ok_or(corrupt())?.clone();
         let ncol = cfg.cols.len();
         // An UPDATE's indexed columns: how many it sets and leaves.
@@ -1833,91 +2021,7 @@ impl<S: Storage> Statement<'_, S> {
             }
             _ => (0, 0),
         };
-        // (old rowid, new row: rowid, columns, command, rank).
-        let mut work: AVec<Work> = AVec::new();
-        let empty = RowData::empty();
-        match kind {
-            FtKind::Insert {
-                targets,
-                rows,
-                select,
-            } => {
-                let mut vrows: AVec<AVec<OwnedValue>> = AVec::new();
-                if let Some(sel) = select {
-                    vrows = self.exec_subplan(&sel, &empty).await?;
-                } else {
-                    for r in rows.iter() {
-                        let mut out = AVec::new();
-                        for e in r.iter() {
-                            out.push(self.eval_row_sub(e, &empty).await?);
-                        }
-                        vrows.push(out);
-                    }
-                }
-                for r in vrows.iter() {
-                    let mut cols: AVec<OwnedValue> = (0..ncol).map(|_| OwnedValue::Null).collect();
-                    let (mut rid, mut cmd, mut rank) =
-                        (OwnedValue::Null, OwnedValue::Null, OwnedValue::Null);
-                    for (tg, v) in targets.iter().zip(r.iter()) {
-                        match tg {
-                            Target::Col(c) => {
-                                if let Some(s) = cols.as_mut_slice().get_mut(*c) {
-                                    *s = v.clone();
-                                }
-                            }
-                            Target::Rowid => rid = v.clone(),
-                            Target::Cmd => cmd = v.clone(),
-                            Target::Rank => rank = v.clone(),
-                        }
-                    }
-                    work.push((None, Some((rid, cols, cmd, rank))));
-                }
-            }
-            FtKind::Change { select, sets } => {
-                let rows = self.exec_subplan(&select, &empty).await?;
-                // (UPDATE ... FROM: a row the join repeats is updated
-                // once per match, the last winning, as on the pin.)
-                for r in rows.iter() {
-                    let old = r.as_slice().get(ncol).map(crate::func::int64_value);
-                    let new = match &sets {
-                        None => None,
-                        Some(sets) => {
-                            let mut cols = AVec::new();
-                            for v in r.iter().take(ncol) {
-                                cols.push(v.clone());
-                            }
-                            let mut rid = OwnedValue::Integer(old.unwrap_or(0));
-                            for (k, tg) in sets.iter().enumerate() {
-                                let Some(v) = r.as_slice().get(ncol + 1 + k) else {
-                                    continue;
-                                };
-                                match tg {
-                                    Target::Col(c) => {
-                                        if let Some(s) = cols.as_mut_slice().get_mut(*c) {
-                                            *s = v.clone();
-                                        }
-                                    }
-                                    Target::Rowid => rid = v.clone(),
-                                    _ => {}
-                                }
-                            }
-                            Some((rid, cols, OwnedValue::Null, OwnedValue::Null))
-                        }
-                    };
-                    work.push((old, new));
-                }
-                if sets.is_none() {
-                    crate::arena::sort_by(work.as_mut_slice(), &mut |a, b| a.0.cmp(&b.0));
-                    let mut kept: AVec<Work> = AVec::new();
-                    for w in work.iter() {
-                        if kept.as_slice().last().is_none_or(|k| k.0 != w.0) {
-                            kept.push(w.clone());
-                        }
-                    }
-                    work = kept;
-                }
-            }
-        }
+        let work = self.ft_work(kind, ncol, ncol).await?;
         let t = self.conn.ft_tab(name.as_slice(), &cfg)?;
         let rt = self.conn.ft_runtime(&t).await?;
         let explicit = self.conn.explicit_txn;
@@ -1986,6 +2090,115 @@ impl<S: Storage> Statement<'_, S> {
         }
     }
 
+    /// The rows of a write of a table of `ncol` columns (`all`: with
+    /// the hidden ones, which an fts3 / fts4 row has).
+    async fn ft_work(
+        &mut self,
+        kind: FtKind,
+        ncol: usize,
+        all: usize,
+    ) -> Result<AVec<Work>, S::Error> {
+        // (old rowid, new row: rowid, columns, command, rank).
+        let mut work: AVec<Work> = AVec::new();
+        let empty = RowData::empty();
+        match kind {
+            FtKind::Insert {
+                targets,
+                rows,
+                select,
+            } => {
+                let mut vrows: AVec<AVec<OwnedValue>> = AVec::new();
+                if let Some(sel) = select {
+                    vrows = self.exec_subplan(&sel, &empty).await?;
+                } else {
+                    for r in rows.iter() {
+                        let mut out = AVec::new();
+                        for e in r.iter() {
+                            out.push(self.eval_row_sub(e, &empty).await?);
+                        }
+                        vrows.push(out);
+                    }
+                }
+                for r in vrows.iter() {
+                    let mut cols: AVec<OwnedValue> = (0..all).map(|_| OwnedValue::Null).collect();
+                    let (mut rid, mut cmd, mut rank) =
+                        (OwnedValue::Null, OwnedValue::Null, OwnedValue::Null);
+                    for (tg, v) in targets.iter().zip(r.iter()) {
+                        match tg {
+                            Target::Col(c) => {
+                                if let Some(s) = cols.as_mut_slice().get_mut(*c) {
+                                    *s = v.clone();
+                                }
+                            }
+                            Target::Rowid => rid = v.clone(),
+                            Target::Cmd => cmd = v.clone(),
+                            Target::Rank => rank = v.clone(),
+                        }
+                    }
+                    work.push((None, Some((rid, cols, cmd, rank))));
+                }
+            }
+            FtKind::Change { select, sets } => {
+                let rows = self.exec_subplan(&select, &empty).await?;
+                // (UPDATE ... FROM: a row the join repeats is updated
+                // once per match, the last winning, as on the pin.)
+                for r in rows.iter() {
+                    let old = r.as_slice().get(ncol).map(crate::func::int64_value);
+                    let new = match &sets {
+                        None => None,
+                        Some(sets) => {
+                            let mut cols = AVec::new();
+                            for v in r.iter().take(ncol) {
+                                cols.push(v.clone());
+                            }
+                            let mut rid = OwnedValue::Integer(old.unwrap_or(0));
+                            // An fts3 / fts4 table's hidden columns: the
+                            // table's (NULL), docid and language id.
+                            let own = usize::from(all > ncol);
+                            if own > 0 {
+                                cols.push(OwnedValue::Null);
+                                cols.push(rid.clone());
+                                cols.push(
+                                    r.as_slice()
+                                        .get(ncol + 1)
+                                        .cloned()
+                                        .unwrap_or(OwnedValue::Null),
+                                );
+                            }
+                            for (k, tg) in sets.iter().enumerate() {
+                                let Some(v) = r.as_slice().get(ncol + 1 + own + k) else {
+                                    continue;
+                                };
+                                match tg {
+                                    Target::Col(c) => {
+                                        if let Some(s) = cols.as_mut_slice().get_mut(*c) {
+                                            *s = v.clone();
+                                        }
+                                    }
+                                    Target::Rowid => rid = v.clone(),
+                                    _ => {}
+                                }
+                            }
+                            Some((rid, cols, OwnedValue::Null, OwnedValue::Null))
+                        }
+                    };
+                    work.push((old, new));
+                }
+                if sets.is_none() {
+                    crate::arena::sort_by(work.as_mut_slice(), &mut |a, b| a.0.cmp(&b.0));
+                    let mut kept: AVec<Work> = AVec::new();
+                    for w in work.iter() {
+                        if kept.as_slice().last().is_none_or(|k| k.0 != w.0) {
+                            kept.push(w.clone());
+                        }
+                    }
+                    work = kept;
+                }
+            }
+        }
+        Ok(work)
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn ft_write_rows(
         &mut self,
@@ -2050,7 +2263,7 @@ impl<S: Storage> Statement<'_, S> {
                 }
                 (Some(o), None) => {
                     if contentless && !cfg.contentless_delete {
-                        return Err(ft_err(SchemaKind::Fts5Contentless));
+                        return Err(self.contentless("DELETE from", t));
                     }
                     self.ft_delete(t, &rt, st, o, None).await?;
                     self.conn.env.note_change();
@@ -2075,7 +2288,7 @@ impl<S: Storage> Statement<'_, S> {
                 (Some(o), Some((rid, vals, _, _))) => {
                     #[cfg(not(feature = "fts5_delete"))]
                     if contentless {
-                        return Err(ft_err(SchemaKind::Fts5Contentless));
+                        return Err(self.contentless("UPDATE", t));
                     }
                     #[cfg(feature = "fts5_delete")]
                     if contentless {
@@ -2100,7 +2313,7 @@ impl<S: Storage> Statement<'_, S> {
                             continue;
                         }
                         if !cfg.contentless_delete {
-                            return Err(ft_err(SchemaKind::Fts5Contentless));
+                            return Err(self.contentless("UPDATE", t));
                         }
                         if unset > 0 {
                             return Err(ft_err(SchemaKind::Fts5ContentlessSubset));
@@ -2161,6 +2374,17 @@ impl<S: Storage> Statement<'_, S> {
         o: i64,
     ) -> Result<(), S::Error> {
         self.ft_delete(t, rt, st, o, None).await
+    }
+
+    /// A write (`what`) contentless table `t` does not take.
+    #[inline(always)]
+    fn contentless(&self, what: &str, t: &Tab) -> Error<S::Error> {
+        says!(
+            self.conn.env.notes,
+            Fts5Contentless,
+            "cannot {what} contentless fts5 table: {}",
+            Nm(t.name.as_slice())
+        )
     }
 
     /// `fts5SpecialInsert`.
@@ -2478,7 +2702,19 @@ impl<S: Storage> Statement<'_, S> {
             one.ors.clear();
             one.idx_num = *num;
             one.idx_str = st.clone();
-            for (r, id) in self.fts5_rows(&one, argv.as_slice(), None).await? {
+            #[cfg(feature = "fts4")]
+            let rows = if vt.tab.fts3.is_some() {
+                let (rows, e) = self.ft3_filter(&one, argv.as_slice(), None).await?;
+                if let Some(e) = e {
+                    return Err(e);
+                }
+                rows
+            } else {
+                self.fts5_rows(&one, argv.as_slice(), None).await?
+            };
+            #[cfg(not(feature = "fts4"))]
+            let rows = self.fts5_rows(&one, argv.as_slice(), None).await?;
+            for (r, id) in rows {
                 let Some(i) = id else {
                     continue;
                 };
@@ -2529,10 +2765,31 @@ impl<S: Storage> Statement<'_, S> {
                     }
                     let q = crate::fts5::aux::text_of(&v).unwrap_or_default();
                     if q.as_slice().first() == Some(&b'*') {
+                        #[cfg(feature = "error_text")]
+                        {
+                            let z = q.as_slice().get(1..).unwrap_or_default();
+                            let z = z.trim_ascii_start();
+                            let n = z.iter().position(|c| *c == b' ').unwrap_or(z.len());
+                            self.conn.env.notes.say(
+                                crate::error::Key::Unsupported,
+                                None,
+                                format_args!(
+                                    "unknown special query: {}",
+                                    Nm(z.get(..n).unwrap_or_default())
+                                ),
+                            );
+                        }
                         return Err(Error::Unsupported);
                     }
                     let e = FtExpr::parse(q.as_slice(), &cfg, (col < ncol).then_some(col))
-                        .map_err(|e| ft_err(expr_kind(e)))?;
+                        .map_err(|e| {
+                            let kind = expr_kind(e);
+                            #[cfg(feature = "error_text")]
+                            FtExpr::fault(q.as_slice(), &cfg, &|text| {
+                                self.conn.env.notes.say(kind.into(), None, text);
+                            });
+                            ft_err(kind)
+                        })?;
                     expr = Some(match expr.take() {
                         Some(x) => x.and(e),
                         None => e,
@@ -2665,14 +2922,14 @@ impl<S: Storage> Statement<'_, S> {
                 row.push(OwnedValue::Integer((base + n) as i64));
                 row.push(OwnedValue::Null);
                 if let Ok(mut r) = self.conn.env.fts_rows.try_borrow_mut() {
-                    r.push(AuxRow {
+                    r.push(Slot::Five(AuxRow {
                         tab: tab.clone(),
                         phrases: AVec::new(),
                         texts: vals,
                         sizes: None,
                         missing: false,
                         nosize: false,
-                    });
+                    }));
                 }
                 out.push((row, Some(id)));
             }
@@ -2848,7 +3105,7 @@ impl<S: Storage> Statement<'_, S> {
                     .fts_rows
                     .try_borrow_mut()
                     .map_err(|_| corrupt())?;
-                fr.push(aux);
+                fr.push(Slot::Five(aux));
                 fr.len() - 1
             };
             let mut row = vals;
@@ -2908,7 +3165,12 @@ impl<S: Storage> Statement<'_, S> {
         let (name, args) = crate::fts5::config::parse_rank(text.as_slice())
             .ok_or(ft_err(SchemaKind::Fts5Command))?;
         if !eq_ci(name.as_slice(), b"bm25") {
-            return Err(ft_err(SchemaKind::UnknownFunction));
+            return Err(says!(
+                self.conn.env.notes,
+                UnknownFunction,
+                "no such function: {}",
+                Nm(name.as_slice())
+            ));
         }
         if args.iter().all(|b| b.is_ascii_whitespace()) {
             return Ok(w);
@@ -2950,7 +3212,12 @@ impl<S: Storage> Statement<'_, S> {
             .and_then(|v| v.tab.as_ref().ok())
             .and_then(|t| t.fts.as_deref().cloned());
         let Some(cfg) = found else {
-            return Err(ft_err(SchemaKind::UnknownTable));
+            return Err(says!(
+                self.conn.env.notes,
+                UnknownTable,
+                "no such fts5 table: main.{}",
+                Nm(table.as_slice())
+            ));
         };
         let t = self.conn.ft_tab(table.as_slice(), &cfg)?;
         // An fts5vocab cursor flushes the table (sqlite3Fts5FlushToDisk).
@@ -3082,9 +3349,9 @@ impl<S: Storage> Statement<'_, S> {
 fn expr_kind(e: crate::fts5::expr::ExprErr) -> SchemaKind {
     use crate::fts5::expr::ExprErr;
     match e {
-        ExprErr::Syntax => SchemaKind::Fts5Syntax,
+        ExprErr::Syntax | ExprErr::Integer => SchemaKind::Fts5Syntax,
         ExprErr::NoColumn => SchemaKind::Fts5NoColumn,
-        ExprErr::ColumnQuery | ExprErr::PhraseQuery | ExprErr::TooDeep => {
+        ExprErr::ColumnQuery | ExprErr::PhraseQuery | ExprErr::NearQuery | ExprErr::TooDeep => {
             SchemaKind::Fts5Unsupported
         }
     }

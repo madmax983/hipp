@@ -1,13 +1,18 @@
-"""Answer cases.txt with SQLite 3.54.1, for tests/functions_user_v17.rs.
+"""Answer cases.txt with SQLite 3.54.1, for tests/functions_user_v17.rs
+and tests/collations_user_v17.rs.
 
 usage: python3 -I pin.py cases.txt > expected.txt    (needs apsw==3.54.1.0)
 
-cases.txt, one directive a line:
+The cases files hold one directive a line:
   # name          a new database, with no function defined
   + kind name n flags   define: kind s (scalar), i (identity), c (counter),
                   e (fails), a (aggregate), w (window), j (JSON subtype);
                   flags any of D(eterministic) O (directonly) I(nnocuous) -
   - name n        remove
+  < name order    define a collation: order rev (backwards), len (by
+                  length), fold (as ASCII lower case) or num (as numbers)
+  > name          remove one
+  ~               open a copy of the file, with nothing defined
   anything else   one SQL statement
 The answer repeats each line and adds `= row` lines or `! code message`.
 """
@@ -78,6 +83,17 @@ def define(db, kind, name, n, flags):
         db.create_scalar_function(name, body, n, flags=fl)
 
 
+def by(key):
+    return lambda a, b: (key(a) > key(b)) - (key(a) < key(b))
+
+
+ORDERS = {
+    "rev": lambda a, b: by(lambda s: s.encode())(b, a),
+    "len": by(len),
+    "fold": by(lambda s: s.encode().lower()),
+    "num": by(lambda s: int("0" + "".join(c for c in s if c in "0123456789"))),
+}
+
 db = None
 for line in open(sys.argv[1], encoding="utf-8"):
     line = line.rstrip("\n")
@@ -87,6 +103,15 @@ for line in open(sys.argv[1], encoding="utf-8"):
     head, _, rest = line.partition(" ")
     if head == "#":
         db = apsw.Connection(":memory:")
+    elif head == "<":
+        name, order = rest.split()
+        db.create_collation(name, ORDERS[order])
+    elif head == ">":
+        db.create_collation(rest, None)
+    elif head == "~":
+        image = db.serialize("main")
+        db = apsw.Connection(":memory:")
+        db.deserialize("main", image)
     elif head == "+":
         define(db, *rest.split())
     elif head == "-":

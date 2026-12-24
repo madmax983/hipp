@@ -23,8 +23,9 @@
 //! - a TEMP view may read main tables: a statement reading such
 //!   views (and no temp table) runs on main with the views written
 //!   in as common table expressions (`inline_temp_views`); an ALTER
-//!   TABLE of a main table such a view reads is refused (the pin
-//!   rewrites the view);
+//!   TABLE of a main table such a view reads rewrites the view
+//!   (v0.17, `temp_triggers`: `alter::texts`), and is refused
+//!   without that leaf;
 //! - (v0.16 honest-gap sweep) a statement of the main database may
 //!   read temp tables (`plan_temp_source`: an unqualified name is
 //!   temp first), and a temp INSERT ... SELECT / CREATE TABLE ... AS
@@ -48,6 +49,9 @@
 
 use super::*;
 use crate::arena::ABytes;
+#[cfg(feature = "triggers")]
+use crate::error::Nm;
+use crate::error::{Qn, says};
 use crate::sql::lexer::{Tok, Token};
 use crate::storage::{MemError, MemStorage};
 
@@ -89,6 +93,14 @@ pub(super) struct TempFeed {
     /// A CREATE TABLE ... AS's FLEXNUM columns (`rules::flex_col`):
     /// a REAL goes in as it is (v0.17).
     flex: AVec<bool>,
+}
+
+#[cfg(feature = "temp_triggers")]
+impl TempFeed {
+    /// The feed of a CREATE TABLE ... AS.
+    pub(super) fn creates(&self) -> bool {
+        self.create.is_some()
+    }
 }
 
 /// The temp database's errors under the connection's storage type
@@ -210,6 +222,8 @@ fn core_names(s: &SelectStmt, out: &mut AVec<(ABytes, Kind)>, ctes: &mut AVec<Ct
             SelectItem::Expr(e, _, _) => expr_names(e, out, ctes),
             SelectItem::TableStar(h) => out.push((*h, Kind::Qual)),
             SelectItem::Star => {}
+            #[cfg(feature = "nested_from")]
+            SelectItem::Nested => {}
         }
     }
     for e in s
@@ -329,6 +343,8 @@ fn returning_names(items: &[SelectItem], out: &mut AVec<(ABytes, Kind)>, ctes: &
             SelectItem::Expr(e, _, _) => expr_names(e, out, ctes),
             SelectItem::TableStar(h) => out.push((*h, Kind::Qual)),
             SelectItem::Star => {}
+            #[cfg(feature = "nested_from")]
+            SelectItem::Nested => {}
         }
     }
 }
@@ -450,7 +466,7 @@ pub(super) fn tok_index(toks: &[Token], h: ABytes) -> Option<usize> {
 
 /// The schema qualifier written before token `i`: `Some(true)` for
 /// `temp.`, `Some(false)` for `main.`.
-fn qualifier(toks: &[Token], i: usize, arena: &Arena) -> Option<bool> {
+pub(super) fn qualifier(toks: &[Token], i: usize, arena: &Arena) -> Option<bool> {
     let dot = i.checked_sub(1)?;
     if toks.get(dot)?.tok != Tok::Dot {
         return None;
@@ -530,7 +546,7 @@ pub(super) fn token_end(src: &[u8], a: usize) -> usize {
 /// `n` names the eponymous virtual table that reads main's file
 /// (`dbstat`; v0.17 review fix). The temp database computes
 /// `generate_series` itself (`plan_vtab_source`).
-fn eponymous(n: &[u8]) -> bool {
+pub(super) fn eponymous(n: &[u8]) -> bool {
     cfg!(feature = "vtab") && eq_ci(n, b"dbstat")
 }
 
@@ -541,6 +557,13 @@ fn eponymous(n: &[u8]) -> bool {
 pub(super) fn ic_fn(n: &[u8]) -> bool {
     cfg!(all(feature = "vtab", feature = "attach"))
         && (eq_ci(n, b"pragma_integrity_check") || eq_ci(n, b"pragma_quick_check"))
+}
+
+/// `n` names a `pragma_*` function main runs for every database (leaf
+/// `pragma_tables`: `Statement::pragma_tvf` runs the PRAGMA there, which
+/// finds its object as the pin does).
+pub(super) fn prag_fn(n: &[u8]) -> bool {
+    cfg!(feature = "pragma_tables") && n.get(..7).is_some_and(|p| eq_ci(p, b"pragma_"))
 }
 
 /// A CREATE VIEW's text (tokens `t`, the view's name `vh`) as `name
@@ -566,46 +589,32 @@ pub(super) fn view_head(t: &[Token], vh: ABytes, arena: &Arena) -> Option<(usize
     ))
 }
 
-/// Each body statement's write target qualifier (`main` of `INSERT
-/// INTO main.t`; `None` for an unqualified target or a SELECT) of a
-/// parsed CREATE TRIGGER (v0.17, #57).
-#[cfg(feature = "temp_triggers")]
-fn step_targets<'a>(
-    t: &[Token],
-    ct: &crate::sql::ast::CreateTrigger,
-    arena: &'a Arena,
-) -> AVec<Option<&'a [u8]>> {
-    let word = |i: usize, w: &[u8]| matches!(t.get(i).map(|x| x.tok), Some(Tok::Ident(h, false)) if eq_ci(handle_bytes(arena, h), w));
-    let mut out = AVec::new();
-    for (a, _) in ct.steps.iter() {
-        let Some(k) = t.iter().position(|x| x.offset == *a) else {
-            continue;
-        };
-        if ![&b"INSERT"[..], b"REPLACE", b"UPDATE", b"DELETE"]
-            .iter()
-            .any(|w| word(k, w))
-        {
-            out.push(None);
-            continue;
-        }
-        let mut i = k + 1;
-        if word(i, b"OR") {
-            i += 2;
-        }
-        if word(i, b"INTO") || word(i, b"FROM") {
-            i += 1;
-        }
-        let q = match (t.get(i).map(|x| x.tok), t.get(i + 1).map(|x| x.tok)) {
-            (Some(Tok::Ident(h, _)), Some(Tok::Dot)) => Some(handle_bytes(arena, h)),
-            _ => None,
-        };
-        out.push(q);
-    }
-    out
-}
-
 pub(super) fn is_temp_schema_name(n: &[u8]) -> bool {
     eq_ci(n, b"sqlite_temp_schema") || eq_ci(n, b"sqlite_temp_master")
+}
+
+/// `CREATE TEMP TABLE main.t` (or a view).
+#[inline(always)]
+pub(super) fn unqualified<E>(arena: &Arena) -> Error<E> {
+    says!(
+        arena,
+        UnknownDatabase,
+        "temporary table name must be unqualified"
+    )
+}
+
+/// A main trigger named `name` that reads the temp database.
+#[cfg(feature = "triggers")]
+#[inline(always)]
+fn temp_ref<E>(arena: &Arena, name: ABytes) -> Error<E> {
+    let n = handle_bytes(arena, name);
+    says!(
+        @at n;
+        arena,
+        TriggerTempReference,
+        "trigger {} cannot reference objects in database temp",
+        Nm(n)
+    )
 }
 
 impl<S: Storage> Connection<S> {
@@ -672,13 +681,18 @@ impl<S: Storage> Connection<S> {
         }
         #[cfg_attr(not(feature = "temp_triggers"), allow(unused_mut))]
         let mut lim = self.lim();
+        // (As in `route_attach`.)
+        let written = if cfg!(feature = "error_text") && !temp_kw {
+            sql
+        } else {
+            text.as_slice()
+        };
         #[cfg(feature = "temp_triggers")]
         {
             lim.temp_trigger = temp_kw;
         }
         #[cfg_attr(not(feature = "temp_triggers"), allow(unused_mut))]
-        let mut parsed =
-            crate::sql::parser::parse_with_tokens::<S::Error>(text.as_slice(), arena, lim);
+        let mut parsed = crate::sql::parser::parse_with_tokens::<S::Error>(written, arena, lim);
         // A TEMP trigger may write schema-qualified tables (v0.17,
         // #57; the pin refuses them only in the other databases'
         // triggers): so may one of the TEMP database without the
@@ -695,10 +709,15 @@ impl<S: Storage> Connection<S> {
         #[cfg(feature = "temp_triggers")]
         if qual_err {
             lim.temp_trigger = true;
-            parsed = crate::sql::parser::parse_with_tokens::<S::Error>(text.as_slice(), arena, lim);
+            parsed = crate::sql::parser::parse_with_tokens::<S::Error>(written, arena, lim);
         }
         let (ast, toks) = match parsed {
             Ok(a) => a,
+            // (Legal there: this build refuses it.)
+            #[cfg(all(feature = "triggers", not(feature = "temp_triggers")))]
+            Err(Error::Schema {
+                kind: SchemaKind::TriggerQualifiedTarget,
+            }) if temp_kw => return Err(Error::Unsupported),
             // The main database's parse reports the error (or the
             // TEMP keyword is not followed by TABLE / VIEW).
             Err(e) if temp_kw => return Err(e),
@@ -711,15 +730,15 @@ impl<S: Storage> Connection<S> {
         if let (true, Ast::CreateTable { name, .. } | Ast::CreateView { name, .. }) =
             (temp_kw, &ast)
         {
-            self.shadow_name_free(handle_bytes(arena, *name))?;
+            self.shadow_name_free(arena, handle_bytes(arena, *name))?;
         }
         // Triggers (v0.16, `triggers`): one on a TEMP table (TEMP or
         // not, as on the pin) lives in the temp database; a main
         // trigger may not name a `temp.` object ("cannot reference
         // objects in database temp"). v0.17 (#57): a TEMP trigger (or
         // `temp.tr`) on a main table lives in the temp database too,
-        // and main's writes of the table fire it (`trigger_target`);
-        // one on an attached table is refused (`Unsupported`).
+        // and main's writes of the table fire it (`trigger_target`),
+        // as an attached database's do one on its table (#96).
         #[cfg(feature = "triggers")]
         match &ast {
             Ast::CreateTrigger(ct) => {
@@ -740,9 +759,7 @@ impl<S: Storage> Connection<S> {
                     if tq == Some(true)
                         || (0..t.len()).any(|i| qualifier(t, i, arena) == Some(true))
                     {
-                        return Err(Error::Schema {
-                            kind: SchemaKind::TriggerTempReference,
-                        });
+                        return Err(temp_ref(arena, ct.name));
                     }
                     return Ok(Route::Main);
                 }
@@ -760,9 +777,11 @@ impl<S: Storage> Connection<S> {
                     || (tq.is_none() && other_q.is_none() && self.temp_has(tn, false));
                 let named_temp = nq.is_some();
                 if temp_kw && named_temp {
-                    return Err(Error::Schema {
-                        kind: SchemaKind::TriggerTempReference,
-                    });
+                    return Err(says!(
+                        arena,
+                        TriggerTempReference,
+                        "temporary trigger may not have qualified name"
+                    ));
                 }
                 #[cfg(feature = "temp_triggers")]
                 let in_temp = temp_kw || nq == Some(true) || on_temp;
@@ -780,32 +799,22 @@ impl<S: Storage> Connection<S> {
                         return Err(Error::Unsupported);
                     }
                     if (0..t.len()).any(|i| qualifier(t, i, arena) == Some(true)) {
-                        return Err(Error::Schema {
-                            kind: SchemaKind::TriggerTempReference,
-                        });
+                        return Err(temp_ref(arena, ct.name));
                     }
                     return Ok(Route::Main);
                 }
                 #[cfg(feature = "temp_triggers")]
                 {
                     if on_temp {
-                        // Its program runs in the temp database alone:
-                        // a body writing another database's table is
-                        // refused (v0.17, #57: it parses now).
-                        if step_targets(t, ct, arena)
-                            .iter()
-                            .any(|q| q.is_some_and(|q| !eq_ci(q, b"temp")))
-                        {
-                            return Err(Error::Unsupported);
-                        }
                         // Stored as written (the temp database reads
                         // its own `temp.` names).
                         return Ok(Route::Temp(text));
                     }
-                    // On a main table: stored as written (`ON main.t`
-                    // too, as on the pin), the temp database's plan
-                    // marks it `foreign`.
-                    self.foreign_trigger_table(tn, tq, other_q, arena)?;
+                    // On another database's table: stored as written
+                    // (`ON main.t` too, as on the pin), the temp
+                    // database's plan marks it `foreign`.
+                    let on = self.foreign_trigger_table(tn, tq, other_q, arena)?;
+                    self.trig.create_on.set(Some(on));
                 }
                 return Ok(Route::Temp(text));
             }
@@ -835,7 +844,7 @@ impl<S: Storage> Connection<S> {
         if matches!(
             ast,
             Ast::Begin
-                | Ast::BeginImmediate
+                | Ast::BeginImmediate { .. }
                 | Ast::Commit
                 | Ast::Rollback
                 | Ast::Savepoint { .. }
@@ -865,6 +874,18 @@ impl<S: Storage> Connection<S> {
                 {
                     return Ok(Route::Main);
                 }
+                // `table_info` of a TEMP view over main tables: main
+                // plans the view (`temp_view_select`, v0.17).
+                #[cfg(feature = "pragma_tables")]
+                if let Some(v) = value
+                    && schema.is_none_or(|h| eq_ci(handle_bytes(arena, h), b"temp"))
+                    && super::pragma::names_columns(handle_bytes(arena, *name))
+                    && self
+                        .temp_view_select(handle_bytes(arena, *v), arena)?
+                        .is_some()
+                {
+                    return Ok(Route::Main);
+                }
                 Some((
                     schema,
                     value.is_some_and(|v| self.temp_taken(handle_bytes(arena, v))),
@@ -879,7 +900,8 @@ impl<S: Storage> Connection<S> {
                 Some((
                     schema,
                     n.is_some_and(|n| {
-                        (analyze || crate::record::Coll::named(n).is_none()) && self.temp_taken(n)
+                        (analyze || crate::record::Coll::lookup(n, arena).is_none())
+                            && self.temp_taken(n)
                     }),
                 ))
             }
@@ -915,6 +937,20 @@ impl<S: Storage> Connection<S> {
         let mut views: AVec<AVec<u8>> = AVec::new();
         // The `temp` tokens that qualify a column, not a name.
         let mut col_quals: AVec<usize> = AVec::new();
+        // The statement's reads run on main (leaf `pragma_tables`): a
+        // query, or a write fed by one (`fed_route`). An UPDATE or
+        // DELETE of a temp table runs there whole.
+        let main_reads = match &ast {
+            Ast::Select(_) | Ast::CreateTable { .. } => true,
+            Ast::With { body, .. } => matches!(&**body, Ast::Select(_)),
+            Ast::Insert {
+                select: Some(_),
+                upsert: None,
+                returning,
+                ..
+            } => returning.is_empty(),
+            _ => false,
+        } || self.target_in_main(&ast, t, arena);
         for (at, (h, kind)) in names.iter().enumerate() {
             let n = handle_bytes(arena, *h);
             // A name the parser copied (`x IN [schema.]t`) is found
@@ -926,15 +962,15 @@ impl<S: Storage> Connection<S> {
                         && !routed.as_slice().contains(&k)
                 })
             });
-            if *kind == Kind::Func || ic_fn(n) {
+            let on_main = ic_fn(n) || (main_reads && prag_fn(n));
+            if *kind == Kind::Func || ic_fn(n) || prag_fn(n) {
                 // (Its `temp.` qualifier is ignored on main.)
-                if ic_fn(n)
-                    && let Some(i) = i
-                {
+                if on_main && let Some(i) = i {
                     routed.push(i);
                 }
                 main += usize::from(
                     i.and_then(|i| qualifier(t, i, arena)) == Some(false)
+                        || on_main
                         || self.func_reads_main(t, i, n, arena),
                 );
                 continue;
@@ -958,9 +994,12 @@ impl<S: Storage> Connection<S> {
             }
             // The temp schema table is never main's.
             if q == Some(false) && is_temp_schema_name(n) {
-                return Err(Error::Schema {
-                    kind: SchemaKind::UnknownTable,
-                });
+                return Err(says!(
+                    arena,
+                    UnknownTable,
+                    "no such table: {}",
+                    Qn(Some(b"main"), n)
+                ));
             }
             let in_temp = match q {
                 Some(true) => true,
@@ -1006,9 +1045,7 @@ impl<S: Storage> Connection<S> {
                 create_temp = true;
             } else if temp_kw {
                 if q == Some(false) {
-                    return Err(Error::Schema {
-                        kind: SchemaKind::UnknownDatabase,
-                    });
+                    return Err(unqualified(arena));
                 }
                 create_temp = true;
             } else if is_index {
@@ -1018,7 +1055,11 @@ impl<S: Storage> Connection<S> {
                 // later), but not `temp.` ones ("view v cannot
                 // reference objects in database temp").
                 if cuts.iter().any(|_| true) {
-                    return Err(Error::Unsupported);
+                    let n = handle_bytes(arena, h);
+                    let _ = n;
+                    return Err(
+                        says!(@key Unsupported, Error::Unsupported; arena, "view {} cannot reference objects in database temp", crate::error::Nm(n)),
+                    );
                 }
                 return Ok(Route::Main);
             }
@@ -1190,9 +1231,11 @@ impl<S: Storage> Connection<S> {
 
     /// Some TEMP view reads the main table `table` (directly or
     /// through other TEMP views). The pin's ALTER TABLE of a main
-    /// table rewrites those views too; hipp's refuses instead
+    /// table rewrites those views too, as hipp's does with
+    /// `temp_triggers` (`alter::texts`); without it, it refuses
     /// (`Unsupported`), so the view never reads a table the ALTER
     /// renamed away.
+    #[cfg(not(feature = "temp_triggers"))]
     pub(super) fn temp_views_read(&self, table: &[u8], arena: &Arena) -> bool {
         let Some(c) = self.temp.as_deref() else {
             return false;
@@ -1213,6 +1256,57 @@ impl<S: Storage> Connection<S> {
     pub(super) fn temp_view(&self, name: &[u8]) -> Option<&crate::schema::ViewDef> {
         let c = self.temp.as_deref()?;
         c.catalog.find_view(&c.catalog_arena, name)
+    }
+
+    /// `SELECT * FROM` the TEMP view `name` as main's statement, the
+    /// view (and those it reads) written in as `inline_temp_views` does
+    /// (v0.17, `pragma_tables`): what `PRAGMA table_info` describes.
+    /// `None` when there is no such view, or when it reads nothing of
+    /// main (the temp database plans it).
+    #[cfg(feature = "pragma_tables")]
+    pub(super) fn temp_view_select(
+        &self,
+        name: &[u8],
+        arena: &Arena,
+    ) -> Result<Option<crate::sql::SelectStmt>, S::Error> {
+        if self.temp_view(name).is_none() {
+            return Ok(None);
+        }
+        let (mut order, mut refs) = (AVec::new(), AVec::new());
+        if !self
+            .temp_view_closure(name, &mut order, &mut refs, 0, arena)?
+            .1
+        {
+            return Ok(None);
+        }
+        let mut sql = copy_vec(b"WITH ");
+        for (i, (_, cte)) in order.iter().enumerate() {
+            if i > 0 {
+                sql.extend_from_slice(b", ");
+            }
+            sql.extend_from_slice(cte.as_slice());
+        }
+        sql.extend_from_slice(b" SELECT * FROM ");
+        sql.extend_from_slice(super::alter::quoted(name).as_slice());
+        let ast = crate::sql::parse::<S::Error>(sql.as_slice(), arena, self.lim())?;
+        match self.expand_ast(arena, &ast)?.unwrap_or(ast) {
+            Ast::Select(s) => Ok(Some(s)),
+            _ => Err(Error::Unsupported),
+        }
+    }
+
+    /// Whether the TEMP view `name` reads another database, directly
+    /// or through other views.
+    #[cfg(feature = "attach")]
+    pub(super) fn temp_view_reads_main(
+        &self,
+        name: &[u8],
+        arena: &Arena,
+    ) -> Result<bool, S::Error> {
+        let (mut order, mut refs) = (AVec::new(), AVec::new());
+        Ok(self
+            .temp_view_closure(name, &mut order, &mut refs, 0, arena)?
+            .1)
     }
 
     /// Add the TEMP view `name` and the TEMP views it reads to
@@ -1257,8 +1351,8 @@ impl<S: Storage> Connection<S> {
         let (mut reads_temp, mut reads_main) = (false, false);
         for (at, (h, kind)) in names.iter().enumerate() {
             let n = handle_bytes(arena, *h);
-            if *kind == Kind::Func || ic_fn(n) {
-                reads_main |= self.func_reads_main(t, tok_index(t, *h), n, arena);
+            if *kind == Kind::Func || ic_fn(n) || prag_fn(n) {
+                reads_main |= prag_fn(n) || self.func_reads_main(t, tok_index(t, *h), n, arena);
                 continue;
             }
             if *kind == Kind::Qual {
@@ -1266,6 +1360,14 @@ impl<S: Storage> Connection<S> {
             }
             let q = tok_index(t, *h).and_then(|i| qualifier(t, i, arena));
             if q.is_none() && is_cte(ctes.as_slice(), at, n, arena) {
+                continue;
+            }
+            // (`aux.t`, whatever TEMP objects are named `t`.)
+            #[cfg(feature = "attach")]
+            if q.is_none()
+                && tok_index(t, *h).is_some_and(|i| super::attach::schema_tok(t, i).is_some())
+            {
+                reads_main = true;
                 continue;
             }
             refs.push(copy_vec(n));
@@ -1445,11 +1547,10 @@ impl<S: Storage> Connection<S> {
         })
     }
 
-    /// Check the main table a TEMP trigger is created on (v0.17,
-    /// #57): `tq` is its `temp.` / `main.` qualifier, `other` any
-    /// other one. A main view, or a table of an attached database, is
-    /// refused (`Unsupported`): hipp fires TEMP triggers from main's
-    /// writes of its tables only.
+    /// The table or view of another database a TEMP trigger is
+    /// created on (v0.17, #57 / #96): its database
+    /// (`Connection::db_id`) and whether it is a view. `tq` is its
+    /// `temp.` / `main.` qualifier, `other` any other one.
     #[cfg(feature = "temp_triggers")]
     fn foreign_trigger_table(
         &self,
@@ -1457,46 +1558,49 @@ impl<S: Storage> Connection<S> {
         tq: Option<bool>,
         other: Option<&[u8]>,
         arena: &Arena,
-    ) -> Result<(), S::Error> {
-        let no_such = |q: Option<&[u8]>| {
-            let mut parts: AVec<&[u8]> = AVec::new();
-            parts.push(b"no such table: ");
-            if let Some(q) = q {
-                parts.push(q);
-                parts.push(b".");
+    ) -> Result<(u32, bool), S::Error> {
+        let find = |c: &Connection<S>| {
+            let ca = &c.catalog_arena;
+            if c.catalog.find(ca, tn).is_some() {
+                Some((c.db_id, false))
+            } else {
+                c.catalog.find_view(ca, tn).map(|_| (c.db_id, true))
             }
-            parts.push(tn);
-            crate::error::named(arena, SchemaKind::UnknownTable, parts.as_slice())
         };
-        if let Some(q) = other {
-            #[cfg(feature = "attach")]
-            if self.att_index(q).is_some() {
-                return Err(Error::Unsupported);
-            }
-            return Err(no_such(Some(q)));
-        }
-        let ca = &self.catalog_arena;
-        if self.catalog.find(ca, tn).is_some() {
-            return Ok(());
-        }
-        if Catalog::is_schema_name(tn) {
-            return Err(Error::Schema {
-                kind: SchemaKind::SystemTable,
-            });
-        }
-        if self.catalog.find_view(ca, tn).is_some() {
-            return Err(Error::Unsupported);
-        }
-        #[cfg(feature = "attach")]
-        if tq.is_none()
-            && self
-                .attached
+        let system = || Error::Schema {
+            kind: SchemaKind::SystemTable,
+        };
+        let q = match (tq, other) {
+            (Some(_), _) => Some(&b"main"[..]),
+            (None, q) => q,
+        };
+        // (An attached table is searched for after main's.)
+        let main = other.is_none().then_some(self);
+        for c in main.into_iter().chain(
+            self.attached
                 .iter()
-                .any(|a| a.conn.catalog.taken(&a.conn.catalog_arena, tn) == Some(false))
-        {
-            return Err(Error::Unsupported);
+                .filter(|a| q.is_none_or(|q| eq_ci(q, a.name.as_slice())))
+                .map(|a| &*a.conn),
+        ) {
+            if let Some(f) = find(c) {
+                return Ok(f);
+            }
+            if Catalog::is_schema_name(tn) {
+                return Err(system());
+            }
         }
-        Err(no_such((tq == Some(false)).then_some(&b"main"[..])))
+        let mut parts: AVec<&[u8]> = AVec::new();
+        parts.push(b"no such table: ");
+        if let Some(q) = q {
+            parts.push(q);
+            parts.push(b".");
+        }
+        parts.push(tn);
+        Err(crate::error::named(
+            arena,
+            SchemaKind::UnknownTable,
+            parts.as_slice(),
+        ))
     }
 
     /// The temp database has an object (a table, view or index) named
@@ -1520,6 +1624,10 @@ impl<S: Storage> Connection<S> {
             c.is_temp = true;
             // Its errors surface as this connection's (v0.17, #54).
             c.env.notes = self.env.notes.clone();
+            #[cfg(feature = "pragma_settings")]
+            {
+                c.env.flags = self.env.flags.clone();
+            }
             // The TEMP database stores text as main does (v0.16,
             // `utf16`).
             #[cfg(feature = "utf16")]
@@ -1599,6 +1707,142 @@ pub(super) async fn run_temp(c: &mut Connection<MemStorage>, sql: &[u8]) -> Resu
     }
 }
 
+/// A statement of the temp database, as `Statement::step_temp` runs
+/// it.
+struct TempRun {
+    text: AVec<u8>,
+    /// A CREATE TABLE ... AS's CREATE TABLE, run first.
+    create: Option<AVec<u8>>,
+    /// The rows an INSERT reading main is fed, and `TempFeed::flex`.
+    fed: Option<AVec<AVec<OwnedValue>>>,
+    flex: AVec<bool>,
+    #[cfg(feature = "params")]
+    binds: AVec<OwnedValue>,
+}
+
+/// What it left: its rows and rowids, the connection's
+/// `last_insert_rowid()` / `changes()`, the changes it added, and
+/// whether it ended the database's transaction.
+#[derive(Default)]
+struct TempRan {
+    rows: AVec<AVec<OwnedValue>>,
+    rowids: AVec<Option<i64>>,
+    last: i64,
+    changes: i64,
+    added: i64,
+    ended: bool,
+}
+
+/// Run `t` to its end on the temp database, from the main
+/// connection's `last` / `changes`.
+#[cfg(feature = "temp_triggers")]
+async fn run_fed(
+    c: &mut Connection<MemStorage>,
+    t: TempRun,
+    counts: (i64, i64, i64),
+) -> (TempRan, Result<(), MemError>) {
+    let mut out = TempRan::default();
+    let in_txn = give_counts(c, counts);
+    let r = run_fed_steps(c, &t, &mut out).await;
+    take_counts(c, &mut out, in_txn, counts.2);
+    (out, r)
+}
+
+/// The main connection's counts, given to the temp database for a
+/// statement; whether a transaction is open there.
+fn give_counts(c: &Connection<MemStorage>, (last, changes, total): (i64, i64, i64)) -> bool {
+    c.env.last_rowid.set(last);
+    c.env.changes.set(changes);
+    // (A program or expression there reads the connection's count.)
+    c.env.total_changes.set(total);
+    c.explicit_txn
+}
+
+/// The counts the statement left there.
+fn take_counts(c: &Connection<MemStorage>, out: &mut TempRan, in_txn: bool, total: i64) {
+    out.last = c.env.last_rowid.get();
+    out.changes = c.env.changes.get();
+    out.added = c.env.total_changes.get().saturating_sub(total);
+    out.ended = in_txn && !c.explicit_txn;
+}
+
+async fn run_fed_steps(
+    c: &mut Connection<MemStorage>,
+    t: &TempRun,
+    out: &mut TempRan,
+) -> Result<(), MemError> {
+    let TempRun {
+        text,
+        create,
+        fed,
+        flex,
+        ..
+    } = t;
+    #[cfg(feature = "params")]
+    let binds = &t.binds;
+    let Ok(text) = core::str::from_utf8(text.as_slice()) else {
+        return Err(Error::Unsupported);
+    };
+    if let Some(ct) = create {
+        run_temp(c, ct.as_slice()).await?;
+    }
+    let prep: Boxed<'_, Result<Statement<'_, MemStorage>, MemError>> = Box::pin(c.prepare(text));
+    let mut st = prep.await?;
+    if let (
+        Some(rows),
+        Plan::Insert {
+            rows_v,
+            rows_r,
+            select,
+            cols,
+            ..
+        },
+    ) = (fed, &mut st.plan)
+    {
+        *rows_v = rows.clone();
+        *rows_r = None;
+        *select = None;
+        // A FLEXNUM column keeps a REAL, and gives anything
+        // else NUMERIC affinity, here (v0.17: the temp
+        // INSERT's NUMERIC column made `2.0` the integer 2).
+        for (i, c) in cols.as_mut_slice().iter_mut().enumerate() {
+            if flex.as_slice().get(i) == Some(&true) {
+                for r in rows_v.as_mut_slice().iter_mut() {
+                    if let Some(v) = r.as_mut_slice().get_mut(i)
+                        && !matches!(v, OwnedValue::Real(_))
+                    {
+                        let x = core::mem::replace(v, OwnedValue::Null);
+                        *v = crate::record::apply_affinity(x, c.affinity);
+                    }
+                }
+                c.affinity = crate::record::Affinity::Blob;
+            }
+        }
+    }
+    #[cfg(feature = "params")]
+    for (i, v) in binds.iter().enumerate() {
+        st.bind_value(i + 1, v.as_value())?;
+    }
+    loop {
+        let step: Boxed<'_, Result<Step, MemError>> = Box::pin(st.step());
+        match step.await {
+            Ok(Step::Done) => return Ok(()),
+            // (A CTAS returns no row: not the count of
+            // `PRAGMA count_changes`.)
+            #[cfg(feature = "pragma_settings")]
+            Ok(_) if create.is_some() => continue,
+            Ok(_) => {}
+            Err(e) => {
+                #[cfg(feature = "temp_triggers")]
+                st.note_program_failure(&e);
+                return Err(e);
+            }
+        }
+        out.rows.push(st.current.clone());
+        out.rowids.push(st.current_rowid);
+    }
+}
+
 impl<'c, S: Storage> Statement<'c, S> {
     /// Run a statement routed to the temp database (see the module
     /// docs): all of it at the first step, its rows kept to serve.
@@ -1631,123 +1875,98 @@ impl<'c, S: Storage> Statement<'c, S> {
                 env.changes.get(),
                 env.total_changes.get(),
             );
-            // A TEMP trigger's statement joins the firing statement's
-            // transaction here (v0.17, #57).
-            #[cfg(feature = "temp_triggers")]
-            let nest = self
-                .conn
-                .in_trigger()
-                .then(|| self.conn.xdb_nest(super::trigger::XDB_TEMP));
-            let c = self.conn.temp_conn().await?;
-            #[cfg(feature = "temp_triggers")]
-            let joined = nest
-                .as_ref()
-                .and_then(|(st, oc, j)| super::trigger::xdb_enter(c, st.as_slice(), *oc, *j));
-            let in_txn = c.explicit_txn;
-            c.env.last_rowid.set(last);
-            c.env.changes.set(changes);
-            let before = c.env.total_changes.get();
-            let Ok(text) = core::str::from_utf8(sql.as_slice()) else {
-                return Err(Error::Unsupported);
-            };
-            let mut rows = AVec::new();
-            let mut rowids = AVec::new();
-            let r = async {
-                if let Some(ct) = &create {
-                    run_temp(c, ct.as_slice()).await?;
-                }
-                let prep: Boxed<'_, Result<Statement<'_, MemStorage>, MemError>> =
-                    Box::pin(c.prepare(text));
-                let mut st = prep.await?;
-                if let (
-                    Some(rows),
-                    Plan::Insert {
-                        rows_v,
-                        rows_r,
-                        select,
-                        cols,
-                        ..
-                    },
-                ) = (&fed, &mut st.plan)
-                {
-                    *rows_v = rows.clone();
-                    *rows_r = None;
-                    *select = None;
-                    // A FLEXNUM column keeps a REAL, and gives anything
-                    // else NUMERIC affinity, here (v0.17: the temp
-                    // INSERT's NUMERIC column made `2.0` the integer 2).
-                    for (i, c) in cols.as_mut_slice().iter_mut().enumerate() {
-                        if flex.as_slice().get(i) == Some(&true) {
-                            for r in rows_v.as_mut_slice().iter_mut() {
-                                if let Some(v) = r.as_mut_slice().get_mut(i)
-                                    && !matches!(v, OwnedValue::Real(_))
-                                {
-                                    let x = core::mem::replace(v, OwnedValue::Null);
-                                    *v = crate::record::apply_affinity(x, c.affinity);
-                                }
-                            }
-                            c.affinity = crate::record::Affinity::Blob;
-                        }
-                    }
-                }
+            let t = TempRun {
+                text: sql,
+                create,
+                fed,
+                flex,
                 #[cfg(feature = "params")]
-                for (i, v) in binds.iter().enumerate() {
-                    st.bind_value(i + 1, v.as_value())?;
-                }
-                loop {
-                    let step: Boxed<'_, Result<Step, MemError>> = Box::pin(st.step());
-                    match step.await {
-                        Ok(Step::Done) => return Ok::<(), Error<MemError>>(()),
-                        Ok(_) => {}
-                        Err(e) => {
-                            #[cfg(feature = "temp_triggers")]
-                            st.note_program_failure(&e);
-                            return Err(e);
-                        }
-                    }
-                    rows.push(st.current.clone());
-                    rowids.push(st.current_rowid);
-                }
-            }
-            .await;
+                binds,
+            };
+            let creates = t.create.is_some();
+            self.conn.temp_conn().await?;
+            // Another database's table a CREATE TRIGGER here is on.
             #[cfg(feature = "temp_triggers")]
-            let resolve = nest
-                .as_ref()
-                .map(|_| super::trigger::xdb_leave(c))
-                .unwrap_or_default();
-            let (l2, c2, t2) = (
-                c.env.last_rowid.get(),
-                c.env.changes.get(),
-                c.env.total_changes.get(),
-            );
-            let ended = in_txn && !c.explicit_txn;
+            let env = self
+                .conn
+                .is_alter(t.text.as_slice())
+                .then(|| self.conn.alter_env())
+                .flatten();
             #[cfg(feature = "temp_triggers")]
-            if nest.is_some() {
-                self.conn
-                    .xdb_note(super::trigger::XDB_TEMP, joined, resolve, r.is_err());
+            if let (Plan::Temp { on, .. }, Some(c)) = (&self.plan, self.conn.temp.as_deref_mut()) {
+                c.trig.create_on.set(*on);
+                // What an ALTER TABLE's TEMP texts may name (#97).
+                c.trig.env = env;
             }
+            // A TEMP trigger's statement joins the firing statement's
+            // transaction here (v0.17, #57); so does a write whose
+            // triggers reach other databases (#96: `trigger::xdb`).
+            #[cfg(feature = "temp_triggers")]
+            let ((ran, r), top) = {
+                let word = if creates { AVec::new() } else { t.text.clone() };
+                let f: Boxed<'_, _> = Box::pin(super::trigger::xdb::temp_run(
+                    self.conn,
+                    word.as_slice(),
+                    move |c| Box::pin(run_fed(c, t, (last, changes, total))),
+                ));
+                f.await?
+            };
+            #[cfg(not(feature = "temp_triggers"))]
+            let (ran, r) = {
+                let Some(c) = self.conn.temp.as_deref_mut() else {
+                    return Err(Error::Unsupported);
+                };
+                let mut ran = TempRan::default();
+                let in_txn = give_counts(c, (last, changes, total));
+                let r = run_fed_steps(c, &t, &mut ran).await;
+                take_counts(c, &mut ran, in_txn, total);
+                (ran, r.map_err(mem_err))
+            };
             let env = &self.conn.env;
-            if create.is_none() {
-                env.last_rowid.set(l2);
-                env.changes.set(c2);
-                env.total_changes
-                    .set(total.saturating_add(t2.saturating_sub(before)));
+            if !creates {
+                env.last_rowid.set(ran.last);
+                env.changes.set(ran.changes);
+                env.total_changes.set(total.saturating_add(ran.added));
             }
             // A failure that ended the temp database's transaction
             // (OR ROLLBACK, an I/O-class error) ends the main one.
-            if r.is_err() && ended && self.conn.explicit_txn {
+            if r.is_err() && ran.ended && self.conn.explicit_txn {
                 let _ = self.conn.pager.rollback().await;
                 self.conn.explicit_txn = false;
+                #[cfg(feature = "attach")]
+                self.conn.mirror_att(b"ROLLBACK").await;
             }
-            r.map_err(mem_err)?;
-            self.query_rows = rows;
-            self.query_rowids = rowids;
+            #[cfg(feature = "temp_triggers")]
+            let r = match top {
+                Some(keep) => self.cross_end(r, keep).await,
+                None => r,
+            };
+            // The RETURNING rows of a write that failed at its end come
+            // first (a deferred foreign key).
+            if let Err(e) = r {
+                #[cfg(feature = "sql")]
+                if !ran.rows.is_empty() {
+                    #[cfg(feature = "temp_triggers")]
+                    self.conn.xdb_end(false).await?;
+                    self.deferred = Some(e);
+                } else {
+                    return Err(e);
+                }
+                #[cfg(not(feature = "sql"))]
+                return Err(e);
+            }
+            self.query_rows = ran.rows;
+            self.query_rowids = ran.rowids;
             self.query_loaded = true;
             self.query_pos = 0;
         }
         if self.query_pos >= self.query_rows.len() {
             self.phase = Phase::Done;
             self.current_rowid = None;
+            #[cfg(feature = "sql")]
+            if let Some(e) = self.deferred.take() {
+                return Err(e);
+            }
             return Ok(Step::Done);
         }
         self.current = self.query_rows.as_slice()[self.query_pos].clone();
@@ -1936,6 +2155,10 @@ impl<S: Storage> Connection<S> {
                 let Some(ti) = tok_index(t, *table) else {
                     return Ok(None);
                 };
+                // (A view's INSTEAD OF triggers take no fed rows.)
+                if self.temp_view(handle_bytes(arena, *table)).is_some() {
+                    return Ok(None);
+                }
                 let mut k = ti + 1;
                 if matches!(t.get(k).map(|x| x.tok), Some(Tok::LParen)) {
                     while k < t.len() && !matches!(t.get(k).map(|x| x.tok), Some(Tok::RParen)) {
@@ -1967,14 +2190,22 @@ impl<S: Storage> Connection<S> {
                 }
                 let head = src.get(..at).unwrap_or_default();
                 let mut insert = apply_cuts(head, &mut cuts);
-                insert.extend_from_slice(b"VALUES (");
-                for i in 0..width {
-                    if i > 0 {
+                // (Two rows: the foreign-key checks tell a one-row
+                // INSERT from an INSERT ... SELECT.)
+                insert.extend_from_slice(b"VALUES ");
+                for row in 0..2 {
+                    if row > 0 {
                         insert.push(b',');
                     }
-                    insert.extend_from_slice(b"NULL");
+                    insert.push(b'(');
+                    for i in 0..width {
+                        if i > 0 {
+                            insert.push(b',');
+                        }
+                        insert.extend_from_slice(b"NULL");
+                    }
+                    insert.push(b')');
                 }
-                insert.push(b')');
                 Ok(Some(FedRoute {
                     feed: copy_vec(src.get(at..).unwrap_or_default()),
                     insert: Some(insert),
@@ -2023,7 +2254,10 @@ impl<S: Storage> Connection<S> {
             _ => None,
         };
         let feed = routed.as_ref().unwrap_or(&f.feed);
-        let ast = crate::sql::parse::<S::Error>(feed.as_slice(), arena, self.lim())?;
+        #[cfg_attr(not(feature = "temp_triggers"), allow(unused_mut))]
+        let mut ast = crate::sql::parse::<S::Error>(feed.as_slice(), arena, self.lim())?;
+        #[cfg(feature = "temp_triggers")]
+        self.bind_nested(&mut ast, arena)?;
         // Its views and CTEs are expanded as a main statement's are
         // (v0.16 review fix: a view read there was "no such table").
         let expanded = self.expand_ast(arena, &ast)?;
@@ -2076,6 +2310,8 @@ impl<S: Storage> Connection<S> {
                 (Box::new(select), None, f.insert.unwrap_or_default())
             }
         };
+        #[cfg(feature = "temp_triggers")]
+        let nest = self.xdb_nest();
         let c = self.temp_conn().await?;
         // The temp half's own prepare errors are the statement's (a
         // CTAS's INSERT names a table that does not exist yet).
@@ -2083,9 +2319,16 @@ impl<S: Storage> Connection<S> {
             let Ok(t) = core::str::from_utf8(insert.as_slice()) else {
                 return Err(Error::Unsupported);
             };
+            #[cfg(feature = "temp_triggers")]
+            let e = nest.map(|n| super::trigger::xdb::xdb_enter(c, n, None));
             let prep: Boxed<'_, Result<Statement<'_, MemStorage>, MemError>> =
                 Box::pin(c.prepare(t));
-            prep.await.map_err(mem_err)?;
+            let r = prep.await.map(|_| ());
+            #[cfg(feature = "temp_triggers")]
+            if let Some(e) = e {
+                super::trigger::xdb::xdb_leave(c, e);
+            }
+            r.map_err(mem_err)?;
         }
         // Each SELECT row is one VALUES row of the INSERT's width.
         if select.width() != width {
@@ -2093,9 +2336,17 @@ impl<S: Storage> Connection<S> {
                 kind: SchemaKind::ColumnCountMismatch,
             });
         }
+        // (An INSERT's row count, `PRAGMA count_changes`.)
+        #[cfg(feature = "pragma_settings")]
+        let width =
+            usize::from(create.is_none() && self.setting(super::settings::Flag::CountChanges));
+        #[cfg(not(feature = "pragma_settings"))]
+        let width = 0;
         Ok(super::Plan::Temp {
             sql: insert,
-            width: 0,
+            width,
+            #[cfg(feature = "temp_triggers")]
+            on: None,
             feed: Some(Box::new(TempFeed {
                 select,
                 create,

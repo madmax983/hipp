@@ -438,13 +438,14 @@ fn views_inert_both_directions() {
                 );
             }
             // Duplicate names fail; IF NOT EXISTS is a no-op.
-            assert!(db.prepare("CREATE VIEW v AS SELECT a FROM t").await.is_ok());
-            let mut st = db
-                .prepare("CREATE VIEW v AS SELECT a FROM t")
-                .await
-                .expect("prepare");
-            assert!(st.step().await.is_err(), "duplicate view must fail");
-            drop(st);
+            // (With `error_text` at prepare, as SQLite does.)
+            let dup = db.prepare("CREATE VIEW v AS SELECT a FROM t").await;
+            if cfg!(feature = "error_text") {
+                assert!(dup.is_err(), "duplicate view must fail");
+            } else {
+                let mut st = dup.expect("prepare");
+                assert!(st.step().await.is_err(), "duplicate view must fail");
+            }
             exec(&mut db, "CREATE VIEW IF NOT EXISTS v AS SELECT a FROM t")
                 .await
                 .unwrap();

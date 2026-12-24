@@ -52,6 +52,25 @@ pub(super) struct Parts<'a> {
 /// large).
 const SENT: usize = usize::MAX / 4;
 
+/// Whether core `q` is a window query.
+fn windowed(q: &SubPlan) -> bool {
+    q.items
+        .iter()
+        .chain(q.order_by.iter().map(|(e, _)| e))
+        .any(has_win)
+}
+
+/// The PARTITION BY every window of core `q` has (`window::partition`).
+fn partition(q: &SubPlan) -> &[RExpr] {
+    #[cfg(feature = "window")]
+    return crate::window::partition(q.items.as_slice(), q.order_by.as_slice());
+    #[cfg(not(feature = "window"))]
+    {
+        let _ = q;
+        &[]
+    }
+}
+
 /// Whether `e` calls a window function (`window`).
 fn has_win(e: &RExpr) -> bool {
     #[cfg(feature = "window")]
@@ -104,8 +123,18 @@ fn mergeable(dp: &SubPlan) -> bool {
 
 /// The NULL-row guard of a LEFT JOIN's merged column (the pin's
 /// `TK_IF_NULL_ROW`): NULL while source `src` is the NULL row, else
-/// `x`, evaluated only then.
-fn if_null_row(src: usize, x: RExpr) -> RExpr {
+/// `x`, evaluated only then. The guard goes under a CAST, COLLATE or
+/// unary plus, which a comparison reads the affinity and collation of
+/// (#89: `ON s.n = w.g` over `CAST(x AS INTEGER) n` lost both), and
+/// around no column of `src` itself (`is_col`), NULL there anyway.
+fn if_null_row(src: usize, x: RExpr, is_col: &dyn Fn(&RExpr) -> bool) -> RExpr {
+    let x = match x {
+        RExpr::Cast(y, a) => return RExpr::Cast(Box::new(if_null_row(src, *y, is_col)), a),
+        RExpr::Collate(y, c) => return RExpr::Collate(Box::new(if_null_row(src, *y, is_col)), c),
+        RExpr::Pos(y) => return RExpr::Pos(Box::new(if_null_row(src, *y, is_col))),
+        x if is_col(&x) => return x,
+        x => x,
+    };
     RExpr::Case {
         base: None,
         whens: {
@@ -126,6 +155,18 @@ fn if_null_row(src: usize, x: RExpr) -> RExpr {
 /// then given up).
 fn fill_expr(e: &mut RExpr, xs: &[RExpr], nested: bool) -> bool {
     let f = |x: &mut RExpr| fill_expr(x, xs, nested);
+    #[cfg(all(feature = "json", feature = "functions"))]
+    let user = matches!(e, RExpr::Scalar(crate::query::ScalarFn::User(_), _));
+    #[cfg(all(feature = "json", not(feature = "functions")))]
+    let user = false;
+    #[cfg(feature = "json")]
+    let json = user
+        || matches!(e, RExpr::Scalar(crate::query::ScalarFn::Json(j), _)
+        if j.op.reads_subtype()
+            || matches!(
+                j.op,
+                crate::json::Op::Frag | crate::json::Op::ObjFrag | crate::json::Op::Mark
+            ));
     match e {
         RExpr::Column(slot, ..) => {
             if let Some(c) = slot.checked_sub(SENT) {
@@ -160,6 +201,19 @@ fn fill_expr(e: &mut RExpr, xs: &[RExpr], nested: bool) -> bool {
                 && whens.as_mut_slice().iter_mut().all(|(w, t)| f(w) && f(t))
         }
         RExpr::Scalar(_, args) | RExpr::Agg { args, .. } | RExpr::Win(_, args) => {
+            // (A JSON function sees no subtype of the subquery's
+            // expressions: the pin's `OP_ClrSubtype`.)
+            #[cfg(feature = "json")]
+            if json {
+                for a in args.as_mut_slice() {
+                    crate::jsub::hide(a, &|x| match x {
+                        RExpr::Column(slot, ..) => {
+                            slot.checked_sub(SENT).and_then(|c| xs.get(c)).cloned()
+                        }
+                        _ => None,
+                    });
+                }
+            }
             args.as_mut_slice().iter_mut().all(f)
         }
     }
@@ -352,13 +406,18 @@ fn splice(p: &mut Parts<'_>, i: usize, base: (usize, usize)) -> Option<usize> {
     for e in dp.items.as_mut_slice() {
         remap_expr(e, &ms);
         let mut x = e.clone();
-        let is_col = match &x {
-            RExpr::Column(s, ..) => (o_k..o_k.saturating_add(w1)).contains(s),
-            RExpr::Rowid(s) => *s == s_here,
-            _ => false,
-        };
-        if left && !is_col {
-            x = if_null_row(s_here, x);
+        if left {
+            let is_col = |x: &RExpr| match x {
+                RExpr::Column(s, ..) => (o_k..o_k.saturating_add(w1)).contains(s),
+                RExpr::Rowid(s) => *s == s_here,
+                _ => false,
+            };
+            let aff = crate::query::item_result_affinity(&x);
+            x = if_null_row(s_here, x, &is_col);
+            // (A scalar subquery's affinity the guard would hide.)
+            if crate::query::item_result_affinity(&x) != aff {
+                return None;
+            }
         }
         xs.push(x);
     }
@@ -584,9 +643,53 @@ impl<S: Storage> Connection<S> {
                 });
             }
         }
-        prune(&mut p);
+        self.replan_pruned(arena, enclosing, &mut p)?;
         exists_join(&mut p, base, stmt);
         Ok(names)
+    }
+
+    /// `prune`, then the subqueries it dropped a column of planned
+    /// again where that frees one of their tables of the column: the
+    /// pin counts what a table is read for again when it merges a
+    /// subquery (`recomputeColumnsUsed`), after the reader's unread
+    /// columns became NULL, so a covering index serves an arm written
+    /// `SELECT a, b FROM (SELECT * FROM t)` (but not one written over
+    /// `t` itself, counted when its names were resolved).
+    fn replan_pruned(
+        &self,
+        arena: &Arena,
+        enclosing: &[crate::query::ScopeGroup],
+        p: &mut Parts<'_>,
+    ) -> Result<(), S::Error> {
+        let dropped = prune(p);
+        // (A body its reader merges is settled there.)
+        if p.raw {
+            return Ok(());
+        }
+        let mut again = false;
+        for (i, cols) in dropped.iter() {
+            let Some(mut f) = p
+                .sources
+                .as_mut_slice()
+                .get_mut(*i)
+                .and_then(|s| s.derived.as_deref_mut())
+                .and_then(|d| d.written.take())
+            else {
+                continue;
+            };
+            if let Some(d) = f.derived.as_deref_mut() {
+                d.unread = cols.clone();
+                for (_, c) in d.compound.as_mut_slice() {
+                    c.unread = cols.clone();
+                }
+            }
+            self.replan_flat(arena, &f, enclosing, p, *i)?;
+            again = true;
+        }
+        if again {
+            prune(p);
+        }
+        Ok(())
     }
 
     /// `flatten_core` for an UPDATE ... FROM (v0.17, #99): the pin runs
@@ -652,7 +755,7 @@ impl<S: Storage> Connection<S> {
     /// (`havingToWhere` moves the rest) — and the subquery is planned
     /// again, so its loops can use the term. Each arm compares with
     /// its own affinity (v0.17 fix: arms of different affinities took
-    /// no term). Not into a LIMITed, recursive, windowed, MATERIALIZED
+    /// no term). Not into a LIMITed, recursive, MATERIALIZED
     /// or shared subquery, a UNION / INTERSECT / EXCEPT with a
     /// non-BINARY column, a VALUES body, or past a RIGHT / FULL join;
     /// the term stays in the reader too.
@@ -704,6 +807,13 @@ impl<S: Storage> Connection<S> {
             if tvf_source(sp) || dp.rec.is_some() || dp.mat != 0 {
                 continue;
             }
+            // (The UNION ALL subqueries its arms read were unfolded into
+            // them, if that planned: `session::unfold`.)
+            let unfolded = self.unfold(d, arena, enclosing);
+            let d = match unfolded.as_deref() {
+                Some(u) if u.compound.len() == dp.compound.len() => u,
+                _ => d,
+            };
             // Its arms: the head core, then a UNION ALL's others, each
             // as written and as planned.
             let mut arms: AVec<(&SelectStmt, &SubPlan)> = AVec::new();
@@ -719,7 +829,7 @@ impl<S: Storage> Connection<S> {
             // pin's restriction (8); v0.17 fix.)
             ok &= arms.iter().all(|(a, q)| {
                 (a.items.iter().all(|it| matches!(it, SelectItem::Expr(..))) || star_arm(a, q))
-                    && !q.items.iter().any(has_win)
+                    && (!windowed(q) || d.compound.is_empty() && !partition(q).is_empty())
                     && !q.values.iter().flat_map(|r| r.iter()).any(has_win)
                     && (union_all
                         || q.items
@@ -745,14 +855,24 @@ impl<S: Storage> Connection<S> {
                     e => out.push(e),
                 }
             }
-            // (A LEFT JOIN the WHERE made inner takes its terms too.)
-            if sp.kind != JoinKind::Left
-                && let Some(w) = &stmt.filter
-            {
-                conj(w, &mut cand);
-            }
-            if let Some(on) = &f.on {
-                conj(on, &mut cand);
+            // (One the WHERE does not reach takes its own ON clause's;
+            // any other the WHERE's and every inner join's, a LEFT JOIN
+            // the WHERE made inner included.)
+            if sp.kind == JoinKind::Left {
+                if let Some(on) = &f.on {
+                    conj(on, &mut cand);
+                }
+            } else {
+                if let Some(w) = &stmt.filter {
+                    conj(w, &mut cand);
+                }
+                for (g, s) in stmt.from.iter().zip(p.sources.iter()) {
+                    if matches!(s.kind, JoinKind::Inner | JoinKind::Cross)
+                        && let Some(on) = &g.on
+                    {
+                        conj(on, &mut cand);
+                    }
+                }
             }
             // Per arm: the terms for its WHERE and its HAVING.
             let mut adds: AVec<(AVec<Expr>, AVec<Expr>)> = AVec::new();
@@ -762,25 +882,15 @@ impl<S: Storage> Connection<S> {
             // A term the pin's constant propagation rewrites (over the
             // WHERE and the inner joins' ON clauses; an outer join's ON
             // is left alone) is pushed with its fixed columns as
-            // constants, which filter an arm wholly or not at all, as
-            // the term in the reader does: not pushed here (v0.17 fix:
-            // `x == 3 AND x >= '2'` compared an untyped arm's `+i` with
-            // '2' as text and lost its rows).
-            let mut fixed: AVec<bool> = AVec::new();
+            // constants (v0.17 fix: `x == 3 AND x >= '2'` compared an
+            // untyped arm's `+i` with '2' as text and lost its rows).
+            // One left with no column of the subquery filters an arm
+            // wholly or not at all, as the term in the reader does: not
+            // pushed here.
+            let mut fixed: AVec<Option<core::result::Result<Expr, ()>>> = AVec::new();
             if sp.kind != JoinKind::Left {
-                let mut all: AVec<&Expr> = AVec::new();
-                if let Some(w) = &stmt.filter {
-                    conj(w, &mut all);
-                }
-                for g in stmt.from.iter() {
-                    if matches!(g.kind, JoinKind::Inner | JoinKind::Cross)
-                        && let Some(on) = &g.on
-                    {
-                        conj(on, &mut all);
-                    }
-                }
                 let mut rs: AVec<RExpr> = AVec::new();
-                for e in all.iter() {
+                for e in cand.iter() {
                     rs.push(
                         crate::query::resolve_scoped::<S::Error>(
                             e,
@@ -796,16 +906,46 @@ impl<S: Storage> Connection<S> {
                 for r in rs.iter() {
                     refs.push(r);
                 }
-                for c in cand.iter() {
-                    let i = all.iter().position(|a| core::ptr::eq(*a, *c));
-                    fixed.push(i.is_some_and(|i| crate::query::prop_rewrites(refs.as_slice(), i)));
+                let binds = crate::query::prop_columns(refs.as_slice());
+                for (i, c) in cand.iter().enumerate() {
+                    let mut x = (*c).clone();
+                    let mut state = Ok(false);
+                    subst_cols(&mut x, &mut |e| {
+                        let r = crate::query::resolve_scoped::<S::Error>(
+                            e,
+                            arena,
+                            p.cur,
+                            enclosing,
+                            &mut planner,
+                        )
+                        .ok()?;
+                        match crate::query::prop_value(binds.as_slice(), i, &r) {
+                            Ok(None) => None,
+                            Ok(Some((v, aff, coll))) => {
+                                let lit = literal(arena, v);
+                                state = state.and(lit.map(|_| true).ok_or(()));
+                                Some(Expr::TrigValue(lit?, Some(aff), coll, None))
+                            }
+                            Err(()) => {
+                                state = Err(());
+                                None
+                            }
+                        }
+                    });
+                    fixed.push(match state {
+                        Ok(false) => None,
+                        Ok(true) => Some(Ok(x)),
+                        Err(()) => Some(Err(())),
+                    });
                 }
             }
             let mut any = false;
             for (ci, t) in cand.iter().enumerate() {
-                if fixed.as_slice().get(ci).copied().unwrap_or(false) {
-                    continue;
-                }
+                let t = match fixed.as_slice().get(ci) {
+                    Some(Some(Ok(x))) => x,
+                    Some(Some(Err(()))) => continue,
+                    _ => *t,
+                };
                 let subq = crate::rules::expr_any(t, &mut |x| {
                     matches!(
                         x,
@@ -867,7 +1007,7 @@ impl<S: Storage> Connection<S> {
                         continue;
                     }
                     let row = a.values.as_slice().first();
-                    let mut x = (*t).clone();
+                    let mut x = t.clone();
                     let mut fine = true;
                     subst_cols(&mut x, &mut |e| {
                         let Ok(RExpr::Column(slot, ..)) = crate::query::resolve_scoped::<S::Error>(
@@ -949,6 +1089,20 @@ impl<S: Storage> Connection<S> {
                     per.push(Some(x));
                 }
                 if per.len() != arms.len() || per.iter().all(Option::is_none) {
+                    continue;
+                }
+                // (Into a window query only over its PARTITION BY terms.)
+                if windowed(dp)
+                    && !cols.iter().all(|c| {
+                        dp.items.as_slice().get(*c).is_some_and(|it| {
+                            partition(dp).iter().any(|k| {
+                                crate::query::same_expr(k, it)
+                                    && crate::query::expr_coll(k).unwrap_or_default()
+                                        == crate::record::Coll::Binary
+                            })
+                        })
+                    })
+                {
                     continue;
                 }
                 for ((x, (a, q)), add) in per
@@ -1063,6 +1217,16 @@ impl<S: Storage> Connection<S> {
     }
 }
 
+/// Whether a core of FROM subquery `d` reads a merged subquery, so that
+/// its unread columns may free that one's tables of a column
+/// (`replan_pruned`; not one planned for that).
+pub(super) fn over_merged(d: &SelectStmt) -> bool {
+    d.unread.is_empty()
+        && core::iter::once(d)
+            .chain(d.compound.iter().map(|(_, c)| c))
+            .any(|c| c.from.iter().any(|f| f.flat || f.uflat))
+}
+
 /// A body the flattener merges that reads one FROM subquery that a
 /// pushed term reaches (one not merged itself, or such a body).
 fn passes_on(d: &SelectStmt) -> bool {
@@ -1096,6 +1260,18 @@ fn star_arm(a: &SelectStmt, q: &SubPlan) -> bool {
         })
 }
 
+/// Value `v` as a literal; `None` when memory runs out.
+fn literal(arena: &Arena, v: &OwnedValue) -> Option<crate::sql::Literal> {
+    use crate::sql::Literal;
+    Some(match v {
+        OwnedValue::Null => Literal::Null,
+        OwnedValue::Integer(i) => Literal::Integer(*i),
+        OwnedValue::Real(r) => Literal::Real(*r),
+        OwnedValue::Text(t) => Literal::Text(arena.alloc_copy_handle(t.as_slice()).ok()?),
+        OwnedValue::Blob(b) => Literal::Blob(arena.alloc_copy_handle(b.as_slice()).ok()?),
+    })
+}
+
 /// A one-row VALUES core as the pin's one-row select (`SF_Values`), so
 /// a pushed term can be its WHERE (v0.17 review fix): its values as
 /// result items named `column1`, `column2`, ... as the VALUES names
@@ -1122,7 +1298,7 @@ fn values_as_select<E>(arena: &Arena, c: &mut SelectStmt) -> Result<(), E> {
 /// columns its reader uses, unless the subquery is a CTE's reference
 /// or correlated, DISTINCT, an aggregate, windowed, MATERIALIZED, a
 /// compound other than UNION ALL, or its ORDER BY names the column).
-fn prune(p: &mut Parts<'_>) {
+fn prune(p: &mut Parts<'_>) -> AVec<(usize, AVec<usize>)> {
     let offs = p.cur.offsets.clone();
     let (items, filter, group_by, having, order_by) = (
         &mut *p.items,
@@ -1152,7 +1328,7 @@ fn prune(p: &mut Parts<'_>) {
                 remap_expr(e, mark);
             }
         },
-    );
+    )
 }
 
 /// A slot marker `prune_sources` hands its reader walk.
@@ -1170,14 +1346,16 @@ pub(super) type Mark<'m> = &'m dyn Fn(usize, bool) -> usize;
 /// stands beside it (`fromClauseTermCanBeCoroutine`'s rule 5), else
 /// planned on its own (`settle`; not for a body its reader merges).
 /// A NOT MATERIALIZED CTE's reference the pin runs as a co-routine is
-/// computed alone.
+/// computed alone. Returns the sources with unread
+/// columns, and those.
 pub(super) fn prune_sources(
     sources: &mut [SourcePlan],
     offs: &[usize],
     settle: bool,
     reads: &mut dyn FnMut(Mark<'_>),
-) {
+) -> AVec<(usize, AVec<usize>)> {
     let n = sources.len();
+    let mut dropped = AVec::new();
     for i in 0..n {
         let (Some(sp), Some(&o)) = (sources.get(i), offs.get(i)) else {
             continue;
@@ -1255,6 +1433,7 @@ pub(super) fn prune_sources(
         let Some(dp) = sources.get_mut(i).and_then(|s| s.derived.as_deref_mut()) else {
             continue;
         };
+        let mut lost: AVec<usize> = AVec::new();
         let mut changed = false;
         for c in 0..nk {
             if used.as_slice().get(c).copied().unwrap_or(true) {
@@ -1280,14 +1459,18 @@ pub(super) fn prune_sources(
                     *it = RExpr::Literal(OwnedValue::Null);
                 }
             }
+            lost.push(c);
         }
         // A view's copy that lost a column computes its own rows.
         if changed && dp.grp != 0 {
             dp.mat = 0;
         }
+        if !lost.is_empty() {
+            dropped.push((i, lost));
+        }
     }
     if !settle {
-        return;
+        return dropped;
     }
     // A NOT MATERIALIZED CTE's reference in a co-routine's place (no
     // later reference of this FROM clause shares it) is one.
@@ -1332,13 +1515,23 @@ pub(super) fn prune_sources(
             d.mat = 0;
         }
     }
+    dropped
+}
+
+/// Whether FROM subquery `i` of `sources` runs as a co-routine.
+pub(super) fn is_coroutine(sources: &[SourcePlan], i: usize) -> bool {
+    sources
+        .get(i)
+        .and_then(|s| s.derived.as_deref())
+        .is_some_and(|d| d.mat == 0)
+        && coroutine_at(sources, i)
 }
 
 /// Whether source `i` of `sources` stands where the pin's
 /// `fromClauseTermCanBeCoroutine` allows a co-routine: no RIGHT /
 /// FULL join, and the first source, or one after plain tables of
 /// inner joins only (no LEFT or CROSS JOIN up to it: v0.17 fix).
-fn coroutine_at(sources: &[SourcePlan], i: usize) -> bool {
+pub(super) fn coroutine_at(sources: &[SourcePlan], i: usize) -> bool {
     !sources.iter().any(|s| s.kind.pads_left())
         && (i == 0
             || sources.iter().take(i + 1).enumerate().all(|(j, s)| {

@@ -156,6 +156,11 @@ an implementation feature, not a pager redesign.
 access, locking jumps the queue ahead of dialect work (SPEC §2 phases
 reorder by fiat, not by roadmap inertia).
 
+**Status (v0.17):** closed in builds with `locking` (`xl`): SQLite's own locks,
+checked beside live SQLite processes ([ADR 0012](adr/0012-sqlite-file-locks.md)).
+Builds without it still take no lock in rollback mode, and refuse a second
+connection only in WAL mode.
+
 ## R5 — SQL semantics are a swamp; the file format is the shallow end
 
 **Risk.** Affinity conversions, cross-type numeric comparison, collation,

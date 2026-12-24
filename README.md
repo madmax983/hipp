@@ -100,10 +100,10 @@ grows a profile past its ratchet (`ci/size-ratchet.toml`; ADR 0003 / 0004).
 
 | profile | cargo flags | code size (ratchet) | budget | what you get |
 |---|---|---|---|---|
-| [`tiny`](docs/profiles/tiny.md) | `default-features = false` | ≤ 77,508 B | 128 KiB | rowid tables, INSERT, full scans and rowid lookups, transactions, rollback journal and crash recovery |
-| [`full`](docs/profiles/full.md) | `features = ["full"]` | ≤ 498,188 B | 512 KiB | + the core SQL dialect: indexes, expressions, joins, aggregates, UPDATE / DELETE, subqueries, upsert, views, CTEs, PRAGMA, savepoints, bound parameters, math functions |
-| [`max`](docs/profiles/max.md) | `features = ["max"]` | ≤ 1,002,324 B | 1 MiB | + window functions, triggers, foreign keys, JSON / JSONB, expression and partial indexes, WITHOUT ROWID, UTF-16, WAL, date / time, ATTACH, auto-vacuum, virtual tables, R*Tree, FTS5, EXPLAIN QUERY PLAN |
-| [`xl`](docs/profiles/xl.md) | `features = ["xl"]` (the default, with `std`) | ≤ 1,196,780 B | 1.25 MiB | + SQLite's cost-based join planner, automatic indexes, Bloom filters, MULTI-INDEX OR, skip-scans, the subquery flattener; FTS5 tombstones and secure-delete; application-defined SQL functions |
+| [`tiny`](docs/profiles/tiny.md) | `default-features = false` | ≤ 77,324 B | 128 KiB | rowid tables, INSERT, full scans and rowid lookups, transactions, rollback journal and crash recovery |
+| [`full`](docs/profiles/full.md) | `features = ["full"]` | ≤ 507,032 B | 512 KiB | + the core SQL dialect: indexes, expressions, joins, aggregates, UPDATE / DELETE, subqueries, upsert, views, CTEs, PRAGMA, savepoints, bound parameters, math functions |
+| [`max`](docs/profiles/max.md) | `features = ["max"]` | ≤ 1,035,156 B | 1 MiB | + window functions, triggers, foreign keys, JSON / JSONB, expression and partial indexes, WITHOUT ROWID, UTF-16, WAL, date / time, ATTACH, auto-vacuum, virtual tables, R*Tree, FTS5, EXPLAIN QUERY PLAN |
+| [`xl`](docs/profiles/xl.md) | `features = ["xl"]` (the default, with `std`) | ≤ 1,473,944 B | 1.5 MiB | + SQLite's cost-based join planner, automatic indexes, Bloom filters, MULTI-INDEX OR, skip-scans, the subquery flattener; FTS3 and FTS4; FTS5 tombstones and secure-delete; TEMP triggers on main tables; application-defined SQL functions; several processes on one file and collations; SQLite's full error messages |
 
 Every profile is `no_std`. Add `std` to any of them for `FileStorage`, the
 system clock and time zone, and `VACUUM INTO` a file. Engine statics
@@ -163,10 +163,10 @@ See [`hipp-cli/README.md`](hipp-cli/README.md).
 
 These are left out of every profile on purpose:
 
-- **One process per database.** There is no multi-process locking. WAL mode
-  runs as SQLite's `locking_mode=EXCLUSIVE` does: the wal-index lives in heap
-  memory and no `-shm` file is written. Open each database from one
-  connection.
+- **Below `xl`, one connection per database.** Sharing a file between
+  connections and processes, SQLite's included, needs the `locking` feature
+  ([`xl`](docs/profiles/xl.md#several-connections-on-one-database-locking), the
+  default). Smaller builds take no locks: open each database once.
 - **The C interface covers what the engine does.** Custom
   collations, hooks, online backup, incremental blob I/O and virtual tables
   in C are missing from it (the table in

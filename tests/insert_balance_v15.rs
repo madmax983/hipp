@@ -195,17 +195,7 @@ fn v15_overflow_rows_ps512() {
 /// so every row insert is also an index insert in key order
 /// (ascending here) and in rowid order with a scrambled key
 /// column there.
-// IGNORED (v0.15 landing): the index insert distribution is
-// not yet pin-exact — the trace first diverges at step 133
-// (an index grow balance at row 68 distributes (27,25,16)
-// in the pin, (26,25,17) in hipp; page counts reconverge one
-// row later but the per-step trace is the assertion). The
-// table-side distribution IS pinned by the tests above; the
-// index-side rule (and the delete-side mixed-weight rule the
-// churn tests exercise) is the v0.16 cluster. Kept runnable:
-// `cargo test -- --ignored v15_index_ascending_keys`.
 #[test]
-#[ignore]
 fn v15_index_ascending_keys() {
     let mut stmts = vec![
         "CREATE TABLE t (id INTEGER PRIMARY KEY, k TEXT, v INTEGER)".to_string(),
@@ -217,10 +207,7 @@ fn v15_index_ascending_keys() {
     assert_insert_twins("idxasc", 512, "t", stmts);
 }
 
-// IGNORED: same open cluster as v15_index_ascending_keys
-// (first divergence at step 121 in this scramble).
 #[test]
-#[ignore]
 fn v15_index_scrambled_keys() {
     let mut stmts = vec![
         "CREATE TABLE t (id INTEGER PRIMARY KEY, k TEXT, v INTEGER)".to_string(),
@@ -235,9 +222,7 @@ fn v15_index_scrambled_keys() {
 
 /// CREATE INDEX over a populated table (entries inserted in
 /// table-scan order by both engines).
-// IGNORED: same open cluster as v15_index_ascending_keys.
 #[test]
-#[ignore]
 fn v15_create_index_on_populated() {
     let mut stmts = vec!["CREATE TABLE t (id INTEGER PRIMARY KEY, k TEXT, v INTEGER)".to_string()];
     for i in 1..=200 {
@@ -308,16 +293,7 @@ fn v15_deep_tree_random() {
 /// file AND churns it — inserts, then deletes (v0.14 balance),
 /// then more inserts — with the pin doing the same on its own
 /// file, shape compared after every statement.
-// IGNORED (v0.15 landing): the insert phase of this trace is
-// pin-exact (the trees are census-identical after 200 inserts);
-// the delete phase diverges at step 247 — the v0.14 delete
-// distribution is not exact on mixed-weight windows (cells
-// straddling the rowid varint boundary at 128), e.g. the pin
-// distributes one window (27,24,18) where hipp's fitted rule
-// gives (26,24,19), which delays a page free by two steps.
-// Same v0.16 cluster as the index distribution.
 #[test]
-#[ignore]
 fn v15_build_and_churn() {
     let mut stmts = one_by_one_text(200);
     for i in (121..=200).rev() {
@@ -336,10 +312,7 @@ fn v15_build_and_churn() {
 }
 
 /// Same end-to-end shape with an index maintained throughout.
-// IGNORED: same open cluster (index insert distribution,
-// then delete distribution).
 #[test]
-#[ignore]
 fn v15_build_and_churn_indexed() {
     let mut stmts = vec![
         "CREATE TABLE t (id INTEGER PRIMARY KEY, k TEXT, v INTEGER)".to_string(),

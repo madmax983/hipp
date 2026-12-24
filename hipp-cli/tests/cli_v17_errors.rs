@@ -150,6 +150,32 @@ const CASES: &[Case] = &[
         file: "\nSELECT * FROM nope;\n",
         hipp: "Parse error near line 2 of f.sql: no such table: nope\n",
     },
+    // (`error_text`: named, and placed in the text the user typed even
+    // when the statement runs on an attached database.)
+    Case {
+        args: &[":memory:"],
+        stdin: "CREATE TABLE t(a, b);\nINSERT INTO t VALUES(1);\n",
+        file: "",
+        hipp: "Parse error near line 2: table t has 2 columns but 1 values were supplied\n",
+    },
+    Case {
+        args: &[":memory:"],
+        stdin: "ATTACH ':memory:' AS x;\nCREATE TABLE x.t(a);\nSELECT a FROM x.t WHERE zz = 1;\n",
+        file: "",
+        hipp: "Parse error near line 3: no such column: zz\n  SELECT a FROM x.t WHERE zz = 1;\n                          ^--- error here\n",
+    },
+    Case {
+        args: &[":memory:"],
+        stdin: "CREATE TABLE t(a);\nCREATE TABLE t(a);\n",
+        file: "",
+        hipp: "Parse error near line 2: table t already exists\n  CREATE TABLE t(a);\n               ^--- error here\n",
+    },
+    Case {
+        args: &[":memory:"],
+        stdin: "CREATE TABLE t(a INT) STRICT;\nINSERT INTO t VALUES('x');\n",
+        file: "",
+        hipp: "Error near line 2: cannot store TEXT value in INT column t.a\n",
+    },
 ];
 
 fn run(bin: &Path, tag: &str, c: &Case) -> String {

@@ -37,7 +37,7 @@
 
 use super::*;
 use crate::arena::ABytes;
-use crate::error::ParseKind;
+use crate::error::{Nm, ParseKind, says};
 use crate::sql::{
     CompoundOp, Cte, CteUse, FromSource, JoinKind, M10d, RecMark, UpsertAction, With,
 };
@@ -192,6 +192,15 @@ struct Expander<'c> {
     /// and `ca` are that database's then).
     #[cfg(feature = "attach")]
     db: Option<usize>,
+    /// The expander of the TEMP connection, whose own stored bodies are
+    /// not checked, and `PRAGMA trusted_schema` (v0.17; `trust`).
+    #[cfg(feature = "pragma_settings")]
+    own_temp: bool,
+    #[cfg(feature = "pragma_settings")]
+    trusted: bool,
+    /// ALTER TABLE reads the body to edit it: any function may stand.
+    #[cfg(feature = "pragma_settings")]
+    any_fn: bool,
 }
 
 fn schema_err<E>(kind: SchemaKind) -> Error<E> {
@@ -238,6 +247,12 @@ impl<S: Storage> Connection<S> {
             lent: self.lent_tables(),
             #[cfg(feature = "attach")]
             db: None,
+            #[cfg(feature = "pragma_settings")]
+            own_temp: self.is_temp,
+            #[cfg(feature = "pragma_settings")]
+            trusted: self.setting(super::settings::Flag::TrustedSchema),
+            #[cfg(feature = "pragma_settings")]
+            any_fn: self.any_fn_allowed(),
         }
     }
 
@@ -402,6 +417,10 @@ impl<S: Storage> Connection<S> {
             flat: false,
             #[cfg(feature = "planner")]
             vflat: false,
+            #[cfg(feature = "planner")]
+            uflat: false,
+            #[cfg(feature = "json")]
+            merged: false,
         };
         x.view::<S::Error>(&mut f, v)?;
         let cols = f.cte.map(|c| c.columns).unwrap_or_default();
@@ -477,12 +496,27 @@ impl<S: Storage> Connection<S> {
         v: &crate::schema::ViewDef,
     ) -> Result<AVec<AVec<u8>>, S::Error> {
         let ckpt = arena.checkpoint();
+        let r = self
+            .expand_view(arena, v)
+            .and_then(|(select, cols)| self.select_names(arena, &select, cols));
+        arena.rewind(ckpt);
+        r
+    }
+
+    /// `view_names` of a view that reads `select`, its column list
+    /// `cols`.
+    pub(super) fn select_names(
+        &self,
+        arena: &Arena,
+        select: &SelectStmt,
+        cols: AVec<ABytes>,
+    ) -> Result<AVec<AVec<u8>>, S::Error> {
+        let ckpt = arena.checkpoint();
         let r = (|| -> Result<AVec<AVec<u8>>, S::Error> {
-            let (select, cols) = self.expand_view(arena, v)?;
             // The pin's `sqlite3ViewGetColumnNames`: the SELECT is
             // resolved, not coded, and its columns take their types
             // (v0.17 review fix: only those collations are looked up).
-            let plan = self.plan_uncoded(&select, arena, false)?;
+            let plan = self.plan_uncoded(select, arena, false)?;
             crate::query::lead_colls::<S::Error>(&plan)?;
             // A column list names the columns whatever the SELECT's
             // width (the pin checks that only when the view is read).
@@ -547,9 +581,14 @@ impl Expander<'_> {
             } => {
                 let n = handle_bytes(self.arena, *table);
                 if self.catalog.find(self.ca, n).is_none()
-                    && self.catalog.find_view(self.ca, n).is_some()
+                    && let Some(v) = self.catalog.find_view(self.ca, n)
                 {
-                    return Err(schema_err(SchemaKind::IsView));
+                    return Err(says!(
+                        self.arena,
+                        IsView,
+                        "cannot modify {} because it is a view",
+                        Nm(handle_bytes(self.ca, v.name))
+                    ));
                 }
                 for row in rows.as_mut_slice() {
                     for e in row.as_mut_slice() {
@@ -655,7 +694,12 @@ impl Expander<'_> {
                 .skip(i + 1)
                 .any(|d| eq_ci(handle_bytes(self.arena, d.name), n))
             {
-                return Err(schema_err(SchemaKind::DuplicateCteName));
+                return Err(says!(
+                    self.arena,
+                    DuplicateCteName,
+                    "duplicate WITH table name: {}",
+                    Nm(n)
+                ));
             }
         }
         let mut busy = AVec::new();
@@ -754,9 +798,21 @@ impl Expander<'_> {
                 .any(|(op, _)| *op != crate::sql::CompoundOp::UnionAll);
         head.omit |= n > 0 && merged && !core_win(s) && !order_reqd(s, self.arena);
         let pre = core::mem::take(&mut self.precounted);
-        self.core::<E>(s, &head, pre && n == 0)?;
+        // (A view copy's cores are numbered right to left, as the pin's
+        // walker meets them.)
+        #[cfg(feature = "explain")]
+        let back = n > 0 && !self.fixing && !self.views.is_empty();
+        #[cfg(not(feature = "explain"))]
+        let back = false;
+        if !back {
+            self.core::<E>(s, &head, pre && n == 0)?;
+        }
         let (order, limit) = (!s.order_by.is_empty(), s.limit.is_some() || implicit);
-        for (k, (_, c)) in s.compound.as_mut_slice().iter_mut().enumerate() {
+        for i in 0..n {
+            let k = if back { n - 1 - i } else { i };
+            let Some((_, c)) = s.compound.as_mut_slice().get_mut(k) else {
+                break;
+            };
             let mut o = outer_of(c, false, true, self.arena);
             o.omit |= merged && !core_win(c) && !order_reqd(c, self.arena);
             // The compound's ORDER BY / LIMIT belong to its last
@@ -766,6 +822,9 @@ impl Expander<'_> {
                 o.limit = limit;
             }
             self.core::<E>(c, &o, pre && k + 1 == n)?;
+        }
+        if back {
+            self.core::<E>(s, &head, false)?;
         }
         self.tail::<E>(s)
     }
@@ -806,6 +865,14 @@ impl Expander<'_> {
             }
         }
         self.sources::<E>(s.from.as_mut_slice(), o)?;
+        #[cfg(feature = "planner")]
+        if self.fixing
+            && !self.returning
+            && super::unfold::counts(s, self.arena)
+            && let Some(f) = s.from.as_mut_slice().first_mut()
+        {
+            f.uflat = true;
+        }
         self.items::<E>(s.items.as_mut_slice())?;
         if let Some(f) = &mut s.filter {
             self.expr::<E>(f)?;
@@ -892,6 +959,26 @@ impl Expander<'_> {
                 }
             }
         }
+        // The subqueries the pin merges into this reader, whose
+        // `json_each` values keep their subtype (v0.17, `json`).
+        #[cfg(feature = "json")]
+        if self.fixing && !self.returning {
+            for i in 0..n {
+                let next = from.get(i + 1).map(|f| f.kind);
+                if let Some(f) = from.get_mut(i) {
+                    f.merged = f
+                        .cte
+                        .as_ref()
+                        .is_none_or(|c| c.mat == 0 && matches!(c.rec, RecMark::None))
+                        && f.derived.as_deref().is_some_and(|d| {
+                            !core_win(d)
+                                && !d.compound.iter().any(|(_, c)| core_win(c))
+                                && merges(d, o, f.kind, i, next, self.arena)
+                        });
+                    remerge(f, o, self.arena);
+                }
+            }
+        }
         // The flattener's choice, once every source's
         // materialization is settled (v0.17, `planner`).
         #[cfg(feature = "planner")]
@@ -901,9 +988,11 @@ impl Expander<'_> {
                 let next = from.get(i + 1).map(|f| f.kind);
                 let flat = ok && from.get(i).is_some_and(|f| self.flat_ok(f, o, i, next));
                 let vflat = from.get(i).is_some_and(|f| self.vflat_ok(f));
+                let uflat = ok && from.get(i).is_some_and(|f| self.uflat_ok(f, o, i, next));
                 if let Some(f) = from.get_mut(i) {
                     f.flat = flat;
                     f.vflat = vflat;
+                    f.uflat = uflat;
                 }
             }
         }
@@ -1005,27 +1094,22 @@ impl Expander<'_> {
     /// NULL row guards the substituted expressions).
     #[cfg(feature = "planner")]
     fn flat_ok(&self, f: &FromSource, o: &Outer, idx: usize, next: Option<JoinKind>) -> bool {
-        if self.returning || o.win || o.compound {
+        if self.returning || o.win {
             return false;
         }
         let Some(d) = f.derived.as_deref() else {
             return false;
         };
+        // (A compound's member is keyed by the compound's ORDER BY.)
+        if o.compound && !d.order_by.is_empty() {
+            return false;
+        }
         if let Some(c) = &f.cte
             && (c.mat != 0 || !matches!(c.rec, RecMark::None))
         {
             return false;
         }
-        if !d.compound.is_empty() || !d.values.is_empty() || core_win(d) {
-            return false;
-        }
-        if d.items
-            .iter()
-            .any(|it| matches!(it, SelectItem::Expr(Expr::Collate(..), ..)))
-            || d.from
-                .iter()
-                .any(|g| matches!(g.kind, JoinKind::Right | JoinKind::Full) || !self.plain_src(g))
-        {
+        if !d.compound.is_empty() || !self.arm_ok(d) {
             return false;
         }
         if f.kind == JoinKind::Left {
@@ -1042,6 +1126,45 @@ impl Expander<'_> {
             }
         }
         flattens(d, o, f.kind, idx, next, self.arena)
+    }
+
+    /// Whether the pin's flattener copies a reader shaped `o` over the
+    /// arms of its FROM subquery `f`, a UNION ALL (`planner`;
+    /// restriction 17, `session::unfold`), each of which hipp's
+    /// flattener can then merge (`flat_ok`'s limits).
+    #[cfg(feature = "planner")]
+    fn uflat_ok(&self, f: &FromSource, o: &Outer, idx: usize, next: Option<JoinKind>) -> bool {
+        let Some(d) = f.derived.as_deref().filter(|d| !d.compound.is_empty()) else {
+            return false;
+        };
+        if self.returning
+            || o.win
+            || f.cte
+                .as_ref()
+                .is_some_and(|c| c.mat != 0 || !matches!(c.rec, RecMark::None))
+        {
+            return false;
+        }
+        core::iter::once(d)
+            .chain(d.compound.iter().map(|(_, c)| c))
+            .all(|c| self.arm_ok(c))
+            && flattens(d, o, f.kind, idx, next, self.arena)
+    }
+
+    /// Whether hipp's flattener can merge body `d` as far as its result
+    /// list and sources go.
+    #[cfg(feature = "planner")]
+    fn arm_ok(&self, d: &SelectStmt) -> bool {
+        d.values.is_empty()
+            && !core_win(d)
+            && !d
+                .items
+                .iter()
+                .any(|it| matches!(it, SelectItem::Expr(Expr::Collate(..), ..)))
+            && !d
+                .from
+                .iter()
+                .any(|g| matches!(g.kind, JoinKind::Right | JoinKind::Full) || !self.plain_src(g))
     }
 
     /// Whether FROM subquery `f` of a reader shaped `o` is a multi-row
@@ -1130,7 +1253,26 @@ impl Expander<'_> {
                 }
             }
             if let Some(d) = &mut f.derived {
-                return self.select::<E>(d);
+                self.select::<E>(d)?;
+                // (A recursive step's UNION ALL subqueries stay: the
+                // pin's restriction 23.)
+                #[cfg(feature = "planner")]
+                if let Some(CteUse {
+                    rec: RecMark::Body { split, .. },
+                    ..
+                }) = f.cte.as_deref()
+                {
+                    for (_, c) in d
+                        .compound
+                        .as_mut_slice()
+                        .iter_mut()
+                        .skip(split.saturating_sub(1))
+                    {
+                        for g in c.from.as_mut_slice() {
+                            g.uflat = false;
+                        }
+                    }
+                }
             }
             return Ok(());
         }
@@ -1141,6 +1283,8 @@ impl Expander<'_> {
             // the statement.
             if self.returning && f.cte.is_none() {
                 f.cte = Some(Box::new(CteUse {
+                    #[cfg(feature = "error_text")]
+                    name: f.table,
                     columns: AVec::new(),
                     rec: RecMark::None,
                     view: false,
@@ -1159,6 +1303,8 @@ impl Expander<'_> {
             for e in args.as_mut_slice() {
                 self.expr::<E>(e)?;
             }
+            #[cfg(feature = "pragma_settings")]
+            self.trust_table::<E>(handle_bytes(self.arena, f.table))?;
             return Ok(());
         }
         if f.cte.is_some() {
@@ -1202,6 +1348,8 @@ impl Expander<'_> {
             }
             return Ok(());
         }
+        #[cfg(feature = "pragma_settings")]
+        self.trust_table::<E>(name.as_slice())?;
         #[cfg(feature = "attach")]
         if self.att_source::<E>(f, name.as_slice())? {
             return Ok(());
@@ -1226,8 +1374,33 @@ impl Expander<'_> {
                     u32::MAX
                 };
             }
+            return Ok(());
+        }
+        // `FROM json_each WHERE json = ...` (v0.17, `json`): a call of
+        // no arguments, which the hidden columns' constraints give it
+        // (`json_tvf::plan_json_cons`).
+        #[cfg(feature = "json")]
+        if crate::json::tvf_kind(name.as_slice()) != 0 {
+            f.args = Some(AVec::new());
         }
         Ok(())
+    }
+
+    /// Whether the walk is in the body of a view or trigger stored in
+    /// main or an attached database (v0.17, `pragma_settings`).
+    #[cfg(feature = "pragma_settings")]
+    fn stored_body(&self) -> bool {
+        self.fix_main && (!self.own_temp || self.db.is_some())
+    }
+
+    /// Refuse FROM name `name` there when it is a virtual table the
+    /// schema is not trusted with (`trust::table`).
+    #[cfg(feature = "pragma_settings")]
+    fn trust_table<E>(&self, name: &[u8]) -> Result<(), E> {
+        if !self.stored_body() {
+            return Ok(());
+        }
+        super::trust::table(self.arena, self.catalog, self.ca, name, self.trusted)
     }
 
     /// The pin reuses one materialization for a view that a FROM
@@ -1362,7 +1535,12 @@ impl Expander<'_> {
     fn view<E>(&mut self, f: &mut FromSource, v: &crate::schema::ViewDef) -> Result<(), E> {
         let name = handle_bytes(self.ca, v.name);
         if self.views.iter().any(|n| eq_ci(n.as_slice(), name)) {
-            return Err(schema_err(SchemaKind::CircularView));
+            return Err(says!(
+                self.arena,
+                CircularView,
+                "view {} is circularly defined",
+                Nm(name)
+            ));
         }
         self.enter::<E>()?;
         let parsed =
@@ -1397,6 +1575,8 @@ impl Expander<'_> {
         }
         f.derived = Some(Box::new(select));
         f.cte = Some(Box::new(CteUse {
+            #[cfg(feature = "error_text")]
+            name: self.arena.alloc_copy_handle(name)?,
             columns: columns.unwrap_or_default(),
             rec: RecMark::None,
             view: true,
@@ -1429,6 +1609,22 @@ impl Expander<'_> {
             let mat = frame.ids.as_slice().get(ci).copied().unwrap_or(0);
             (cte.clone(), busy, mat)
         };
+        #[cfg(feature = "error_text")]
+        {
+            let n = handle_bytes(self.arena, cte.name);
+            let _: Error<E> = match busy {
+                Busy::Free => Error::Unsupported,
+                Busy::Circular => {
+                    says!(
+                        self.arena,
+                        CircularReference,
+                        "circular reference: {}",
+                        Nm(n)
+                    )
+                }
+                Busy::MultiRec => self.many_refs(n),
+            };
+        }
         match busy {
             Busy::Free => {}
             Busy::Circular => return Err(schema_err(SchemaKind::CircularReference)),
@@ -1481,6 +1677,8 @@ impl Expander<'_> {
         }
         f.derived = Some(Box::new(body));
         f.cte = Some(Box::new(CteUse {
+            #[cfg(feature = "error_text")]
+            name: cte.name,
             columns: cte.columns,
             rec: match split {
                 Some(split) => RecMark::Body { split, id },
@@ -1496,6 +1694,15 @@ impl Expander<'_> {
             grp: 0,
         }));
         Ok(())
+    }
+
+    fn many_refs<E>(&self, name: &[u8]) -> Error<E> {
+        says!(
+            self.arena,
+            RecursiveReferences,
+            "multiple references to recursive table: {}",
+            Nm(name)
+        )
     }
 
     fn set_busy(&mut self, fi: usize, ci: usize, b: Busy) {
@@ -1540,7 +1747,7 @@ impl Expander<'_> {
                     .filter(|s| is_ref(s, name, self.arena))
                     .count();
                 if refs > 1 {
-                    return Err(schema_err(SchemaKind::RecursiveReferences));
+                    return Err(self.many_refs(name));
                 }
                 if refs == 0 {
                     break;
@@ -1554,6 +1761,8 @@ impl Expander<'_> {
                             return Err(schema_err(SchemaKind::NestedTooDeep));
                         }
                         s.cte = Some(Box::new(CteUse {
+                            #[cfg(feature = "error_text")]
+                            name: s.table,
                             columns: AVec::new(),
                             rec: RecMark::Ref { id },
                             view: false,
@@ -1621,7 +1830,7 @@ impl Expander<'_> {
             Expr::Literal(_) | Expr::Column { .. } | Expr::HexTooBig(_) => {}
             #[cfg(feature = "params")]
             Expr::Param(..) => {}
-            #[cfg(any(feature = "triggers", feature = "foreign_keys"))]
+            #[cfg(any(feature = "triggers", feature = "foreign_keys", feature = "planner"))]
             Expr::TrigValue(..) => {}
             #[cfg(feature = "triggers")]
             Expr::Raise(_, None, _) => {}
@@ -1686,7 +1895,18 @@ impl Expander<'_> {
                     self.expr::<E>(x)?;
                 }
             }
-            Expr::Func { args, clause, .. } => {
+            Expr::Func {
+                args,
+                clause,
+                #[cfg(feature = "pragma_settings")]
+                name,
+                ..
+            } => {
+                #[cfg(feature = "pragma_settings")]
+                if !self.trusted && !self.any_fn && self.stored_body() {
+                    let name = handle_bytes(self.arena, *name);
+                    super::trust::function::<E>(self.arena, name, args.len())?;
+                }
                 for x in args.as_mut_slice() {
                     self.expr::<E>(x)?;
                 }
@@ -1803,7 +2023,7 @@ fn order_reqd(s: &SelectStmt, arena: &Arena) -> bool {
 
 /// Whether core `s`'s result list or ORDER BY calls a window
 /// function (v0.16, `window`).
-fn core_win(s: &SelectStmt) -> bool {
+pub(super) fn core_win(s: &SelectStmt) -> bool {
     #[cfg(feature = "window")]
     {
         let w = |e: &Expr| {
@@ -1845,7 +2065,7 @@ fn json_agg_name(n: &[u8]) -> bool {
 
 /// Whether a core aggregates: GROUP BY, HAVING, or an aggregate
 /// call (outside subqueries) in its result list or ORDER BY.
-fn core_is_agg(s: &SelectStmt, arena: &Arena) -> bool {
+pub(super) fn core_is_agg(s: &SelectStmt, arena: &Arena) -> bool {
     const AGGS: [&[u8]; 12] = [
         b"count",
         b"sum",
@@ -1937,8 +2157,11 @@ fn flattens(
         c.values.is_empty() && !c.from.is_empty() && !c.distinct && !core_is_agg(c, arena)
     };
     if !d.compound.is_empty() {
-        return !lim
-            && !order
+        #[cfg(feature = "planner")]
+        if d.was_union {
+            return false;
+        }
+        return !order
             && !o.agg
             && !o.distinct
             && !outer_rhs
@@ -1961,6 +2184,57 @@ fn flattens(
         return false;
     }
     true
+}
+
+/// `flattens`, for `FromSource::merged`: a UNION ALL's LIMIT under an
+/// ordered reader sorts its rows, which drops their JSON subtype.
+#[cfg(feature = "json")]
+fn merges(
+    d: &SelectStmt,
+    o: &Outer,
+    kind: JoinKind,
+    idx: usize,
+    next: Option<JoinKind>,
+    arena: &Arena,
+) -> bool {
+    !(o.order && d.limit.is_some() && !d.compound.is_empty())
+        && flattens(d, o, kind, idx, next, arena)
+}
+
+/// Take `FromSource::merged` from what merged source `f` of reader `o`
+/// merged itself, when the pin, which flattens `f` first, then finds a
+/// reader it cannot merge that into (a LIMIT under an aggregate).
+#[cfg(feature = "json")]
+fn remerge(f: &mut crate::sql::FromSource, o: &Outer, arena: &Arena) {
+    let Some(d) = f.derived.as_deref_mut().filter(|_| f.merged) else {
+        return;
+    };
+    let limit = o.limit || d.limit.is_some();
+    let order = o.order || !d.order_by.is_empty();
+    let core = |c: &mut SelectStmt| {
+        let o = Outer {
+            nsrc: (o.nsrc + c.from.len()).saturating_sub(1),
+            filter: o.filter || c.filter.is_some(),
+            limit,
+            order,
+            ..*o
+        };
+        for j in 0..c.from.len() {
+            let next = c.from.as_slice().get(j + 1).map(|g| g.kind);
+            if let Some(g) = c.from.as_mut_slice().get_mut(j) {
+                let kind = g.kind;
+                g.merged &= g
+                    .derived
+                    .as_deref()
+                    .is_some_and(|d| merges(d, &o, kind, j, next, arena));
+                remerge(g, &o, arena);
+            }
+        }
+    };
+    core(d);
+    for (_, c) in d.compound.as_mut_slice() {
+        core(c);
+    }
 }
 
 /// Whether the pin pushes a WHERE term of core `s` down into its
@@ -2057,6 +2331,25 @@ impl<S: Storage> Connection<S> {
         match cte {
             Some(c) if !c.columns.is_empty() => {
                 if c.columns.len() != plan.width() {
+                    #[cfg(feature = "error_text")]
+                    {
+                        let (n, want) = (Nm(handle_bytes(arena, c.name)), c.columns.len());
+                        let got = plan.width();
+                        return Err(if c.view {
+                            says!(
+                                arena,
+                                ColumnCountMismatch,
+                                "expected {want} columns for '{n}' but got {got}"
+                            )
+                        } else {
+                            says!(
+                                arena,
+                                ColumnCountMismatch,
+                                "table {n} has {got} values for {want} columns"
+                            )
+                        });
+                    }
+                    #[cfg(not(feature = "error_text"))]
                     return Err(schema_err(SchemaKind::ColumnCountMismatch));
                 }
                 let mut out = AVec::new();
@@ -2184,7 +2477,7 @@ impl<S: Storage> Connection<S> {
                 }
                 let (mut p, kk) = self.plan_subquery_keyed(core, arena, scope)?;
                 if p.width() != width {
-                    return Err(schema_err(SchemaKind::ColumnCountMismatch));
+                    return Err(compound_width(arena, *op, false));
                 }
                 if recursive {
                     // The pin checks only the rightmost SELECT
@@ -2242,7 +2535,7 @@ impl<S: Storage> Connection<S> {
         let mut defaults = AVec::new();
         for (i, n) in shape.names.iter().enumerate() {
             let aff = shape.affs.as_slice().get(i).copied().flatten();
-            cols.push((n.clone(), aff.unwrap_or(crate::record::Affinity::Blob)));
+            cols.push((n.clone(), aff.unwrap_or(crate::record::Affinity::None)));
             affs.push(crate::record::Affinity::Blob);
             defaults.push(OwnedValue::Null);
         }

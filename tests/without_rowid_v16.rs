@@ -1340,3 +1340,40 @@ fn schema_text_ends_as_the_pins() {
     );
     both_ok(&h);
 }
+
+/// An INTEGER PRIMARY KEY of a WITHOUT ROWID table is numbered after
+/// the UNIQUE constraints (v0.17 fix: hipp gave the constraints' indexes
+/// other names than the pin, which then called the file malformed).
+#[test]
+fn integer_key_is_numbered_last() {
+    let tables = [
+        "CREATE TABLE t(a, b INTEGER, c, d, PRIMARY KEY(b), UNIQUE(d, c)) WITHOUT ROWID",
+        "CREATE TABLE t(b INTEGER PRIMARY KEY, c UNIQUE, d UNIQUE, a) WITHOUT ROWID",
+        "CREATE TABLE t(c UNIQUE, b INTEGER PRIMARY KEY, d UNIQUE, a, UNIQUE(c, d)) WITHOUT ROWID",
+        // A UNIQUE constraint on the key becomes the key's.
+        "CREATE TABLE t(b INTEGER PRIMARY KEY UNIQUE, c UNIQUE, d, a) WITHOUT ROWID",
+        "CREATE TABLE t(b INTEGER PRIMARY KEY, c UNIQUE, d UNIQUE, a, UNIQUE(b)) WITHOUT ROWID",
+        "CREATE TABLE t(a, b INTEGER, c, d UNIQUE, PRIMARY KEY(b DESC), UNIQUE(c)) WITHOUT ROWID",
+        // Numbered in place: not an INTEGER key, or one written DESC.
+        "CREATE TABLE t(b INT PRIMARY KEY, c UNIQUE, d UNIQUE, a) WITHOUT ROWID",
+        "CREATE TABLE t(b INTEGER PRIMARY KEY DESC, c UNIQUE, d UNIQUE, a) WITHOUT ROWID",
+        "CREATE TABLE t(a, b INTEGER, c UNIQUE, d, PRIMARY KEY(b, c), UNIQUE(d)) WITHOUT ROWID",
+    ];
+    for (i, t) in tables.iter().enumerate() {
+        let stmts = lines(&format!(
+            "{t}\n\
+             SELECT name, tbl_name, rootpage FROM sqlite_schema\n\
+             PRAGMA index_list(t)\n\
+             INSERT INTO t(a, b, c, d) VALUES(1, 1, 'x', 5), (2, 9, 'y', 6)\n\
+             INSERT INTO t(a, b, c, d) VALUES(3, 4, 'x', 5)\n\
+             INSERT OR REPLACE INTO t(a, b, c, d) VALUES(3, 4, 'x', 6)\n\
+             SELECT a, b, c, d FROM t WHERE d = 6"
+        ));
+        agree(&format!("intkey{i}"), &stmts, &ordered);
+        let p = fresh(&format!("intkey{i}-file"));
+        for r in hipp_file(&p, &stmts[..4]) {
+            r.expect("statement");
+        }
+        both_ok(&p);
+    }
+}

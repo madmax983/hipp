@@ -177,9 +177,12 @@ impl Arena {
     /// functions kept with `notes` (`functions`; unchanged without it).
     #[cfg(feature = "sql")]
     #[inline(always)]
-    #[cfg_attr(not(feature = "functions"), allow(unused_mut, unused_variables))]
+    #[cfg_attr(
+        not(any(feature = "functions", feature = "error_text")),
+        allow(unused_mut, unused_variables)
+    )]
     pub(crate) fn with_functions(mut self, notes: &alloc::rc::Rc<crate::error::Notes>) -> Arena {
-        #[cfg(feature = "functions")]
+        #[cfg(any(feature = "functions", feature = "error_text"))]
         {
             self.notes = Some(notes.clone());
         }
@@ -193,6 +196,98 @@ impl Arena {
     pub(crate) fn note(&self, kind: crate::error::SchemaKind, parts: &[&[u8]]) {
         if let Some(n) = &self.notes {
             n.note(kind, parts);
+        }
+    }
+
+    /// The database name written before name `h` in the text being
+    /// prepared (`main . t`), without its quotes.
+    #[cfg(feature = "error_text")]
+    pub(crate) fn qualifier(&self, h: ABytes) -> Option<&[u8]> {
+        let quote = |b: u8| matches!(b, b'"' | b'`' | b'[' | b'\'');
+        let n = self.slice_at(h.pos as usize, h.len as usize)?;
+        let at = self.notes.as_ref()?.text_before(n)?;
+        let t = self.slice_at((h.pos as usize).checked_sub(at)?, at)?;
+        let t = match t.split_last() {
+            Some((&q, r)) if quote(q) => r,
+            _ => t,
+        };
+        let t = t.trim_ascii_end().strip_suffix(b".")?.trim_ascii_end();
+        let (&last, body) = t.split_last()?;
+        if quote(last) || last == b']' {
+            let open = if last == b']' { b'[' } else { last };
+            let from = body.iter().rposition(|b| *b == open)?;
+            return body.get(from + 1..);
+        }
+        let word = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | 0x80..);
+        let from = t.iter().rposition(|b| !word(b)).map_or(0, |i| i + 1);
+        t.get(from..).filter(|w| !w.is_empty())
+    }
+
+    /// Whether the router cut a schema name before name `h`
+    /// (`Notes::cut_before`).
+    #[cfg(feature = "error_text")]
+    pub(crate) fn cut_before(&self, h: ABytes) -> Option<bool> {
+        let n = self.slice_at(h.pos as usize, h.len as usize)?;
+        let notes = self.notes.as_ref()?;
+        let at = notes.text_before(n)?;
+        let text = self.slice_at((h.pos as usize).checked_sub(at)?, notes.text_len())?;
+        notes.cut_before(text, at)
+    }
+
+    /// Whether `b` lies in this arena.
+    #[cfg(feature = "error_text")]
+    pub(crate) fn holds(&self, b: &[u8]) -> bool {
+        self.handle_of(b).is_some()
+    }
+
+    /// Whether name `h` is double-quoted in the text being prepared.
+    #[cfg(feature = "error_text")]
+    pub(crate) fn quoted(&self, h: ABytes) -> bool {
+        let at = self
+            .slice_at(h.pos as usize, h.len as usize)
+            .zip(self.notes.as_ref())
+            .and_then(|(n, notes)| notes.text_before(n));
+        at.is_some_and(|at| {
+            at > 0 && self.slice_at((h.pos as usize).wrapping_sub(1), 1) == Some(b"\"")
+        })
+    }
+
+    /// `quoted`, for a name's bytes.
+    #[cfg(feature = "error_text")]
+    pub(crate) fn quoted_name(&self, n: &[u8]) -> bool {
+        self.handle_of(n).is_some_and(|h| self.quoted(h))
+    }
+
+    /// Name `h` as the text being prepared spells it: with its quotes.
+    #[cfg(feature = "error_text")]
+    pub(crate) fn written(&self, h: ABytes) -> &[u8] {
+        let n = self
+            .slice_at(h.pos as usize, h.len as usize)
+            .unwrap_or_default();
+        let around = self
+            .notes
+            .as_ref()
+            .and_then(|notes| notes.text_before(n))
+            .filter(|at| *at > 0)
+            .and_then(|_| self.slice_at(h.pos as usize - 1, h.len as usize + 2));
+        match around {
+            Some(
+                w @ ([b'"', .., b'"'] | [b'`', .., b'`'] | [b'[', .., b']'] | [b'\'', .., b'\'']),
+            ) => w,
+            _ => n,
+        }
+    }
+
+    /// `crate::error::Notes::say` in this arena's notes.
+    #[cfg(feature = "error_text")]
+    pub(crate) fn say(
+        &self,
+        key: crate::error::Key,
+        at: Option<&[u8]>,
+        text: core::fmt::Arguments<'_>,
+    ) {
+        if let Some(n) = &self.notes {
+            n.say(key, at, text);
         }
     }
 

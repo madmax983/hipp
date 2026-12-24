@@ -10,8 +10,8 @@ tiny  ⊂  full  ⊂  max  ⊂  xl
 | | [tiny](tiny.md) | [full](full.md) | [max](max.md) | [xl](xl.md) |
 |---|---|---|---|---|
 | cargo | `default-features = false` | `features = ["full"]` | `features = ["max"]` | `features = ["xl"]` (default, with `std`) |
-| code budget (thumbv7em, `opt-level = "z"`, LTO) | 128 KiB | 512 KiB | 1 MiB | 1.25 MiB |
-| ratchet (CI fails above it) | 77,508 B | 498,188 B | 1,002,324 B | 1,106,664 B |
+| code budget (thumbv7em, `opt-level = "z"`, LTO) | 128 KiB | 512 KiB | 1 MiB | 1.5 MiB |
+| ratchet (CI fails above it) | 77,324 B | 507,032 B | 1,035,156 B | 1,473,944 B |
 | example | [`tiny.rs`](../../examples/tiny.rs) | [`full.rs`](../../examples/full.rs) | [`max.rs`](../../examples/max.rs) | [`xl.rs`](../../examples/xl.rs) |
 
 The ratchet figures are the ceilings in
@@ -41,6 +41,7 @@ identically.
 | Expressions, WHERE / ORDER BY / LIMIT, joins, aggregates, CHECK / DEFAULT / generated / STRICT | `query` | | ✓ | ✓ | ✓ |
 | UPDATE, DELETE, DROP TABLE | `write` | | ✓ | ✓ | ✓ |
 | Subqueries, upsert, RETURNING, compounds, views, CTEs, PRAGMA, savepoints, VACUUM, ALTER, TEMP, the function library | `sql` | | ✓ | ✓ | ✓ |
+| SQLite's full text and offset for every error, not only missing names and failed constraints | `error_text` | | | | ✓ |
 | Math functions | `math` | | ✓ | ✓ | ✓ |
 | Window functions | `window` | | | ✓ | ✓ |
 | Triggers | `triggers` | | | ✓ | ✓ |
@@ -58,11 +59,15 @@ identically.
 | FTS5 full-text search | `fts5` | | | ✓ | ✓ |
 | EXPLAIN QUERY PLAN | `explain` | | | ✓ | ✓ |
 | Journal modes MEMORY / TRUNCATE / PERSIST, exclusive locking mode | `journal_modes` | | | ✓ | ✓ |
+| Several connections and processes on one file, with SQLite's locks | `locking` | | | | ✓ |
 | `function_list`, `module_list`, `pragma_list`, `compile_options` | `pragma_lists` | | | ✓ | ✓ |
 | Cost-based join order, automatic indexes, Bloom filters, MULTI-INDEX OR, skip-scan, flattener | `planner` | | | | ✓ |
 | Index access into other databases from writes of attached and TEMP tables | `attach_index` | | | | ✓ |
-| Application-defined SQL functions (scalar, aggregate, window), the REGEXP operator | `functions` | | | | ✓ |
+| `pragma_*` functions joined to other tables, with hidden `arg` / `schema` columns | `pragma_tables` | | | | ✓ |
+| `trusted_schema`, `count_changes`, `reverse_unordered_selects` and the other settings pragmas | `pragma_settings` | | | | ✓ |
+| Application-defined SQL functions (scalar, aggregate, window), the REGEXP operator, collations | `functions` | | | | ✓ |
 | FTS5 contentless-delete tombstones, secure-delete | `fts5_delete` | | | | ✓ |
+| FTS3 / FTS4 full-text search, `fts4aux`, `fts3tokenize` | `fts4` | | | | ✓ |
 | `FileStorage`, system clock and zone, VACUUM INTO a file | `std` | add to any profile | | | |
 
 "(opt-in)" means the feature works on top of tiny without the rest of
@@ -91,6 +96,6 @@ It refuses, and never guesses:
 - **Files coming from or going to desktop SQLite, which may use any feature
   (WAL, JSON, FTS5, ...):** max, the smallest profile that opens every file
   format.
-- **A host, or anywhere 1.25 MiB of code is cheap:** xl. The planner only
+- **A host, or anywhere 1.5 MiB of code is cheap:** xl. The planner only
   changes speed, not results, so a database built and tested under xl gives
   the same answers under max.

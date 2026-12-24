@@ -38,9 +38,14 @@ pub struct Config {
 /// Why a definition is refused (the pin's messages, string-free).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CfgErr {
-    /// "parse error in ...", "unrecognized option", a malformed
-    /// directive, "multiple ... directives".
+    /// "parse error in ...", or an option hipp refuses.
     Syntax,
+    /// "unrecognized option".
+    Option,
+    /// A malformed directive.
+    Malformed,
+    /// "multiple ... directives".
+    Multiple,
     /// "reserved fts5 column name" / "reserved fts5 table name".
     Reserved,
     /// "unrecognized column option".
@@ -51,6 +56,8 @@ pub enum CfgErr {
     Tokenizer,
     /// "prefix length out of range", "too many prefix indexes".
     Prefix,
+    /// "too many prefix indexes".
+    Prefixes,
     /// "contentless_delete=1 requires a contentless table", "... is
     /// incompatible with columnsize=0".
     ContentlessDelete,
@@ -158,6 +165,11 @@ fn abbrev(name: &[u8], cmd: &[u8]) -> bool {
 impl Config {
     /// Parse table `name`'s module arguments.
     pub fn parse(name: &[u8], args: &[&[u8]]) -> Result<Config, CfgErr> {
+        Self::parse_at(name, args, &mut 0)
+    }
+
+    /// `parse`, `at` counting the arguments it has begun to read.
+    fn parse_at(name: &[u8], args: &[&[u8]], at: &mut usize) -> Result<Config, CfgErr> {
         if name.eq_ignore_ascii_case(b"rank") {
             return Err(CfgErr::Reserved);
         }
@@ -177,6 +189,7 @@ impl Config {
         let mut have_tok = false;
         let mut have_rowid = false;
         for a in args.iter() {
+            *at += 1;
             let (one, quoted, mut i) = gobble(a, 0).ok_or(CfgErr::Syntax)?;
             i = skip_ws(a, i);
             let option = a.get(i) == Some(&b'=');
@@ -213,6 +226,7 @@ impl Config {
                 c.unindexed.push(un);
             }
         }
+        *at = 0;
         if c.contentless_delete && c.content != Content::None {
             return Err(CfgErr::ContentlessDelete);
         }
@@ -247,7 +261,7 @@ impl Config {
         let bit = |v: &[u8]| match v {
             b"0" => Ok(false),
             b"1" => Ok(true),
-            _ => Err(CfgErr::Syntax),
+            _ => Err(CfgErr::Malformed),
         };
         if abbrev(b"prefix", cmd) {
             let mut i = 0;
@@ -265,10 +279,10 @@ impl Config {
                     break;
                 }
                 if !v.get(i).is_some_and(|c| c.is_ascii_digit()) {
-                    return Err(CfgErr::Syntax);
+                    return Err(CfgErr::Malformed);
                 }
                 if self.prefix.len() == 31 {
-                    return Err(CfgErr::Prefix);
+                    return Err(CfgErr::Prefixes);
                 }
                 let mut n = 0u32;
                 while let Some(d) = v.get(i).filter(|c| c.is_ascii_digit())
@@ -286,7 +300,7 @@ impl Config {
             Ok(())
         } else if abbrev(b"tokenize", cmd) {
             if *have_tok {
-                return Err(CfgErr::Syntax);
+                return Err(CfgErr::Multiple);
             }
             let words = tok_words(v).ok_or(CfgErr::Syntax)?;
             self.tok = Tokenizer::create(words.as_slice()).map_err(|e| match e {
@@ -298,7 +312,7 @@ impl Config {
             Ok(())
         } else if abbrev(b"content", cmd) {
             if self.content != Content::Normal {
-                return Err(CfgErr::Syntax);
+                return Err(CfgErr::Multiple);
             }
             if v.is_empty() {
                 self.content = Content::None;
@@ -318,7 +332,7 @@ impl Config {
             Ok(())
         } else if abbrev(b"content_rowid", cmd) {
             if *have_rowid {
-                return Err(CfgErr::Syntax);
+                return Err(CfgErr::Multiple);
             }
             self.content_rowid.extend_from_slice(v);
             *have_rowid = true;
@@ -340,12 +354,12 @@ impl Config {
             ] {
                 if abbrev(n, v) {
                     if hit.is_some() {
-                        return Err(CfgErr::Syntax);
+                        return Err(CfgErr::Malformed);
                     }
                     hit = Some(d);
                 }
             }
-            self.detail = hit.ok_or(CfgErr::Syntax)?;
+            self.detail = hit.ok_or(CfgErr::Malformed)?;
             Ok(())
         } else if abbrev(b"tokendata", cmd) {
             if bit(v)? {
@@ -353,13 +367,97 @@ impl Config {
             }
             Ok(())
         } else {
-            Err(CfgErr::Syntax)
+            Err(CfgErr::Option)
         }
     }
 
     /// Whether the table has a `%_content` table.
     pub fn has_content(&self) -> bool {
         self.content == Content::Normal
+    }
+}
+
+/// The pin's message for why table `name`'s module arguments are
+/// refused (`Config::parse` fails), given to `say`.
+#[cfg(feature = "error_text")]
+pub(crate) fn fault(name: &[u8], args: &[&[u8]], say: &dyn Fn(core::fmt::Arguments<'_>)) {
+    use crate::error::Nm;
+    let mut at = 0;
+    let Err(e) = Config::parse_at(name, args, &mut at) else {
+        return;
+    };
+    let arg = at.checked_sub(1).and_then(|i| args.get(i));
+    let arg = arg.copied().unwrap_or_default();
+    // The argument's first word, and what follows it (less `=`).
+    let (one, _, end) = gobble(arg, 0).unwrap_or_default();
+    let one = one.as_slice();
+    let rest = skip_ws(arg, end);
+    let option = arg.get(rest) == Some(&b'=');
+    let from = skip_ws(arg, rest + usize::from(option));
+    let two = gobble(arg, from).map(|w| w.0).unwrap_or_default();
+    // (`contentless_unindexed` is named so on the pin too.)
+    let directive = [
+        "prefix",
+        "tokenize",
+        "content",
+        "contentless_delete",
+        "contentless_unindexed",
+        "content_rowid",
+        "columnsize",
+        "locale",
+        "detail",
+        "tokendata",
+    ]
+    .into_iter()
+    .find(|d| abbrev(d.as_bytes(), one))
+    .map_or("", |d| match d {
+        "contentless_unindexed" => "contentless_delete",
+        d => d,
+    });
+    match e {
+        CfgErr::Syntax if option && directive == "tokenize" => {
+            say(format_args!("parse error in tokenize directive"));
+        }
+        // (A well-formed option hipp does not implement.)
+        CfgErr::Syntax if option && !directive.is_empty() && !two.is_empty() => {}
+        CfgErr::Syntax => say(format_args!("parse error in \"{}\"", Nm(arg))),
+        CfgErr::Option => say(format_args!("unrecognized option: \"{}\"", Nm(one))),
+        CfgErr::Malformed => say(format_args!("malformed {directive}=... directive")),
+        CfgErr::Multiple => say(format_args!("multiple {directive}=... directives")),
+        CfgErr::Reserved if at == 0 => {
+            say(format_args!("reserved fts5 table name: {}", Nm(name)));
+        }
+        CfgErr::Reserved => say(format_args!("reserved fts5 column name: {}", Nm(one))),
+        CfgErr::ColumnOption => {
+            say(format_args!(
+                "unrecognized column option: {}",
+                Nm(two.as_slice())
+            ));
+        }
+        CfgErr::NoTokenizer => {
+            let words = tok_words(two.as_slice()).unwrap_or_default();
+            let first = words.as_slice().first().map_or(&[][..], AVec::as_slice);
+            say(format_args!("no such tokenizer: {}", Nm(first)));
+        }
+        CfgErr::Tokenizer => say(format_args!("error in tokenizer constructor")),
+        CfgErr::Prefix => say(format_args!("prefix length out of range (max 999)")),
+        CfgErr::Prefixes => say(format_args!("too many prefix indexes (max 31)")),
+        CfgErr::ContentlessDelete => {
+            let none = args.iter().any(|a| {
+                let (w, _, i) = gobble(a, 0).unwrap_or_default();
+                let i = skip_ws(a, i);
+                let v = gobble(a, skip_ws(a, i + 1))
+                    .map(|w| w.0)
+                    .unwrap_or_default();
+                a.get(i) == Some(&b'=') && abbrev(b"content", w.as_slice()) && v.is_empty()
+            });
+            say(if none {
+                format_args!("contentless_delete=1 is incompatible with columnsize=0")
+            } else {
+                format_args!("contentless_delete=1 requires a contentless table")
+            });
+        }
+        CfgErr::Columns => say(format_args!("vtable constructor failed: {}", Nm(name))),
     }
 }
 

@@ -270,9 +270,32 @@ fn drop_and_shadowing() {
     );
 }
 
-/// A file holding a virtual table of a module hipp lacks (the pin's
-/// `fts4`): it opens, everything else works, the table and its
-/// shadow tables are refused for what hipp cannot honour.
+/// Make the fts4 table `f` one of a module nobody has.
+fn rename_module(db: &std::path::Path) {
+    use std::io::Write;
+    let mut shell = std::process::Command::new(common::oracle())
+        .arg(db)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .expect("oracle runs");
+    shell
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(
+            b".dbconfig defensive off\nPRAGMA writable_schema = 1;\n\
+              UPDATE sqlite_schema SET sql = replace(sql, 'fts4', 'nosuch') WHERE name = 'f';\n",
+        )
+        .expect("script");
+    assert!(shell.wait().expect("oracle ends").success());
+}
+
+/// A file holding a virtual table of a module hipp lacks: it opens,
+/// everything else works, the table and its shadow tables are refused
+/// for what hipp cannot honour. (The table is an fts4 one whose module
+/// name the pin's shell then rewrites; until v0.17 fts4 itself was
+/// such a module.)
 #[test]
 fn unknown_module_file_opens() {
     let setup = "create table t(a, b); insert into t values (1, 'x'); \
@@ -301,6 +324,13 @@ fn unknown_module_file_opens() {
     let base = common::temp_db("v16vt-fts4-base2");
     let (ok, _) = oracle_script(&base, setup);
     assert!(ok);
+    rename_module(&base);
+    let (ok, lines, e) = hipp_script(
+        &base,
+        "select * from t; select * from f_content; pragma integrity_check(t)",
+    );
+    assert!(ok, "{e:?}");
+    assert_eq!(lines, ["1|x", "1|hello world", "ok"]);
     for (i, s) in [
         "select * from f",
         "insert into f values ('x')",
