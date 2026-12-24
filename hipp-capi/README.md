@@ -47,11 +47,13 @@ last line alone.
 
 A call whose feature hipp lacks returns an error, and `sqlite3_errmsg()` says
 which. The list, and the smaller differences, are in
-[ADR 0013](../docs/adr/0013-a-sqlite3-c-interface.md). Two to know first:
+[ADR 0013](../docs/adr/0013-a-sqlite3-c-interface.md). Three to know first:
 
 - A connection that may write has the file to itself. A second connection in
   the same process gets `SQLITE_BUSY`, and **another process is not kept
   out**: this interface does not use the engine's file locks yet.
+- A function registered with `sqlite3_create_function()` cannot run SQL on the
+  connection that is calling it.
 - The update, commit, rollback and WAL hooks are not exported, so a program
   that calls them does not link.
 

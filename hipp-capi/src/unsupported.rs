@@ -1,12 +1,8 @@
-//! What hipp's engine does not have yet, answered with an error: user
-//! functions and collations, virtual tables in C, online backup,
-//! incremental blob I/O, extensions, authorizers and VFSes.
-//!
-//! A `sqlite3_context` only ever reaches a function the application
-//! registered. None can be, so the calls that take one do nothing: they
-//! are here for programs to link.
+//! What hipp's engine does not have yet, answered with an error:
+//! collations, virtual tables in C, online backup, incremental blob I/O,
+//! extensions, authorizers and VFSes.
 
-use core::ffi::{c_char, c_double, c_int, c_uchar, c_uint, c_void};
+use core::ffi::{c_char, c_int, c_void};
 use core::ptr;
 
 use crate::abi::*;
@@ -50,68 +46,6 @@ macro_rules! entry {
 }
 
 entry! {
-    // ---- Functions.
-
-    /// Registers an SQL function: refused.
-    sqlite3_create_function(
-        db: *mut sqlite3, _name: *const c_char, _n: c_int, _enc: c_int, _arg: Any,
-        _f: Any, _step: Any, _last: Any
-    ) -> c_int = refuse(db, "application-defined functions");
-    sqlite3_create_function16(
-        db: *mut sqlite3, _name: *const c_void, _n: c_int, _enc: c_int, _arg: Any,
-        _f: Any, _step: Any, _last: Any
-    ) -> c_int = refuse(db, "application-defined functions");
-    /// (The destructor runs when the call fails, as documented.)
-    sqlite3_create_function_v2(
-        db: *mut sqlite3, _name: *const c_char, _n: c_int, _enc: c_int, arg: Any,
-        _f: Any, _step: Any, _last: Any, del: Destructor
-    ) -> c_int = {
-        destroy(del, arg);
-        refuse(db, "application-defined functions")
-    };
-    sqlite3_create_window_function(
-        db: *mut sqlite3, _name: *const c_char, _n: c_int, _enc: c_int, arg: Any,
-        _step: Any, _last: Any, _value: Any, _inverse: Any, del: Destructor
-    ) -> c_int = {
-        destroy(del, arg);
-        refuse(db, "application-defined functions")
-    };
-    sqlite3_overload_function(db: *mut sqlite3, _name: *const c_char, _n: c_int) -> c_int =
-        refuse(db, "application-defined functions");
-
-    /// Memory for an aggregate's state.
-    sqlite3_aggregate_context(_ctx: Any, _n: c_int) -> Any = ptr::null_mut();
-    sqlite3_aggregate_count(_ctx: Any) -> c_int = 0;
-    sqlite3_context_db_handle(_ctx: Any) -> *mut sqlite3 = ptr::null_mut();
-    sqlite3_user_data(_ctx: Any) -> Any = ptr::null_mut();
-    sqlite3_get_auxdata(_ctx: Any, _n: c_int) -> Any = ptr::null_mut();
-    sqlite3_set_auxdata(_ctx: Any, _n: c_int, data: Any, del: Destructor) = destroy(del, data);
-    /// Sets a function's result.
-    sqlite3_result_blob(_ctx: Any, _z: *const c_void, _n: c_int, _del: Destructor) = ();
-    sqlite3_result_blob64(_ctx: Any, _z: *const c_void, _n: u64, _del: Destructor) = ();
-    sqlite3_result_double(_ctx: Any, _r: c_double) = ();
-    sqlite3_result_error(_ctx: Any, _z: *const c_char, _n: c_int) = ();
-    sqlite3_result_error16(_ctx: Any, _z: *const c_void, _n: c_int) = ();
-    sqlite3_result_error_code(_ctx: Any, _rc: c_int) = ();
-    sqlite3_result_error_nomem(_ctx: Any) = ();
-    sqlite3_result_error_toobig(_ctx: Any) = ();
-    sqlite3_result_int(_ctx: Any, _v: c_int) = ();
-    sqlite3_result_int64(_ctx: Any, _v: i64) = ();
-    sqlite3_result_null(_ctx: Any) = ();
-    sqlite3_result_pointer(_ctx: Any, _p: Any, _kind: *const c_char, _del: Destructor) = ();
-    sqlite3_result_str(_ctx: Any, _s: *mut crate::printf::sqlite3_str, _mode: c_int) = ();
-    sqlite3_result_subtype(_ctx: Any, _t: c_uint) = ();
-    sqlite3_result_text(_ctx: Any, _z: *const c_char, _n: c_int, _del: Destructor) = ();
-    sqlite3_result_text16(_ctx: Any, _z: *const c_void, _n: c_int, _del: Destructor) = ();
-    sqlite3_result_text16le(_ctx: Any, _z: *const c_void, _n: c_int, _del: Destructor) = ();
-    sqlite3_result_text16be(_ctx: Any, _z: *const c_void, _n: c_int, _del: Destructor) = ();
-    sqlite3_result_text64(
-        _ctx: Any, _z: *const c_char, _n: u64, _del: Destructor, _enc: c_uchar
-    ) = ();
-    sqlite3_result_value(_ctx: Any, _v: *mut sqlite3_value) = ();
-    sqlite3_result_zeroblob(_ctx: Any, _n: c_int) = ();
-    sqlite3_result_zeroblob64(_ctx: Any, _n: u64) -> c_int = SQLITE_MISUSE;
-
     // ---- Collations.
 
     /// Registers a collation: refused. (No destructor call: the caller

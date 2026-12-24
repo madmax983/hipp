@@ -15,6 +15,37 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### SQLite's C interface: functions (2026-12-24, issue #67, second part)
+
+**Built** (ADR 0013; the engine's half is ADR 0010).
+`hipp-capi/src/function.rs`: registration, `sqlite3_context` and the
+`sqlite3_result_*()` calls over `Connection::create_*_function`. An
+aggregate that has memory is always finished, so `xFinal` frees what it
+holds when the statement fails. `Db::enter` marks the engine as running,
+and every entry point that uses the connection's state checks it. In the
+core, a window aggregate's `finish` error is dropped, as the pin does (it
+releases the state and ignores the outcome); a frame with EXCLUDE is the
+same.
+
+**Evidence.** `hipp-capi/probes/functions.c` prints the same on the pin and
+on hipp (412 lines): accessors on every type, each way to return, error
+codes and messages, lookup, replacing and removing, busy statements, misuse,
+flags, aggregates, windows, stand-ins, the REGEXP operator, and how many
+destructors and `xFinal` calls ran at each point. `tests/api.rs`: calls back
+into the connection, and functions across `sqlite3_deserialize()`. By hand:
+valgrind finds no memory error in the probe, and Python 3.12's `sqlite3`
+tests go from 330 to 384 passing of 466 (5 skipped, 77 failing; ADR 0013
+says on what).
+
+**Size.** tiny, full and max +0, xl -64 B.
+
+**Honest gaps.** SQL inside a function on its own connection is refused
+(the engine cannot be re-entered; two of the Python tests do it).
+`sqlite3_value_frombind()`, pointer values, auxiliary data across rows and
+one definition per encoding are as ADR 0013 lists.
+`SQLITE_LIMIT_FUNCTION_ARG` is stored and not enforced, and "too many
+arguments on function" leaves out the name.
+
 ### SQLite's C interface (2026-12-22, issue #67, first part)
 
 **Built** (ADR 0013, superseding decision D3). `hipp-capi`: a shared and a
@@ -144,7 +175,7 @@ shells):
 - `wal_v16`'s two refusal tests now run on storage without locks.
 
 **Size** (thumbv7em): tiny and full +0, max +96 B (1,042,556), xl
-+42,700 B (1,239,608, on top of `functions`). Past `justify_over`: it is the
++42,700 B (1,239,544, on top of `functions`). Past `justify_over`: it is the
 shared wal-index and the transaction protocol, which has to exist beside the one-owner paths,
 because storage without locks still takes them. Nothing smaller interoperates with SQLite, and it is in no profile but xl.
 
