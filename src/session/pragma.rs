@@ -263,6 +263,21 @@ impl Prag {
         )
     }
 
+    /// The pin prepares it without reading the schema (v0.17,
+    /// `locking`).
+    #[cfg(feature = "locking")]
+    pub(super) fn needs_no_schema(self) -> bool {
+        (self.connection_wide() && self != Prag::Encoding)
+            || matches!(
+                self,
+                Prag::DatabaseList
+                    | Prag::JournalSizeLimit
+                    | Prag::LockingMode
+                    | Prag::MmapSize
+                    | Prag::SecureDelete
+            )
+    }
+
     /// A setting of the connection, not of one database: a
     /// `temp.` (or `main.`) qualifier is ignored, as on the pin.
     pub(super) fn connection_wide(self) -> bool {

@@ -398,7 +398,8 @@ db.set_busy_timeout(5_000);   // or: PRAGMA busy_timeout = 5000
 - `set_busy_timeout(ms)` waits first. `set_busy_handler(|tries| ...)` asks you
   each time whether to go on. Each replaces the other.
 - A transaction that began with a read and then writes may find that another
-  connection got there first. Waiting cannot help, so it fails at once: roll
+  connection got there first. Waiting cannot help, so it fails at once (in WAL
+  mode with `Error::BusySnapshot`, if the other one has committed): roll
   back and start over, or begin with `BEGIN IMMEDIATE`.
 - A statement holds its read lock until it is `Done`, reset or dropped. In
   rollback mode that keeps writers from committing, so do not leave one

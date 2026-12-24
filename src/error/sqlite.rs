@@ -32,6 +32,8 @@ impl ResultCode {
     pub const ERROR: Self = Self(1);
     /// `SQLITE_BUSY`: another connection holds the database.
     pub const BUSY: Self = Self(5);
+    /// `SQLITE_BUSY_SNAPSHOT`: a write from an outdated WAL snapshot.
+    pub const BUSY_SNAPSHOT: Self = Self(5 | (2 << 8));
     /// `SQLITE_LOCKED`: a conflict within the same connection.
     pub const LOCKED: Self = Self(6);
     /// `SQLITE_NOMEM`: an allocation (here: an arena or the cache) failed.
@@ -122,6 +124,8 @@ impl ResultCode {
             25 => "SQLITE_RANGE",
             26 => "SQLITE_NOTADB",
             257 => "SQLITE_ERROR_MISSING_COLLSEQ",
+            #[cfg(feature = "locking")]
+            517 => "SQLITE_BUSY_SNAPSHOT",
             267 => "SQLITE_CORRUPT_VTAB",
             275 => "SQLITE_CONSTRAINT_CHECK",
             787 => "SQLITE_CONSTRAINT_FOREIGNKEY",
@@ -647,6 +651,8 @@ impl<E> Error<E> {
             Error::ResetRequired => C::MISUSE,
             #[cfg(feature = "wal")]
             Error::DatabaseBusy => C::BUSY,
+            #[cfg(feature = "locking")]
+            Error::BusySnapshot => C::BUSY_SNAPSHOT,
             Error::Storage(_) => C::IOERR,
             Error::UnsupportedEncoding
             | Error::WalUnsupported
@@ -703,6 +709,8 @@ impl<E> Error<E> {
             Error::ResetRequired => "bad parameter or other API misuse",
             #[cfg(feature = "wal")]
             Error::DatabaseBusy => "database is locked",
+            #[cfg(feature = "locking")]
+            Error::BusySnapshot => "database is locked",
             #[cfg(feature = "vm")]
             Error::VmFallback => "statement not covered by the bytecode VM",
             Error::Storage(_) => "disk I/O error",

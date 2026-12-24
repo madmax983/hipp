@@ -15,6 +15,27 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### Parity: a file locked since the open (2026-12-24, issue #67)
+
+Found by connecting the C interface to `locking`.
+
+- A connection whose file has been locked since the open runs what the pin
+  prepares without the schema: `BEGIN` and its kin, and the pragmas without
+  `PragFlg_NeedSchema` (`Connection::needs_no_look`). `PRAGMA busy_timeout`
+  used to fail as busy, just when it was needed.
+- `Error::BusySnapshot` (`SQLITE_BUSY_SNAPSHOT`, 517) for a write from an
+  outdated WAL snapshot. It used to be plain `DatabaseBusy`.
+- The shell's `.timeout` sets the busy timeout.
+
+**Evidence:** `tests/locking_v17.rs` `a_file_locked_since_the_open` (the pin
+in every seat, then hipp mixes) and `an_outdated_snapshot_is_told_apart`;
+`hipp-cli/tests/cli_v17_shell_parity.rs` `timeout_matches_the_pin`.
+
+**Size:** tiny, full and max +0, xl +584 B (1,474,528).
+
+**Gap:** `PRAGMA page_size` on such a file is busy; the pin answers its
+default.
+
 ### Merge: thirteen parity units in one (2026-12-24)
 
 PRs #109, #110, #113 to #118, #120, #121 and #123 to #125 changed the same
@@ -975,8 +996,8 @@ join 735 / 700 / 31 ms. `FileStorage` now uses `pread` / `pwrite` on Unix.
 
 **Still open:**
 
-- An old snapshot that wants to write gets plain `SQLITE_BUSY`, not the
-  extended `SQLITE_BUSY_SNAPSHOT` (517).
+- A connection whose file has been locked since the open refuses
+  `PRAGMA page_size` as busy; the pin answers its default.
 - `PRAGMA journal_mode` reads the file. The pin may answer the mode it last
   saw.
 - An attached database's schema changed between `prepare` and the first

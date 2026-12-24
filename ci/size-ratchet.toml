@@ -798,7 +798,9 @@ justify_over = 32768
 # are bound (they read as NULL); a failed ATTACH names the file.
 # Merged (13 parity PRs, #109 to #125): measured 1,473,944,
 # +270,036 B on main. Justified in STATUS.md.
-ratchet = 1473944
+# +584 B (v0.17, #67): settings and BEGIN on a file locked since the
+# open, `Error::BusySnapshot`.
+ratchet = 1474528
 # (1.5 MiB since 2026-12-23, 1.25 MiB before: ADR 0004.)
 budget = 1572864
 statics_budget = 8192

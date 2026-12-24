@@ -1131,6 +1131,12 @@ pub enum Error<E> {
     /// it).
     #[cfg(feature = "wal")]
     DatabaseBusy,
+    /// A write in a WAL-mode transaction that has read an older state
+    /// than another connection has committed since (v0.17, `locking`;
+    /// the pin's `SQLITE_BUSY_SNAPSHOT`). Trying again cannot help:
+    /// end the transaction and begin a new one.
+    #[cfg(feature = "locking")]
+    BusySnapshot,
     /// A SELECT the bytecode VM does not cover yet, prepared under
     /// `Config::vm_strict` (ADR 0005 Stage 2, hidden `vm` feature: a
     /// test switch that makes the fallback to today's executor an
@@ -1181,6 +1187,8 @@ impl<E> Error<E> {
             Error::ResetRequired => Error::ResetRequired,
             #[cfg(feature = "wal")]
             Error::DatabaseBusy => Error::DatabaseBusy,
+            #[cfg(feature = "locking")]
+            Error::BusySnapshot => Error::BusySnapshot,
             #[cfg(feature = "vm")]
             Error::VmFallback => Error::VmFallback,
             Error::Storage(e) => Error::Storage(e.into()),
@@ -1229,6 +1237,8 @@ impl<E> Error<E> {
             Error::ResetRequired => Error::ResetRequired,
             #[cfg(feature = "wal")]
             Error::DatabaseBusy => Error::DatabaseBusy,
+            #[cfg(feature = "locking")]
+            Error::BusySnapshot => Error::BusySnapshot,
             #[cfg(feature = "vm")]
             Error::VmFallback => Error::VmFallback,
         }
@@ -1277,6 +1287,8 @@ impl<E> Error<E> {
             Error::ResetRequired => Error::ResetRequired,
             #[cfg(feature = "wal")]
             Error::DatabaseBusy => Error::DatabaseBusy,
+            #[cfg(feature = "locking")]
+            Error::BusySnapshot => Error::BusySnapshot,
             #[cfg(feature = "vm")]
             Error::VmFallback => Error::VmFallback,
         }
