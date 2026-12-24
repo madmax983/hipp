@@ -34,8 +34,8 @@ either attaches the other, and `ATTACH` reads URIs.
 Library, found on the way: parameters in a table-valued function's
 arguments were never bound (`sql::bind`; a silent wrong answer, so fixed
 ungated); `Connection::backup_image` / `restore_image` /
-`set_depth_limits` (`session::backup`), `Storage::is_read_only`,
-`FileStorage::open_read_only`; a failed ATTACH names its file.
+`set_depth_limits` (`session::backup`); a failed ATTACH names its file,
+and a read-only file attaches others read-only.
 
 Fixed in the old commands, found with random scripts: `.tables` left out
 virtual tables; `.schema`, `.fullschema`, `.tables`, `.indexes` and
@@ -51,8 +51,8 @@ it printed changed but `.help`. `tests/shell_api_v17.rs`: the library
 part, with images that are no database and a read-only file unchanged
 byte for byte.
 
-**Size.** tiny +0, full +104 B, max +176 B, xl +208 B (the binding fix,
-the read-only check, ATTACH's message).
+**Size.** tiny +0, full +112 B, max +168 B, xl +208 B (the binding fix,
+ATTACH's message).
 
 **Honest gaps.**
 - Refused by name for want of anything behind them: `.auth .dbconfig
@@ -78,6 +78,47 @@ the read-only check, ATTACH's message).
   (`pragma_table_info(t.name)`) is still refused; `.sha3sum`'s text
   check does without.
 - The same file attached twice to one connection is still refused.
+
+### SQLite's C interface (2026-12-22, issue #67, first part)
+
+**Built** (ADR 0013, superseding decision D3). `hipp-capi`: a shared and a
+static `libsqlite3` over the engine, 277 of the pin's 281 exported names.
+The four hooks that cannot report an error are left out. At most one
+statement of a connection holds the engine: the others keep their text,
+values and row, a query part-way through is read to its end into memory,
+and an idle one is prepared again. The one C file (`csrc/variadic.c`)
+reads variadic arguments, which stable Rust cannot. `cargo xtask capi`
+compares C programs with the pin and `--install` lays the library out.
+In the core: `Storage::read_only()`, `FileStorage::open_read_only()`,
+`Statement::connection()`, `Connection::set_last_insert_rowid()`, and
+zero result columns for a PRAGMA that sets a value
+(`PragFlg_NoColumns1`; `case_sensitive_like` never has any, and no
+table-valued form).
+
+**Evidence.** Five C programs (`hipp-capi/probes/`: values and binding,
+errors, statements, text and formatting, files and connections) print
+the same on the pin and on hipp, against both libraries; the exported
+names are compared too. `hipp-capi/tests/api.rs` covers what a comparison
+cannot (threads, limits, refusals). `tests/capi_support_v17.rs` covers the
+core's additions. By hand: valgrind finds no memory error in the five
+programs, and of the 466 tests of Python 3.12's `sqlite3` module run on
+the library, 330 pass, 3 are skipped and 133 fail: 131 on features
+listed in ADR 0013, one on `PRAGMA count_changes`, one on FTS4, which
+the compared SQLite build lacks as well.
+
+**Size.** tiny +0, full -264 B, max +184 B, xl +128 B.
+
+**Honest gaps.** ADR 0013 has the list: functions and collations (the
+engine has functions now, not connected here yet), hooks, backup, blob I/O, C virtual tables, authorizers,
+a second connection to a file being written (and no locks against other
+processes), `interrupt` inside a computation that reads no page,
+RETURNING writes committed at the first step, and a statement prepared
+again whenever two alternate. `ABORT_ROLLBACK`
+is not raised for a query pending at a ROLLBACK, `sqlite3_open16()`
+makes a UTF-8 database, `sqlite3_db_status()` counters read 0,
+`sqlite3_stmt_status()` counts runs only, and `sqlite3_value_frombind()`
+is always 0. `hipp-capi` is outside the coverage gate (its probes run in
+other processes). The install layout is made for Linux only.
 
 ### Parity: application-defined SQL functions (2026-12-22, issue #67, one part)
 

@@ -188,8 +188,8 @@ impl Storage for LazyFile {
         self.fs.release_wal()
     }
 
-    fn is_read_only(&self) -> bool {
-        self.read_only || self.fs.is_read_only()
+    fn read_only(&self) -> bool {
+        self.read_only || self.fs.read_only()
     }
 
     fn is_memory(&self) -> bool {
@@ -199,7 +199,7 @@ impl Storage for LazyFile {
     fn open_attached(&self, target: AttachTarget<'_>) -> Option<LazyFile> {
         self.fs
             .open_attached(target)
-            .map(|fs| LazyFile::new(fs, self.is_read_only()))
+            .map(|fs| LazyFile::new(fs, self.read_only()))
     }
 
     async fn open_named(&mut self, name: &[u8]) -> Result<Option<FileSidecar>, FileError> {

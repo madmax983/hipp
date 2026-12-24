@@ -222,10 +222,12 @@ justify_over = 4096
 # varints without a per-cell allocation (bolt_overflow).
 # +104 B (v0.17, #67): layout (`query::resolve_agg` is its own function
 # so that `functions`, in xl, can share it).
-# +104 B (v0.17, #65): parameters in a table-valued function's arguments
-# are bound (they read as NULL) and the pager asks its storage whether
-# it is read only before a write.
-ratchet = 522356
+# -264 B (v0.17, #67): `Storage::read_only` (a write to such a database
+# is refused before it starts) and no result columns for a PRAGMA that
+# sets a value. The step's write check, regrouped, is smaller. STATUS.md.
+# +112 B (v0.17, #65): parameters in a table-valued function's arguments
+# are bound (they read as NULL).
+ratchet = 522100
 budget = 524288
 statics_budget = 8192
 justify_over = 16384
@@ -438,10 +440,12 @@ justify_over = 16384
 # varints without a per-cell allocation (bolt_overflow instructions
 # -9.8% at n=1000, dhat blocks -59.0%); codegen shift, tiny -160 B.
 # +4 B (v0.17, #67): layout (`query::resolve_agg` is its own function).
-# +176 B (v0.17, #65): parameters in a table-valued function's arguments
-# are bound (they read as NULL) and the pager asks its storage whether
-# it is read only before a write; a failed ATTACH names the file.
-ratchet = 1042452
+# +184 B (v0.17, #67): `Storage::read_only` (a write to such a database
+# is refused before it starts) and no result columns for a PRAGMA that
+# sets a value. STATUS.md.
+# +168 B (v0.17, #65): parameters in a table-valued function's arguments
+# are bound (they read as NULL); a failed ATTACH names the file.
+ratchet = 1042628
 budget = 1048576
 statics_budget = 8192
 justify_over = 32768
@@ -635,10 +639,12 @@ justify_over = 32768
 # +32,504 B (v0.17, #67): the `functions` leaf (application-defined
 # scalar, aggregate and window functions: registry, lookup, the REGEXP
 # and MATCH operators, flags, errors; ADR 0010). STATUS.md.
+# +128 B (v0.17, #67): `Storage::read_only` (a write to such a database
+# is refused before it starts) and no result columns for a PRAGMA that
+# sets a value. STATUS.md.
 # +208 B (v0.17, #65): parameters in a table-valued function's arguments
-# are bound (they read as NULL) and the pager asks its storage whether
-# it is read only before a write; a failed ATTACH names the file.
-ratchet = 1196988
+# are bound (they read as NULL); a failed ATTACH names the file.
+ratchet = 1197116
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768

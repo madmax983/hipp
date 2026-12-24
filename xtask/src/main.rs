@@ -5,6 +5,7 @@
 //! (ADR 0009). `cargo xtask --help` lists them.
 
 mod bench;
+mod capi;
 mod coverage;
 mod examples;
 mod flip;
@@ -92,6 +93,14 @@ enum Task {
         #[arg(long)]
         fail_under: Option<f64>,
     },
+    /// Compare the C interface (hipp-capi) with SQLite 3.54.1's: the
+    /// same C programs, linked to each, print the same.
+    Capi {
+        /// Build it for release and install it here as libsqlite3
+        /// instead (lib/, include/).
+        #[arg(long, value_name = "PREFIX")]
+        install: Option<PathBuf>,
+    },
     /// Build the pinned SQLite 3.54.1 oracle (SHA3-verified).
     Oracle {
         /// Output directory (default ../hipp-design/oracle).
@@ -162,6 +171,10 @@ fn run(cli: Cli) -> Result<()> {
         } => size::gate(&root, &elf, &section, report_only),
         Task::Miri => gates::miri(&root),
         Task::Coverage { fail_under } => coverage::run(&root, fail_under),
+        Task::Capi {
+            install: Some(prefix),
+        } => capi::install(&root, &prefix, true),
+        Task::Capi { install: None } => capi::check(&root),
         Task::Oracle { version: true, .. } => oracle::version(&root),
         Task::Oracle { dir, .. } => oracle::build(&root, dir.as_deref()).map(|_| ()),
         Task::FlipProbe { s3, profiles } => flip::run(&root, s3.as_deref(), &profiles),
@@ -186,6 +199,7 @@ fn ci(root: &std::path::Path, quick: bool) -> Result<()> {
     if !quick {
         gates::test(root, false)?;
         gates::test(root, true)?;
+        capi::check(root)?;
     }
     gates::no_std(root, &[])?;
     size::run(root, &[], false)?;

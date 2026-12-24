@@ -138,9 +138,9 @@ impl Storage for Store {
         }
     }
 
-    fn is_read_only(&self) -> bool {
+    fn read_only(&self) -> bool {
         match self {
-            Store::File(s) => s.is_read_only(),
+            Store::File(s) => s.read_only(),
             Store::Mem(_, read_only) => *read_only,
         }
     }
@@ -154,10 +154,10 @@ impl Storage for Store {
 
     fn open_attached(&self, target: AttachTarget<'_>) -> Option<Store> {
         match target {
-            AttachTarget::Memory => Some(Store::Mem(MemStorage::memory_db(), self.is_read_only())),
+            AttachTarget::Memory => Some(Store::Mem(MemStorage::memory_db(), self.read_only())),
             AttachTarget::Temporary => FileStorage::anonymous(false)
                 .ok()
-                .map(|f| Store::File(LazyFile::new(f, self.is_read_only()))),
+                .map(|f| Store::File(LazyFile::new(f, self.read_only()))),
             AttachTarget::File(name) => {
                 // (A name that is not UTF-8 is a plain file name.)
                 let Ok(name) = std::str::from_utf8(name) else {
@@ -167,7 +167,7 @@ impl Storage for Store {
                     };
                 };
                 let how = Options {
-                    read_only: self.is_read_only(),
+                    read_only: self.read_only(),
                     ..Options::default()
                 };
                 open_file(&uri(name).ok()?, how).ok()

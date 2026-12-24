@@ -1816,7 +1816,7 @@ where
                     b"temp" => false,
                     n => (0..)
                         .map_while(|i| db.attached_db(i))
-                        .any(|(a, c)| a == n && c.storage().is_read_only()),
+                        .any(|(a, c)| a == n && c.storage().read_only()),
                 };
                 let line = [
                     name.as_slice(),

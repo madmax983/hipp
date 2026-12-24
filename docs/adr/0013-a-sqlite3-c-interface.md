@@ -1,0 +1,126 @@
+# ADR 0013: a `sqlite3_*` C interface, in its own crate
+
+- **Status:** accepted (2026-12-22), in v0.17. Supersedes decision D3
+  ("no C ABI, ever", 2026-10-16; `docs/SPEC.md` §11, RISKS R11).
+- **Context:** D3 closed the door on a C interface because it is "a second
+  product": result codes, UTF-16 calls, `sqlite3_malloc()` ownership,
+  callbacks. Since then the engine has gained what that product needs from
+  it: SQLite's result codes and messages (ADR 0008), column names and
+  declared types, bound parameters, change counts, and answers checked
+  against 3.54.1. On 2026-12-22 Mark put the C interface in scope as part
+  of finishing SQLite parity (issue #67). Most programs that use SQLite do
+  it through this interface, so it is also the widest test of parity there
+  is: other people's programs.
+
+## Decision
+
+1. **A separate crate, `hipp-capi`.** It builds a shared and a static
+   library exporting SQLite's functions under SQLite's names, with
+   SQLite's own `sqlite3.h`. The core keeps its rules: no dependency, no
+   `unsafe` outside `arena`, no size growth for C. The core gained only
+   what any Rust caller can use: `Statement::connection()`,
+   `Connection::set_last_insert_rowid()`, `Storage::read_only()` and
+   `FileStorage::open_read_only()`.
+2. **`unsafe` is allowed there, at the boundary.** A C interface takes raw
+   pointers. Each `unsafe` block states the promise it relies on, which is
+   one `sqlite3.h` asks of the caller, and no panic crosses into C.
+3. **Refuse, never misread.** A function whose feature the engine lacks
+   returns an error with a message. A function that has no way to report
+   one is not exported, so a program that needs it fails to link rather
+   than waits for a callback that never comes: `sqlite3_commit_hook()`,
+   `sqlite3_rollback_hook()`, `sqlite3_update_hook()` and
+   `sqlite3_wal_hook()`.
+4. **SQLite judges it.** `cargo xtask capi` compiles each C program of
+   `hipp-capi/probes/` against the pinned SQLite and against hipp (the
+   shared and the static library), and requires the same output and the
+   same exported names. CI runs it.
+5. **The library is built as `libhipp_sqlite3`.** Cargo puts its output
+   directories on the library path of what it runs, where a
+   `libsqlite3.so` would shadow the system's. `cargo xtask capi --install
+   PREFIX` installs it under SQLite's names, and its soname is
+   `libsqlite3.so.0`.
+
+## How it works
+
+```mermaid
+flowchart LR
+    C[C program] -->|sqlite3_*| API[entry points]
+    API --> M[connection mutex]
+    M --> S[sqlite3_stmt: text, values, row]
+    S -->|at most one live| E[hipp Statement]
+    E --> K[hipp Connection]
+    K --> F[Store: file or memory]
+    M -. another statement runs .-> P[park: read the rest of the rows]
+    P --> S
+```
+
+- **Many statements, one engine.** A hipp `Statement` borrows its
+  `Connection`, and a C program keeps many statements at once. So the SQL
+  text, the bound values and the current row live in the C statement, and
+  at most one of a connection's statements holds the engine. When another
+  needs it, a query part-way through has its remaining rows read into
+  memory (up to 256 MiB, then `SQLITE_NOMEM`), and an idle statement is
+  prepared again when it next runs.
+- **Variadic functions** (`sqlite3_mprintf()`, `sqlite3_config()`, ...)
+  cannot be defined in stable Rust. One C file (`csrc/variadic.c`) reads
+  their arguments into an array. It needs a C compiler and the `cc` build
+  dependency, in this crate only.
+- **Opening is lazy**, as in SQLite: the file is created at once and read
+  on first use, so a file that is not a database fails in the first
+  statement.
+- **Threads.** The library is serialized (`sqlite3_threadsafe()` is 1): each
+  call takes its connection's recursive mutex.
+
+## What it does not do
+
+| Missing | What a program sees |
+|---|---|
+| Application-defined functions, collations | `sqlite3_create_function*()`, `sqlite3_create_collation*()` fail (the engine has functions since ADR 0010: connecting them is the next step) |
+| Update, commit, rollback and WAL hooks | not exported |
+| Online backup, incremental blob I/O | `sqlite3_backup_init()` returns null, `sqlite3_blob_open()` fails |
+| Virtual tables in C, extensions, authorizers, VFSes, custom allocators | registering one fails |
+| Two connections to one file | one that may write has the file to itself in the process: another gets `SQLITE_BUSY`, through its busy handler |
+| A shared cache | `cache=shared` on a memory database fails |
+| Bytecode `EXPLAIN` | an error, as in the engine |
+
+Smaller differences:
+
+- `sqlite3_interrupt()` and the progress handler are looked at when a
+  statement starts, at each row, and when a read-only statement reads a page
+  from its file. A long computation over cached pages runs to its end.
+- `INSERT ... RETURNING` outside a transaction commits at its first step.
+- `CREATE TABLE` of a table that exists fails in the first
+  `sqlite3_step()`, not in `sqlite3_prepare_v2()`; a `PRAGMA` that sets
+  something does so when stepped.
+- Alternating between statements prepares each again: a loop over two
+  statements costs more than it does in SQLite.
+- `PRAGMA count_changes`, which SQLite deprecates, is an error.
+- SQL text that is not valid UTF-8 is refused.
+- `sqlite3_limit()` enforces the length, SQL length and variable number
+  limits. The others are kept and reported only.
+- `sqlite3_db_config()` accepts the settings hipp already has, and foreign
+  keys on or off; changing another is an error.
+- Memory counters cover `sqlite3_malloc()`, not the engine's own memory.
+- After a failed prepare, the tail pointer is past the statement rather than
+  at the token that failed.
+
+## Alternatives
+
+- **An FFI feature in the core crate:** rejected. It would bring `unsafe` and
+  a C compiler to embedded builds that want neither.
+- **A new C interface of hipp's own:** rejected. Nothing speaks it.
+- **Exporting every name, with hooks that never fire:** rejected by
+  decision 3.
+- **Waiting for a statement that does not borrow its connection:** the engine
+  could keep several cursors open in time, and the parking would go. It does
+  not change the interface, so it need not come first.
+
+## Consequences
+
+- hipp can stand in for `libsqlite3` in programs that stay within the table
+  above. Ubuntu's own Python runs on it unchanged: of the 466 tests of
+  Python 3.12's `sqlite3` module, 330 pass and 3 are skipped. Of the 133 that
+  fail, 131 need a feature in the table, one needs `PRAGMA count_changes`,
+  and one needs FTS4 (it fails on the compared SQLite build too).
+- Each engine feature that SQLite exposes through C now has a second half: its
+  entry points here and a probe.

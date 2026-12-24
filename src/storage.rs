@@ -125,13 +125,11 @@ pub trait Storage {
     fn is_memory(&self) -> bool {
         false
     }
-    /// This storage is never written (v0.17, #65): a statement that
-    /// would write its database fails with
-    /// `SchemaKind::ReadOnlyDatabase` before it writes anything, as on
-    /// a file SQLite opened with `SQLITE_OPEN_READONLY`. The default is
-    /// `false`; `FileStorage::open_read_only` makes one that is.
+    /// The database can only be read (v0.17, #67): a statement that
+    /// writes to it is refused before it starts, as the pin refuses it
+    /// on a file opened read-only.
     #[cfg(feature = "sql")]
-    fn is_read_only(&self) -> bool {
+    fn read_only(&self) -> bool {
         false
     }
     /// Open the storage of a database `ATTACH` names (v0.16,
@@ -664,44 +662,50 @@ mod file_storage {
         /// and its sidecars are removed when the storage is dropped.
         anon: Option<bool>,
         /// Opened by `open_read_only`.
-        #[cfg(feature = "sql")]
+        #[cfg_attr(not(feature = "sql"), allow(dead_code))]
         read_only: bool,
     }
 
     impl FileStorage {
-        /// Open (or create) the database file at `path`.
         pub fn open(path: impl Into<PathBuf>) -> Result<FileStorage, FileError> {
-            let mut how = OpenOptions::new();
-            how.write(true).create(true).truncate(false);
-            FileStorage::open_with(path.into(), how)
+            let path = path.into();
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)?;
+            Ok(FileStorage::named(file, path, false))
         }
 
-        /// Open an existing database file to read only (v0.17, #65):
-        /// a statement that writes to it fails (`Storage::
-        /// is_read_only`), and so do the files it attaches; its
-        /// temporary tables can be written.
-        #[cfg(feature = "sql")]
-        pub fn open_read_only(path: impl Into<PathBuf>) -> Result<FileStorage, FileError> {
-            let mut fs = FileStorage::open_with(path.into(), OpenOptions::new())?;
-            fs.read_only = true;
-            Ok(fs)
-        }
-
-        fn open_with(path: PathBuf, mut how: OpenOptions) -> Result<FileStorage, FileError> {
-            let file = how.read(true).open(&path)?;
+        /// The storage over `file`, opened at `path`.
+        fn named(file: File, path: PathBuf, read_only: bool) -> FileStorage {
             let full = std::fs::canonicalize(&path)
                 .unwrap_or_else(|_| path.clone())
                 .to_string_lossy()
                 .into_owned()
                 .into_bytes();
-            Ok(FileStorage {
+            FileStorage {
                 file,
                 path,
                 full,
                 anon: None,
-                #[cfg(feature = "sql")]
-                read_only: false,
-            })
+                read_only,
+            }
+        }
+
+        /// Open an existing file for reading only (v0.17, #67): it is
+        /// never created, and a statement that writes to it fails with
+        /// `SQLITE_READONLY` before it starts. So do the files it attaches; its
+        /// TEMP tables can be written.
+        ///
+        /// # Errors
+        ///
+        /// When the file does not exist or cannot be read.
+        pub fn open_read_only(path: impl Into<PathBuf>) -> Result<FileStorage, FileError> {
+            let path = path.into();
+            let file = File::open(&path)?;
+            Ok(FileStorage::named(file, path, true))
         }
 
         /// A private database in a fresh file of the system's
@@ -736,7 +740,6 @@ mod file_storage {
                             path,
                             full: std::vec::Vec::new(),
                             anon: Some(memory),
-                            #[cfg(feature = "sql")]
                             read_only: false,
                         });
                     }
@@ -849,7 +852,7 @@ mod file_storage {
             &self.full
         }
         #[cfg(feature = "sql")]
-        fn is_read_only(&self) -> bool {
+        fn read_only(&self) -> bool {
             self.read_only
         }
         #[cfg(feature = "sql")]
@@ -872,6 +875,7 @@ mod file_storage {
                     };
                     #[cfg(not(unix))]
                     let path = PathBuf::from(core::str::from_utf8(name).ok()?);
+                    // (The files a read-only one attaches are read-only.)
                     if self.read_only {
                         FileStorage::open_read_only(path).ok()
                     } else {

@@ -185,7 +185,7 @@ impl Db {
 
     /// Whether it was opened `--readonly`.
     pub fn is_read_only(&self) -> bool {
-        self.conn.storage().is_read_only()
+        self.conn.storage().read_only()
     }
 
     pub fn in_transaction(&self) -> bool {
