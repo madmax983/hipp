@@ -412,7 +412,7 @@ fn subs<'x>(e: &'x RExpr, out: &mut AVec<&'x RExpr>) {
         | RExpr::Not(a)
         | RExpr::IsNull(a, _)
         | RExpr::Cast(a, _)
-        | RExpr::Collate(a, _) => subs(a, out),
+        | RExpr::Collate(a, ..) => subs(a, out),
         RExpr::InList(x, l, ..) => {
             subs(x, out);
             for i in l.iter() {
@@ -514,7 +514,7 @@ fn children<'x>(e: &'x RExpr, out: &mut AVec<&'x RExpr>) {
         | RExpr::Not(a)
         | RExpr::IsNull(a, _)
         | RExpr::Cast(a, _)
-        | RExpr::Collate(a, _)
+        | RExpr::Collate(a, ..)
         | RExpr::InSub(a, ..) => out.push(a),
         RExpr::InList(x, l, ..) => {
             out.push(x);
@@ -2881,7 +2881,7 @@ fn fk_child_lines<S: Storage>(
             let val = if *ipk {
                 reg
             } else {
-                RExpr::Collate(Box::new(reg), *pcoll)
+                RExpr::Collate(Box::new(reg), *pcoll, crate::record::Implicit::NO)
             };
             filter = Some(super::and_expr(
                 filter,

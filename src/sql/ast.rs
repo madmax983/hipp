@@ -270,7 +270,7 @@ pub enum Expr {
     /// explicit collating sequence, which wins every comparison
     /// it takes part in (the pin's `EP_Collate` rules).
     #[cfg(feature = "sql")]
-    Collate(Box<Expr>, Coll),
+    Collate(Box<Expr>, Coll, crate::record::Implicit),
     /// A bound parameter (v0.16, feature `params`): its 1-based
     /// index and its token text (`?`, `?2`, `:name`, ...). It
     /// never reaches the planner from a prepared statement: each

@@ -495,7 +495,7 @@ fn rewrite(
         | RExpr::Not(a)
         | RExpr::IsNull(a, _)
         | RExpr::Cast(a, _)
-        | RExpr::Collate(a, _) => kids.push(a),
+        | RExpr::Collate(a, ..) => kids.push(a),
         RExpr::InList(x, l, ..) => {
             kids.push(x);
             for i in l.as_mut_slice() {

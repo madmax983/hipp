@@ -271,7 +271,7 @@ fn walk_cols(e: &Expr, out: &mut AVec<(Option<ABytes>, ABytes)>) {
             walk_cols(b, out);
         }
         X::Neg(a) | X::Pos(a) | X::Not(a) | X::IsNull(a, _) | X::Cast(a, _) => walk_cols(a, out),
-        X::Collate(a, _) | X::BitNot(a) | X::RowItem(a, _, _) => walk_cols(a, out),
+        X::Collate(a, ..) | X::BitNot(a) | X::RowItem(a, _, _) => walk_cols(a, out),
         X::InList(a, l, _) => {
             walk_cols(a, out);
             for x in l.iter() {

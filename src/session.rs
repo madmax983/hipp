@@ -4094,7 +4094,7 @@ impl<S: Storage> Connection<S> {
             // column `a` —, a rowid reference `rowid` or the
             // rowid-alias column's name.
             let mut bare = item;
-            while let Some(RExpr::Collate(x, _)) = bare {
+            while let Some(RExpr::Collate(x, ..)) = bare {
                 bare = Some(&**x);
             }
             if !result_named.get(i).copied().unwrap_or(true) {
@@ -4443,11 +4443,11 @@ impl<S: Storage> Connection<S> {
         // keeps it), so `ORDER BY 1 COLLATE NOCASE` sorts item 1
         // by NOCASE.
         #[cfg(feature = "sql")]
-        if let Expr::Collate(inner, c) = e {
+        if let Expr::Collate(inner, c, i) = e {
             let r = self.resolve_term(
                 inner, clause, arena, items, aliases, cur, enclosing, planner,
             )?;
-            return Ok(RExpr::Collate(Box::new(r), *c));
+            return Ok(RExpr::Collate(Box::new(r), *c, *i));
         }
         if clause != TermClause::Having
             && let Expr::Literal(Literal::Integer(n)) = e
@@ -4799,7 +4799,7 @@ impl<S: Storage> Connection<S> {
         let mut names = AVec::new();
         for i in 0..width.unwrap_or(0) {
             let mut e = rows_r.as_slice().first().and_then(|r| r.as_slice().get(i));
-            while let Some(RExpr::Collate(x, _)) = e {
+            while let Some(RExpr::Collate(x, ..)) = e {
                 e = Some(&**x);
             }
             // As written.
@@ -4808,7 +4808,7 @@ impl<S: Storage> Connection<S> {
                 .as_slice()
                 .first()
                 .and_then(|r| r.as_slice().get(i));
-            while let Some(Expr::Collate(y, _)) = x {
+            while let Some(Expr::Collate(y, ..)) = x {
                 x = Some(&**y);
             }
             let outer = match e {
@@ -5347,7 +5347,8 @@ impl<S: Storage> Connection<S> {
             }
             sets.push((target, r));
         }
-        let filter = match filter {
+        #[cfg_attr(not(feature = "sql"), allow(unused_mut))]
+        let mut filter = match filter {
             None => hoisted,
             Some(e) => {
                 let r = resolve_scoped::<S::Error>(e, arena, &cur, &[], &mut planner)?;
@@ -5358,21 +5359,22 @@ impl<S: Storage> Connection<S> {
             }
         };
         #[cfg(feature = "json")]
-        let filter = {
-            let mut f = filter;
-            // (The pin's FROM clause of several sources is a subquery,
-            // which hides the columns: not told apart here.)
-            json_tvf::plan_json_cons(from_plans.as_mut_slice(), &fscope, (0, 0), &mut f)?;
-            f
-        };
+        // (The pin's FROM clause of several sources is a subquery,
+        // which hides the columns: not told apart here.)
+        json_tvf::plan_json_cons(from_plans.as_mut_slice(), &fscope, (0, 0), &mut filter)?;
         // (A row-value IN on the target's index: the pin's vector IN
         // loop, `mark_in_loops`.)
         #[cfg(feature = "planner")]
-        let filter = {
-            let mut f = filter;
-            self.mark_target_loops(&mut f, t);
-            f
-        };
+        self.mark_target_loops(&mut filter, t);
+        #[cfg(feature = "sql")]
+        crate::query::fix_constants::<S::Error>(
+            filter.as_mut(),
+            from_plans.as_mut_slice(),
+            &cur,
+            &[],
+            false,
+            &self.env,
+        );
         // v0.17 review fix (`planner`): the FROM subqueries' columns
         // nothing reads are not computed, as in a SELECT.
         #[cfg(feature = "planner")]
@@ -6806,6 +6808,15 @@ impl<S: Storage> Connection<S> {
                 *it = RExpr::Literal(OwnedValue::Null);
             }
         }
+        #[cfg(feature = "sql")]
+        crate::query::fix_constants::<S::Error>(
+            filter.as_mut(),
+            sources.as_mut_slice(),
+            &cur,
+            enclosing,
+            has_agg || stmt.distinct,
+            &self.env,
+        );
         // v0.16 (`expr_index`): each table source's index access
         // path, the pin's choice (`xplan`).
         // A merged compound member's loop delivers the merge key if
@@ -7382,6 +7393,18 @@ impl<S: Storage> Connection<S> {
         };
         let mut desc = SourceDesc::new(qual, cols, None, false);
         desc.kind = s.kind;
+        #[cfg(feature = "sql")]
+        {
+            #[cfg(feature = "planner")]
+            let flat = s.flat;
+            #[cfg(not(feature = "planner"))]
+            let flat = true;
+            let outer = s.kind.pads_left();
+            desc.merge = match crate::query::Merge::of(&dplan, flat || outer) {
+                crate::query::Merge::Always if outer => crate::query::Merge::Inner,
+                m => m,
+            };
+        }
         // A view is a schema object (v0.16): `main.v.col` reaches it;
         // a table-valued pragma function is main's, the empty temp
         // schema temp's (v0.16 review fix: both were unreachable).
@@ -18537,7 +18560,7 @@ fn resolve_compound_order<E>(
         #[allow(unused_mut)]
         let (mut e, mut explicit) = (e, None);
         #[cfg(feature = "sql")]
-        while let Expr::Collate(inner, c) = e {
+        while let Expr::Collate(inner, c, _) = e {
             if explicit.is_none() {
                 explicit = Some(*c);
             }
@@ -18882,7 +18905,7 @@ fn merge_member(stmt: &SelectStmt, k: usize) -> Option<MergeSpec> {
     let mut terms = AVec::new();
     for (e, o) in stmt.order_by.iter() {
         let (e, coll) = match e {
-            Expr::Collate(x, c) => (&**x, Some(*c)),
+            Expr::Collate(x, c, _) => (&**x, Some(*c)),
             e => (e, None),
         };
         match e {
@@ -18995,7 +19018,7 @@ fn has_call(e: &RExpr) -> bool {
         | RExpr::Not(x)
         | RExpr::IsNull(x, _)
         | RExpr::Cast(x, _)
-        | RExpr::Collate(x, _) => has_call(x),
+        | RExpr::Collate(x, ..) => has_call(x),
         RExpr::Binary(_, a, b) => has_call(a) || has_call(b),
         RExpr::InList(x, l, ..) => has_call(x) || l.iter().any(has_call),
         RExpr::Between(x, a, b, _) => has_call(x) || has_call(a) || has_call(b),
@@ -19041,7 +19064,7 @@ fn const_or_group(e: &RExpr, group_by: &[RExpr]) -> bool {
         | RExpr::Not(x)
         | RExpr::IsNull(x, _)
         | RExpr::Cast(x, _)
-        | RExpr::Collate(x, _) => f(x),
+        | RExpr::Collate(x, ..) => f(x),
         RExpr::Binary(_, a, b) | RExpr::Like(a, b, _) => f(a) && f(b),
         RExpr::InList(x, l, ..) => f(x) && l.iter().all(f),
         RExpr::Between(x, a, b, _) => f(x) && f(a) && f(b),
@@ -19079,8 +19102,8 @@ fn group_match(a: &RExpr, b: &RExpr) -> bool {
     }
     match (a, b) {
         (RExpr::Collate(..), RExpr::Collate(..)) => false,
-        (RExpr::Collate(x, _), _) => group_match(x, b),
-        (_, RExpr::Collate(y, _)) => group_match(a, y),
+        (RExpr::Collate(x, ..), _) => group_match(x, b),
+        (_, RExpr::Collate(y, ..)) => group_match(a, y),
         _ => false,
     }
 }
@@ -19515,7 +19538,7 @@ fn order_delivered(
 #[cfg(feature = "query")]
 fn skip_coll(e: &RExpr) -> &RExpr {
     match e {
-        RExpr::Collate(x, _) => skip_coll(x),
+        RExpr::Collate(x, ..) => skip_coll(x),
         _ => e,
     }
 }
@@ -19575,7 +19598,9 @@ pub(crate) fn sub_spec(d: &crate::query::SubPlan) -> AVec<(Option<usize>, crate:
             // (An ordinal or alias under COLLATE is its column:
             // `SubPlan::ob_refs`.)
             let c = d.items.iter().position(|it| same_expr(it, e)).or_else(|| {
-                let RExpr::Collate(x, _) = e else { return None };
+                let RExpr::Collate(x, ..) = e else {
+                    return None;
+                };
                 let x = skip_coll(x);
                 (0..d.items.len()).find(|j| {
                     d.ob_refs.as_slice().contains(j)
@@ -19745,9 +19770,9 @@ fn written_refs(
 ) -> AVec<usize> {
     let mut out = AVec::new();
     for (e, _) in stmt.order_by.iter() {
-        let Expr::Collate(x, _) = e else { continue };
+        let Expr::Collate(x, ..) = e else { continue };
         let mut x: &Expr = x;
-        while let Expr::Collate(y, _) = x {
+        while let Expr::Collate(y, ..) = x {
             x = y;
         }
         let j = match x {
@@ -19952,7 +19977,7 @@ fn order_ref(
     aliases: &[Option<AVec<u8>>],
 ) -> Option<usize> {
     let (mut e, mut r) = (e, r);
-    while let (Expr::Collate(x, _), RExpr::Collate(y, _)) = (e, r) {
+    while let (Expr::Collate(x, ..), RExpr::Collate(y, ..)) = (e, r) {
         e = x;
         r = y;
     }
@@ -19985,7 +20010,7 @@ pub(crate) fn order_cols(
     let mut out = AVec::new();
     for (e, _) in order.iter() {
         let mut e = e;
-        while let RExpr::Collate(x, _) = e {
+        while let RExpr::Collate(x, ..) = e {
             e = x;
         }
         out.push(items.iter().rposition(|it| crate::query::same_expr(e, it)));

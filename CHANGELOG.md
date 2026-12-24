@@ -328,6 +328,33 @@ Statements that were refused and now run:
 - With `functions`, "no such collation sequence" names the collation where
   the statement does.
 
+### Fixed: a subquery column a WHERE term fixes to a constant (issue #112)
+
+- With `s.n = 2` in the WHERE clause (or an inner join's ON), SQLite reads
+  the constant in place of a subquery's computed column `n` in the other
+  terms. Over a REAL 2.0, `SELECT * FROM (SELECT min(r) n FROM t) s, w
+  WHERE s.n = w.f AND s.n = 2` with `f TEXT` now returns the row holding
+  '2', as SQLite does, not the one holding '2.0'. UPDATE ... FROM too.
+
+### Fixed: EXISTS over a UNION ALL subquery (issue #111)
+
+- `xl`: a term inside `EXISTS (SELECT 1 FROM t WHERE ...)` that reads only
+  a FROM subquery's columns compares them with the type affinity of each
+  UNION ALL arm, as in SQLite, and an arm's index can serve it.
+
+### Fixed: wrong rows from the collation of a subquery column (issue #108)
+
+- `xl` (the profile that merges subqueries into their reader): a computed
+  column of a FROM subquery or view keeps its BINARY collation when the
+  subquery is merged. `SELECT s.m FROM (SELECT x||'' m FROM t) s, w WHERE
+  s.m = w.k` with a NOCASE `k` also returned rows equal only under NOCASE.
+- A WHERE term pushed down into a subquery compares with its columns'
+  own collations: `SELECT * FROM (SELECT DISTINCT x a, y||'' b FROM t)
+  WHERE a = b` with a NOCASE `x` lost rows.
+- A subquery with a `COLLATE` result column, and a UNION ALL subquery whose
+  arms have different collations, are now merged as in SQLite, so their
+  query plans match too.
+
 ### Fixed: wrong rows comparing a computed subquery column (issue #89)
 
 - A computed column of a FROM subquery, view or CTE (`count(*)`, `a + 0`,

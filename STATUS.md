@@ -689,19 +689,15 @@ The workspace tests ran against the pin's own shell, built locally.
 **Honest gaps** (plans only; rows agree).
 - `x INTERSECT SELECT .. FROM (a UNION ALL b)` keeps the subquery.
 - A flattened body with its own ORDER BY over a UNION ALL stays as
-  written, and so do arms whose collations differ, and a UNION ALL on the
-  right of a LEFT JOIN that the WHERE makes an inner join.
+  written, and so does a UNION ALL on the right of a LEFT JOIN that the
+  WHERE makes an inner join.
 - A compound the pin turns into a subquery for an ORDER BY with COLLATE is
   not merged into a reader around it.
 - A DISTINCT or GROUP BY term equal to a constant that needs an affinity
   conversion is taken as fixed; the pin sorts by it.
 - `REUSE LIST SUBQUERY` is not shown for an IN subquery repeated across
   arms.
-- A pushed term whose constant is not a literal, or whose fixed column has
-  BLOB affinity, is not pushed.
 - Correlated subqueries of UPDATE and DELETE are planned as if run once.
-- The terms of an EXISTS that became a join are not pushed into a
-  UNION ALL subquery (rows can differ with mixed affinities: #111).
 - The frozen `vm` feature falls back for these plan shapes.
 
 ### SQLite's C interface (2026-12-22, issue #67, first part)
@@ -861,6 +857,54 @@ kinds are matched). About 2.7% of xl's code, inside its 1.25 MiB budget.
   When a statement fails, a running aggregate is dropped, not finished.
 - The rest of #67 is separate (custom collations: the next unit up).
 
+### Parity: rows of compared subquery columns (2026-12-24, issues #108, #111, #112)
+
+**Built.** Three wrong answers left over from #89.
+
+- *Collation* (#108, `planner`). `Expr::Collate` and `RExpr::Collate`
+  carry a flag for an implicit collation (`record::Implicit`), the pin's
+  `TK_COLLATE` with `EP_Collate` cleared (`substExpr`). It is a column's
+  collation to a comparison: `has_explicit_coll` and `xplan::has_collate`
+  do not count it. `flatten::splice` wraps every expression that is no
+  column in the item's own collation, BINARY for none; the WHERE push-down,
+  which wrapped in an explicit COLLATE and so lost rows, wraps in an
+  implicit one. A body with a top-level COLLATE item merges, and so does a
+  UNION ALL whose arms' collations differ (each takes the first arm's).
+- *Constants* (#112, `sql`). `query::fix_constants` rewrites a SELECT
+  core's WHERE and inner ON terms, and an UPDATE ... FROM's, as the pin's
+  `propagateConstants` does, for computed subquery columns
+  (`Affinity::None`) only: a column of any other affinity compares the
+  same as its constant. The pin fixes columns only, after its flattener
+  ran, so a subquery it merges is left alone (`query::Merge` on
+  `SourceDesc`), also when a nested query reads it. The push-down fixes
+  BLOB and computed columns by the pin's operand rule
+  (`propagateConstantExprRewrite`), and constants that are no literals.
+- *EXISTS* (#111, `planner`). The pin makes an EXISTS over one table a join
+  before it pushes terms down, so the EXISTS's terms over one FROM
+  subquery go into its arms: `flatten::exists_bodies` gives them to
+  `push_down`.
+
+**Evidence.** `tests/sub_affinity_v17.rs` (`COLL_CASES`, `FIXED_CASES`,
+`PLANNER_CASES`, rows from the 3.54.1 library, checked against the shell
+too). Random queries against the 3.54.1 library, over NOCASE columns,
+COLLATE items, `column = constant` terms and EXISTS: 45,600 on the last
+two builds, 2 mismatches on the first of them, both fixed, none in the
+14,400 on the second. The plans of 12 queries over UNION ALL arms of different
+collations are the pin's.
+
+**Size.** tiny +0, full +1,296 B, max +1,240 B, xl +3,000 B.
+
+**Honest gaps.**
+- Without `planner` there is no flattener model: a subquery that is no
+  compound, aggregate or DISTINCT counts as merged, so one the pin keeps
+  for another reason (a LIMIT) still compares the column's own value. Nor
+  are an EXISTS's terms pushed down there (#111's rows stay).
+- A term `column = f(2)` over an application-defined `f` fixes nothing:
+  the constant is computed at prepare, where no such function may run.
+- The pin turns a RIGHT or FULL JOIN into an inner one where the WHERE
+  clause rejects its NULL rows; hipp does so for a LEFT JOIN only. The
+  plans differ, and with them the order of rows without an ORDER BY.
+
 ### Parity: affinity of computed subquery columns (2026-12-22, issue #89)
 
 **Built** (ungated, ADR 0001). `record::Affinity::None` (`sql`) is the
@@ -882,13 +926,9 @@ like, compared as an expression (`Op::each_affinity`: BLOB, the hidden
 with and without indexes). Random joins, LEFT JOINs, EXISTS and
 correlated subqueries over computed subqueries, views, CTEs, compounds
 and `json_each`, against the 3.54.1 library: 13,200 queries, 805
-mismatches on main, 7 here, all of them #108.
+mismatches on main, 7 here, all of them #108 (fixed above).
 
 **Size.** tiny +0, full +12 B, max +208 B, xl +64 B.
-
-**Honest gaps.**
-- A flattened subquery's computed column loses its implicit BINARY
-  collation against a NOCASE column on the right (#108, on main too).
 
 ### Parity: constant ON beside a RIGHT / FULL JOIN (2026-12-22)
 

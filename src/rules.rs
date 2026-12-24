@@ -1056,7 +1056,7 @@ pub fn expr_any(e: &Expr, f: &mut dyn FnMut(&Expr) -> bool) -> bool {
             expr_any(a, f)
         }
         #[cfg(feature = "sql")]
-        Expr::Collate(a, _) | Expr::BitNot(a) | Expr::RowItem(a, ..) => expr_any(a, f),
+        Expr::Collate(a, ..) | Expr::BitNot(a) | Expr::RowItem(a, ..) => expr_any(a, f),
         #[cfg(feature = "sql")]
         Expr::Vector(l) => l.iter().any(|x| expr_any(x, f)),
         Expr::InSubquery(a, _, _) => expr_any(a, f),
@@ -1503,7 +1503,7 @@ pub fn item_datatype(e: &RExpr) -> u8 {
         // (`TK_COLLATE` and `TK_UPLUS` read their operand: v0.17 fix,
         // `SELECT real_c ... UNION ALL SELECT text_c COLLATE NOCASE`
         // is untyped on the pin, so its text rows stay text.)
-        RExpr::Collate(x, _) | RExpr::Pos(x) => item_datatype(x),
+        RExpr::Collate(x, ..) | RExpr::Pos(x) => item_datatype(x),
         RExpr::Literal(OwnedValue::Null) => 0x00,
         RExpr::Literal(OwnedValue::Text(_)) => 0x02,
         RExpr::Literal(OwnedValue::Blob(_)) => 0x04,
@@ -1649,7 +1649,7 @@ pub fn flex_col(plan: &crate::query::SubPlan, i: usize) -> bool {
     }) else {
         return false;
     };
-    while let RExpr::Collate(x, _) = e {
+    while let RExpr::Collate(x, ..) = e {
         e = x;
     }
     let RExpr::Column(slot, ..) = e else {

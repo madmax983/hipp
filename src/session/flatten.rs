@@ -130,7 +130,9 @@ fn mergeable(dp: &SubPlan) -> bool {
 fn if_null_row(src: usize, x: RExpr, is_col: &dyn Fn(&RExpr) -> bool) -> RExpr {
     let x = match x {
         RExpr::Cast(y, a) => return RExpr::Cast(Box::new(if_null_row(src, *y, is_col)), a),
-        RExpr::Collate(y, c) => return RExpr::Collate(Box::new(if_null_row(src, *y, is_col)), c),
+        RExpr::Collate(y, c, i) => {
+            return RExpr::Collate(Box::new(if_null_row(src, *y, is_col)), c, i);
+        }
         RExpr::Pos(y) => return RExpr::Pos(Box::new(if_null_row(src, *y, is_col))),
         x if is_col(&x) => return x,
         x => x,
@@ -189,7 +191,7 @@ fn fill_expr(e: &mut RExpr, xs: &[RExpr], nested: bool) -> bool {
         | RExpr::Not(a)
         | RExpr::IsNull(a, _)
         | RExpr::Cast(a, _)
-        | RExpr::Collate(a, _) => f(a),
+        | RExpr::Collate(a, ..) => f(a),
         RExpr::InList(x, l, ..) => f(x) && l.as_mut_slice().iter_mut().all(f),
         RExpr::Between(x, a, b, _) => f(x) && f(a) && f(b),
         RExpr::Case {
@@ -418,6 +420,13 @@ fn splice(p: &mut Parts<'_>, i: usize, base: (usize, usize)) -> Option<usize> {
             if crate::query::item_result_affinity(&x) != aff {
                 return None;
             }
+        }
+        // The column's collation, kept as an implicit one (`substExpr`):
+        // the reader's other operand takes over only an expression that
+        // has none (#108).
+        if !matches!(x, RExpr::Column(..) | RExpr::Rowid(_)) {
+            let c = crate::query::expr_coll(e).unwrap_or_default();
+            x = RExpr::Collate(Box::new(x), c, crate::record::Implicit::YES);
         }
         xs.push(x);
     }
@@ -776,6 +785,11 @@ impl<S: Storage> Connection<S> {
             return Ok(());
         }
         let mut planner = self.sub_planner(arena);
+        let bodies = if stmt.from.iter().any(|f| f.derived.is_some()) {
+            self.exists_bodies(arena, stmt, enclosing, p.cur)?
+        } else {
+            AVec::new()
+        };
         for (k, f) in stmt.from.iter().enumerate() {
             let Some(d) = f.derived.as_deref() else {
                 continue;
@@ -846,6 +860,8 @@ impl<S: Storage> Connection<S> {
             let nk = sp.ncols;
             // The candidate terms.
             let mut cand: AVec<&Expr> = AVec::new();
+            // The scopes of those an EXISTS brings, the last ones.
+            let mut scopes: AVec<&[crate::query::ScopeGroup]> = AVec::new();
             fn conj<'e>(e: &'e Expr, out: &mut AVec<&'e Expr>) {
                 match e {
                     Expr::Binary(crate::sql::BinOp::And, a, b) => {
@@ -873,7 +889,25 @@ impl<S: Storage> Connection<S> {
                         conj(on, &mut cand);
                     }
                 }
+                let own = cand.len();
+                for (w, groups) in bodies.iter() {
+                    conj(w, &mut cand);
+                    while scopes.len() < cand.len() - own {
+                        scopes.push(groups.as_slice());
+                    }
+                }
             }
+            let own = cand.len() - scopes.len();
+            // Candidate `i`'s expression `e`, resolved where it stands.
+            let cur: &crate::query::ScopeGroup = p.cur;
+            let mut resolve = |i: usize, e: &Expr| {
+                let body = i.checked_sub(own).and_then(|j| scopes.as_slice().get(j));
+                let (cur, enclosing) = match body.and_then(|g| g.split_first()) {
+                    Some(x) => x,
+                    None => (cur, enclosing),
+                };
+                crate::query::resolve_scoped::<S::Error>(e, arena, cur, enclosing, &mut planner)
+            };
             // Per arm: the terms for its WHERE and its HAVING.
             let mut adds: AVec<(AVec<Expr>, AVec<Expr>)> = AVec::new();
             for _ in arms.iter() {
@@ -890,36 +924,32 @@ impl<S: Storage> Connection<S> {
             let mut fixed: AVec<Option<core::result::Result<Expr, ()>>> = AVec::new();
             if sp.kind != JoinKind::Left {
                 let mut rs: AVec<RExpr> = AVec::new();
-                for e in cand.iter() {
-                    rs.push(
-                        crate::query::resolve_scoped::<S::Error>(
-                            e,
-                            arena,
-                            p.cur,
-                            enclosing,
-                            &mut planner,
-                        )
-                        .unwrap_or(RExpr::Literal(OwnedValue::Null)),
-                    );
+                for (i, e) in cand.iter().enumerate() {
+                    rs.push(resolve(i, e).unwrap_or(RExpr::Literal(OwnedValue::Null)));
                 }
                 let mut refs: AVec<&RExpr> = AVec::new();
                 for r in rs.iter() {
                     refs.push(r);
                 }
-                let binds = crate::query::prop_columns(refs.as_slice());
+                let binds = crate::query::prop_columns::<S::Error>(refs.as_slice(), &self.env);
                 for (i, c) in cand.iter().enumerate() {
                     let mut x = (*c).clone();
                     let mut state = Ok(false);
-                    subst_cols(&mut x, &mut |e| {
-                        let r = crate::query::resolve_scoped::<S::Error>(
-                            e,
-                            arena,
-                            p.cur,
-                            enclosing,
-                            &mut planner,
-                        )
-                        .ok()?;
-                        match crate::query::prop_value(binds.as_slice(), i, &r) {
+                    subst_cols(&mut x, Place::Other, &mut |e, place| {
+                        // (The operands `query::propagate` names.)
+                        let operand = match place {
+                            Place::Other => false,
+                            Place::Left => true,
+                            Place::Right(l) => resolve(i, l).is_ok_and(|l| {
+                                crate::query::item_result_affinity(&l)
+                                    != Some(crate::record::Affinity::Text)
+                            }),
+                            Place::In(c) => {
+                                resolve(i, c).is_ok_and(|c| crate::query::factorable(&c))
+                            }
+                        };
+                        let r = resolve(i, e).ok()?;
+                        match crate::query::prop_value(binds.as_slice(), i, &r, operand) {
                             Ok(None) => None,
                             Ok(Some((v, aff, coll))) => {
                                 let lit = literal(arena, v);
@@ -955,13 +985,7 @@ impl<S: Storage> Connection<S> {
                 if subq {
                     continue;
                 }
-                let Ok(r) = crate::query::resolve_scoped::<S::Error>(
-                    t,
-                    arena,
-                    p.cur,
-                    enclosing,
-                    &mut planner,
-                ) else {
+                let Ok(r) = resolve(ci, t) else {
                     continue;
                 };
                 let band = crate::query::RefRange {
@@ -1009,14 +1033,8 @@ impl<S: Storage> Connection<S> {
                     let row = a.values.as_slice().first();
                     let mut x = t.clone();
                     let mut fine = true;
-                    subst_cols(&mut x, &mut |e| {
-                        let Ok(RExpr::Column(slot, ..)) = crate::query::resolve_scoped::<S::Error>(
-                            e,
-                            arena,
-                            p.cur,
-                            enclosing,
-                            &mut planner,
-                        ) else {
+                    subst_cols(&mut x, Place::Other, &mut |e, _| {
+                        let Ok(RExpr::Column(slot, ..)) = resolve(ci, e) else {
                             fine = false;
                             return None;
                         };
@@ -1049,8 +1067,8 @@ impl<S: Storage> Connection<S> {
                                 // The column's collating sequence is
                                 // the leftmost arm's (the pin's
                                 // `pCList`): an arm whose expression
-                                // has another — or is neither a column
-                                // nor a COLLATE — gets it explicitly
+                                // has another — or is no column — gets it
+                                // implicitly
                                 // (`substExpr`; v0.17 fix: a plain
                                 // column has BINARY there, an
                                 // expression none, so `x IS NOT NULL`
@@ -1067,15 +1085,15 @@ impl<S: Storage> Connection<S> {
                                     })
                                 };
                                 let want = coll(dp);
-                                Some(
-                                    if want == coll(q)
-                                        && matches!(ie, Expr::Column { .. } | Expr::Collate(..))
-                                    {
-                                        ie
-                                    } else {
-                                        Expr::Collate(Box::new(ie), want.unwrap_or_default())
-                                    },
-                                )
+                                Some(if want == coll(q) && matches!(ie, Expr::Column { .. }) {
+                                    ie
+                                } else {
+                                    Expr::Collate(
+                                        Box::new(ie),
+                                        want.unwrap_or_default(),
+                                        crate::record::Implicit::YES,
+                                    )
+                                })
                             }
                             _ => {
                                 fine = false;
@@ -1179,6 +1197,84 @@ impl<S: Storage> Connection<S> {
             }
         }
         Ok(())
+    }
+
+    /// The WHERE clause of each EXISTS of `stmt`'s own that the pin
+    /// makes a join before it pushes terms down (`existsToJoin`; see
+    /// `exists_join`), so that its terms over one FROM subquery alone go
+    /// there too (v0.17, #111: `EXISTS (SELECT 1 FROM t WHERE s.a <>
+    /// s.b)` compared the columns of UNION ALL arms by the compound's
+    /// affinity, not each arm's). With the scopes it reads, its own
+    /// table's first.
+    #[inline(never)]
+    #[allow(clippy::type_complexity)]
+    fn exists_bodies<'e>(
+        &self,
+        arena: &Arena,
+        stmt: &'e SelectStmt,
+        enclosing: &[crate::query::ScopeGroup],
+        cur: &crate::query::ScopeGroup,
+    ) -> Result<AVec<(&'e Expr, AVec<crate::query::ScopeGroup>)>, S::Error> {
+        fn walk<'e>(e: &'e Expr, out: &mut AVec<&'e SelectStmt>) {
+            match e {
+                Expr::Binary(crate::sql::BinOp::And, a, b) => {
+                    walk(a, out);
+                    walk(b, out);
+                }
+                Expr::ExistsSubquery(q) => out.push(q),
+                _ => {}
+            }
+        }
+        let mut found = AVec::new();
+        if let Some(w) = &stmt.filter {
+            walk(w, &mut found);
+        }
+        let mut out = AVec::new();
+        let end = cur
+            .sources
+            .iter()
+            .zip(cur.offsets.iter())
+            .map(|(d, o)| o.saturating_add(d.columns.len()))
+            .max()
+            .unwrap_or(0);
+        for q in found {
+            let ([f], Some(w)) = (q.from.as_slice(), &q.filter) else {
+                continue;
+            };
+            if f.derived.is_some()
+                || f.args.is_some()
+                || q.limit.is_some()
+                || !q.compound.is_empty()
+                || super::cte::core_is_agg(q, arena)
+            {
+                continue;
+            }
+            let (mut descs, mut offs, mut plans) = (AVec::new(), AVec::new(), AVec::new());
+            self.plan_from(
+                q.from.as_slice(),
+                arena,
+                enclosing,
+                end,
+                &mut descs,
+                &mut offs,
+                &mut plans,
+            )?;
+            if !matches!(plans.as_slice(), [s] if s.derived.is_none() && s.rec == 0) {
+                continue;
+            }
+            let mut groups = AVec::new();
+            groups.push(crate::query::ScopeGroup::new(
+                descs,
+                offs,
+                cur.first_src.saturating_add(cur.sources.len()),
+            ));
+            groups.push(cur.clone());
+            for g in enclosing {
+                groups.push(g.clone());
+            }
+            out.push((w, groups));
+        }
+        Ok(out)
     }
 
     /// A subquery marked `flat` that the splice gave up: planned again
@@ -1736,43 +1832,69 @@ fn exists_join(p: &mut Parts<'_>, base: (usize, usize), stmt: &SelectStmt) {
     *p.filter = and_all(terms);
 }
 
+/// Where an expression stands in its parent, for `subst_cols`.
+#[derive(Clone, Copy)]
+enum Place<'e> {
+    /// The left operand of `=`, `<`, `<=`, `>`, `>=` or IS.
+    Left,
+    /// Their right one, beside this left one.
+    Right(&'e Expr),
+    /// The left operand of an IN over this one item.
+    In(&'e Expr),
+    Other,
+}
+
 /// Replace each column reference of `e` (outside subqueries, which
-/// the caller has none of) for which `f` gives an expression.
-fn subst_cols(e: &mut Expr, f: &mut dyn FnMut(&Expr) -> Option<Expr>) {
+/// the caller has none of) for which `f` gives an expression; `place`
+/// is where `e` stands.
+fn subst_cols(e: &mut Expr, place: Place<'_>, f: &mut dyn FnMut(&Expr, Place<'_>) -> Option<Expr>) {
     if matches!(e, Expr::Column { .. }) {
-        if let Some(x) = f(e) {
+        if let Some(x) = f(e, place) {
             *e = x;
         }
         return;
     }
+    use crate::sql::BinOp;
     match e {
+        Expr::Binary(
+            BinOp::Eq | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Is,
+            a,
+            c,
+        ) => {
+            subst_cols(a, Place::Left, f);
+            subst_cols(c, Place::Right(&**a), f);
+        }
         Expr::Binary(_, a, c) | Expr::Like(a, c, _) => {
-            subst_cols(a, f);
-            subst_cols(c, f);
+            subst_cols(a, Place::Other, f);
+            subst_cols(c, Place::Other, f);
         }
         Expr::Neg(a)
         | Expr::Pos(a)
         | Expr::Not(a)
         | Expr::IsNull(a, _)
         | Expr::Cast(a, _)
-        | Expr::Collate(a, _)
+        | Expr::Collate(a, ..)
         | Expr::BitNot(a)
-        | Expr::RowItem(a, ..) => subst_cols(a, f),
+        | Expr::RowItem(a, ..) => subst_cols(a, Place::Other, f),
         Expr::Vector(l) => {
             for x in l.as_mut_slice() {
-                subst_cols(x, f);
+                subst_cols(x, Place::Other, f);
             }
         }
         Expr::InList(a, l, _) => {
-            subst_cols(a, f);
+            let place = match l.as_slice() {
+                [c] => Place::In(c),
+                _ => Place::Other,
+            };
+            subst_cols(a, place, f);
             for x in l.as_mut_slice() {
-                subst_cols(x, f);
+                subst_cols(x, Place::Other, f);
             }
         }
         Expr::Between(a, c, d, _) => {
-            subst_cols(a, f);
-            subst_cols(c, f);
-            subst_cols(d, f);
+            subst_cols(a, Place::Other, f);
+            subst_cols(c, Place::Other, f);
+            subst_cols(d, Place::Other, f);
         }
         Expr::Case {
             base,
@@ -1780,31 +1902,31 @@ fn subst_cols(e: &mut Expr, f: &mut dyn FnMut(&Expr) -> Option<Expr>) {
             otherwise,
         } => {
             if let Some(x) = base {
-                subst_cols(x, f);
+                subst_cols(x, Place::Other, f);
             }
             for (w, t) in whens.as_mut_slice() {
-                subst_cols(w, f);
-                subst_cols(t, f);
+                subst_cols(w, Place::Other, f);
+                subst_cols(t, Place::Other, f);
             }
             if let Some(x) = otherwise {
-                subst_cols(x, f);
+                subst_cols(x, Place::Other, f);
             }
         }
         Expr::Func { args, clause, .. } => {
             for x in args.as_mut_slice() {
-                subst_cols(x, f);
+                subst_cols(x, Place::Other, f);
             }
             if let Some(c) = clause {
                 for (x, _) in c.order_by.as_mut_slice() {
-                    subst_cols(x, f);
+                    subst_cols(x, Place::Other, f);
                 }
                 if let Some(x) = &mut c.filter {
-                    subst_cols(x, f);
+                    subst_cols(x, Place::Other, f);
                 }
             }
         }
         #[cfg(feature = "triggers")]
-        Expr::Raise(_, Some(a), _) => subst_cols(a, f),
+        Expr::Raise(_, Some(a), _) => subst_cols(a, Place::Other, f),
         _ => {}
     }
 }

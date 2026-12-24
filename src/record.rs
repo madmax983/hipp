@@ -615,6 +615,34 @@ pub struct KeyOrder {
     pub coll: Coll,
 }
 
+/// Whether a COLLATE node is an implicit collation (#108), never
+/// parsed: what a flattened or pushed-down subquery column's expression
+/// takes from the column. It ranks as a column's collation does (the
+/// pin's `TK_COLLATE` with `EP_Collate` cleared, `substExpr`). Only the
+/// `planner` substitutes, so without it this holds nothing.
+#[cfg(feature = "query")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Implicit(#[cfg(feature = "planner")] bool);
+
+#[cfg(feature = "query")]
+impl Implicit {
+    /// A written COLLATE.
+    pub const NO: Implicit = Implicit(
+        #[cfg(feature = "planner")]
+        false,
+    );
+    /// A substituted column's.
+    #[cfg(feature = "planner")]
+    pub const YES: Implicit = Implicit(true);
+
+    pub fn get(self) -> bool {
+        #[cfg(feature = "planner")]
+        return self.0;
+        #[cfg(not(feature = "planner"))]
+        false
+    }
+}
+
 // ---------- affinity (SPEC §5.5, SQFMT §2.3) ----------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

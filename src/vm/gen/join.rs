@@ -115,7 +115,7 @@ pub(super) fn evaluable_w(e: &RExpr, width: usize, nsrc: usize, agg: bool, win: 
     | RExpr::Not(a)
     | RExpr::IsNull(a, _)
     | RExpr::Cast(a, _)
-    | RExpr::Collate(a, _) = e
+    | RExpr::Collate(a, ..) = e
     {
         e = a;
     }
@@ -144,7 +144,7 @@ pub(super) fn evaluable_w(e: &RExpr, width: usize, nsrc: usize, agg: bool, win: 
         | RExpr::Not(a)
         | RExpr::IsNull(a, _)
         | RExpr::Cast(a, _)
-        | RExpr::Collate(a, _) => f(a),
+        | RExpr::Collate(a, ..) => f(a),
         RExpr::InList(x, l, ..) => f(x) && l.iter().all(f),
         RExpr::Between(x, a, b, _) => f(x) && f(a) && f(b),
         RExpr::Case {

@@ -320,7 +320,7 @@ impl Walker<'_> {
             | Expr::Not(a)
             | Expr::IsNull(a, _)
             | Expr::Cast(a, _)
-            | Expr::Collate(a, _)
+            | Expr::Collate(a, ..)
             | Expr::BitNot(a)
             | Expr::RowItem(a, ..) => self.expr::<E>(a)?,
             Expr::Vector(l) => {
