@@ -11,7 +11,7 @@ tiny  ⊂  full  ⊂  max  ⊂  xl
 |---|---|---|---|---|
 | cargo | `default-features = false` | `features = ["full"]` | `features = ["max"]` | `features = ["xl"]` (default, with `std`) |
 | code budget (thumbv7em, `opt-level = "z"`, LTO) | 128 KiB | 512 KiB | 1 MiB | 1.25 MiB |
-| ratchet (CI fails above it) | 77,464 B | 522,164 B | 1,043,040 B | 1,245,472 B |
+| ratchet (CI fails above it) | 77,464 B | 522,164 B | 1,043,040 B | 1,245,496 B |
 | example | [`tiny.rs`](../../examples/tiny.rs) | [`full.rs`](../../examples/full.rs) | [`max.rs`](../../examples/max.rs) | [`xl.rs`](../../examples/xl.rs) |
 
 The ratchet figures are the ceilings in

@@ -103,7 +103,7 @@ grows a profile past its ratchet (`ci/size-ratchet.toml`; ADR 0003 / 0004).
 | [`tiny`](docs/profiles/tiny.md) | `default-features = false` | ≤ 77,464 B | 128 KiB | rowid tables, INSERT, full scans and rowid lookups, transactions, rollback journal and crash recovery |
 | [`full`](docs/profiles/full.md) | `features = ["full"]` | ≤ 522,164 B | 512 KiB | + the core SQL dialect: indexes, expressions, joins, aggregates, UPDATE / DELETE, subqueries, upsert, views, CTEs, PRAGMA, savepoints, bound parameters, math functions |
 | [`max`](docs/profiles/max.md) | `features = ["max"]` | ≤ 1,043,040 B | 1 MiB | + window functions, triggers, foreign keys, JSON / JSONB, expression and partial indexes, WITHOUT ROWID, UTF-16, WAL, date / time, ATTACH, auto-vacuum, virtual tables, R*Tree, FTS5, EXPLAIN QUERY PLAN |
-| [`xl`](docs/profiles/xl.md) | `features = ["xl"]` (the default, with `std`) | ≤ 1,245,472 B | 1.25 MiB | + SQLite's cost-based join planner, automatic indexes, Bloom filters, MULTI-INDEX OR, skip-scans, the subquery flattener; FTS5 tombstones and secure-delete; TEMP triggers on main tables; application-defined SQL functions; SQLite's full error messages |
+| [`xl`](docs/profiles/xl.md) | `features = ["xl"]` (the default, with `std`) | ≤ 1,245,496 B | 1.25 MiB | + SQLite's cost-based join planner, automatic indexes, Bloom filters, MULTI-INDEX OR, skip-scans, the subquery flattener; FTS5 tombstones and secure-delete; TEMP triggers on main tables; application-defined SQL functions; SQLite's full error messages |
 
 Every profile is `no_std`. Add `std` to any of them for `FileStorage`, the
 system clock and time zone, and `VACUUM INTO` a file. Engine statics
@@ -167,7 +167,7 @@ These are left out of every profile on purpose:
   runs as SQLite's `locking_mode=EXCLUSIVE` does: the wal-index lives in heap
   memory and no `-shm` file is written. Open each database from one
   connection.
-- **The C interface covers what the engine does.** Custom functions and
+- **The C interface covers what the engine does.** Custom
   collations, hooks, online backup, incremental blob I/O and virtual tables
   in C are missing from it (the table in
   [ADR 0013](docs/adr/0013-a-sqlite3-c-interface.md)).

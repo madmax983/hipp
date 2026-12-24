@@ -647,11 +647,13 @@ justify_over = 32768
 # +128 B (v0.17, #67): `Storage::read_only` (a write to such a database
 # is refused before it starts) and no result columns for a PRAGMA that
 # sets a value. STATUS.md.
-# +48,564 B (v0.17, rest of #54): the `error_text` leaf, the pin's text
+# -64 B (v0.17, #67): a window aggregate's `finish` cannot fail the
+# statement.
+# +48,652 B (v0.17, rest of #54): the `error_text` leaf, the pin's text
 # and offset for every error (over 200 format strings and their calls,
 # the FTS5 and ALTER wordings, offsets in routed statements).
 # Justified in STATUS.md.
-ratchet = 1245472
+ratchet = 1245496
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768

@@ -4690,6 +4690,8 @@ impl<'a> Parser<'a> {
     /// arguments, the aggregate ORDER BY and FILTER (`sql`).
     #[inline(never)]
     fn expr_call<E>(&mut self, fname: ABytes) -> Result<Expr, E> {
+        #[cfg(feature = "error_text")]
+        let name_at = self.pos;
         self.pos += 2; // name + '('
         let star = self.eat(Tok::Star);
         let distinct = !star && self.eat_kw(b"DISTINCT");
@@ -4713,6 +4715,12 @@ impl<'a> Parser<'a> {
             }
         }
         if args.len() > MAX_FUNCTION_ARG {
+            #[cfg(feature = "error_text")]
+            {
+                let name = crate::error::Nm(self.written(name_at));
+                let text = format_args!("too many arguments on function {name}");
+                self.note(ParseKind::TooManyArguments, None, text);
+            }
             return Err(perr(self.cur().offset, ParseKind::TooManyArguments));
         }
         // `f(args ORDER BY ...)` (v0.16, `sql`): the pin's
