@@ -467,6 +467,37 @@ impl Coll {
         }
         Self::named(name)
     }
+
+    /// Whether nothing may compare by it: the pin's "no such collation
+    /// sequence" where something would (v0.17).
+    #[cfg(any(feature = "query", feature = "indexes"))]
+    #[cfg_attr(not(feature = "functions"), allow(dead_code))]
+    #[inline(always)]
+    pub(crate) fn unknown(self) -> bool {
+        match self {
+            #[cfg(feature = "sql")]
+            Coll::Unknown => true,
+            #[cfg(feature = "functions")]
+            Coll::User(c) => c.is_missing(),
+            _ => false,
+        }
+    }
+
+    /// `unknown`, and if so the error for it is about to be raised: its
+    /// message names this one.
+    #[cfg(any(feature = "query", feature = "indexes"))]
+    #[cfg_attr(not(feature = "functions"), allow(dead_code))]
+    #[inline(always)]
+    pub(crate) fn refused(self) -> bool {
+        #[cfg(feature = "functions")]
+        if let Coll::User(c) = self {
+            if c.is_missing() {
+                c.blame();
+            }
+            return c.is_missing();
+        }
+        self.unknown()
+    }
 }
 
 /// Compare two TEXT byte strings under a collation (v0.16).

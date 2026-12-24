@@ -288,8 +288,9 @@ db.create_collation("by_number", move |a, b| number(a).cmp(&number(b)).then(a.cm
 
 The comparison gets UTF-8 and must be a total order that never changes,
 because an index keeps its rows in that order in the file. Define it again
-each time you open a file that uses it. Until then its tables are refused with
-"no such collation sequence".
+each time you open a file that uses it. Until then its tables can be read, but
+whatever compares by the collation, or writes an index that it orders, fails
+with "no such collation sequence".
 
 ## 5. Bound parameters
 

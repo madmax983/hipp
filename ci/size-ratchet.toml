@@ -226,7 +226,8 @@ justify_over = 4096
 # is refused before it starts) and no result columns for a PRAGMA that
 # sets a value. The step's write check, regrouped, is smaller. STATUS.md.
 # +48 B (v0.17, #67 collations): layout.
-ratchet = 522036
+# +8 B (v0.17, #67, collations not defined): layout.
+ratchet = 522044
 budget = 524288
 statics_budget = 8192
 justify_over = 16384
@@ -644,7 +645,9 @@ justify_over = 32768
 # statement.
 # +7,064 B (v0.17, #67): application-defined collations (`Coll::User`,
 # the closure slots, the schema read again after a change; ADR 0014).
-ratchet = 1203908
+# +2,888 B (v0.17, #67): tables whose collation is not defined can be
+# read (`Coll::refused` where the pin looks one up). STATUS.md.
+ratchet = 1206796
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768

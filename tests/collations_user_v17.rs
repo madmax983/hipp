@@ -17,14 +17,15 @@ use hipp::ResultCode;
 
 /// Where hipp is known to answer otherwise.
 const DIFFERS: &[(&str, &str)] = &[
-    // The message does not name the collation a table of the file lacks.
-    ("not defined", "SELECT a FROM t ORDER BY a"),
-    ("not defined", "SELECT a FROM t WHERE a < 'b'"),
-    ("not defined", "INSERT INTO t VALUES('d', 1)"),
-    ("not defined", "DELETE FROM t WHERE rowid = 1"),
-    ("not defined", "SELECT max(a) FROM t"),
-    ("not defined", "CREATE INDEX q ON t(a)"),
-    ("not defined", "INSERT INTO t VALUES('e', 1)"),
+    // hipp's message does not say that no constraint matches.
+    (
+        "missing: more statements",
+        "INSERT INTO t VALUES(3, 'c', 20) ON CONFLICT(b COLLATE rev) DO NOTHING",
+    ),
+    (
+        "missing: more statements",
+        "INSERT INTO t VALUES(3, 'c', 20) ON CONFLICT(b COLLATE nosuch) DO NOTHING",
+    ),
 ];
 
 #[test]

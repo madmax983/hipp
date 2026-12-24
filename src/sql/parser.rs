@@ -1044,6 +1044,15 @@ impl<'a> Parser<'a> {
     /// clause, as before v0.16).
     #[cfg(any(feature = "query", feature = "indexes"))]
     fn coll_at<E>(&self, i: usize) -> Result<Coll, E> {
+        self.coll_named::<E>(i, false)
+    }
+
+    /// `coll_at`. With `functions` an unknown name in a stored schema, or
+    /// one that a COLLATE operator writes (`op`), is a collation that
+    /// nothing may compare by (`Coll::unknown`).
+    #[cfg(any(feature = "query", feature = "indexes"))]
+    #[cfg_attr(not(feature = "functions"), allow(unused_variables), inline(always))]
+    fn coll_named<E>(&self, i: usize, op: bool) -> Result<Coll, E> {
         let t = self
             .toks
             .as_slice()
@@ -1056,6 +1065,12 @@ impl<'a> Parser<'a> {
                 let kind = crate::error::SchemaKind::UnknownCollation;
                 #[cfg(feature = "functions")]
                 if c.is_none() {
+                    if let Some(n) = self.arena.functions()
+                        && (op || !n.in_text(name))
+                        && let Some(c) = n.collations.missing(name)
+                    {
+                        return Ok(Coll::User(c));
+                    }
                     self.arena
                         .note(kind, &[b"no such collation sequence: ", name]);
                 }
@@ -1063,6 +1078,25 @@ impl<'a> Parser<'a> {
             }
             _ => Err(perr(self.cur().offset, ParseKind::UnexpectedToken)),
         }
+    }
+
+    /// Whether the text parsed is the application's own statement, not a
+    /// stored schema's.
+    #[cfg(all(feature = "sql", feature = "expr_index"))]
+    fn user_text(&self) -> bool {
+        #[cfg(feature = "functions")]
+        if let Some(n) = self.arena.functions() {
+            let tok = |t: &crate::sql::parser::Token| match t.tok {
+                Tok::Ident(h, _) => Some(h),
+                _ => None,
+            };
+            return self
+                .toks
+                .iter()
+                .find_map(tok)
+                .is_some_and(|h| n.in_text(handle_bytes(self.arena, h)));
+        }
+        true
     }
 
     /// A table/column name: any identifier token (quoted or not).
@@ -1780,7 +1814,11 @@ impl<'a> Parser<'a> {
             let (inner, coll) = match &e {
                 // (An index key's collation is always looked up.)
                 #[cfg(feature = "sql")]
-                Expr::Collate(_, Coll::Unknown) => {
+                Expr::Collate(_, c)
+                    if c.unknown()
+                        && (cfg!(not(feature = "functions")) || self.user_text())
+                        && c.refused() =>
+                {
                     return Err(Error::Schema {
                         kind: crate::error::SchemaKind::UnknownCollation,
                     });
@@ -3516,7 +3554,7 @@ impl<'a> Parser<'a> {
             self.pos += 1;
             // (An unknown name is looked up only where the pin uses
             // it: `Coll::Unknown`, v0.17.)
-            let c = match self.coll_at::<E>(self.pos) {
+            let c = match self.coll_named::<E>(self.pos, true) {
                 Err(Error::Schema {
                     kind: crate::error::SchemaKind::UnknownCollation,
                 }) => Coll::Unknown,

@@ -1710,7 +1710,7 @@ impl<S: Storage> Connection<S> {
         let Some(ix) = ix else {
             return Ok(rows);
         };
-        if ix.opaque {
+        if ix.opaque && !ix.coll_missing() {
             // An expression / partial index hipp cannot describe.
             return Err(Error::Unsupported);
         }
@@ -2827,8 +2827,8 @@ impl<S: Storage> Statement<'_, S> {
                     // partial index, so it refuses before reporting
                     // anything (v0.16 fix: it printed a false
                     // "wrong # of entries" or "ok", then failed).
-                    if ix.opaque && !quick {
-                        return Err(Error::Unsupported);
+                    if ix.opaque && (!quick || ix.coll_missing()) {
+                        return Err(ix.unusable());
                     }
                     let partial = ix
                         .sql
@@ -3035,8 +3035,12 @@ impl<S: Storage> Statement<'_, S> {
         let indexes = if quick {
             AVec::new()
         } else {
-            self.conn
-                .write_index_plans(&scratch().with_functions(&self.conn.env.notes), tname)?
+            self.conn.write_index_plans(
+                &scratch().with_functions(&self.conn.env.notes),
+                tname,
+                #[cfg(feature = "functions")]
+                None,
+            )?
         };
         #[cfg(feature = "indexes")]
         let inames: AVec<AVec<u8>> = {

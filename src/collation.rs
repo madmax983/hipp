@@ -14,7 +14,7 @@
 use alloc::boxed::Box;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 use core::cmp::Ordering;
 
 use crate::error::SchemaKind;
@@ -25,6 +25,11 @@ type Compare = dyn Fn(&[u8], &[u8]) -> Ordering;
 struct Slot {
     name: Box<[u8]>,
     compare: RefCell<Option<Rc<Compare>>>,
+    /// Stands for a name the application has not defined
+    /// (`Collations::missing`); `blamed` once a statement was refused
+    /// for it.
+    missing: bool,
+    blamed: Cell<bool>,
 }
 
 #[cfg(feature = "std")]
@@ -34,11 +39,13 @@ std::thread_local! {
 }
 
 /// A slot named `name` that no connection uses.
-fn take(name: &[u8]) -> &'static Slot {
+fn take(name: &[u8], missing: bool) -> &'static Slot {
     #[cfg(feature = "std")]
     if let Ok(Some(s)) = FREE.try_with(|f| {
         let mut f = f.try_borrow_mut().ok()?;
-        let at = f.iter().position(|s| *s.name == *name)?;
+        let at = f
+            .iter()
+            .position(|s| s.missing == missing && *s.name == *name)?;
         Some(f.swap_remove(at))
     }) {
         return s;
@@ -46,10 +53,13 @@ fn take(name: &[u8]) -> &'static Slot {
     Box::leak(Box::new(Slot {
         name: name.into(),
         compare: RefCell::new(None),
+        missing,
+        blamed: Cell::new(false),
     }))
 }
 
-/// A collating sequence the application defined.
+/// A collating sequence the application defined, or one that a schema or
+/// a statement names and it did not (`is_missing`).
 #[derive(Clone, Copy)]
 pub struct UserColl(&'static Slot);
 
@@ -73,9 +83,20 @@ impl UserColl {
         &self.0.name
     }
 
+    /// Whether the application has not defined it. Nothing may compare
+    /// by it then (`Coll::unknown`).
+    pub(crate) fn is_missing(self) -> bool {
+        self.0.missing
+    }
+
+    /// The statement is refused for it: `Collations::blamed` names it.
+    pub(crate) fn blame(self) {
+        self.0.blamed.set(true);
+    }
+
     /// How two strings (UTF-8) compare. (No plan or catalog outlives
-    /// its collations, so the slot is never empty here; an empty one
-    /// compares as BINARY.)
+    /// its collations, and none compares by a missing one, so the slot is
+    /// never empty here; an empty one compares as BINARY.)
     pub(crate) fn compare(self, a: &[u8], b: &[u8]) -> Ordering {
         let f = self.0.compare.try_borrow().ok().and_then(|f| f.clone());
         f.map_or_else(|| a.cmp(b), |f| f(a, b))
@@ -89,6 +110,8 @@ pub(crate) struct Collations(RefCell<Inner>);
 #[derive(Default)]
 struct Inner {
     defs: Vec<UserColl>,
+    /// The names looked up that are not defined.
+    missing: Vec<UserColl>,
     /// Counts the changes: a catalog built before the last one is out
     /// of date (`Connection::colls_seen`).
     changes: u32,
@@ -111,7 +134,7 @@ impl Collations {
             return Ok(());
         }
         if let Some(f) = compare {
-            let s = take(name.as_bytes());
+            let s = take(name.as_bytes(), false);
             s.compare.replace(Some(f));
             i.defs.push(UserColl(s));
         }
@@ -123,6 +146,40 @@ impl Collations {
     pub(crate) fn find(&self, name: &[u8]) -> Option<UserColl> {
         let i = self.0.try_borrow().ok()?;
         i.defs.iter().copied().find(|d| eq_ci(d.name(), name))
+    }
+
+    /// The collation `name`, which is not defined.
+    pub(crate) fn missing(&self, name: &[u8]) -> Option<UserColl> {
+        if let Some(d) = self.find_missing(name) {
+            return Some(d);
+        }
+        let mut i = self.0.try_borrow_mut().ok()?;
+        let s = take(name, true);
+        s.blamed.set(false);
+        i.missing.push(UserColl(s));
+        Some(UserColl(s))
+    }
+
+    /// `missing`, when something named it already.
+    pub(crate) fn find_missing(&self, name: &[u8]) -> Option<UserColl> {
+        let i = self.0.try_borrow().ok()?;
+        i.missing.iter().copied().find(|d| eq_ci(d.name(), name))
+    }
+
+    /// A call starts: none is blamed.
+    pub(crate) fn begin(&self) {
+        if let Ok(i) = self.0.try_borrow() {
+            for d in &i.missing {
+                d.0.blamed.set(false);
+            }
+        }
+    }
+
+    /// The name of the one the call was refused for.
+    pub(crate) fn blamed(&self) -> Option<&'static [u8]> {
+        let i = self.0.try_borrow().ok()?;
+        let d = i.missing.iter().find(|d| d.0.blamed.get())?;
+        Some(d.name())
     }
 
     /// Their names, in the order they were defined.
@@ -154,7 +211,11 @@ fn free(c: UserColl) {
 
 impl Drop for Collations {
     fn drop(&mut self) {
-        for d in core::mem::take(&mut self.0.get_mut().defs) {
+        let i = self.0.get_mut();
+        for d in core::mem::take(&mut i.defs) {
+            free(d);
+        }
+        for d in core::mem::take(&mut i.missing) {
             free(d);
         }
     }

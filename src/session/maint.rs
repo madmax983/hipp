@@ -229,6 +229,11 @@ impl<S: Storage> Connection<S> {
                 if let Some(c) = Coll::lookup(n, arena) {
                     return Ok(Reindex::Coll(c));
                 }
+                // (One a schema names, not defined.)
+                #[cfg(feature = "functions")]
+                if let Some(c) = self.env.notes.collations.find_missing(n) {
+                    return Ok(Reindex::Coll(Coll::User(c)));
+                }
             }
         }
         if self.names_table(n) {
@@ -630,6 +635,17 @@ impl<S: Storage> Statement<'_, S> {
                 kind: SchemaKind::VacuumInTransaction,
             });
         }
+        // The pin runs each CREATE statement again, which looks the
+        // columns' collations up (v0.17).
+        #[cfg(feature = "functions")]
+        for t in self.conn.catalog.tables.iter() {
+            t.usable::<S::Error>()?;
+            if t.columns.iter().any(|c| c.coll.refused()) {
+                return Err(Error::Schema {
+                    kind: SchemaKind::UnknownCollation,
+                });
+            }
+        }
         // The image's auto-vacuum mode: a pending `PRAGMA auto_vacuum`
         // or the file's own, as on the pin (VACUUM INTO too). Without
         // `autovacuum` hipp keeps no pointer maps: an auto-vacuum file
@@ -968,7 +984,7 @@ impl<S: Storage> Statement<'_, S> {
         if ix.opaque {
             // An index hipp cannot order (expressions, partial):
             // refused rather than mis-copied.
-            return Err(Error::Unsupported);
+            return Err(ix.unusable());
         }
         let mut desc = AVec::new();
         for c in ix.columns.iter() {
@@ -1027,7 +1043,10 @@ impl<S: Storage> Statement<'_, S> {
             return Ok(());
         };
         if ix.opaque {
-            return Ok(());
+            return match ix.coll_missing() {
+                true => Err(ix.unusable()),
+                false => Ok(()),
+            };
         }
         // A WITHOUT ROWID table's key is the table itself (v0.16).
         #[cfg(feature = "without_rowid")]
@@ -1309,7 +1328,7 @@ impl<S: Storage> Statement<'_, S> {
             return Ok(None);
         };
         if ix.opaque {
-            return Err(Error::Unsupported);
+            return Err(ix.unusable());
         }
         let partial = index_is_partial(ix);
         let root = ix.root;

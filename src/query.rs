@@ -2976,12 +2976,49 @@ pub(crate) fn lead_colls<E>(p: &SubPlan) -> Result<(), E> {
 /// `lead_colls` over one row of items.
 #[cfg(feature = "sql")]
 pub(crate) fn lead_row<E>(lead: &[RExpr]) -> Result<(), E> {
-    if lead.iter().any(|e| expr_coll(e) == Some(Coll::Unknown)) {
+    if lead.iter().any(|e| expr_coll(e).is_some_and(Coll::refused)) {
         return Err(Error::Schema {
             kind: SchemaKind::UnknownCollation,
         });
     }
     Ok(())
+}
+
+/// The columns `e` reads look their collations up (v0.17): the pin
+/// takes the types of a subquery that lists them.
+#[cfg(all(feature = "functions", feature = "window"))]
+pub(crate) fn column_colls<E>(e: &RExpr) -> Result<(), E> {
+    if matches!(e, RExpr::Column(..)) {
+        return lead_row::<E>(core::slice::from_ref(e));
+    }
+    let mut r = Ok(());
+    each_child(e, &mut |c| {
+        if r.is_ok() {
+            r = column_colls::<E>(c);
+        }
+    });
+    r
+}
+
+/// A WHERE or ON term that compares with a column on its right looks
+/// that column's collation up too (v0.17): the pin's planner also takes
+/// it the other way round (`exprCommute`), to find an index.
+#[cfg(all(feature = "functions", feature = "expr_index"))]
+pub(crate) fn commuted_colls<E>(e: &RExpr) -> Result<(), E> {
+    match e {
+        RExpr::Binary(BinOp::And | BinOp::Or, a, b) => {
+            commuted_colls::<E>(a)?;
+            commuted_colls::<E>(b)
+        }
+        RExpr::Binary(op, _, r)
+            if is_cmp_op(*op)
+                && !matches!(op, BinOp::Ne | BinOp::IsNot)
+                && matches!(&**r, RExpr::Column(..)) =>
+        {
+            lead_row::<E>(core::slice::from_ref(&**r))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// A sort or comparison key's collation (v0.17, `sql`): the pin
@@ -2992,7 +3029,7 @@ pub(crate) fn lead_row<E>(lead: &[RExpr]) -> Result<(), E> {
 /// group only).
 #[cfg(feature = "sql")]
 pub(crate) fn key_coll<E>(c: Coll, enclosing: &[ScopeGroup]) -> Result<(), E> {
-    if c != Coll::Unknown {
+    if !c.refused() {
         return Ok(());
     }
     let kind = SchemaKind::UnknownCollation;
@@ -6516,8 +6553,8 @@ pub(crate) fn each_child<'x>(e: &'x RExpr, f: &mut dyn FnMut(&'x RExpr)) {
 /// looked up. Subquery plans are checked where they resolve.
 #[cfg(feature = "sql")]
 pub(crate) fn coll_misses(e: &RExpr) -> bool {
-    let u = |c: Coll| c == Coll::Unknown;
-    let k = |x: &RExpr| expr_coll(x) == Some(Coll::Unknown);
+    let u = Coll::refused;
+    let k = |x: &RExpr| expr_coll(x).is_some_and(u);
     let own = match e {
         RExpr::Binary(op, l, r) if is_cmp_op(*op) => u(binary_coll(l, r)),
         RExpr::Between(x, a, b, _) => u(binary_coll(x, a)) || u(binary_coll(x, b)),

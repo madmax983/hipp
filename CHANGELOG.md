@@ -60,6 +60,13 @@ All notable changes to hipp. Versions follow the milestones in
   order.
 - New `ResultCode::from_raw`.
 
+### Tables whose collation is not defined (issue #67)
+
+- With `functions`, a table that names a collation the application has not
+  defined can be read and written, as in SQLite. A statement fails with "no
+  such collation sequence: name" only when it compares by that collation, or
+  writes an index ordered by it. Queries do not use such an index.
+
 ### Application-defined collations (issue #67, ADR 0014)
 
 - With `functions`: `Connection::create_collation` defines a collating
@@ -68,8 +75,7 @@ All notable changes to hipp. Versions follow the milestones in
   GROUP BY, DISTINCT, compounds, `REINDEX name` and `PRAGMA collation_list`
   use it as SQLite does, in main, TEMP and attached databases.
 - A file whose tables name an application's collation can now be read and
-  written once the collation is defined. Without it such a table is still
-  refused.
+  written once the collation is defined. Without it, see the next entry.
 - With `functions`, "no such collation sequence" names the collation where
   the statement does.
 

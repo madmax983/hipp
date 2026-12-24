@@ -385,6 +385,18 @@ v10
 v100
 ```
 
+Without `by_number` (another program opens the file, say) the table can still
+be read. Only what compares by the collation fails:
+
+```text
+sqlite> SELECT tag FROM release
+v10
+v9
+v100
+sqlite> SELECT tag FROM release ORDER BY tag
+Error: no such collation sequence: by_number
+```
+
 Lookup, argument counts, flags and error messages follow SQLite. Without
 `functions` (in max) only the built-in functions exist, and REGEXP is a
 syntax error.

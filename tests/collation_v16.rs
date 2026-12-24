@@ -822,16 +822,27 @@ fn files_naming_unknown_collations_still_open() {
         try_collect(&mut db, "INSERT INTO other VALUES (3)")
             .await
             .expect("insert other");
-        for sql in [
-            "SELECT * FROM t",
-            "SELECT (SELECT count(*) FROM t)",
-            "SELECT * FROM other, t",
-            "INSERT INTO t VALUES ('z', 2)",
-            "UPDATE t SET b = 3",
-            "DELETE FROM t",
-            "CREATE INDEX t2 ON t(b)",
-            "ALTER TABLE t ADD COLUMN c",
-        ] {
+        // With `functions` a statement that compares nothing by it runs,
+        // as on the pin (tests/collations_user_v17.rs).
+        let reads: &[(&str, &[&str])] = &[
+            ("SELECT * FROM t", &["q|1"]),
+            ("SELECT (SELECT count(*) FROM t)", &["1"]),
+            ("SELECT * FROM other, t WHERE x = 3", &["3|q|1"]),
+            ("UPDATE t SET b = 3", &[]),
+            ("CREATE INDEX t2 ON t(b)", &[]),
+            ("ALTER TABLE t ADD COLUMN c", &[]),
+        ];
+        let mut refused = vec!["INSERT INTO t(a, b) VALUES ('z', 2)", "DELETE FROM t"];
+        if cfg!(feature = "functions") {
+            for (sql, want) in reads {
+                let got = try_collect(&mut db, sql).await.expect(sql);
+                assert_eq!(got, *want, "{sql}");
+            }
+            refused.push("SELECT * FROM t WHERE a = 'q'");
+        } else {
+            refused.extend(reads.iter().map(|(sql, _)| *sql));
+        }
+        for sql in refused {
             match try_collect(&mut db, sql).await {
                 Err(Error::Schema {
                     kind: SchemaKind::UnknownCollation,

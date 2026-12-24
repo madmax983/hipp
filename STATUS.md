@@ -15,6 +15,29 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### Parity: tables whose collation is not defined (2026-12-24, issue #67)
+
+**Built** (in the `functions` leaf; ADR 0014, decision 3). A stored schema's
+unknown collation is `Coll::User` on a slot marked missing, no longer a table
+without columns (`TableDef::foreign_coll`, kept without `functions`).
+`Coll::refused` is asked wherever the pin looks a collation up, and the error
+names it (`Collations::blamed`). An index it orders is `opaque`.
+
+**Evidence.** The `missing` sections of `fixtures/collations/cases.txt`
+replay the pin's answers: reads, every kind of comparison, writes with and
+without an index on the column, keys, foreign keys, triggers, views, ALTER,
+PRAGMA, REINDEX, ANALYZE, VACUUM, TEMP and attached tables.
+
+**Size.** tiny and max +0, full +8 B (layout), xl +2,888 B.
+
+**Honest gaps.**
+- `DELETE FROM t` without WHERE is refused when an index needs the collation,
+  and for a WITHOUT ROWID table; the pin empties both without comparing.
+- A table with a generated column that compares by the collation is refused
+  as a whole; the pin fails only where that column is read.
+- Reading a WITHOUT ROWID table whose key needs it says "no such collation
+  sequence"; the pin mostly says "no query solution".
+
 ### Parity: application-defined collations (2026-12-22, issue #67, one part)
 
 **Built** (in the `functions` leaf; ADR 0014). `src/collation.rs`:
@@ -36,9 +59,7 @@ at all.
 **Size.** tiny +0, full +48 B, max +112 B (layout), xl +7,064 B.
 
 **Honest gaps.**
-- A table whose collation is not defined cannot be used at all, and its
-  error leaves out the name; the pin still scans it, and fails only where it
-  compares.
+- A table whose collation is not defined: the next unit up.
 - `PRAGMA collation_list` lists the application's collations first (the
   pin's order is its hash table's).
 - BINARY cannot be replaced.
