@@ -2973,6 +2973,9 @@ pub enum Op {
     Mark,
     /// A `Mark` value read back, with its subtype (`blob`: without).
     Unmark,
+    /// A generated column (argument 0) with the subtype its expression
+    /// (argument 1) gives it (`jsub::place`).
+    Gen,
     /// `subtype(X)`: 74 (`J`) for a value with the JSON subtype, else
     /// 0.
     Subtype,
@@ -3029,7 +3032,7 @@ impl Op {
     /// pin has as that column or subquery itself: affinity and
     /// collation are the argument's.
     pub fn is_wrapper(self) -> bool {
-        matches!(self, Op::Mark | Op::Unmark | Op::Subtyped)
+        matches!(self, Op::Mark | Op::Unmark | Op::Subtyped | Op::Gen)
     }
 
     /// Whether the function reads its arguments' subtype (the pin's
@@ -3142,6 +3145,7 @@ impl JsonFn {
             | Op::EachValue
             | Op::EachPlain
             | Op::Mark
+            | Op::Gen
             | Op::ObjFrag => (2, 2),
             Op::Type | Op::Valid | Op::ArrayLength | Op::Pretty => (1, 2),
             _ => (0, usize::MAX),
@@ -3412,6 +3416,12 @@ pub fn eval(f: JsonFn, args: &[(OwnedValue, bool)]) -> R<(OwnedValue, bool)> {
                 sub = t.pop().is_some_and(|b| b & 1 == 0) && !f.blob;
             }
             (v, sub)
+        }
+        Op::Gen => {
+            let (v, s) = args.first().cloned().unwrap_or(null);
+            let s = s || args.get(1).is_some_and(|a| a.1);
+            let some = !matches!(v, OwnedValue::Null);
+            (v, s && some)
         }
         Op::Subtype => {
             let sub = args.first().is_some_and(|a| a.1);

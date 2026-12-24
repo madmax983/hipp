@@ -259,6 +259,24 @@ async fn json(db: &mut Db) {
         &["[[2]]|74|0"],
     )
     .await;
+    // So does one in a generated column, and one being written.
+    exec_all(
+        db,
+        &["CREATE TABLE notes (id INTEGER PRIMARY KEY, raw TEXT, doc AS (json(raw)))"],
+    )
+    .await;
+    check(
+        db,
+        "INSERT INTO notes (raw) VALUES (json('[1]')) RETURNING json_array(raw, doc)",
+        &["[[1],[1]]"],
+    )
+    .await;
+    check(
+        db,
+        "SELECT json_array(raw, doc) FROM notes",
+        &[r#"["[1]",[1]]"#],
+    )
+    .await;
 }
 
 async fn expr_index(db: &mut Db) {

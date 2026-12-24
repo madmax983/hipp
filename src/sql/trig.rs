@@ -28,6 +28,8 @@ use crate::sql::{eq_ci, handle_bytes};
 pub struct RowRef<'x> {
     pub vals: &'x [OwnedValue],
     pub rowid: i64,
+    /// The values that have the JSON subtype.
+    pub subs: &'x crate::query::Subs,
 }
 
 /// What `NEW.` / `OLD.` mean for one firing.
@@ -49,8 +51,9 @@ pub enum Ref<'x> {
     /// The rowid (or the INTEGER PRIMARY KEY column): INTEGER
     /// affinity, no collation.
     Rowid(i64),
-    /// A column's value: no affinity, the column's collation.
-    Col(&'x OwnedValue, Option<Coll>),
+    /// A column's value: no affinity, the column's collation; and
+    /// whether it has the JSON subtype.
+    Col(&'x OwnedValue, Option<Coll>, bool),
 }
 
 /// What `q.name` stands for under `b`, when `q` is `new` / `old`
@@ -74,7 +77,8 @@ pub fn ref_value<'x, E>(b: &'x Binding<'x>, q: &[u8], name: &[u8]) -> Result<Opt
         Some(i) if Some(i) == b.alias => Ok(Some(Ref::Rowid(row.rowid))),
         Some(i) => {
             let v = row.vals.get(i).unwrap_or(&OwnedValue::Null);
-            Ok(Some(Ref::Col(v, b.colls.get(i).copied().flatten())))
+            let coll = b.colls.get(i).copied().flatten();
+            Ok(Some(Ref::Col(v, coll, row.subs.has(i))))
         }
         None if !b.view && crate::query::is_rowid_name(name) => Ok(Some(Ref::Rowid(row.rowid))),
         None => Err(unknown()),
@@ -179,10 +183,16 @@ impl Walker<'_> {
         };
         let name = Some(alloc::boxed::Box::new(name));
         Ok(Some(match r {
-            Ref::Rowid(i) => {
-                Expr::TrigValue(Literal::Integer(i), Some(Affinity::Integer), None, name)
+            Ref::Rowid(i) => Expr::TrigValue(
+                Literal::Integer(i),
+                Some(Affinity::Integer),
+                None,
+                name,
+                false,
+            ),
+            Ref::Col(v, coll, json) => {
+                Expr::TrigValue(self.literal::<E>(v)?, None, coll, name, json)
             }
-            Ref::Col(v, coll) => Expr::TrigValue(self.literal::<E>(v)?, None, coll, name),
         }))
     }
 

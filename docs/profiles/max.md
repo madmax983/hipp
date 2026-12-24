@@ -4,7 +4,7 @@
 hipp = { git = "https://github.com/madmax983/hipp", default-features = false, features = ["max"] }
 ```
 
-**Budget:** 1 MiB of code on thumbv7em (ratchet 1,035,156 B). `no_std`.
+**Budget:** 1 MiB of code on thumbv7em (ratchet 1,041,972 B). `no_std`.
 **Example:** [`examples/max.rs`](../../examples/max.rs).
 
 ```bash
@@ -203,6 +203,11 @@ sqlite> SELECT hex(jsonb('[1,"a"]')), json(jsonb('[1,"a"]'))
 4B13311761|[1,"a"]
 sqlite> SELECT json_array(max(v)), subtype(max(v)), subtype('[1]') FROM (SELECT value v FROM json_each('[[1],[2]]'))
 [[2]]|74|0
+sqlite> CREATE TABLE notes (id INTEGER PRIMARY KEY, raw TEXT, doc AS (json(raw)))
+sqlite> INSERT INTO notes (raw) VALUES (json('[1]')) RETURNING json_array(raw, doc)
+[[1],[1]]
+sqlite> SELECT json_array(raw, doc) FROM notes
+["[1]",[1]]
 ```
 
 The functions are `json`, `jsonb`, `json_array`, `json_object`,

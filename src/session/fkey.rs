@@ -1755,9 +1755,11 @@ impl<S: Storage> Connection<S> {
         for _ in names.iter() {
             nulls.push(OwnedValue::Null);
         }
+        let subs = crate::query::Subs::default();
         let row = crate::sql::trig::RowRef {
             vals: nulls.as_slice(),
             rowid: 0,
+            subs: &subs,
         };
         let bind = crate::sql::trig::Binding {
             names: names.as_slice(),
@@ -2065,9 +2067,9 @@ fn trig_value<E>(v: &OwnedValue, ipk: bool, coll: Coll, arena: &Arena) -> Result
         OwnedValue::Blob(t) => Literal::Blob(arena.alloc_copy_handle(t.as_slice())?),
     };
     Ok(if ipk {
-        Expr::TrigValue(lit, Some(Affinity::Integer), None, None)
+        Expr::TrigValue(lit, Some(Affinity::Integer), None, None, false)
     } else {
-        Expr::TrigValue(lit, None, Some(coll), None)
+        Expr::TrigValue(lit, None, Some(coll), None, false)
     })
 }
 

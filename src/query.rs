@@ -49,6 +49,65 @@ use crate::sql::{BinOp, Expr, Literal, SortOrder, eq_ci, handle_bytes};
 pub struct RowData {
     pub vals: AVec<OwnedValue>,
     pub rowids: AVec<Option<i64>>,
+    /// The values that have the JSON subtype (a row being written).
+    pub subs: Subs,
+}
+
+/// The columns of a row being written whose value still has the JSON
+/// subtype its expression gave it (`json`; empty without): the pin
+/// keeps the row in registers until it is stored, and its generated
+/// columns, CHECK constraints, RETURNING and triggers read them there.
+#[derive(Debug, Clone, Default)]
+pub struct Subs {
+    #[cfg(feature = "json")]
+    cols: Option<Box<AVec<usize>>>,
+}
+
+#[cfg_attr(not(feature = "json"), allow(unused_variables, clippy::unused_self))]
+impl Subs {
+    /// Whether column `i`'s value has it.
+    #[inline]
+    pub fn has(&self, i: usize) -> bool {
+        #[cfg(feature = "json")]
+        return self
+            .cols
+            .as_ref()
+            .is_some_and(|c| c.iter().any(|x| *x == i));
+        #[cfg(not(feature = "json"))]
+        false
+    }
+
+    /// Whether no value has it.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        #[cfg(feature = "json")]
+        return self.cols.is_none();
+        #[cfg(not(feature = "json"))]
+        true
+    }
+
+    /// Record whether column `i`'s value has it.
+    #[inline]
+    pub fn set(&mut self, i: usize, on: bool) {
+        #[cfg(feature = "json")]
+        if self.has(i) != on {
+            let mut c: AVec<usize> = self.cols.take().map_or_else(AVec::new, |c| *c);
+            if on {
+                c.push(i);
+            } else {
+                c = c.iter().copied().filter(|x| *x != i).collect();
+            }
+            self.cols = (!c.is_empty()).then(|| Box::new(c));
+        }
+    }
+
+    /// Add the columns of `o`, a row laid out from slot `at`.
+    #[cfg(feature = "json")]
+    pub fn add(&mut self, o: &Subs, at: usize) {
+        for i in o.cols.iter().flat_map(|c| c.iter()) {
+            self.set(at + *i, true);
+        }
+    }
 }
 
 impl RowData {
@@ -70,6 +129,7 @@ impl RowData {
         RowData {
             vals: AVec::new(),
             rowids: AVec::new(),
+            subs: Subs::default(),
         }
     }
 }
@@ -1350,6 +1410,10 @@ pub struct SubPlan {
     /// ... (all pin-verified). Consumed by derived-table
     /// planning.
     pub result_names: AVec<AVec<u8>>,
+    /// The core's VIRTUAL generated columns that may have the JSON
+    /// subtype where a result item is read (`jsub::gen_cols`).
+    #[cfg(feature = "json")]
+    pub gen_slots: crate::jsub::GenSlots,
     /// Result column comparison affinities (v0.9), parallel to
     /// `result_names`: `Some` when the result item is a direct
     /// column reference, CAST, or rowid (the affinity it
@@ -2521,8 +2585,14 @@ fn resolve_node<E>(
         #[cfg(not(feature = "sql"))]
         Expr::Column { table, name } => resolve_col_ref::<E>(*table, *name, arena, cur, enclosing)?,
         #[cfg(any(feature = "triggers", feature = "foreign_keys", feature = "planner"))]
-        Expr::TrigValue(lit, aff, coll, _) => {
-            RExpr::AffLiteral(literal_value(arena, *lit), *aff, *coll)
+        #[cfg_attr(not(feature = "json"), allow(unused_variables))]
+        Expr::TrigValue(lit, aff, coll, _, json) => {
+            let v = RExpr::AffLiteral(literal_value(arena, *lit), *aff, *coll);
+            #[cfg(feature = "json")]
+            if *json {
+                return Ok(crate::jsub::wrap(crate::json::Op::Subtyped, false, v));
+            }
+            v
         }
         // Row-value comparisons (resolved out of line).
         #[cfg(feature = "sql")]
@@ -5305,9 +5375,14 @@ pub(crate) fn walk_aggs_mut(
     f: &mut dyn FnMut(&mut RExpr, u8) -> core::result::Result<bool, ()>,
 ) -> core::result::Result<(), ()> {
     let fold = f;
-    // (The JSON wrappers too: `jsub::drop_subtypes`.)
+    // (The JSON functions and wrappers too: `jsub::place_in`.)
     #[cfg(feature = "json")]
-    let hit = matches!(e, RExpr::Agg { .. } | RExpr::Scalar(ScalarFn::Json(_), _));
+    let hit = match e {
+        RExpr::Agg { .. } | RExpr::Scalar(ScalarFn::Json(_), _) => true,
+        #[cfg(feature = "functions")]
+        RExpr::Scalar(ScalarFn::User(_), _) => true,
+        _ => false,
+    };
     #[cfg(not(feature = "json"))]
     let hit = matches!(e, RExpr::Agg { .. });
     if hit && fold(e, d)? {
@@ -5378,7 +5453,7 @@ pub(crate) fn walk_aggs_mut(
 /// other expressions it evaluates (v0.17 review fix), as
 /// `remap_access` walks them.
 #[cfg(feature = "expr_index")]
-fn walk_access_aggs_mut(
+pub(crate) fn walk_access_aggs_mut(
     a: &mut crate::xplan::IdxAccess,
     d: u8,
     fold: &mut dyn FnMut(&mut RExpr, u8) -> core::result::Result<bool, ()>,
@@ -5417,7 +5492,7 @@ fn walk_access_aggs_mut(
 }
 
 /// `walk_aggs_mut` over every expression of a plan (v0.16).
-fn walk_plan_aggs_mut(
+pub(crate) fn walk_plan_aggs_mut(
     p: &mut SubPlan,
     d: u8,
     fold: &mut dyn FnMut(&mut RExpr, u8) -> core::result::Result<bool, ()>,
@@ -9012,7 +9087,7 @@ pub(crate) fn json_arg16(
 /// `json_each` value, see `json::Op::EachValue`), any other function,
 /// a value read back from a table — does not.
 #[cfg(feature = "json")]
-pub(crate) fn eval_json_arg<E>(e: &RExpr, ctx: &Ctx<'_>) -> Result<(OwnedValue, bool), E> {
+fn eval_json_arg<E>(e: &RExpr, ctx: &Ctx<'_>) -> Result<(OwnedValue, bool), E> {
     let plain =
         |x: &RExpr| -> Result<(OwnedValue, bool), E> { Ok((eval_body::<E>(x, ctx)?, false)) };
     match e {
@@ -9145,6 +9220,8 @@ pub(crate) fn eval_json_arg<E>(e: &RExpr, ctx: &Ctx<'_>) -> Result<(OwnedValue, 
                 None => Ok((OwnedValue::Null, false)),
             }
         }
+        // A value of the row being written.
+        RExpr::Column(i, ..) => plain(e).map(|(v, _)| (v, ctx.rep.subs.has(*i))),
         _ => plain(e),
     }
 }
@@ -9365,6 +9442,15 @@ fn eval_raise<E>(
 #[cfg(any(feature = "window", feature = "vm"))]
 pub fn eval<E>(e: &RExpr, ctx: &Ctx<'_>) -> Result<OwnedValue, E> {
     eval_body::<()>(e, ctx).map_err(|x| x.map_storage(|()| Error::Unsupported))
+}
+
+/// `eval`, and whether the value has the JSON subtype.
+#[cfg(feature = "json")]
+pub(crate) fn eval_sub<E>(e: &RExpr, ctx: &Ctx<'_>) -> Result<(OwnedValue, bool), E> {
+    #[cfg(any(feature = "window", feature = "vm"))]
+    return eval_json_arg::<()>(e, ctx).map_err(|x| x.map_storage(|()| Error::Unsupported));
+    #[cfg(not(any(feature = "window", feature = "vm")))]
+    eval_json_arg(e, ctx)
 }
 
 /// Evaluate `e` against `ctx` (see the `window` variant above).

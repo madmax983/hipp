@@ -62,6 +62,15 @@ All notable changes to hipp. Versions follow the milestones in
   (`json_array((SELECT json('[1]') UNION ALL SELECT 'x'))` is `[[1]]`). It
   becomes a string where SQLite loses it: after a GROUP BY that sorts, and
   in a query with window functions.
+- The same for a generated column that returns JSON (`b AS (json(a))`:
+  `json_array(b)` is `[[1]]`, not `["[1]"]`), unless the query reads it from
+  an index, and for a JSON value being written, which CHECK constraints,
+  STORED generated columns, RETURNING, `excluded.x` and triggers' `NEW.x`
+  now see as JSON. As on SQLite, that holds for a single VALUES row, an
+  UPDATE without FROM and a column default, not for `INSERT ... SELECT`.
+- An index on such an expression (`CREATE INDEX i ON t(json_array(b))`, or
+  a partial index's WHERE) has the keys SQLite gives it, so both can use the
+  same file. Run `REINDEX` on one an earlier hipp 0.17 build wrote.
 - NATURAL JOIN no longer matches the hidden columns of a table-valued
   function or virtual table.
 - New function `subtype(X)`.

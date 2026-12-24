@@ -232,6 +232,9 @@ pub(super) struct InsteadPlan {
     /// The view column each supplied value (INSERT) or SET value
     /// (UPDATE) goes to.
     map: AVec<usize>,
+    /// The positions in `map` whose value `jsub::unmark` reads.
+    #[cfg(feature = "json")]
+    marked: crate::query::Subs,
     /// UPDATE: the columns assigned.
     pub(super) assigned: AVec<bool>,
     /// The RETURNING list, over the view's columns (v0.16 review
@@ -922,7 +925,8 @@ impl<S: Storage> Connection<S> {
         let Some(Ast::Select(sel)) = expanded.as_ref().or(Some(&wrapped)) else {
             return Err(Error::Unsupported);
         };
-        let source = self.plan_subquery(sel, arena, &[])?;
+        #[cfg_attr(not(feature = "json"), allow(unused_mut))]
+        let mut source = self.plan_subquery(sel, arena, &[])?;
         let width = source
             .items
             .len()
@@ -978,11 +982,40 @@ impl<S: Storage> Connection<S> {
             }
             _ => AVec::new(),
         };
+        // (The pin keeps a lone VALUES row and what an UPDATE assigns in
+        // registers, with their JSON subtype.)
+        #[cfg(feature = "json")]
+        let marked = {
+            let mut marked = crate::query::Subs::default();
+            let set = match (ast, source.values.as_mut_slice()) {
+                (Ast::Insert { .. }, [row]) => row.as_mut_slice(),
+                (Ast::Update { from, .. }, _) if from.is_empty() => {
+                    let set = source.items.as_mut_slice().get_mut(ncols..);
+                    let set = set.unwrap_or(&mut []);
+                    // (The view's rows were stored.)
+                    let band = crate::query::RefRange {
+                        w: (0, usize::MAX),
+                        s: (0, 0),
+                    };
+                    for e in set.iter_mut() {
+                        crate::jsub::drop_subtypes(e, band, false, true, &[]);
+                    }
+                    set
+                }
+                _ => &mut [],
+            };
+            for (j, e) in set.iter_mut().enumerate() {
+                marked.set(j, crate::jsub::mark_value(e, &AVec::new()));
+            }
+            marked
+        };
         Ok(Some(Plan::Instead(alloc::rc::Rc::new(InsteadPlan {
             event,
             source: Box::new(source),
             ncols,
             map,
+            #[cfg(feature = "json")]
+            marked,
             assigned,
             returning,
         }))))
@@ -1247,9 +1280,11 @@ impl<S: Storage> Connection<S> {
         for _ in names.iter() {
             nulls.push(OwnedValue::Null);
         }
+        let subs = crate::query::Subs::default();
         let row = crate::sql::trig::RowRef {
             vals: nulls.as_slice(),
             rowid: 0,
+            subs: &subs,
         };
         let bind = crate::sql::trig::Binding {
             names: names.as_slice(),
@@ -2023,13 +2058,34 @@ impl<'c, S: Storage> Statement<'c, S> {
         let Some(tg) = self.trig.clone() else {
             return Ok(true);
         };
+        // (A write reads OLD from the table: only its VIRTUAL columns
+        // may have the JSON subtype.)
+        let subs = self.subs.clone();
+        #[allow(unused_mut)]
+        let mut old_subs = crate::query::Subs::default();
+        #[cfg(feature = "json")]
+        if let Some((vals, rowid)) = old
+            && let Some(g) = self.plan_rules().and_then(|r| r.gcols)
+        {
+            let mut rec = AVec::new();
+            rec.extend_from_slice(vals);
+            g.fill_subs::<S::Error>(rec.as_mut_slice(), rowid, true, &mut old_subs)?;
+        }
         let bind = crate::sql::trig::Binding {
             names: tg.names.as_slice(),
             colls: tg.colls.as_slice(),
             alias: tg.alias,
             view: tg.view,
-            new: new.map(|(vals, rowid)| crate::sql::trig::RowRef { vals, rowid }),
-            old: old.map(|(vals, rowid)| crate::sql::trig::RowRef { vals, rowid }),
+            new: new.map(|(vals, rowid)| crate::sql::trig::RowRef {
+                vals,
+                rowid,
+                subs: &subs,
+            }),
+            old: old.map(|(vals, rowid)| crate::sql::trig::RowRef {
+                vals,
+                rowid,
+                subs: &old_subs,
+            }),
         };
         #[cfg(feature = "temp_triggers")]
         let ahead = self.ahead.take();
@@ -2065,7 +2121,7 @@ impl<'c, S: Storage> Statement<'c, S> {
             // What its statements bind, wherever they are prepared.
             #[cfg(feature = "temp_triggers")]
             let outer = t.foreign.then(|| {
-                let n = xdb::Nested::new(&tg, old, new);
+                let n = xdb::Nested::new(&tg, &bind);
                 self.conn.trig.nested.replace(n)
             });
             let r = self.conn.run_program(orconf, t, &bind).await;
@@ -2347,6 +2403,8 @@ impl<'c, S: Storage> Statement<'c, S> {
         let rows = self.exec_subplan(&ip.source, &RowData::empty()).await?;
         for row in rows.iter() {
             let r = row.as_slice();
+            #[allow(unused_mut)]
+            let mut subs = crate::query::Subs::default();
             match ip.event {
                 TrigEvent::Insert => {
                     let mut new = AVec::new();
@@ -2356,8 +2414,11 @@ impl<'c, S: Storage> Statement<'c, S> {
                     for (j, c) in ip.map.iter().enumerate() {
                         if let (Some(slot), Some(v)) = (new.as_mut_slice().get_mut(*c), r.get(j)) {
                             *slot = v.clone();
+                            #[cfg(feature = "json")]
+                            subs.set(*c, ip.marked.has(j) && crate::jsub::unmark(slot));
                         }
                     }
+                    self.subs = subs;
                     if self
                         .fire(
                             TrigTime::Instead,
@@ -2384,8 +2445,11 @@ impl<'c, S: Storage> Statement<'c, S> {
                             (new.as_mut_slice().get_mut(*c), r.get(ip.ncols + j))
                         {
                             *slot = v.clone();
+                            #[cfg(feature = "json")]
+                            subs.set(*c, ip.marked.has(j) && crate::jsub::unmark(slot));
                         }
                     }
+                    self.subs = subs;
                     if self
                         .fire(
                             TrigTime::Instead,
@@ -2449,6 +2513,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         let mut rd = RowData::empty();
         rd.vals.extend_from_slice(row);
         rd.rowids.push(None);
+        rd.subs = self.subs.clone();
         let vals = self.eval_returning(ip.returning.as_slice(), &rd).await?;
         self.ret_rows.push(vals);
         self.ret_rowids.push(None);

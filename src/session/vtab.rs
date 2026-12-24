@@ -550,6 +550,8 @@ impl<S: Storage> Connection<S> {
             #[cfg(feature = "planner")]
             backwards: false,
             result_names: names,
+            #[cfg(feature = "json")]
+            gen_slots: AVec::new(),
             result_affs,
             result_named,
             id: 0,

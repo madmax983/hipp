@@ -80,7 +80,7 @@ and writes pages through the caller's `Storage`.
 | `math` | correctly rounded math functions (no libm) | `math` |
 | `window` | window functions on SQLite's frame engine | `window` |
 | `json` | JSON and JSONB | `json` |
-| `jsub` | where a nested JSON value keeps its subtype: subqueries, min / max, GROUP BY, windows | `json` |
+| `jsub` | where a nested JSON value keeps its subtype: subqueries, min / max, GROUP BY, windows, generated columns, values being written | `json` |
 | `datetime` | a model of SQLite's `date.c` | `datetime` |
 | `rules` | CHECK, generated-column, STRICT and DEFAULT rules | `query` |
 | `systime` | the host clock and time zone | `std` |

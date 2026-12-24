@@ -316,16 +316,18 @@ pub enum Expr {
     /// produced by the parser.
     /// Also the `OLD.` / `NEW.` values of a foreign-key action
     /// program (`foreign_keys`), and a column constant propagation
-    /// fixed in a term pushed into a FROM subquery (`planner`). The last field
-    /// is the column's name as
+    /// fixed in a term pushed into a FROM subquery (`planner`). Then
+    /// the column's name as
     /// written, which names a FROM subquery's or VALUES column that is
-    /// the reference alone (v0.17 fix; boxed, to keep `Expr` small).
+    /// the reference alone (v0.17 fix; boxed, to keep `Expr` small), and
+    /// whether the value has the JSON subtype (`query::Subs`).
     #[cfg(any(feature = "triggers", feature = "foreign_keys", feature = "planner"))]
     TrigValue(
         Literal,
         Option<crate::record::Affinity>,
         Option<Coll>,
         Option<Box<ABytes>>,
+        bool,
     ),
 }
 

@@ -1002,9 +1002,11 @@ impl<S: Storage> Connection<S> {
         for _ in names.iter() {
             nulls.push(OwnedValue::Null);
         }
+        let subs = crate::query::Subs::default();
         let row = crate::sql::trig::RowRef {
             vals: nulls.as_slice(),
             rowid: 0,
+            subs: &subs,
         };
         let bind = crate::sql::trig::Binding {
             names: names.as_slice(),

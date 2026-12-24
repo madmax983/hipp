@@ -828,6 +828,11 @@ enum Plan {
         /// in VALUES are constant-folded here; pre-v0.4 they are
         /// plain literals).
         rows_v: AVec<AVec<OwnedValue>>,
+        /// The values of a lone VALUES row that `jsub::unmark` reads:
+        /// the pin inserts it from its registers, which keep the JSON
+        /// subtype (the rows of any other source do not).
+        #[cfg(feature = "json")]
+        marked: crate::query::Subs,
         /// VALUES rows that contain subqueries (v0.8), resolved
         /// at plan time and evaluated at step time — all of them
         /// BEFORE the first row is inserted (the oracle evaluates
@@ -1279,6 +1284,9 @@ struct CorePlan {
     /// (top-level queries do not keep them).
     #[cfg_attr(not(feature = "sql"), allow(dead_code))]
     result_names: AVec<AVec<u8>>,
+    /// `SubPlan::gen_slots`.
+    #[cfg(feature = "json")]
+    gen_slots: crate::jsub::GenSlots,
     #[cfg_attr(not(feature = "sql"), allow(dead_code))]
     result_affs: AVec<Option<crate::record::Affinity>>,
     #[cfg_attr(not(feature = "sql"), allow(dead_code))]
@@ -1440,6 +1448,9 @@ struct InsCol {
     /// where such a default's errors surface).
     #[cfg(feature = "sql")]
     per_row: Option<(RExpr, RowData)>,
+    /// The default has the JSON subtype.
+    #[cfg(feature = "json")]
+    json: bool,
     /// How a NULL in this NOT NULL column resolves (v0.16, `sql`):
     /// the statement's action over the column's own clause.
     #[cfg(feature = "sql")]
@@ -2329,6 +2340,8 @@ impl<S: Storage> Connection<S> {
             #[cfg(feature = "sql")]
             ret_rowids: AVec::new(),
             #[cfg(feature = "sql")]
+            subs: crate::query::Subs::default(),
+            #[cfg(feature = "sql")]
             ret_pos: 0,
             #[cfg(feature = "sql")]
             ret_loaded: false,
@@ -3170,6 +3183,8 @@ impl<S: Storage> Connection<S> {
                     // pin's would.
                     #[cfg(feature = "sql")]
                     let mut per_row = None;
+                    #[cfg(feature = "json")]
+                    let mut json = c.default_json;
                     #[cfg(feature = "query")]
                     let default = if c.default_expr.is_some()
                         && (!targets.iter().any(|tg| *tg == Target::Col(i))
@@ -3179,7 +3194,11 @@ impl<S: Storage> Connection<S> {
                         {
                             let (v, pr) = self.column_default_per_row(arena, c, &mut clock)?;
                             per_row = pr;
-                            v
+                            #[cfg(feature = "json")]
+                            {
+                                json = v.1;
+                            }
+                            v.0
                         }
                         #[cfg(not(feature = "sql"))]
                         self.column_default(arena, c, &mut clock)?
@@ -3197,6 +3216,8 @@ impl<S: Storage> Connection<S> {
                         not_null: c.not_null,
                         #[cfg(feature = "sql")]
                         per_row,
+                        #[cfg(feature = "json")]
+                        json,
                         #[cfg(feature = "sql")]
                         nn_act,
                     });
@@ -3261,6 +3282,8 @@ impl<S: Storage> Connection<S> {
                     }
                     None => None,
                 };
+                #[cfg(feature = "json")]
+                let mut marked = crate::query::Subs::default();
                 #[cfg(feature = "sql")]
                 let (rows_v, rows_r) = if select_plan.is_some() {
                     (AVec::new(), None)
@@ -3280,7 +3303,8 @@ impl<S: Storage> Connection<S> {
                     for r in rows.iter() {
                         let mut rr = AVec::new();
                         for e in r.iter() {
-                            let re = crate::query::resolve_scoped::<S::Error>(
+                            #[cfg_attr(not(feature = "json"), allow(unused_mut))]
+                            let mut re = crate::query::resolve_scoped::<S::Error>(
                                 e,
                                 arena,
                                 &cur,
@@ -3289,6 +3313,10 @@ impl<S: Storage> Connection<S> {
                             )?;
                             if crate::query::has_agg(&re) {
                                 return Err(agg_unsupported(arena, e, &[], rows.len() > 1));
+                            }
+                            #[cfg(feature = "json")]
+                            if rows.len() == 1 && crate::jsub::mark_value(&mut re, &AVec::new()) {
+                                marked.set(rr.len(), true);
                             }
                             if crate::query::has_sub(&re) {
                                 any_sub = true;
@@ -3384,6 +3412,8 @@ impl<S: Storage> Connection<S> {
                     cols,
                     targets,
                     rows_v,
+                    #[cfg(feature = "json")]
+                    marked,
                     #[cfg(feature = "sql")]
                     rows_r,
                     #[cfg(feature = "sql")]
@@ -3526,6 +3556,7 @@ impl<S: Storage> Connection<S> {
                                 &mut crate::rules::Clock::new(None),
                                 Some(&self.env),
                             )?
+                            .0
                         } else {
                             refuse = true;
                             OwnedValue::Null
@@ -4254,14 +4285,16 @@ impl<S: Storage> Connection<S> {
                 self.lim(),
                 clock,
                 Some(&self.env),
-            ),
+            )
+            .map(|v| v.0),
             None => Ok(literal_owned(&self.catalog_arena, c.default)),
         }
     }
 
     /// `column_default` for an INSERT (v0.16 review fix, `sql`):
     /// also the prepared expression when the default reads
-    /// connection state, for `InsCol::per_row`.
+    /// connection state, for `InsCol::per_row`; and whether the value
+    /// has the JSON subtype.
     #[cfg(feature = "sql")]
     #[allow(clippy::type_complexity)]
     fn column_default_per_row(
@@ -4269,9 +4302,10 @@ impl<S: Storage> Connection<S> {
         arena: &Arena,
         c: &crate::schema::Column,
         clock: &mut crate::rules::Clock,
-    ) -> Result<(OwnedValue, Option<(RExpr, RowData)>), S::Error> {
+    ) -> Result<((OwnedValue, crate::rules::IsJson), Option<(RExpr, RowData)>), S::Error> {
         let Some(h) = c.default_expr else {
-            return Ok((literal_owned(&self.catalog_arena, c.default), None));
+            let v = literal_owned(&self.catalog_arena, c.default);
+            return Ok(((v, Default::default()), None));
         };
         #[cfg(feature = "pragma_settings")]
         self.trust_text(arena, handle_bytes(&self.catalog_arena, h))?;
@@ -4586,6 +4620,8 @@ impl<S: Storage> Connection<S> {
                 #[cfg(feature = "planner")]
                 backwards: false,
                 result_names,
+                #[cfg(feature = "json")]
+                gen_slots: AVec::new(),
                 result_affs,
                 result_named,
                 id: 0,
@@ -4669,6 +4705,8 @@ impl<S: Storage> Connection<S> {
             #[cfg(feature = "planner")]
             backwards: false,
             result_names: core.result_names,
+            #[cfg(feature = "json")]
+            gen_slots: core.gen_slots,
             result_affs: core.result_affs,
             result_named: core.result_named,
             id: 0,
@@ -4839,7 +4877,9 @@ impl<S: Storage> Connection<S> {
                 ),
                 #[cfg(any(feature = "triggers", feature = "foreign_keys"))]
                 _ => match x {
-                    Some(Expr::TrigValue(.., Some(n))) => Some(copy_vec(handle_bytes(arena, **n))),
+                    Some(Expr::TrigValue(.., Some(n), _)) => {
+                        Some(copy_vec(handle_bytes(arena, **n)))
+                    }
                     _ => None,
                 },
                 #[cfg(not(any(feature = "triggers", feature = "foreign_keys")))]
@@ -5036,6 +5076,12 @@ impl<S: Storage> Connection<S> {
                 kind: SchemaKind::TooManyColumns,
             });
         }
+        #[cfg(feature = "json")]
+        for e in out.as_mut_slice() {
+            if crate::query::has_sub(e) {
+                crate::jsub::place_in(e, &row_gens(cur.width(), 0), false);
+            }
+        }
         Ok(out)
     }
 
@@ -5218,6 +5264,24 @@ impl<S: Storage> Connection<S> {
                 };
                 (true, sets, filter)
             }
+        };
+        #[cfg(feature = "json")]
+        let (sets, filter) = {
+            let (mut sets, mut filter) = (sets, filter);
+            let rules = self.table_rules(arena, t)?;
+            let mut cols = write_gens(rules.as_deref());
+            let n = t.columns.len();
+            for c in row_gens(n, n) {
+                cols.push(c);
+            }
+            for e in filter
+                .iter_mut()
+                .chain(sets.as_mut_slice().iter_mut().map(|(_, e)| e))
+            {
+                crate::jsub::place_in(e, &cols, false);
+            }
+            mark_sets(&mut sets, t, &cols);
+            (sets, filter)
         };
         Ok(UpsertPlan {
             target,
@@ -5471,6 +5535,26 @@ impl<S: Storage> Connection<S> {
             let (m, rowid) = assigned_columns(sets.as_slice(), t.columns.len(), t.rowid_alias);
             r.coded::<S::Error>(Some((m.as_slice(), rowid)))?;
         }
+        #[cfg(feature = "json")]
+        let filter = {
+            let mut filter = filter;
+            let mut cols = write_gens(rules.as_deref());
+            source_gens(&from_plans, (t.columns.len(), 1), &|_, _| false, &mut cols);
+            for e in filter
+                .iter_mut()
+                .chain(sets.as_mut_slice().iter_mut().map(|(_, e)| e))
+            {
+                crate::jsub::place_in(e, &cols, false);
+            }
+            for s in from_plans.as_mut_slice() {
+                crate::jsub::place_source(s, &cols);
+            }
+            // (The rows of UPDATE ... FROM were stored.)
+            if from_plans.is_empty() {
+                mark_sets(&mut sets, t, &cols);
+            }
+            filter
+        };
         Ok(Plan::Update {
             #[cfg(feature = "expr_index")]
             access,
@@ -5595,6 +5679,17 @@ impl<S: Storage> Connection<S> {
         let Some(rowid) = items.pop() else {
             return Ok(None);
         };
+        #[cfg(feature = "json")]
+        {
+            let mut cols = AVec::new();
+            source_gens(&plans, (0, 0), &|sp, c| self.index_has(sp, c), &mut cols);
+            for s in plans.as_mut_slice() {
+                crate::jsub::place_source(s, &cols);
+            }
+            for e in items.as_mut_slice().iter_mut().chain(&mut filt) {
+                crate::jsub::place_in(e, &cols, false);
+            }
+        }
         Ok(Some(Box::new(FromJoin {
             sources: plans,
             filter: filt,
@@ -5757,6 +5852,20 @@ impl<S: Storage> Connection<S> {
                 && !filter.as_ref().is_some_and(crate::query::has_sub)
                 && !self.delete_programs(arena, t);
         }
+        let rules = if t.has_generated() {
+            self.table_rules(arena, t)?
+        } else {
+            None
+        };
+        #[cfg(feature = "json")]
+        let returning_r = {
+            let mut returning_r = returning_r;
+            let cols = write_gens(rules.as_deref());
+            for e in filter.iter_mut().chain(returning_r.as_mut_slice()) {
+                crate::jsub::place_in(e, &cols, false);
+            }
+            returning_r
+        };
         Ok(Plan::Delete {
             #[cfg(feature = "expr_index")]
             access,
@@ -5770,11 +5879,7 @@ impl<S: Storage> Connection<S> {
             returning: returning_r,
             #[cfg(feature = "indexes")]
             indexes: self.write_index_plans(arena, tname)?,
-            rules: if t.has_generated() {
-                self.table_rules(arena, t)?
-            } else {
-                None
-            },
+            rules,
         })
     }
 
@@ -7145,7 +7250,7 @@ impl<S: Storage> Connection<S> {
         // of a GROUP BY its loops do not deliver, which keep no JSON
         // subtype.
         #[cfg(feature = "json")]
-        {
+        let gen_slots = {
             #[cfg(feature = "window")]
             let win = !crate::window::calls(items.as_slice(), order_by.as_slice()).is_empty();
             #[cfg(not(feature = "window"))]
@@ -7157,17 +7262,46 @@ impl<S: Storage> Connection<S> {
                     w: (base_width, cur.end().0),
                     s: (0, 0),
                 };
+                let keys = if win { &[] } else { group_by.as_slice() };
                 for e in items
                     .as_mut_slice()
                     .iter_mut()
-                    .chain(group_by.as_mut_slice())
                     .chain(having.iter_mut())
                     .chain(order_by.as_mut_slice().iter_mut().map(|(e, _)| e))
                 {
-                    crate::jsub::drop_subtypes(e, band, win, sorted);
+                    crate::jsub::drop_subtypes(e, band, win, sorted, keys);
                 }
             }
-        }
+            // (Then its generated columns get theirs.)
+            let mut cols = AVec::new();
+            let at = (base_width, cur.first_src);
+            source_gens(&sources, at, &|sp, c| self.index_has(sp, c), &mut cols);
+            if !cols.is_empty() {
+                for s in sources.as_mut_slice() {
+                    crate::jsub::place_source(s, &cols);
+                }
+                let keys = group_by.clone();
+                for e in filter.iter_mut().chain(group_by.as_mut_slice()) {
+                    crate::jsub::place_in(e, &cols, false);
+                }
+                for e in items
+                    .as_mut_slice()
+                    .iter_mut()
+                    .chain(having.iter_mut())
+                    .chain(order_by.as_mut_slice().iter_mut().map(|(e, _)| e))
+                {
+                    if !sorted {
+                        crate::jsub::place_in(e, &cols, win);
+                    } else if !win {
+                        crate::jsub::place_keys(e, keys.as_slice(), group_by.as_slice());
+                    }
+                }
+                if sorted || win {
+                    cols.clear();
+                }
+            }
+            cols
+        };
         // v0.16 (`json`, `vtab`): what a lateral `json_each` or
         // virtual table may drop from the rows it joins onto; and
         // (`vtab`) each virtual table's constraints (its xBestIndex).
@@ -7212,6 +7346,8 @@ impl<S: Storage> Connection<S> {
             offset: self.plan_limit(stmt.offset.as_deref(), arena)?,
             has_agg,
             result_names,
+            #[cfg(feature = "json")]
+            gen_slots,
             result_affs,
             result_named,
             keys,
@@ -7220,6 +7356,27 @@ impl<S: Storage> Connection<S> {
             #[cfg(feature = "nested_from")]
             nest,
         })
+    }
+
+    /// Whether source `sp` reads an index that holds its table's column
+    /// `c`, from which the pin then takes a VIRTUAL one.
+    #[cfg(feature = "json")]
+    fn index_has(&self, sp: &SourcePlan, c: usize) -> bool {
+        #[cfg(feature = "expr_index")]
+        if let Some(a) = sp.access.as_deref() {
+            let holds = |i: &crate::schema::IndexDef| {
+                i.root == a.root && i.columns.iter().any(|k| k.col == Some(c))
+            };
+            return a.root != 0
+                && match &a.cover {
+                    Some(m) => m.iter().any(|x| *x == Some(c)),
+                    // (Another database's index: not looked up.)
+                    None => !sp.temp && self.catalog.indexes.iter().any(holds),
+                };
+        }
+        #[cfg(not(feature = "expr_index"))]
+        let _ = (sp, c);
+        false
     }
 
     /// A FROM source that names no table or view: a table-valued
@@ -8448,6 +8605,10 @@ pub struct Statement<'c, S: Storage> {
     ret_rows: AVec<AVec<OwnedValue>>,
     #[cfg(feature = "sql")]
     ret_rowids: AVec<Option<i64>>,
+    /// The values of the row being written that have the JSON subtype,
+    /// for its RETURNING clause and triggers.
+    #[cfg(feature = "sql")]
+    subs: crate::query::Subs,
     #[cfg(feature = "sql")]
     ret_pos: usize,
     #[cfg(feature = "sql")]
@@ -9245,6 +9406,79 @@ struct WriteRow {
     rec: AVec<OwnedValue>,
 }
 
+/// Turn the values `sets`' marked expressions gave into the plain ones,
+/// noting in `subs` the columns whose value has the JSON subtype.
+#[cfg(feature = "sql")]
+#[cfg_attr(not(feature = "json"), allow(unused_variables, clippy::ptr_arg))]
+fn take_marks(
+    sets: &[(Target, RExpr)],
+    values: &mut AVec<(Target, OwnedValue)>,
+    subs: &mut crate::query::Subs,
+) {
+    #[cfg(feature = "json")]
+    for ((t, e), (_, v)) in sets.iter().zip(values.as_mut_slice()) {
+        let sub = crate::jsub::is_marked(e) && crate::jsub::unmark(v);
+        if let Target::Col(i) = t {
+            subs.set(*i, sub);
+        }
+    }
+}
+
+/// The generated columns of a written table that may have the JSON
+/// subtype.
+#[cfg(feature = "json")]
+fn write_gens(rules: Option<&crate::rules::TableRules>) -> crate::jsub::GenSlots {
+    let mut cols = AVec::new();
+    if let Some(g) = rules.and_then(|r| r.gcols.as_ref()) {
+        crate::jsub::gen_cols(g, (0, 0), &|_| false, &mut cols);
+    }
+    cols
+}
+
+/// `jsub::gen_cols` of each of `sources`, whose row is laid out from
+/// `at`.
+#[cfg(feature = "json")]
+fn source_gens(
+    sources: &AVec<SourcePlan>,
+    mut at: (usize, usize),
+    skip: &dyn Fn(&SourcePlan, usize) -> bool,
+    cols: &mut crate::jsub::GenSlots,
+) {
+    for sp in sources.iter() {
+        if let Some(g) = &sp.gcols {
+            crate::jsub::gen_cols(g, at, &|c| skip(sp, c), cols);
+        }
+        at = (at.0 + sp.ncols, at.1 + 1);
+    }
+}
+
+/// The columns of a row being written, from slot `at` on, for the
+/// subqueries that read them: `Op::Gen` finds their subtype in
+/// `RowData::subs`.
+#[cfg(feature = "json")]
+fn row_gens(n: usize, at: usize) -> crate::jsub::GenSlots {
+    let mut cols = AVec::new();
+    for i in 0..n {
+        cols.push((at + i, RExpr::Literal(OwnedValue::Null)));
+    }
+    cols
+}
+
+/// Prepare the values an UPDATE of `t` or an upsert assigns for
+/// `take_marks`.
+#[cfg(feature = "json")]
+fn mark_sets(
+    sets: &mut AVec<(Target, RExpr)>,
+    t: &crate::schema::TableDef,
+    cols: &crate::jsub::GenSlots,
+) {
+    for (target, e) in sets.as_mut_slice() {
+        if matches!(target, Target::Col(i) if Some(*i) != t.rowid_alias) {
+            crate::jsub::mark_value(e, cols);
+        }
+    }
+}
+
 /// Build the evaluation row for one write-side row (v0.5): the
 /// alias column reads as the rowid and REAL columns force reals,
 /// exactly as the query executor builds its rows (§5.5).
@@ -9271,7 +9505,11 @@ fn row_data_for(
     }
     let mut rowids = AVec::new();
     rowids.push(Some(rowid));
-    RowData { vals, rowids }
+    RowData {
+        vals,
+        rowids,
+        subs: crate::query::Subs::default(),
+    }
 }
 
 /// An index key on plain columns for one row in record form
@@ -9712,6 +9950,8 @@ impl<'c, S: Storage> Statement<'c, S> {
             ret_rows: AVec::new(),
             #[cfg(feature = "sql")]
             ret_rowids: AVec::new(),
+            #[cfg(feature = "sql")]
+            subs: crate::query::Subs::default(),
             #[cfg(feature = "sql")]
             ret_pos: 0,
             #[cfg(feature = "sql")]
@@ -11854,11 +12094,14 @@ impl<'c, S: Storage> Statement<'c, S> {
             let mut out = AVec::new();
             for c in cols.iter() {
                 out.push(match &c.per_row {
-                    Some((r, crow)) => crate::rules::eval_prepared_default::<S::Error>(
-                        r,
-                        crow,
-                        Some(&self.conn.env),
-                    )?,
+                    Some((r, crow)) => {
+                        crate::rules::eval_prepared_default::<S::Error>(
+                            r,
+                            crow,
+                            Some(&self.conn.env),
+                        )?
+                        .0
+                    }
                     None => c.default.clone(),
                 });
             }
@@ -11877,8 +12120,26 @@ impl<'c, S: Storage> Statement<'c, S> {
             row.push(apply_affinity(c.default.clone(), c.affinity));
         }
         let mut explicit_rowid: Option<i64> = None;
+        // The new row's values that have the JSON subtype.
+        #[cfg(feature = "query")]
+        #[cfg_attr(not(feature = "json"), allow(unused_mut))]
+        let mut subs = crate::query::Subs::default();
+        #[cfg(feature = "json")]
+        for (i, c) in cols.iter().enumerate() {
+            subs.set(i, c.json);
+        }
+        #[cfg(feature = "json")]
+        let marked = match &self.plan {
+            Plan::Insert { marked, .. } => marked,
+            _ => unreachable!(),
+        };
+        #[cfg(feature = "json")]
+        let mut marks = (0..).map(|k| marked.has(k));
         for (target, v) in targets.iter().zip(values.iter()) {
-            let v = v.clone();
+            #[cfg_attr(not(feature = "json"), allow(unused_mut))]
+            let mut v = v.clone();
+            #[cfg(feature = "json")]
+            let sub = marks.next() == Some(true) && crate::jsub::unmark(&mut v);
             let i = match target {
                 Target::Rowid => None,
                 Target::Col(i) if Some(*i) == *rowid_alias => None,
@@ -11899,7 +12160,15 @@ impl<'c, S: Storage> Statement<'c, S> {
                         });
                     }
                 },
-                Some(i) => row.as_mut_slice()[i] = apply_affinity(v, cols.as_slice()[i].affinity),
+                Some(i) => {
+                    // (A NULL may yet take the default: OR REPLACE.)
+                    #[cfg(feature = "json")]
+                    subs.set(
+                        i,
+                        sub || matches!(v, OwnedValue::Null) && cols.as_slice()[i].json,
+                    );
+                    row.as_mut_slice()[i] = apply_affinity(v, cols.as_slice()[i].affinity);
+                }
             }
         }
         // BEFORE INSERT triggers see the row with its generated
@@ -11912,9 +12181,12 @@ impl<'c, S: Storage> Statement<'c, S> {
         ) {
             let mut nrow = row.clone();
             let nrowid = explicit_rowid.unwrap_or(-1);
+            #[allow(unused_mut)]
+            let mut before = subs.clone();
             if let Some(g) = self.plan_rules().and_then(|r| r.gcols) {
-                g.fill::<S::Error>(nrow.as_mut_slice(), nrowid, false)?;
+                g.fill_subs::<S::Error>(nrow.as_mut_slice(), nrowid, false, &mut before)?;
             }
+            self.subs = before;
             if !self
                 .fire(
                     crate::sql::ast::TrigTime::Before,
@@ -12019,6 +12291,7 @@ impl<'c, S: Storage> Statement<'c, S> {
             let proceed = match &self.plan {
                 Plan::Insert { rules: Some(r), .. } => r.resolve::<S::Error>(
                     row.as_mut_slice(),
+                    &mut subs,
                     rowid,
                     nn_flags.as_slice(),
                     nn_defaults.as_slice(),
@@ -12079,6 +12352,10 @@ impl<'c, S: Storage> Statement<'c, S> {
             if !proceed {
                 return Ok(()); // OR IGNORE: skip this row.
             }
+        }
+        #[cfg(feature = "sql")]
+        {
+            self.subs = subs;
         }
         // v0.7: a non-default conflict clause or an upsert clause
         // routes the row through the conflict-aware path, which
@@ -12271,7 +12548,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         let mut nrow = AVec::new();
         nrow.extend_from_slice(row);
         if let Some(g) = self.plan_rules().and_then(|r| r.gcols) {
-            g.fill::<S::Error>(nrow.as_mut_slice(), rowid, true)?;
+            g.fill_subs::<S::Error>(nrow.as_mut_slice(), rowid, true, &mut self.subs)?;
         }
         self.fire(
             TrigTime::After,
@@ -12295,7 +12572,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         let mut nrow = AVec::new();
         nrow.extend_from_slice(row);
         if let Some(g) = self.plan_rules().and_then(|r| r.gcols) {
-            g.fill::<S::Error>(nrow.as_mut_slice(), rowid, true)?;
+            g.fill_subs::<S::Error>(nrow.as_mut_slice(), rowid, true, &mut self.subs)?;
         }
         let new = Some((nrow.as_slice(), rowid));
         self.fire_ahead(TrigEvent::Insert, None, None, new, false)
@@ -12329,7 +12606,8 @@ impl<'c, S: Storage> Statement<'c, S> {
         if returning.is_empty() {
             return Ok(());
         }
-        let rd = row_data_for(rowid_alias, affs.as_slice(), rec, rowid);
+        let mut rd = row_data_for(rowid_alias, affs.as_slice(), rec, rowid);
+        rd.subs = self.subs.clone();
         let vals = self.eval_returning(returning.as_slice(), &rd).await?;
         self.ret_rows.push(vals);
         self.ret_rowids.push(Some(rowid));
@@ -12998,6 +13276,8 @@ impl<'c, S: Storage> Statement<'c, S> {
         let orig_rd = row_data_for(rowid_alias, affs, orec.as_slice(), crowid);
         let prop_rd = row_data_for(rowid_alias, affs, row, rowid);
         let mut combined = orig_rd.clone();
+        #[cfg(feature = "json")]
+        combined.subs.add(&self.subs, orig_rd.vals.len());
         for v in prop_rd.vals.iter() {
             combined.vals.push(v.clone());
         }
@@ -13016,6 +13296,9 @@ impl<'c, S: Storage> Statement<'c, S> {
         }
         let mut new_rec: AVec<OwnedValue> = orec.clone();
         let mut new_rowid = crowid;
+        let mut subs = crate::query::Subs::default();
+        take_marks(up.sets.as_slice(), &mut evaluated, &mut subs);
+        self.subs = subs.clone();
         for (target, v) in evaluated.iter() {
             match target {
                 Target::Col(i) if Some(*i) != rowid_alias => {
@@ -13095,6 +13378,7 @@ impl<'c, S: Storage> Statement<'c, S> {
             Some(r) => {
                 r.resolve::<S::Error>(
                     new_rec.as_mut_slice(),
+                    &mut subs,
                     new_rowid,
                     not_nulls,
                     defaults,
@@ -13141,6 +13425,7 @@ impl<'c, S: Storage> Statement<'c, S> {
                 })?;
             }
         }
+        self.subs = subs;
         // The update itself must not collide with a third row.
         if new_rowid != crowid
             && btree::seek_rowid(&mut self.conn.pager, root, new_rowid)
@@ -13846,6 +14131,11 @@ impl<'c, S: Storage> Statement<'c, S> {
                 }
                 let mut new_rec: AVec<OwnedValue> = wrow.rec.clone();
                 let mut new_rowid = wrow.rowid;
+                #[cfg(feature = "query")]
+                #[allow(unused_mut)]
+                let mut subs = crate::query::Subs::default();
+                #[cfg(feature = "json")]
+                take_marks(eff_sets.as_slice(), &mut evaluated, &mut subs);
                 for (target, v) in evaluated.iter() {
                     match target {
                         Target::Col(i) if Some(*i) != rowid_alias => {
@@ -13867,6 +14157,7 @@ impl<'c, S: Storage> Statement<'c, S> {
                     crate::sql::ast::TrigEvent::Update,
                 ) {
                     let mut nrec = new_rec.clone();
+                    self.subs = subs.clone();
                     if let Some(g) = rules.as_ref().and_then(|r| r.gcols.as_ref()) {
                         // v0.16 review fix: the pin computes them from
                         // the assigned columns and those a trigger
@@ -13880,7 +14171,12 @@ impl<'c, S: Storage> Statement<'c, S> {
                                 *v = OwnedValue::Null;
                             }
                         }
-                        g.fill::<S::Error>(nrec.as_mut_slice(), new_rowid, false)?;
+                        g.fill_subs::<S::Error>(
+                            nrec.as_mut_slice(),
+                            new_rowid,
+                            false,
+                            &mut self.subs,
+                        )?;
                         for (i, v) in nrec.as_mut_slice().iter_mut().enumerate() {
                             if !g.is_gen(i) {
                                 *v = new_rec
@@ -13935,6 +14231,7 @@ impl<'c, S: Storage> Statement<'c, S> {
                 let proceed = match &rules {
                     Some(r) => r.resolve::<S::Error>(
                         new_rec.as_mut_slice(),
+                        &mut subs,
                         new_rowid,
                         not_null.as_slice(),
                         defaults.as_slice(),
@@ -13996,6 +14293,10 @@ impl<'c, S: Storage> Statement<'c, S> {
                 let proceed = proceed?;
                 if !proceed {
                     continue;
+                }
+                #[cfg(feature = "sql")]
+                {
+                    self.subs = subs;
                 }
                 // Conflicts of the new values against OTHER rows
                 // (the row as currently stored is `cur_rowid`):
@@ -14235,8 +14536,9 @@ impl<'c, S: Storage> Statement<'c, S> {
                 }
                 #[cfg(feature = "sql")]
                 if !returning.is_empty() {
-                    let rd =
+                    let mut rd =
                         row_data_for(rowid_alias, affs.as_slice(), new_rec.as_slice(), new_rowid);
+                    rd.subs = self.subs.clone();
                     let vals = self.eval_returning(returning.as_slice(), &rd).await?;
                     self.ret_rows.push(vals);
                     self.ret_rowids.push(Some(new_rowid));
@@ -17259,6 +17561,7 @@ impl<'c, S: Storage> Statement<'c, S> {
                 }
                 v
             },
+            subs: crate::query::Subs::default(),
         };
         let mut groups: AVec<(AVec<OwnedValue>, AVec<RowData>)> = AVec::new();
         if qp.group_by.is_empty() {
@@ -17544,6 +17847,7 @@ impl<'c, S: Storage> Statement<'c, S> {
                 }
                 v
             },
+            subs: outer.subs.clone(),
         };
         let mut groups: AVec<(AVec<OwnedValue>, AVec<RowData>)> = AVec::new();
         if plan.group_by.is_empty() {
@@ -17937,6 +18241,7 @@ impl<'c, S: Storage> Statement<'c, S> {
                 )?;
                 v.rules.resolve::<S::Error>(
                     row.as_mut_slice(),
+                    &mut crate::query::Subs::default(),
                     rowid,
                     v.not_null.as_slice(),
                     v.defaults.as_slice(),
@@ -18326,7 +18631,7 @@ fn item_name(
         (Some(a), _) => *a,
         (None, Expr::Column { name, .. }) => *name,
         #[cfg(any(feature = "triggers", feature = "foreign_keys"))]
-        (None, Expr::TrigValue(.., Some(name))) => **name,
+        (None, Expr::TrigValue(.., Some(name), _)) => **name,
         _ => *text,
     };
     copy_vec(handle_bytes(arena, h))
@@ -20629,6 +20934,7 @@ fn project_rows<E>(
             }
             v
         },
+        subs: crate::query::Subs::default(),
     };
     let mut groups: AVec<(AVec<OwnedValue>, AVec<RowData>)> = AVec::new();
     if qp.group_by.is_empty() {
