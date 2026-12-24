@@ -361,6 +361,8 @@ impl Prag {
             return 0;
         }
         match self.columns().len() {
+            // (Set only: the pin has no reading form.)
+            0 if self == Prag::CaseSensitiveLike => 0,
             0 => 1,
             n => n,
         }
@@ -368,8 +370,8 @@ impl Prag {
 
     /// No table-valued form on the pin (v0.16).
     fn no_table(self) -> bool {
-        // (The pin's `mmap_size` has no result flag, so no table.)
-        if self == Prag::MmapSize {
+        // (The pin's flags give these no result, so no table.)
+        if matches!(self, Prag::MmapSize | Prag::CaseSensitiveLike) {
             return true;
         }
         #[cfg(feature = "autovacuum")]
@@ -401,6 +403,35 @@ impl Prag {
             return true;
         }
         false
+    }
+
+    /// Returns nothing when it is given a value.
+    fn is_setting(self) -> bool {
+        #[cfg(feature = "vtab")]
+        if self == Prag::WritableSchema {
+            return true;
+        }
+        #[cfg(feature = "foreign_keys")]
+        if self == Prag::DeferForeignKeys {
+            return true;
+        }
+        matches!(
+            self,
+            Prag::ApplicationId
+                | Prag::AutoVacuum
+                | Prag::CacheSize
+                | Prag::CellSizeCheck
+                | Prag::Encoding
+                | Prag::ForeignKeys
+                | Prag::IgnoreCheckConstraints
+                | Prag::PageSize
+                | Prag::QueryOnly
+                | Prag::RecursiveTriggers
+                | Prag::SchemaVersion
+                | Prag::Synchronous
+                | Prag::TempStore
+                | Prag::UserVersion
+        )
     }
 
     /// Takes a table / index name argument.
@@ -491,8 +522,13 @@ pub(super) struct PragmaPlan {
 }
 
 impl PragmaPlan {
+    /// The result columns: none for a setting given a value (the pin's
+    /// `PragFlg_NoColumns1`; v0.17, #67).
     pub(super) fn width(&self) -> usize {
-        self.prag.map_or(0, Prag::width)
+        match self.prag {
+            Some(p) if self.arg.is_none() || !p.is_setting() => p.width(),
+            _ => 0,
+        }
     }
 }
 

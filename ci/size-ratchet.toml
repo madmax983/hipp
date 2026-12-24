@@ -224,10 +224,13 @@ justify_over = 4096
 # varints without a per-cell allocation (bolt_overflow).
 # +104 B (v0.17, #67): layout (`query::resolve_agg` is its own function
 # so that `functions`, in xl, can share it).
-# +168 B (v0.17, rest of #54): `REINDEX nosuch.x` names the unknown
+# -264 B (v0.17, #67): `Storage::read_only` (a write to such a database
+# is refused before it starts) and no result columns for a PRAGMA that
+# sets a value. The step's write check, regrouped, is smaller. STATUS.md.
+# +176 B (v0.17, rest of #54): `REINDEX nosuch.x` names the unknown
 # database's error; the rest is codegen around sites whose texts
 # compile out without `error_text`.
-ratchet = 522420
+ratchet = 522164
 budget = 524288
 statics_budget = 8192
 justify_over = 16384
@@ -440,11 +443,14 @@ justify_over = 16384
 # varints without a per-cell allocation (bolt_overflow instructions
 # -9.8% at n=1000, dhat blocks -59.0%); codegen shift, tiny -160 B.
 # +4 B (v0.17, #67): layout (`query::resolve_agg` is its own function).
-# +588 B (v0.17, rest of #54): a trigger ON a table of an unknown
+# +184 B (v0.17, #67): `Storage::read_only` (a write to such a database
+# is refused before it starts) and no result columns for a PRAGMA that
+# sets a value. STATUS.md.
+# +580 B (v0.17, rest of #54): a trigger ON a table of an unknown
 # database is refused rather than stored (the ATTACH router now tells
 # which database a statement names), an FTS5 NEAR distance given as a
 # string is an error; codegen around the compiled-out texts.
-ratchet = 1042864
+ratchet = 1043040
 budget = 1048576
 statics_budget = 8192
 justify_over = 32768
@@ -638,11 +644,14 @@ justify_over = 32768
 # +32,504 B (v0.17, #67): the `functions` leaf (application-defined
 # scalar, aggregate and window functions: registry, lookup, the REGEXP
 # and MATCH operators, flags, errors; ADR 0010). STATUS.md.
-# +48,652 B (v0.17, rest of #54): the `error_text` leaf, the pin's text
+# +128 B (v0.17, #67): `Storage::read_only` (a write to such a database
+# is refused before it starts) and no result columns for a PRAGMA that
+# sets a value. STATUS.md.
+# +48,564 B (v0.17, rest of #54): the `error_text` leaf, the pin's text
 # and offset for every error (over 200 format strings and their calls,
 # the FTS5 and ALTER wordings, offsets in routed statements).
 # Justified in STATUS.md.
-ratchet = 1245432
+ratchet = 1245472
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768
