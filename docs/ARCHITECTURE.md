@@ -14,7 +14,7 @@ flowchart TD
     api --> plan["planner<br/>session.rs · xplan (expr_index) · xjoin / xmulti / flatten (planner)"]
     plan --> exec["tree-walking executor<br/>session.rs · session/stream · cte · trigger · fkey · …"]
     exec --> eval["query: resolved-expression evaluator<br/>agg · func · math · window · json · datetime · rules"]
-    exec --> vt["virtual tables: vtab · rtree · fts5 · json_tvf"]
+    exec --> vt["virtual tables: vtab · rtree · fts5 · fts3 · json_tvf"]
     exec --> bt["btree: table and index B-trees, cursors<br/>wr (WITHOUT ROWID) · utf16 · autovac"]
     bt --> rec["record: serial types, affinity"]
     bt --> pager["pager: page cache, rollback journal, commit machine<br/>wal (write-ahead log)"]
@@ -68,6 +68,7 @@ and writes pages through the caller's `Storage`.
 | `session/json_tvf` | `json_each` / `json_tree` | `json` |
 | `rtree`, `session/rtree` | the R*Tree module | `rtree` |
 | `fts5/`, `session/fts5` | FTS5: tokenizers, the query language, segments, merges, `bm25` / `highlight` / `snippet`. `fts5/sdel` holds tombstones and secure-delete. | `fts5`, `fts5_delete` |
+| `fts3/`, `session/fts3` | FTS3 / FTS4: `tok` and `config` (tokenizers, table options), `expr` and `eval` (the query language and its cursor), `doclist` and `seg` (position lists, segments), `aux` (`snippet` / `offsets` / `matchinfo`); the session part reads and writes the shadow tables, flushes and merges. | `fts4` |
 | `query` | the resolved-expression evaluator: operators, CAST, CASE, comparison and collation rules | `query` |
 | `agg` | aggregate folding: SQLite's sum / avg rules, the percentile family, aggregate ORDER BY and DISTINCT | `query` |
 | `func` | `printf` and the scalar function library | `sql` |

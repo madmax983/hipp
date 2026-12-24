@@ -942,3 +942,143 @@ SELECT count(*) FROM t WHERE u(x) LIKE 'u1(%'
 = 2
 SELECT total_changes(), changes(), u(changes())
 = 2|2|'u1(2)'
+# full-text tables
++ i zip 1 -
++ i unzip 1 -
+CREATE VIRTUAL TABLE z USING fts4(a, compress=zip, uncompress=unzip)
+INSERT INTO z VALUES('one two'), ('two three')
+SELECT docid, a FROM z WHERE z MATCH 'two'
+= 1|'one two'
+= 2|'two three'
+UPDATE z SET a = 'four two' WHERE docid = 1
+SELECT a, snippet(z) FROM z WHERE z MATCH 'four'
+= 'four two'|'<b>four</b> two'
+- unzip 1
+SELECT a FROM z WHERE docid = 2
+! 1 SQL logic error
+SELECT docid FROM z WHERE z MATCH 'three'
+= 2
+INSERT INTO z VALUES('five')
++ s unzip 1 -
+SELECT a FROM z WHERE docid = 2
+= 'unzip1('two three')'
+- zip 1
+INSERT INTO z VALUES('six')
+! 1 SQL logic error
+CREATE VIRTUAL TABLE f3 USING fts3(a)
+CREATE VIRTUAL TABLE f5 USING fts5(a)
+INSERT INTO f3 VALUES('one two')
+INSERT INTO f5 VALUES('one two')
++ s snippet -1 -
++ s match -1 -
++ s bm25 -1 -
++ s offsets -1 -
+SELECT snippet(f3) FROM f3 WHERE f3 MATCH 'one'
+= '<b>one</b> two'
+SELECT snippet(f3) FROM f3
+= ''
+SELECT offsets(f3), offsets(1) FROM f3 WHERE f3 MATCH 'one'
+! 1 unable to use function offsets in the requested context
+SELECT snippet('x', 1) FROM f3 WHERE f3 MATCH 'one'
+= 'snippet-1('x',1)'
+SELECT snippet(f5, 0, '<', '>', '', 5) FROM f5 WHERE f5 MATCH 'one'
+= '<one> two'
+SELECT bm25(f5) < 0 FROM f5 WHERE f5 MATCH 'one'
+= 1
+SELECT bm25(1), snippet(2)
+= 'bm25-1(1)'|'snippet-1(2)'
+SELECT a FROM f3 WHERE a MATCH 'two'
+= 'one two'
+SELECT a FROM f3 WHERE 'two' MATCH a
+! 1 unable to use function MATCH in the requested context
+SELECT a, a MATCH 'two' FROM f3
+! 1 unable to use function MATCH in the requested context
+SELECT a MATCH 'two' FROM f3 WHERE f3 MATCH 'one'
+! 1 unable to use function MATCH in the requested context
+SELECT 'two' MATCH a FROM f3
+! 1 unable to use function MATCH in the requested context
+SELECT a, f5 MATCH 'two' FROM f5
+! 1 unable to use function MATCH in the requested context
+SELECT a FROM f3 WHERE match('two', a)
+= 'one two'
+SELECT a FROM f5 WHERE match('two', f5)
+= 'one two'
+SELECT a FROM f3 WHERE f3 MATCH 'one' OR f3 MATCH 'zz'
+= 'one two'
+SELECT a FROM f3 WHERE +a MATCH 'two'
+! 1 unable to use function MATCH in the requested context
+- match -1
+SELECT a, a MATCH 'two' FROM f3
+! 1 unable to use function MATCH in the requested context
+SELECT a FROM f3 WHERE +a MATCH 'two'
+! 1 unable to use function MATCH in the requested context
+SELECT a FROM f5 WHERE match('two', f5)
+= 'one two'
+# full-text tables under a function named match
+CREATE VIRTUAL TABLE f3 USING fts4(a, b)
+CREATE VIRTUAL TABLE f5 USING fts5(a, b)
+CREATE TABLE t(q, r)
+INSERT INTO f3 VALUES('one two', 'x'), ('two three', 'y')
+INSERT INTO f5 VALUES('one two', 'x'), ('two three', 'y')
+INSERT INTO t VALUES('one', 1), ('three', 2)
++ s match 2 D
++ s matchinfo -1 -
++ s highlight -1 -
+SELECT 'a' MATCH 'b', match('a', 'b')
+= 'match2('b','a')'|'match2('a','b')'
+SELECT a FROM f3 WHERE f3 MATCH 'one'
+= 'one two'
+SELECT a FROM f5 WHERE f5 MATCH 'one'
+= 'one two'
+SELECT a FROM f3 WHERE a MATCH 'two' AND b MATCH 'y'
+SELECT a FROM f5 WHERE a MATCH 'two' AND b MATCH 'y'
+= 'two three'
+SELECT a, a MATCH 'two' FROM f3
+= 'one two'|'match2('two','one two')'
+= 'two three'|'match2('two','two three')'
+SELECT a FROM f3 WHERE f3 MATCH 'one' OR f3 MATCH 'three'
+= 'one two'
+= 'two three'
+SELECT a FROM f5 WHERE f5 MATCH 'one' OR f5 MATCH 'three'
+= 'one two'
+= 'two three'
+SELECT q, a FROM t, f3 WHERE f3 MATCH q
+= 'one'|'one two'
+= 'three'|'two three'
+SELECT q, a FROM t JOIN f5 ON f5 MATCH q
+= 'one'|'one two'
+= 'three'|'two three'
+SELECT q, a FROM t LEFT JOIN f5 ON f5 MATCH q AND r = 1
+= 'one'|'one two'
+= 'three'|NULL
+SELECT a FROM f3 WHERE docid IN (SELECT docid FROM f3 WHERE f3 MATCH 'three')
+= 'two three'
+SELECT q FROM t WHERE EXISTS (SELECT 1 FROM f3 WHERE f3 MATCH q)
+= 'one'
+= 'three'
+SELECT q FROM t WHERE q MATCH 'one'
+SELECT hex(matchinfo(f3, 'n')) FROM f3 WHERE f3 MATCH 'one'
+= '02000000'
+SELECT matchinfo(1), 1
+! 1 unable to use function matchinfo in the requested context
+SELECT matchinfo(1, 2, 3)
+= 'matchinfo-1(1,2,3)'
+SELECT highlight(f5, 0, '<', '>') FROM f5 WHERE f5 MATCH 'one'
+= '<one> two'
+SELECT (SELECT highlight(f5, 0, '<', '>') FROM t LIMIT 1) FROM f5 WHERE f5 MATCH 'one'
+= '<one> two'
+SELECT highlight(q) FROM t
+= 'highlight-1('one')'
+= 'highlight-1('three')'
+EXPLAIN QUERY PLAN SELECT q, a FROM t, f3 WHERE f3 MATCH q
+= 3|0|216|'SCAN t'
+= 5|0|10|'SCAN f3 VIRTUAL TABLE INDEX 4:'
+EXPLAIN QUERY PLAN SELECT a FROM f5 WHERE f5 MATCH 'one' OR f5 MATCH 'three'
+= 3|0|0|'MULTI-INDEX OR'
+= 4|3|0|'INDEX 1'
+= 10|4|156|'SCAN f5 VIRTUAL TABLE INDEX 0:M2'
+= 15|3|0|'INDEX 2'
+= 21|15|156|'SCAN f5 VIRTUAL TABLE INDEX 0:M2'
+- match 2
+SELECT a FROM f3 WHERE f3 MATCH 'one'
+! 1 no such function: MATCH

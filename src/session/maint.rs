@@ -433,6 +433,17 @@ impl<S: Storage> Statement<'_, S> {
                             }
                         );
                 }
+                #[cfg(feature = "fts4")]
+                super::vtab::VtPlan::Fts5Write(w)
+                    if matches!(
+                        e,
+                        Error::Schema {
+                            kind: SchemaKind::Fts4Constraint,
+                        }
+                    ) =>
+                {
+                    return w.conflict == ConflictAction::Rollback;
+                }
                 // An fts5 table's content conflict (v0.17 review fix).
                 #[cfg(feature = "fts5")]
                 super::vtab::VtPlan::Fts5Write(w) => {

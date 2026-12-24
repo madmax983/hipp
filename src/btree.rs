@@ -329,7 +329,7 @@ pub struct ScanCursor {
     /// Rows below this rowid are skipped, interior pages descending
     /// straight to it (v0.16, `expr_index`: a rowid range scan);
     /// cleared once a row at or past it is reached.
-    #[cfg(feature = "expr_index")]
+    #[cfg(any(feature = "expr_index", feature = "fts4"))]
     min: Option<i64>,
     /// The table's root, and — once the first row is asked for and
     /// the root is a WITHOUT ROWID table's clustered tree (v0.16,
@@ -352,7 +352,7 @@ impl ScanCursor {
             leaf_cache_page: 0,
             leaf_img: AVec::new(),
             leaf_meta: AVec::new(),
-            #[cfg(feature = "expr_index")]
+            #[cfg(any(feature = "expr_index", feature = "fts4"))]
             min: None,
             #[cfg(feature = "without_rowid")]
             root,
@@ -365,7 +365,7 @@ impl ScanCursor {
 
     /// A scan starting at the first row whose rowid is `min` or more
     /// (v0.16, `expr_index`).
-    #[cfg(feature = "expr_index")]
+    #[cfg(any(feature = "expr_index", feature = "fts4"))]
     pub fn from_rowid(root: u32, min: i64) -> ScanCursor {
         let mut c = ScanCursor::new(root);
         c.min = Some(min);
@@ -468,7 +468,7 @@ impl ScanCursor {
                 }
                 let cell = self.leaf_meta.as_slice()[ci];
                 let (rowid, plen, ovf) = (cell.rowid, cell.payload_len, cell.overflow);
-                #[cfg(feature = "expr_index")]
+                #[cfg(any(feature = "expr_index", feature = "fts4"))]
                 if let Some(m) = self.min {
                     if rowid < m {
                         if let Some(ScanFrame::Leaf { next_cell, .. }) =
@@ -502,7 +502,7 @@ impl ScanCursor {
             let (pairs, rightmost) = interior_cells::<S::Error>(pager.frame_data(idx), page)?;
             // A rowid range scan's first descent (v0.16): straight to
             // the child that may hold its first row.
-            #[cfg(feature = "expr_index")]
+            #[cfg(any(feature = "expr_index", feature = "fts4"))]
             let ci = match self.min {
                 Some(m) if ci == 0 => pairs
                     .iter()

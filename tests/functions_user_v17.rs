@@ -26,6 +26,15 @@ const DIFFERS: &[(&str, &str)] = &[
     // The messages leave out the built-in function's name, or any
     // aggregate's.
     ("operators", "SELECT 'a' MATCH 'b'"),
+    ("full-text tables", "SELECT a FROM f3 WHERE 'two' MATCH a"),
+    ("full-text tables", "SELECT a, a MATCH 'two' FROM f3"),
+    (
+        "full-text tables",
+        "SELECT a MATCH 'two' FROM f3 WHERE f3 MATCH 'one'",
+    ),
+    ("full-text tables", "SELECT 'two' MATCH a FROM f3"),
+    ("full-text tables", "SELECT a, f5 MATCH 'two' FROM f5"),
+    ("full-text tables", "SELECT a FROM f3 WHERE +a MATCH 'two'"),
     ("aggregates", "SELECT x FROM t WHERE a(x)"),
     ("aggregates", "SELECT a(a(x)) FROM t"),
     ("aggregates", "SELECT a(sum(x)) FROM t"),

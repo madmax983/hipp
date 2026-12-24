@@ -507,14 +507,19 @@ fn pretty(sql: &[u8]) -> Vec<u8> {
 
 /// The eponymous virtual tables the pin's `.schema PATTERN` lists that
 /// hipp has (its `pragma_module_list` rows; the pin's own `completion`,
-/// `fsdir`, `fts3tokenize` and `pragma_module_list` hipp lacks), with
+/// `fsdir` and `pragma_module_list` hipp lacks), with
 /// the comment line it prints for each.
 /// (The third field: a query that prepares only when hipp has it.)
-const MODULE_SCHEMAS: [(&str, &str, &str); 2] = [
+const MODULE_SCHEMAS: [(&str, &str, &str); 3] = [
     (
         "dbstat",
         "/* dbstat(name,path,pageno,pagetype,ncell,payload,unused,mx_payload,pgoffset,pgsize) */",
         "SELECT * FROM dbstat LIMIT 0",
+    ),
+    (
+        "fts3tokenize",
+        "/* fts3tokenize(input,token,start,\"end\",position) */",
+        "SELECT * FROM fts3tokenize WHERE input = ''",
     ),
     (
         "generate_series",

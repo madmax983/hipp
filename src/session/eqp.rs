@@ -157,6 +157,33 @@ pub(super) fn values_clause(n: usize) -> AVec<u8> {
     v
 }
 
+/// ` VIRTUAL TABLE INDEX n:str`, xBestIndex's choice for a table of
+/// module `m`.
+#[cfg(feature = "vtab")]
+fn vt_index(m: crate::vtab::Module, idx: i32, z: &[u8], out: &mut AVec<u8>) {
+    let hex = matches!(m, crate::vtab::Module::Series | crate::vtab::Module::Dbstat);
+    out.extend_from_slice(b" VIRTUAL TABLE INDEX ");
+    if idx < 0 && !hex && idx != i32::MIN {
+        out.push(b'-');
+    }
+    // hipp's fts5 order flags (1 rank, 2 rowid, 4 DESC) are the pin's
+    // FTS5_BI_ORDER_RANK / _ROWID / _DESC (0x20, 0x40, 0x80).
+    #[cfg(feature = "fts5")]
+    let idx = if m == crate::vtab::Module::Fts5 {
+        (idx & 7) << 5
+    } else {
+        idx
+    };
+    let n = if hex {
+        u64::from(idx as u32)
+    } else {
+        u64::from(idx.unsigned_abs())
+    };
+    num(out, n, hex);
+    out.push(b':');
+    out.extend_from_slice(z);
+}
+
 /// Append `n` in decimal (or `0x` hex) to `out`.
 fn num(out: &mut AVec<u8>, n: u64, hex: bool) {
     let mut buf = [0u8; 20];
@@ -1317,6 +1344,19 @@ impl<'a> Walk<'a> {
             }
             #[cfg(not(feature = "planner"))]
             let _ = (id, multi);
+            // An OR of full-text constraints: a filter per branch.
+            #[cfg(feature = "fts5")]
+            if let Some(v) = sp.vt.as_deref() {
+                for (n, b) in (1u64..).zip(v.ors.iter()) {
+                    let mut h = copy_vec(b"INDEX ");
+                    num(&mut h, n, false);
+                    let ix = self.add(id, &[h.as_slice()]);
+                    let mut l = copy_vec(b"SCAN ");
+                    self.scan_name(sp, &mut l);
+                    vt_index(v.tab.module, b.0, b.1.as_slice(), &mut l);
+                    self.add(ix, &[l.as_slice()]);
+                }
+            }
             #[cfg(feature = "expr_index")]
             if let Some(a) = sp.access.as_deref() {
                 for p in a.eq.iter() {
@@ -1517,6 +1557,10 @@ impl<'a> Walk<'a> {
             let consumed = match v.tab.module {
                 #[cfg(feature = "fts5")]
                 crate::vtab::Module::Fts5 => v.idx_num & 3 != 0,
+                #[cfg(feature = "fts4")]
+                crate::vtab::Module::Fts3 { .. } => !v.idx_str.is_empty(),
+                #[cfg(feature = "fts4")]
+                crate::vtab::Module::Fts4aux => v.ordered,
                 crate::vtab::Module::Series => v.idx_num & 0x18 != 0,
                 _ => false,
             };
@@ -1594,30 +1638,13 @@ impl<'a> Walk<'a> {
         self.scan_name(sp, out);
         #[cfg(feature = "vtab")]
         if let Some(v) = sp.vt.as_deref() {
-            let hex = matches!(
-                v.tab.module,
-                crate::vtab::Module::Series | crate::vtab::Module::Dbstat
-            );
-            out.extend_from_slice(b" VIRTUAL TABLE INDEX ");
-            if v.idx_num < 0 && !hex && v.idx_num != i32::MIN {
-                out.push(b'-');
-            }
-            let mut i = v.idx_num;
-            // hipp's fts5 order flags (1 rank, 2 rowid, 4 DESC) are the
-            // pin's FTS5_BI_ORDER_RANK / _ROWID / _DESC (0x20, 0x40,
-            // 0x80).
             #[cfg(feature = "fts5")]
-            if v.tab.module == crate::vtab::Module::Fts5 {
-                i = (i & 7) << 5;
+            if !v.ors.is_empty() {
+                out.clear();
+                out.extend_from_slice(b"MULTI-INDEX OR");
+                return;
             }
-            let n = if hex {
-                u64::from(i as u32)
-            } else {
-                u64::from(i.unsigned_abs())
-            };
-            num(out, n, hex);
-            out.push(b':');
-            out.extend_from_slice(v.idx_str.as_slice());
+            vt_index(v.tab.module, v.idx_num, v.idx_str.as_slice(), out);
             return;
         }
         #[cfg(any(feature = "json", feature = "vtab"))]

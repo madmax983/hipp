@@ -471,3 +471,82 @@ SELECT CAST(a(x) AS BLOB) FROM t
 SELECT a(NULL, x'01', 1.0, 'é') FROM t
 SELECT count(*) FROM t WHERE u(x) LIKE 'u1(%'
 SELECT total_changes(), changes(), u(changes())
+# full-text tables
++ i zip 1 -
++ i unzip 1 -
+CREATE VIRTUAL TABLE z USING fts4(a, compress=zip, uncompress=unzip)
+INSERT INTO z VALUES('one two'), ('two three')
+SELECT docid, a FROM z WHERE z MATCH 'two'
+UPDATE z SET a = 'four two' WHERE docid = 1
+SELECT a, snippet(z) FROM z WHERE z MATCH 'four'
+- unzip 1
+SELECT a FROM z WHERE docid = 2
+SELECT docid FROM z WHERE z MATCH 'three'
+INSERT INTO z VALUES('five')
++ s unzip 1 -
+SELECT a FROM z WHERE docid = 2
+- zip 1
+INSERT INTO z VALUES('six')
+CREATE VIRTUAL TABLE f3 USING fts3(a)
+CREATE VIRTUAL TABLE f5 USING fts5(a)
+INSERT INTO f3 VALUES('one two')
+INSERT INTO f5 VALUES('one two')
++ s snippet -1 -
++ s match -1 -
++ s bm25 -1 -
++ s offsets -1 -
+SELECT snippet(f3) FROM f3 WHERE f3 MATCH 'one'
+SELECT snippet(f3) FROM f3
+SELECT offsets(f3), offsets(1) FROM f3 WHERE f3 MATCH 'one'
+SELECT snippet('x', 1) FROM f3 WHERE f3 MATCH 'one'
+SELECT snippet(f5, 0, '<', '>', '', 5) FROM f5 WHERE f5 MATCH 'one'
+SELECT bm25(f5) < 0 FROM f5 WHERE f5 MATCH 'one'
+SELECT bm25(1), snippet(2)
+SELECT a FROM f3 WHERE a MATCH 'two'
+SELECT a FROM f3 WHERE 'two' MATCH a
+SELECT a, a MATCH 'two' FROM f3
+SELECT a MATCH 'two' FROM f3 WHERE f3 MATCH 'one'
+SELECT 'two' MATCH a FROM f3
+SELECT a, f5 MATCH 'two' FROM f5
+SELECT a FROM f3 WHERE match('two', a)
+SELECT a FROM f5 WHERE match('two', f5)
+SELECT a FROM f3 WHERE f3 MATCH 'one' OR f3 MATCH 'zz'
+SELECT a FROM f3 WHERE +a MATCH 'two'
+- match -1
+SELECT a, a MATCH 'two' FROM f3
+SELECT a FROM f3 WHERE +a MATCH 'two'
+SELECT a FROM f5 WHERE match('two', f5)
+# full-text tables under a function named match
+CREATE VIRTUAL TABLE f3 USING fts4(a, b)
+CREATE VIRTUAL TABLE f5 USING fts5(a, b)
+CREATE TABLE t(q, r)
+INSERT INTO f3 VALUES('one two', 'x'), ('two three', 'y')
+INSERT INTO f5 VALUES('one two', 'x'), ('two three', 'y')
+INSERT INTO t VALUES('one', 1), ('three', 2)
++ s match 2 D
++ s matchinfo -1 -
++ s highlight -1 -
+SELECT 'a' MATCH 'b', match('a', 'b')
+SELECT a FROM f3 WHERE f3 MATCH 'one'
+SELECT a FROM f5 WHERE f5 MATCH 'one'
+SELECT a FROM f3 WHERE a MATCH 'two' AND b MATCH 'y'
+SELECT a FROM f5 WHERE a MATCH 'two' AND b MATCH 'y'
+SELECT a, a MATCH 'two' FROM f3
+SELECT a FROM f3 WHERE f3 MATCH 'one' OR f3 MATCH 'three'
+SELECT a FROM f5 WHERE f5 MATCH 'one' OR f5 MATCH 'three'
+SELECT q, a FROM t, f3 WHERE f3 MATCH q
+SELECT q, a FROM t JOIN f5 ON f5 MATCH q
+SELECT q, a FROM t LEFT JOIN f5 ON f5 MATCH q AND r = 1
+SELECT a FROM f3 WHERE docid IN (SELECT docid FROM f3 WHERE f3 MATCH 'three')
+SELECT q FROM t WHERE EXISTS (SELECT 1 FROM f3 WHERE f3 MATCH q)
+SELECT q FROM t WHERE q MATCH 'one'
+SELECT hex(matchinfo(f3, 'n')) FROM f3 WHERE f3 MATCH 'one'
+SELECT matchinfo(1), 1
+SELECT matchinfo(1, 2, 3)
+SELECT highlight(f5, 0, '<', '>') FROM f5 WHERE f5 MATCH 'one'
+SELECT (SELECT highlight(f5, 0, '<', '>') FROM t LIMIT 1) FROM f5 WHERE f5 MATCH 'one'
+SELECT highlight(q) FROM t
+EXPLAIN QUERY PLAN SELECT q, a FROM t, f3 WHERE f3 MATCH q
+EXPLAIN QUERY PLAN SELECT a FROM f5 WHERE f5 MATCH 'one' OR f5 MATCH 'three'
+- match 2
+SELECT a FROM f3 WHERE f3 MATCH 'one'

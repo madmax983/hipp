@@ -334,7 +334,8 @@ The table options are `UNINDEXED` columns, `prefix=`, tokenizers
 `highlight()` and `snippet()`. `fts5vocab` tables, the special INSERT
 commands (`'integrity-check'`, `'optimize'`, `'merge'`, ...) and automerge are
 supported. The shadow tables are byte-compatible with SQLite's. Deletes on
-contentless tables and `secure-delete` are in [xl](xl.md).
+contentless tables and `secure-delete` are in [xl](xl.md), as are the older
+FTS3 and FTS4 modules ([`fts4`](xl.md#fts3-and-fts4-full-text-search-fts4)).
 
 ## EXPLAIN QUERY PLAN (`explain`)
 

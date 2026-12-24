@@ -68,6 +68,8 @@ pub mod collation;
 #[cfg(feature = "datetime")]
 pub mod datetime;
 pub mod error;
+#[cfg(feature = "fts4")]
+pub mod fts3;
 #[cfg(feature = "fts5")]
 pub mod fts5;
 #[cfg(feature = "sql")]

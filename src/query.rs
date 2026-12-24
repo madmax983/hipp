@@ -220,6 +220,14 @@ pub enum ScalarFn {
     /// first argument is a full-text table's hidden column.
     #[cfg(feature = "fts5")]
     Fts5(crate::fts5::aux::AuxFn),
+    /// `snippet()`, `offsets()`, `matchinfo()` and `optimize()` of an
+    /// fts3 / fts4 table (leaf `fts4`).
+    #[cfg(feature = "fts4")]
+    Fts3(crate::fts3::aux::AuxFn),
+    /// `fts3_tokenizer()`, as the pin answers it while
+    /// `SQLITE_DBCONFIG_ENABLE_FTS3_TOKENIZER` is off (leaf `fts4`).
+    #[cfg(feature = "fts4")]
+    Fts3Tokenizer,
     /// `rtreenode(ndim, blob)` / `rtreedepth(blob)` (v0.16,
     /// `rtree`): the pin's R*Tree test functions.
     #[cfg(feature = "rtree")]
@@ -654,6 +662,9 @@ pub struct SourceDesc {
     /// the only argument its auxiliary functions take first.
     #[cfg(feature = "fts5")]
     pub fts_col: Option<usize>,
+    /// It is an fts3 / fts4 table (leaf `fts4`).
+    #[cfg(feature = "fts4")]
+    pub fts3: bool,
 }
 
 /// What an ALTER TABLE learns from planning a view (v0.16, `sql`):
@@ -780,6 +791,8 @@ impl SourceDesc {
             vt_visible: 0,
             #[cfg(feature = "fts5")]
             fts_col: None,
+            #[cfg(feature = "fts4")]
+            fts3: false,
         }
     }
 
@@ -3256,6 +3269,15 @@ fn scalar_fn(name: &[u8]) -> Option<ScalarFn> {
         if let Some(a) = crate::fts5::aux::AuxFn::lookup(name) {
             return Some(ScalarFn::Fts5(a));
         }
+        #[cfg(feature = "fts4")]
+        {
+            if eq_ci(name, b"fts3_tokenizer") {
+                return Some(ScalarFn::Fts3Tokenizer);
+            }
+            if let Some(a) = crate::fts3::aux::AuxFn::lookup(name) {
+                return Some(ScalarFn::Fts3(a));
+            }
+        }
     }
     #[cfg(feature = "rtree")]
     if f.is_none() {
@@ -3288,6 +3310,14 @@ fn arity(f: ScalarFn) -> (usize, usize) {
         ScalarFn::Match => (2, 2),
         #[cfg(feature = "fts5")]
         ScalarFn::Fts5(_) => (1, usize::MAX),
+        #[cfg(feature = "fts4")]
+        ScalarFn::Fts3(a) => match a {
+            crate::fts3::aux::AuxFn::Snippet => (1, usize::MAX),
+            crate::fts3::aux::AuxFn::Matchinfo => (1, 2),
+            _ => (1, 1),
+        },
+        #[cfg(feature = "fts4")]
+        ScalarFn::Fts3Tokenizer => (1, 2),
         ScalarFn::Substr => (2, 3),
         ScalarFn::Round | ScalarFn::Trim | ScalarFn::Ltrim | ScalarFn::Rtrim => (1, 2),
         ScalarFn::Replace => (3, 3),
@@ -3363,7 +3393,12 @@ pub(crate) fn user_fn<E>(
             return Ok(Some((f, shape)));
         }
         Found::No if known() || !notes.functions.named(name) => return Ok(None),
-        Found::Removed if !known() && !notes.functions.named(name) => SchemaKind::UnknownFunction,
+        Found::Removed
+            if (!known() || crate::function::overloaded(name, n))
+                && !notes.functions.named(name) =>
+        {
+            SchemaKind::UnknownFunction
+        }
         Found::No | Found::Removed => SchemaKind::WrongArgumentCount,
     };
     Err(if kind == SchemaKind::UnknownFunction {
@@ -3375,6 +3410,44 @@ pub(crate) fn user_fn<E>(
             &[b"wrong number of arguments to function ", name, b"()"],
             name,
         )
+    })
+}
+
+/// Whether a call of `name` is a full-text table's auxiliary function,
+/// whatever the application registered (the pin's xFindFunction): its
+/// first argument is a column of such a table.
+#[cfg(all(feature = "functions", feature = "fts5"))]
+fn aux_call<E>(
+    name: &[u8],
+    args: &[Expr],
+    arena: &Arena,
+    cur: &ScopeGroup,
+    enclosing: &[ScopeGroup],
+    planner: SubPlanner<'_, E>,
+) -> bool {
+    let five = crate::fts5::aux::AuxFn::lookup(name).is_some();
+    #[cfg(feature = "fts4")]
+    let three = crate::fts3::aux::AuxFn::lookup(name).is_some();
+    #[cfg(not(feature = "fts4"))]
+    let three = false;
+    if !(five || three) || !arena.functions().is_some_and(|n| n.functions.named(name)) {
+        return false;
+    }
+    let Some(Ok(RExpr::Column(slot, ..))) = args
+        .first()
+        .map(|a| resolve_node::<E>(a, arena, cur, enclosing, planner))
+    else {
+        return false;
+    };
+    core::iter::once(cur).chain(enclosing.iter()).any(|g| {
+        g.sources.iter().zip(g.offsets.iter()).any(|(s, off)| {
+            #[cfg(feature = "fts4")]
+            let has = if s.fts3 { three } else { five };
+            #[cfg(not(feature = "fts4"))]
+            let has = five;
+            has && s.fts_col.is_some()
+                && slot.checked_sub(*off).is_some_and(|c| c < s.columns.len())
+        })
     })
 }
 
@@ -3399,6 +3472,8 @@ fn resolve_named<E>(
     let over = clause.is_some_and(|c| c.over.is_some());
     #[cfg(not(feature = "window"))]
     let over = false;
+    #[cfg(feature = "fts5")]
+    let over = over || aux_call::<E>(name, args, arena, cur, enclosing, planner);
     if !over && let Some((f, shape)) = user_fn::<E>(arena, name, args.len())? {
         if shape == Shape::Scalar {
             if let Some(c) = clause {
@@ -3613,6 +3688,52 @@ fn resolve_call_body<E>(
             kind: SchemaKind::UnknownFunction,
         });
     }
+    // The FTS3 / FTS4 ones (leaf `fts4`), which take any column of the
+    // table where they are resolved.
+    #[cfg(feature = "fts4")]
+    if let Some(a) = crate::fts3::aux::AuxFn::lookup(name)
+        && !star
+    {
+        let (lo, hi) = arity(ScalarFn::Fts3(a));
+        if args.len() < lo || args.len() > hi {
+            return Err(crate::error::named_err!(
+                @at name;
+                arena,
+                WrongArgumentCount,
+                b"wrong number of arguments to function ",
+                name,
+                b"()"
+            ));
+        }
+        let mut r = resolve_args::<E>(args, arena, cur, enclosing, &mut *planner)?;
+        let col = match r.as_slice().first() {
+            Some(RExpr::Column(slot, ..)) => {
+                core::iter::once(cur).chain(enclosing.iter()).find_map(|g| {
+                    g.sources
+                        .iter()
+                        .zip(g.offsets.iter())
+                        .filter(|(s, _)| s.fts3)
+                        .find_map(|(s, off)| {
+                            let c = slot.checked_sub(*off)?;
+                            (c < s.columns.len()).then(|| (s.fts_col == Some(c), s, *off))
+                        })
+                })
+            }
+            _ => None,
+        };
+        if let Some((table, s, off)) = col {
+            r[0] = if table {
+                RExpr::Column(off + s.columns.len() - 1, Affinity::Blob, None)
+            } else {
+                RExpr::Literal(OwnedValue::Null)
+            };
+            return Ok(RExpr::Scalar(ScalarFn::Fts3(a), r));
+        }
+        if a != crate::fts3::aux::AuxFn::Snippet {
+            r[0] = RExpr::Literal(OwnedValue::Integer(-1));
+            return Ok(RExpr::Scalar(ScalarFn::Fts3(a), r));
+        }
+    }
     // The FTS5 auxiliary functions (v0.16, `fts5`): the first
     // argument must be a full-text table's hidden column, as the
     // pin's xFindFunction overloading requires.
@@ -3623,10 +3744,13 @@ fn resolve_call_body<E>(
         let r = resolve_args::<E>(args, arena, cur, enclosing, &mut *planner)?;
         let hidden = |slot: usize| {
             core::iter::once(cur).chain(enclosing.iter()).any(|g| {
-                g.sources
-                    .iter()
-                    .zip(g.offsets.iter())
-                    .any(|(s, off)| s.fts_col.is_some_and(|c| off + c == slot))
+                g.sources.iter().zip(g.offsets.iter()).any(|(s, off)| {
+                    #[cfg(feature = "fts4")]
+                    if s.fts3 {
+                        return false;
+                    }
+                    s.fts_col.is_some_and(|c| off + c == slot)
+                })
             })
         };
         if !matches!(r.as_slice().first(), Some(RExpr::Column(slot, ..)) if hidden(*slot)) {
@@ -5871,6 +5995,20 @@ impl Env {
         Calls::NONE
     }
 
+    /// Whether a call of `f` with two arguments is `x MATCH q`, which a
+    /// full-text table's xBestIndex takes: the built-in placeholder,
+    /// or a function the application named `match`.
+    #[cfg(feature = "fts5")]
+    #[inline]
+    #[cfg_attr(not(feature = "functions"), allow(clippy::unused_self))]
+    pub fn is_match(&self, f: ScalarFn) -> bool {
+        #[cfg(feature = "functions")]
+        if let ScalarFn::User(u) = f {
+            return eq_ci(self.notes.functions.name(u).as_slice(), b"match");
+        }
+        f == ScalarFn::Match
+    }
+
     /// A fresh connection's state: no rows inserted or changed,
     /// the random stream seeded from `seed` (`Config::nonce_seed`).
     pub fn new(seed: u64) -> Env {
@@ -5943,6 +6081,16 @@ impl Env {
     /// `changes()`, as nested statements' changes do on the pin.
     #[cfg(feature = "rtree")]
     pub fn add_total(&self, n: i64) {
+        self.total_changes
+            .set(self.total_changes.get().saturating_add(n));
+    }
+
+    /// A module's internal statement changed `n` rows (leaf `fts4`):
+    /// they join `total_changes()`, and are `changes()` too unless
+    /// the statement that caused it counts its own.
+    #[cfg(feature = "fts4")]
+    pub fn nested(&self, n: i64) {
+        self.changes.set(n);
         self.total_changes
             .set(self.total_changes.get().saturating_add(n));
     }
@@ -7565,12 +7713,93 @@ fn fts5_aux<E>(
         .ok()
         .and_then(|i| rows.as_slice().get(i))
         .ok_or_else(ctxerr)?;
+    #[cfg(feature = "fts4")]
+    let crate::fts5::aux::Slot::Five(row) = row else {
+        return Err(ctxerr());
+    };
+    #[cfg(not(feature = "fts4"))]
+    let crate::fts5::aux::Slot::Five(row) = row;
     crate::fts5::aux::call(f, row, v.get(1..).unwrap_or(&[])).map_err(|e| match e {
         AuxErr::Args => err(SchemaKind::Fts5Arguments),
         AuxErr::Context => ctxerr(),
         AuxErr::Range => err(SchemaKind::Fts5Context),
         AuxErr::Corrupt => err(SchemaKind::VtabCorrupt),
     })
+}
+
+/// An fts3 / fts4 auxiliary function over the row its first argument's
+/// handle names (leaf `fts4`).
+#[cfg(feature = "fts4")]
+fn fts3_aux<E>(
+    f: crate::fts3::aux::AuxFn,
+    v: &[OwnedValue],
+    ctx: &Ctx<'_>,
+) -> Result<OwnedValue, E> {
+    use crate::fts3::aux::AuxErr;
+    // (NULL: another column, or the table's own on the padded side of a
+    // LEFT JOIN; a negative one: no fts3 / fts4 table's column.)
+    let kind = SchemaKind::Fts4Function;
+    let fail = |parts: &[&[u8]]| {
+        if let Some(e) = ctx.env {
+            e.notes.note(kind, parts);
+        }
+        Error::Schema { kind }
+    };
+    if matches!(v.first(), Some(OwnedValue::Integer(i64::MIN..0))) {
+        return Err(fail(&[
+            b"unable to use function ",
+            f.name(),
+            b" in the requested context",
+        ]));
+    }
+    let row = match (v.first(), ctx.env) {
+        (Some(OwnedValue::Integer(h)), Some(env)) => env
+            .fts_rows
+            .try_borrow()
+            .ok()
+            .and_then(|r| r.as_slice().get(usize::try_from(*h).ok()?).cloned()),
+        _ => None,
+    };
+    let Some(crate::fts5::aux::Slot::Three(row)) = row else {
+        return Err(fail(&[b"illegal first argument to ", f.name()]));
+    };
+    row.call(f, v.get(1..).unwrap_or(&[])).map_err(|e| match e {
+        AuxErr::Args => fail(&[b"wrong number of arguments to function ", f.name(), b"()"]),
+        AuxErr::Request(c) => fail(&[b"unrecognized matchinfo request: ", &[c]]),
+        AuxErr::NullMark => fail(&[b"out of memory"]),
+        AuxErr::Logic => Error::Schema {
+            kind: SchemaKind::Fts5Command,
+        },
+        AuxErr::Corrupt => Error::Schema {
+            kind: SchemaKind::VtabCorrupt,
+        },
+    })
+}
+
+/// `fts3TokenizerFunc` with the function disabled, as it is unless
+/// `SQLITE_DBCONFIG_ENABLE_FTS3_TOKENIZER` turns it on.
+#[cfg(feature = "fts4")]
+fn fts3_tokenizer<E>(v: &[OwnedValue], ctx: &Ctx<'_>) -> Result<OwnedValue, E> {
+    let kind = SchemaKind::Fts4Function;
+    let fail = |parts: &[&[u8]]| {
+        if let Some(e) = ctx.env {
+            e.notes.note(kind, parts);
+        }
+        Error::Schema { kind }
+    };
+    if v.len() == 2 {
+        return Err(fail(&[b"fts3tokenize disabled"]));
+    }
+    let n = v
+        .first()
+        .and_then(crate::fts5::aux::text_of)
+        .unwrap_or_default();
+    match crate::fts3::tok::Tokenizer::create(n.as_slice(), &[]) {
+        Err(crate::fts3::tok::TokErr::Unknown(_)) => {
+            Err(fail(&[b"unknown tokenizer: ", n.as_slice()]))
+        }
+        _ => Ok(OwnedValue::Null),
+    }
 }
 
 /// `eval_scalar` over the evaluated argument values (one copy:
@@ -7598,6 +7827,10 @@ fn scalar_values<E>(
             });
         }
         ScalarFn::Fts5(a) => return fts5_aux::<E>(a, v, ctx),
+        #[cfg(feature = "fts4")]
+        ScalarFn::Fts3(a) => return fts3_aux::<E>(a, v, ctx),
+        #[cfg(feature = "fts4")]
+        ScalarFn::Fts3Tokenizer => return fts3_tokenizer::<E>(v, ctx),
         _ => {}
     }
     let Some(v0) = v.first() else {

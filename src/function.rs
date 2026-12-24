@@ -381,6 +381,19 @@ pub(crate) enum Found {
 #[cfg(feature = "pragma_lists")]
 pub(crate) type Each<'x> = dyn FnMut(&[u8], i32, Shape, FunctionFlags) + 'x;
 
+/// Whether the pin registers a placeholder for `name` with exactly `n`
+/// arguments (`sqlite3_overload_function`), which a function for any
+/// number of arguments does not hide.
+pub(crate) fn overloaded(name: &[u8], n: usize) -> bool {
+    #[cfg(feature = "fts4")]
+    if (n == 1 && (eq_ci(name, b"offsets") || eq_ci(name, b"optimize")))
+        || ((n == 1 || n == 2) && eq_ci(name, b"matchinfo"))
+    {
+        return true;
+    }
+    n == 2 && eq_ci(name, b"match")
+}
+
 /// A connection's application-defined functions.
 #[derive(Default)]
 pub(crate) struct Registry(RefCell<Vec<Def>>);
@@ -421,15 +434,19 @@ impl Registry {
         Ok(())
     }
 
-    /// The function a call of `name` with `n` arguments runs.
+    /// The function a call of `name` with `n` arguments runs. One
+    /// registered for any number does not stand for a function that
+    /// full-text tables overload at that count (`overloaded`).
     pub(crate) fn find(&self, name: &[u8], n: usize) -> Found {
         let Ok(defs) = self.0.try_borrow() else {
             return Found::No;
         };
+        let over = overloaded(name, n);
         let mut best: Option<(usize, &Def)> = None;
         for (i, d) in defs.iter().enumerate() {
             let exact = usize::try_from(d.nargs) == Ok(n);
-            if (exact || (d.nargs < 0 && best.is_none())) && eq_ci(d.name.as_slice(), name) {
+            if (exact || (d.nargs < 0 && best.is_none() && !over)) && eq_ci(d.name.as_slice(), name)
+            {
                 best = Some((i, d));
                 if exact {
                     break;
@@ -501,7 +518,7 @@ impl Registry {
     }
 
     /// The name `f` was registered under.
-    #[cfg(feature = "explain")]
+    #[cfg(any(feature = "explain", feature = "fts5"))]
     pub(crate) fn name(&self, f: UserFn) -> AVec<u8> {
         self.0
             .try_borrow()
