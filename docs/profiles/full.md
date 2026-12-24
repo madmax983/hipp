@@ -4,7 +4,7 @@
 hipp = { git = "https://github.com/madmax983/hipp", default-features = false, features = ["full"] }
 ```
 
-**Budget:** 512 KiB of code on thumbv7em (ratchet 522,356 B). `no_std`.
+**Budget:** 512 KiB of code on thumbv7em (ratchet 523,040 B). `no_std`.
 **Example:** [`examples/full.rs`](../../examples/full.rs).
 
 ```bash
@@ -194,6 +194,15 @@ Result-column aliases work in WHERE, GROUP BY, HAVING and ORDER BY, as on
 SQLite. LIMIT and OFFSET take expressions. `x IN table` and three-part names
 (`main.t.col`) work too.
 
+`TRUE` and `FALSE` are the integers 1 and 0 unless a column has that name,
+and `x IS TRUE` tests `x` for truth. An `IN` list may start with a
+parenthesised SELECT:
+
+```text
+sqlite> SELECT 2 IS TRUE, 2 = TRUE, 0 IS NOT FALSE, 3 IN ((SELECT 1) + 2, 9)
+1|0|0|1
+```
+
 ### Compound SELECTs
 
 ```text
@@ -209,9 +218,14 @@ sqlite> SELECT id FROM dept INTERSECT SELECT dept FROM emp
 1
 2
 3
+sqlite> SELECT id * 10 FROM dept UNION SELECT dept FROM emp WHERE dept = 3 ORDER BY id * 10 DESC LIMIT 2
+40
+30
 ```
 
-(The empty first row is NULL, which sorts first.)
+(The empty first row is NULL, which sorts first.) A compound's ORDER BY
+term is a column's number or name, or an expression one of its SELECTs has
+as a result column.
 
 ## Joins
 
@@ -288,6 +302,8 @@ legal|
 sqlite> SELECT dname, n FROM (SELECT d.name AS dname, count(e.id) AS n FROM dept d LEFT JOIN emp e ON e.dept = d.id GROUP BY d.id) WHERE n < 2
 sales|1
 legal|0
+sqlite> SELECT (SELECT sum((SELECT d.id * 10)) FROM (SELECT 1)) FROM dept d
+100
 ```
 
 Scalar, `IN (SELECT ...)`, `EXISTS`, correlated subqueries and FROM-clause

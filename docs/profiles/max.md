@@ -121,6 +121,20 @@ sqlite> SELECT total FROM totals WHERE region = 'west'
 42
 ```
 
+An INSTEAD OF UPDATE trigger takes `UPDATE ... FROM` too, and any write to
+a view may start with a WITH clause:
+
+```sql
+CREATE TRIGGER totals_upd INSTEAD OF UPDATE ON totals
+BEGIN INSERT INTO sales (region, month, amount) VALUES (NEW.region, 0, NEW.total - OLD.total); END;
+WITH goal(r, t) AS (VALUES ('west', 50)) UPDATE totals SET total = t FROM goal WHERE r = region;
+```
+
+```text
+sqlite> SELECT total FROM totals WHERE region = 'west'
+50
+```
+
 Triggers fire in SQLite's order with its recursion rules
 (`PRAGMA recursive_triggers`, a depth limit set by
 `Config::max_trigger_depth`). `ALTER TABLE` rewrites trigger texts as SQLite

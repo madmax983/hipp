@@ -154,6 +154,22 @@ async fn triggers(db: &mut Db) {
         &["42"],
     )
     .await;
+    // UPDATE ... FROM writes a view the same way.
+    exec_all(
+        db,
+        &[
+            "CREATE TRIGGER totals_upd INSTEAD OF UPDATE ON totals
+             BEGIN INSERT INTO sales (region, month, amount) VALUES (NEW.region, 0, NEW.total - OLD.total); END",
+            "WITH goal(r, t) AS (VALUES ('west', 50)) UPDATE totals SET total = t FROM goal WHERE r = region",
+        ],
+    )
+    .await;
+    check(
+        db,
+        "SELECT total FROM totals WHERE region = 'west'",
+        &["50"],
+    )
+    .await;
     exec_all(db, &["DROP TRIGGER sales_ins", "DROP TRIGGER sales_upd"]).await;
 }
 

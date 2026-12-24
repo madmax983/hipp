@@ -871,7 +871,7 @@ impl<S: Storage> Connection<S> {
                             Ok(Some((v, aff, coll))) => {
                                 let lit = literal(arena, v);
                                 state = state.and(lit.map(|_| true).ok_or(()));
-                                Some(Expr::TrigValue(lit?, Some(aff), coll))
+                                Some(Expr::TrigValue(lit?, Some(aff), coll, None))
                             }
                             Err(()) => {
                                 state = Err(());

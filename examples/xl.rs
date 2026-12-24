@@ -16,6 +16,7 @@
 //!   write main, TEMP and attached tables, undone together.
 //! - `json_constraints`: `FROM json_each WHERE json = ...`, the call's
 //!   arguments given by constraints on its hidden columns.
+//! - `nested_from`: parenthesised joins in a FROM clause.
 //! - `functions`: SQL functions the application defines: scalar,
 //!   aggregate and window ones, the REGEXP operator, collations.
 //!
@@ -58,6 +59,7 @@ fn main() {
         flattening(&mut db).await;
         one_row(&mut db).await;
         compound_merge(&mut db).await;
+        nested_joins(&mut db).await;
         fts5_delete(&mut db).await;
         fts4(&mut db).await;
         temp_triggers(&mut db).await;
@@ -533,6 +535,35 @@ async fn fts4(db: &mut Db) {
     )
     .await;
     exec(db, "INSERT INTO mail(mail) VALUES ('integrity-check')").await;
+}
+
+async fn nested_joins(db: &mut Db) {
+    section("Parenthesised joins (feature `nested_from`)");
+    exec_all(
+        db,
+        &[
+            "CREATE TABLE shipment (order_id INTEGER PRIMARY KEY, carrier TEXT)",
+            "INSERT INTO shipment VALUES (199, 'post'), (399, 'rail'), (1, 'post')",
+        ],
+    )
+    .await;
+    // The join inside runs first, so a customer without a shipped order
+    // keeps its row.
+    check(
+        db,
+        "SELECT c.name, o.id, s.carrier FROM customer c
+         LEFT JOIN (orders o JOIN shipment s ON s.order_id = o.id) ON o.customer = c.id
+         WHERE c.id IN (2, 3, 200) ORDER BY c.id, o.id",
+        &["c2|1|post", "c3||", "c200|199|post", "c200|399|rail"],
+    )
+    .await;
+    // `*` shows every column of the tables inside.
+    check(
+        db,
+        "SELECT * FROM (shipment s JOIN orders o ON o.id = s.order_id) AS q WHERE q.carrier = 'rail'",
+        &["399|rail|399|200|50|5|2026-01-08"],
+    )
+    .await;
 }
 
 async fn temp_triggers(db: &mut Db) {

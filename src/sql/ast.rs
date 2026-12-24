@@ -18,6 +18,20 @@ pub enum Literal {
     Real(f64),
     Text(ABytes),
     Blob(ABytes),
+    /// The bare word TRUE / FALSE: a column of that name where one is
+    /// in scope, else the integer 1 / 0 (the pin's `lookupName`).
+    #[cfg(feature = "query")]
+    Bool(bool),
+}
+
+impl Literal {
+    /// The literal of the word TRUE / FALSE.
+    pub fn truth(b: bool) -> Self {
+        #[cfg(feature = "query")]
+        return Self::Bool(b);
+        #[cfg(not(feature = "query"))]
+        Self::Integer(i64::from(b))
+    }
 }
 
 /// One column definition inside `CREATE TABLE`.
@@ -302,9 +316,17 @@ pub enum Expr {
     /// produced by the parser.
     /// Also the `OLD.` / `NEW.` values of a foreign-key action
     /// program (`foreign_keys`), and a column constant propagation
-    /// fixed in a term pushed into a FROM subquery (`planner`).
+    /// fixed in a term pushed into a FROM subquery (`planner`). The last field
+    /// is the column's name as
+    /// written, which names a FROM subquery's or VALUES column that is
+    /// the reference alone (v0.17 fix; boxed, to keep `Expr` small).
     #[cfg(any(feature = "triggers", feature = "foreign_keys", feature = "planner"))]
-    TrigValue(Literal, Option<crate::record::Affinity>, Option<Coll>),
+    TrigValue(
+        Literal,
+        Option<crate::record::Affinity>,
+        Option<Coll>,
+        Option<Box<ABytes>>,
+    ),
 }
 
 /// What `RAISE(...)` does (v0.16, `triggers`), as on the pin:
@@ -378,6 +400,10 @@ pub struct CreateTrigger {
 #[derive(Debug, Clone)]
 pub enum SelectItem {
     Star,
+    /// A parenthesised join's `*` (v0.17, `nested_from`): the one item
+    /// of the subquery `FROM (a JOIN b)` stands for (`crate::nested`).
+    #[cfg(feature = "nested_from")]
+    Nested,
     TableStar(ABytes),
     /// (expression, alias, source text of the expression) — the
     /// text is how SQLite names an unaliased expression column,

@@ -838,6 +838,12 @@ impl<S: Storage> Connection<S> {
     /// OF triggers for it (`None`: the target is no such view).
     pub(super) fn plan_instead(&self, arena: &Arena, ast: &Ast) -> Result<Option<Plan>, S::Error> {
         let ca = &self.catalog_arena;
+        // A WITH clause before it is the rows' SELECT's (v0.17 fix:
+        // `WITH ... UPDATE v` was refused, `IsView`).
+        let (ast, with) = match ast {
+            Ast::With { with, body } => (&**body, Some(with)),
+            _ => (ast, None),
+        };
         let (table, event) = match ast {
             Ast::Insert { table, .. } => (*table, TrigEvent::Insert),
             Ast::Update { table, .. } => (*table, TrigEvent::Update),
@@ -881,7 +887,7 @@ impl<S: Storage> Connection<S> {
         let mut map = AVec::new();
         let mut assigned = AVec::new();
         let ret_items;
-        let select = match ast {
+        let mut select = match ast {
             Ast::Insert {
                 columns,
                 rows,
@@ -919,15 +925,13 @@ impl<S: Storage> Connection<S> {
                 }
             }
             Ast::Update {
+                alias,
                 assignments,
                 from,
                 filter,
                 returning,
                 ..
             } => {
-                if !from.is_empty() {
-                    return Err(Error::Unsupported);
-                }
                 ret_items = Some(returning);
                 for _ in 0..ncols {
                     assigned.push(false);
@@ -952,7 +956,25 @@ impl<S: Storage> Connection<S> {
                 }
                 // The pin reads the view under its own name: an alias
                 // qualifies nothing there ("no such column: w.a").
-                crate::sql::parser::star_select(table, None, filter.clone(), extra, arena)
+                // Joined to a FROM clause it answers to its alias, and
+                // each joined row fires the triggers (v0.17: the pin's
+                // `updateFromSelect`, which keeps one row per rowid of
+                // a table only).
+                let joined = !from.is_empty();
+                let mut s = crate::sql::parser::star_select(
+                    table,
+                    alias.filter(|_| joined),
+                    filter.clone(),
+                    extra,
+                    arena,
+                );
+                if joined && let Some(star) = s.items.as_mut_slice().first_mut() {
+                    *star = crate::sql::ast::SelectItem::TableStar(alias.unwrap_or(table));
+                }
+                for f in from.iter() {
+                    s.from.push(f.clone());
+                }
+                s
             }
             Ast::Delete {
                 filter, returning, ..
@@ -962,6 +984,14 @@ impl<S: Storage> Connection<S> {
             }
             _ => return Ok(None),
         };
+        if let Some(w) = with {
+            let mut w = w.clone();
+            // (An INSERT's SELECT may have one of its own.)
+            for c in select.with.iter().flat_map(|own| own.ctes.iter()) {
+                w.ctes.push(c.clone());
+            }
+            select.with = Some(w);
+        }
         let wrapped = Ast::Select(select);
         let expanded = self.expand_ast(arena, &wrapped)?;
         let Some(Ast::Select(sel)) = expanded.as_ref().or(Some(&wrapped)) else {
@@ -984,6 +1014,7 @@ impl<S: Storage> Connection<S> {
                 let mut s = crate::sql::parser::star_select(table, None, None, AVec::new(), arena);
                 s.from.clear();
                 s.items = items.clone();
+                s.with = with.cloned();
                 self.expand_ast(arena, &Ast::Select(s))?
             }
             _ => None,

@@ -243,7 +243,12 @@ justify_over = 4096
 # ORDER BY's calls too (ungated: `merge_member`, `window::class_keys`).
 # +8 B (v0.17 fix): a WITHOUT ROWID table's INTEGER PRIMARY KEY is
 # numbered after its UNIQUE sets (`dedupe_sets`).
-ratchet = 506920
+# +1,052 B (v0.17 small SQL gaps, ungated wrong answers and refusals;
+# STATUS.md): TRUE / FALSE as column names, `x IS TRUE`, INSERT ...
+# SELECT writing row by row, CREATE TABLE AS's placeholder row, NUL text
+# as a number, compound ORDER BY expressions, `IN ((SELECT ..) + 0, ..)`,
+# aggregates over a subquery owned further out, unread FROM subqueries.
+ratchet = 507972
 budget = 524288
 statics_budget = 8192
 justify_over = 16384
@@ -488,7 +493,11 @@ justify_over = 16384
 # +144 B: merged with main (#67, PR #119), layout.
 # +16 B: merged with main (#67, PR #122), layout.
 # Merged (PR #122): measured 1,047,252.
-ratchet = 1029052
+# +1,388 B (v0.17 small SQL gaps; STATUS.md): full's +1,052 B, and UPDATE
+# ... FROM / WITH on a view, NEW / OLD names out of a trigger's VALUES, a
+# subquery's aggregate beside a window call, and an alias's subquery
+# moving with its access paths (`remap_expr` for `shift_expr`).
+ratchet = 1030440
 budget = 1048576
 statics_budget = 8192
 justify_over = 32768
@@ -719,7 +728,10 @@ justify_over = 32768
 # numbered after its UNIQUE sets (`dedupe_sets`).
 # Merged with main (#67, PRs #122 and #128): measured 1,213,964.
 # Merged (PR #128): measured 1,203,740.
-ratchet = 1317360
+# +7,712 B (v0.17 small SQL gaps; STATUS.md): max's +1,388 B and the
+# `nested_from` leaf (parenthesised joins: the source list in
+# parentheses, the columns' origins, `*` and name lookup through them).
+ratchet = 1325072
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768

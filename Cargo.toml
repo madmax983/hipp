@@ -33,7 +33,7 @@ default = ["std", "xl"]
 # `max`'s 1 MiB budget (ADR 0003 closed it to leaves that do not
 # fit). Std builds (the CLI, the differential tests) use it; CI
 # ratchets its size separately (budget 1.25 MiB).
-xl = ["max", "fts5_delete", "fts4", "planner", "temp_triggers", "functions", "json_constraints"]
+xl = ["max", "fts5_delete", "fts4", "planner", "temp_triggers", "functions", "json_constraints", "nested_from"]
 # Everything (ADR 0002): `full` plus the heavyweight leaves (window
 # functions, triggers, foreign keys, JSON, ...) that do not fit
 # `full`'s 512 KiB embedded budget. Std builds (the CLI, the
@@ -393,6 +393,14 @@ temp_triggers = ["triggers", "attach"]
 # hidden column whose argument was left out is refused (`Unsupported`).
 # Implies `json`.
 json_constraints = ["json"]
+# Parenthesised joins in a FROM clause (v0.17): `a LEFT JOIN (b JOIN c
+# USING (id)) ON ...`, `(a, b)`, `(t) AS x`, nested to any depth. The
+# list inside is joined first; its tables stay reachable by their own
+# names, and `*` shows their columns as it would without the
+# parentheses (`crate::nested`). Without it a parenthesis in a FROM
+# clause may hold only a SELECT, VALUES or WITH, and anything else is a
+# parse error. Builds on FROM subqueries, so it implies `sql`.
+nested_from = ["sql"]
 # Application-defined SQL functions (issue #67; ADR 0010: in `xl`), as
 # the pin's sqlite3_create_function_v2 / sqlite3_create_window_function
 # register them -- `Connection::create_scalar_function`,

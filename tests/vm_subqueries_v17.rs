@@ -887,9 +887,8 @@ fn from_subquery_join_orders_fall_back() {
 }
 
 /// Outer-aggregate shapes that still fall back whole (strict:
-/// `VmFallback`), each to today's executor's answer: the query's own
-/// aggregate whose arguments hold a subquery (refused today,
-/// `Unsupported`), and (v0.17 review fix) one in the arguments of a
+/// `VmFallback`), each to today's executor's answer, the pin's: the
+/// query's own aggregate whose arguments hold a subquery, and (v0.17 review fix) one in the arguments of a
 /// source the driver reads with today's readers — a table-valued or
 /// virtual source, a WITHOUT ROWID table's access path — which do not
 /// see the fold's placeholder slot (`host_reads_preset`; they read it
@@ -900,12 +899,12 @@ fn outer_aggregate_shapes_that_still_fall_back() {
     let q = "SELECT a, (SELECT group_concat((SELECT 1 WHERE t.a > 0)) FROM t AS t2) FROM t;";
     let (_, on_vm, e) = hipp_run(&copy_of(&base, "vms17-ownf-s"), strict(), q);
     assert!(!on_vm && matches!(e, Some(Error::VmFallback)), "{e:?}");
-    let (_, _, e) = hipp_run(
+    let (got, _, _) = hipp_run(
         &copy_of(&base, "vms17-ownf-d"),
         Config::default().vm_strict(false),
         q,
     );
-    assert!(matches!(e, Some(Error::Unsupported)), "{e:?}");
+    assert_eq!(got, pin_run(&copy_of(&base, "vms17-ownf-o"), q), "{q}");
     #[allow(unused_mut)]
     let mut host: Vec<&str> = Vec::new();
     #[cfg(feature = "vtab")]

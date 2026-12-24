@@ -235,6 +235,69 @@ left under its hard budget.
 - Found, not fixed here: `GROUP BY` over `A UNION B UNION ALL C` in FROM
   splits equal groups.
 
+### Parity: small SQL gaps (2026-12-22, the audit's group 3)
+
+**Built.** Ungated unless named. `Literal::Bool` resolves as a column
+first (`resolve_truth`), and `x IS TRUE` is the pin's `TK_TRUTH`
+(`binary_or_truth`); `unique_names` and the shell's names turn a TRUE /
+FALSE column into `columnN`. INSERT ... SELECT without a sorter,
+grouping or a target it reads streams (`insert_rows` / `insert_next`).
+`to_number` reads text with a NUL as REAL. CREATE TABLE AS writes the
+placeholder schema row before it runs its SELECT. `strands_agg`
+(`window`) groups before the windows when a subquery holds the query's
+aggregate. `CompKeys::hit` matches a compound's ORDER BY expression
+against each core's items. `join_rows` checks the constant WHERE terms
+before it computes any FROM subquery. An aggregate owned further out may
+hold subqueries: `RExpr::Agg::end` records where their rows start, and
+the owner evaluates the arguments against a row that long
+(`RowData::extended`); `alias_from_outer` reports the pin's misuse for an
+aggregate inside an alias's subquery, and `has_nested_agg` finds one
+inside another at any depth. `Expr::TrigValue` keeps NEW / OLD names.
+`shift_expr` is now `remap_expr` with an offset, so it moves the access
+paths of an alias's subquery too (its probes read another row before: a
+silent wrong answer).
+`plan_instead` (`triggers`) takes UPDATE ... FROM and WITH on a view.
+`settle_ons` (`planner`) keeps the ON clause of a flattened subquery
+beside a FULL JOIN subquery that is not.
+
+New `xl` leaf `nested_from` (`sql`): a parenthesised source list is a FROM
+subquery whose one item, `SelectItem::Nested`, expands to the pin's
+`SF_NestedFrom` columns: the USING columns, each source's, and their
+rowids, each tagged with where it came from (`crate::nested`). Names look
+through the tags (`group_column`).
+
+**Evidence.** Against 3.54.1 built from source (source id 555e07ef):
+`tests/small_sql_v17.rs` and `hipp-cli/tests/cli_v17_small_sql.rs` run the
+308 statements of `tests/fixtures/small_sql_v17.txt` (rows; column names
+and plans). Scratch fuzzers found no other difference than the gaps
+below: about 49,000 random queries over nested aggregates and 9,000 over
+nested joins. The whole workspace suite passes with that oracle.
+Parentheses nest to 1,247 levels (the pin: 1,245), then fail with an
+error.
+
+**Size.** tiny +0, full +1,052 B, max +1,388 B, xl +7,712 B (of which the
+leaf is most).
+
+**Honest gaps.**
+- `last_insert_rowid()` in an INSERT ... SELECT with GROUP BY reads one
+  value (the pin's moves between groups).
+- `WHERE rowid = 1 COLLATE bogus` (and `IN (1 COLLATE bogus)` over an
+  INTEGER PRIMARY KEY) fails with "no such collation sequence"; the pin
+  seeks and never looks it up.
+- Bare columns beside a min() / max() whose FILTER rejects a row, with an
+  unfiltered min() / max() before it and no GROUP BY, read another row
+  than the pin's: `SELECT max(b), max(b) FILTER (WHERE 0), a FROM t`
+  (existed before; `rep_minmax`).
+- An aggregate query without GROUP BY whose dropped ORDER BY names a column
+  outside a covering index still scans that index; the pin scans the table,
+  so `group_concat` without its own ORDER BY can list rows in another order
+  (existed before).
+- ALTER TABLE RENAME COLUMN does not follow an unquoted `true` that names
+  the column.
+- A parenthesised join with more than four columns of one name gets the
+  pin's random `:N` suffix there and is refused or named otherwise here;
+  row order beside a RIGHT / FULL JOIN subquery may differ (#60).
+
 ### SQLite's C interface: functions (2026-12-24, issue #67, second part)
 
 **Built** (ADR 0013; the engine's half is ADR 0010).

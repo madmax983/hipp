@@ -23,6 +23,7 @@ xl is [max](max.md) plus the five leaves that do not fit max's 1 MiB
 | `fts5_delete` | FTS5 deletes on `contentless_delete=1` tables (tombstone pages) and `secure-delete` |
 | `fts4` | FTS3 and FTS4 full-text search, with SQLite's shadow tables, plus the `fts4aux` and `fts3tokenize` modules |
 | `temp_triggers` | TEMP triggers on main tables: bodies that write main, TEMP and attached tables, undone together, committed through one super-journal |
+| `nested_from` | parenthesised joins in a FROM clause: `a LEFT JOIN (b JOIN c USING (id)) ON ...`, `(a, b)`, `(t) AS x`, nested to any depth |
 | `json_constraints` | `FROM json_each WHERE json = X`: the JSON table-valued functions take their arguments from constraints on their hidden columns |
 | `functions` | SQL functions the application defines: scalar, aggregate and window ones, in place of a built-in one if it likes, the REGEXP operator, and collating sequences |
 
@@ -449,6 +450,35 @@ hidden columns of a FROM subquery or view that shows them (`SELECT value
 FROM (SELECT json, value FROM json_each) WHERE json = X`), and a `root`
 constraint in the ON clause of a RIGHT or FULL join whose call has its JSON
 argument. Without `json_constraints` (in max) all of them are refused.
+
+## Parenthesised joins (`nested_from`)
+
+Parentheses in a FROM clause join what is inside them first. Here the
+LEFT JOIN keeps a customer without a shipped order, which `customer LEFT
+JOIN orders ... JOIN shipment ...` would drop:
+
+```sql
+CREATE TABLE shipment (order_id INTEGER PRIMARY KEY, carrier TEXT);
+INSERT INTO shipment VALUES (199, 'post'), (399, 'rail'), (1, 'post');
+```
+
+```text
+sqlite> SELECT c.name, o.id, s.carrier FROM customer c
+         LEFT JOIN (orders o JOIN shipment s ON s.order_id = o.id) ON o.customer = c.id
+         WHERE c.id IN (2, 3, 200) ORDER BY c.id, o.id
+c2|1|post
+c3||
+c200|199|post
+c200|399|rail
+sqlite> SELECT * FROM (shipment s JOIN orders o ON o.id = s.order_id) AS q WHERE q.carrier = 'rail'
+399|rail|399|200|50|5|2026-01-08
+```
+
+The tables inside stay reachable by their own names (`o.id`), and by the
+alias after the parentheses when there is one (`q.carrier`, though not
+`q.*`, which SQLite refuses too). `*` shows their columns, and a USING or NATURAL column once, as without the
+parentheses. Without `nested_from` (in max) a parenthesis in a FROM clause
+may hold only a SELECT, VALUES or WITH; a join in one is a parse error.
 
 ## Application-defined functions (`functions`)
 

@@ -724,6 +724,48 @@ fn uncollated(y: usize, v: &RExpr) -> bool {
         && crate::query::expr_coll(v).is_none()
 }
 
+/// An inner join's ON terms, each at the last source it reads (v0.17
+/// fix): the flattener leaves a merged subquery's ON clause on its first
+/// source, which `plan_join` spreads over the order it picks. A join it
+/// does not order (one beside an unflattened RIGHT / FULL JOIN) read the
+/// sources after that as NULL and lost every row.
+pub(super) fn settle_ons(
+    sources: &mut [SourcePlan],
+    cur: &crate::query::ScopeGroup,
+    filter: &mut Option<RExpr>,
+) {
+    let mut bands: AVec<RefRange> = AVec::new();
+    for (i, (sp, &o)) in sources.iter().zip(cur.offsets.iter()).enumerate() {
+        let s = cur.first_src.saturating_add(i);
+        bands.push(RefRange {
+            w: (o, o.saturating_add(sp.ncols)),
+            s: (s, s.saturating_add(1)),
+        });
+    }
+    for i in 0..sources.len() {
+        let Some(sp) = sources.get_mut(i) else { return };
+        if sp.kind.pads_left() || sp.kind.pads_right() {
+            continue;
+        }
+        let Some(on) = sp.on.take() else { continue };
+        let mut parts: AVec<RExpr> = AVec::new();
+        super::flatten::and_terms(on, &mut parts);
+        for c in parts {
+            let last = (i + 1..bands.len()).rev().find(|j| {
+                bands
+                    .as_slice()
+                    .get(*j)
+                    .is_some_and(|b| expr_refs_range(&c, b))
+            });
+            let slot = match sources.get_mut(last.unwrap_or(i)) {
+                Some(s) if last.is_none() || !s.kind.pads_right() => &mut s.on,
+                _ => &mut *filter,
+            };
+            *slot = Some(and_expr(slot.take(), c));
+        }
+    }
+}
+
 /// The sources a term's value reads.
 fn term_mask(t: &Term, bands: &[RefRange]) -> u64 {
     match &t.op {

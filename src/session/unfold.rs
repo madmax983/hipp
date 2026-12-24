@@ -630,7 +630,8 @@ impl<S: Storage> Connection<S> {
     }
 
     /// Core `c`'s result columns as written, `*` expanded; None where
-    /// that takes the planner (a USING join, a table-valued function).
+    /// that takes the planner (a USING or parenthesised join, a
+    /// table-valued function).
     fn columns<'x>(
         &'x self,
         c: &'x SelectStmt,
@@ -654,6 +655,8 @@ impl<S: Storage> Connection<S> {
                 }
                 SelectItem::Star => None,
                 SelectItem::TableStar(t) => Some(handle_bytes(arena, *t)),
+                #[cfg(feature = "nested_from")]
+                SelectItem::Nested => return None,
             };
             self.star(c, only, arena, depth, &mut out)?;
         }
