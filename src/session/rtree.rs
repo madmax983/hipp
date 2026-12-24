@@ -14,7 +14,7 @@
 
 use super::vtab::VtPlan;
 use super::*;
-use crate::rtree::{Fail, Found, Geom, Miss, NewRow, Search, Store, Tree};
+use crate::rtree::{Fail, Found, Geom, Miss, NewRow, Put, Search, Store, Tree};
 use crate::vtab::{Module, VTab, VtSrc};
 
 /// The shape of a write (`RtWrite::kind`).
@@ -344,6 +344,8 @@ impl<S: Storage> Statement<'_, S> {
                 Some(sql.as_slice()),
             )
             .await?;
+            // A CREATE TABLE statement of its own on the pin.
+            self.conn.pager.bump_schema_cookie();
             if sfx == b"_node" {
                 node_root = root;
             }
@@ -426,8 +428,7 @@ impl<S: Storage> Statement<'_, S> {
     async fn rt_put(&mut self, root: u32, k: i64, vals: &[Value<'_>]) -> Result<(), S::Error> {
         let mut rec = AVec::new();
         encode_record(vals, &mut rec);
-        btree::btree_delete(&mut self.conn.pager, root, k).await?;
-        btree::btree_insert(&mut self.conn.pager, root, k, rec.as_slice()).await
+        btree::btree_replace(&mut self.conn.pager, root, k, rec.as_slice()).await
     }
 
     /// One `xUpdate`: delete `old`, insert `new` (REPLACE deleting a
@@ -459,56 +460,48 @@ impl<S: Storage> Statement<'_, S> {
                 Err(Fail::Unique) => return Err(rt_err(SchemaKind::UniqueViolation)),
             }
         };
-        for (k, v) in writes.nodes.iter() {
-            match v {
-                Some(b) => {
-                    self.rt_put(sh.node, *k, &[Value::Null, Value::Blob(b.as_slice())])
-                        .await?
-                }
-                None => {
-                    btree::btree_delete(&mut self.conn.pager, sh.node, *k).await?;
-                }
-            }
-        }
-        for (k, v) in writes.parents.iter() {
-            match v {
-                Some(p) => {
-                    self.rt_put(sh.parent, *k, &[Value::Null, Value::Integer(*p)])
-                        .await?
-                }
-                None => {
-                    btree::btree_delete(&mut self.conn.pager, sh.parent, *k).await?;
-                }
-            }
-        }
-        for (k, v) in writes.rowids.iter() {
-            let Some(nodeno) = v else {
-                btree::btree_delete(&mut self.conn.pager, sh.rowid, *k).await?;
-                continue;
+        for w in writes.log.iter() {
+            let (root, k) = match w {
+                Put::Node(k, _) => (sh.node, *k),
+                Put::Parent(k, _) => (sh.parent, *k),
+                Put::Rowid(k, _) | Put::Fresh(k) | Put::Aux(k, _) => (sh.rowid, *k),
             };
-            // A moved entry keeps its auxiliary values (the pin's
-            // upsert); the inserted row takes its own.
-            let mut aux: AVec<OwnedValue> = AVec::new();
-            match writes.aux.as_ref() {
-                Some((r, a)) if r == k => aux = a.clone(),
-                _ if sh.naux > 0 => {
-                    if let Some(p) = btree::seek_rowid(&mut self.conn.pager, sh.rowid, *k).await? {
-                        let vals =
-                            crate::record::decode_record::<S::Error>(p.as_slice(), 2 + sh.naux)?;
-                        for v in vals.iter().skip(2) {
-                            aux.push(OwnedValue::from_value(*v));
-                        }
-                    }
+            let vals = match w {
+                Put::Node(_, None) | Put::Parent(_, None) | Put::Rowid(_, None) => {
+                    btree::btree_delete(&mut self.conn.pager, root, k).await?;
+                    continue;
                 }
-                _ => {}
-            }
-            let mut vals = AVec::new();
-            vals.push(Value::Null);
-            vals.push(Value::Integer(*nodeno));
-            for i in 0..sh.naux {
-                vals.push(aux.as_slice().get(i).map_or(Value::Null, |v| v.as_value()));
-            }
-            self.rt_put(sh.rowid, *k, vals.as_slice()).await?;
+                Put::Node(_, Some(b)) => &[Value::Null, Value::Blob(b.as_slice())][..],
+                Put::Parent(_, Some(p)) => &[Value::Null, Value::Integer(*p)],
+                Put::Rowid(_, Some(n)) if sh.naux == 0 => &[Value::Null, Value::Integer(*n)],
+                // A `%_rowid` row with auxiliary columns: what is not
+                // set keeps its value (the pin's upsert and UPDATE).
+                Put::Rowid(..) | Put::Fresh(_) | Put::Aux(..) => {
+                    let old = btree::seek_rowid(&mut self.conn.pager, root, k).await?;
+                    let mut vals = match &old {
+                        Some(p) => {
+                            crate::record::decode_record::<S::Error>(p.as_slice(), 2 + sh.naux)?
+                        }
+                        None => AVec::new(),
+                    };
+                    while vals.len() < 2 + sh.naux {
+                        vals.push(Value::Null);
+                    }
+                    let vs = vals.as_mut_slice();
+                    match w {
+                        Put::Rowid(_, Some(n)) => vs[1] = Value::Integer(*n),
+                        Put::Aux(_, aux) => {
+                            for (v, a) in vs.iter_mut().skip(2).zip(aux.iter()) {
+                                *v = a.as_value();
+                            }
+                        }
+                        _ => {}
+                    }
+                    self.rt_put(root, k, vs).await?;
+                    continue;
+                }
+            };
+            self.rt_put(root, k, vals).await?;
         }
         st.absorb(&writes);
         // The shadow rows' own changes count in `total_changes()`

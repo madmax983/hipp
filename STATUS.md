@@ -45,6 +45,80 @@ at all.
 - Of #67, update and commit hooks, the backup API, incremental blob I/O and
   sessions remain.
 
+### Parity: the file itself, byte for byte (2026-12-22, ADR 0011)
+
+**Built.** The same statements give the file the pin writes. The write side
+of the B-tree is a port of `btree.c` (`btree/node.rs`, `btree/balance.rs`,
+`btree/edit.rs`), which replaces the fitted split distributions of v0.14 and
+v0.15, the table-leaf fast path and #9's separate in-place index insert.
+Page allocation follows `allocateBtreePage` (which free leaf is taken, and
+that a page freed and not reused is not written). Around it, each statement
+touches the trees in the pin's order:
+
+- CREATE TABLE / VIEW / VIRTUAL TABLE put a placeholder row in the schema
+  and fill it in after the automatic indexes; DROP deletes trigger rows
+  first and trees largest root first; each virtual-table shadow table moves
+  the schema cookie.
+- CREATE INDEX, REINDEX, VACUUM and CREATE TABLE AS load sorted
+  (`btree/load.rs`), REINDEX in the schema hash's order, VACUUM table by
+  table with views and triggers last.
+- `INSERT INTO d SELECT * FROM s` between tables of one shape is the pin's
+  `xferOptimization` (`session/xfer.rs`). This fixed a wrong answer: the
+  copied rows' rowids.
+- DELETE without a WHERE clears trees whole; with one it runs in one pass
+  where the pin does, in the walked index's order, that index's entry last.
+- REPLACE overwrites the row at the new row's key, unless foreign keys or
+  DELETE triggers need it deleted; UPDATE of WITHOUT ROWID rows replaces in
+  place. A WITHOUT ROWID row is written in its key's turn among the
+  table's indexes, newest first (`btree::store_in_turn`).
+- ALTER TABLE rewrites the schema rows the pin rewrites, in its two passes.
+- A new root in an auto-vacuum file keeps the page's old bytes, and the
+  pointer maps keep the entries of pages the file lost.
+- The R*Tree's shadow rows are written one statement at a time
+  (`rtree::Put`), not collected and sorted.
+
+**Evidence.** `tests/file_layout_v17.rs` compares whole files with the live
+3.54.1 pin (built from its GitHub tag with `xtask`'s defines) for 59
+statement scripts at page sizes 512, 1024 and 4096 (12 of them in
+auto-vacuum files) and 36 random insert / update / delete histories. It also
+edits 400 damaged files six ways each without a panic. The five
+`#[ignore]`d distribution tests of `insert_balance_v15.rs` pass and run.
+Unit tests: the page editor against a plain list of cells (20,000 edits),
+corrupt headers and freeblock chains, the bounded sorter at any budget.
+`cargo test --workspace` against the pin: all green. Before this work all 60
+of the audit's multi-page files differed, 10 in page count.
+
+**Speed** (release `hipp` shell, file database, best of 3, ms):
+
+| workload | before | after |
+|---|---|---|
+| append 200k rows | 1373 | 754 |
+| insert 60k rows, random rowids | 1360 | 326 |
+| insert 60k rows, 2 indexes | 1320 | 686 |
+| 200k rows, then build 2 indexes | 4326 | 1942 |
+| insert 60k, delete two thirds | 4374 | 724 |
+| insert 60k, grow every row | 2427 | 325 |
+| insert 200k, delete all | 3694 | 756 |
+
+**Size.** tiny -140 B, full -15,416 B, max -21,904 B, xl -23,488 B.
+
+**Honest gaps.**
+
+- Pages on the freelist can hold other old bytes than the pin's when the
+  page cache is smaller than the statement needs (16 pages by default): the
+  cache spills pages the pin only changes in memory. With
+  `cache_pages(4000)` the scripts above are equal in full. Dropping or
+  emptying a virtual table can leave such a page at any cache size: the pin
+  writes freed pages while a statement journal is open, hipp does not.
+- An auto-vacuum file: CREATE TABLE in a transaction that already changed
+  the page its root displaces leaves the changed bytes in the new root's
+  unused part, where the pin re-reads the page from disk.
+- `INSERT INTO aux.d SELECT * FROM main.s` (two databases) takes the
+  row-by-row path, so its index pages are not packed and its rowids are
+  numbered afresh.
+- tiny keeps the pin's cells on the pin's pages, not its bytes within them.
+- Not compared: WAL file frames, 65536-byte pages, FTS5 beyond small tables.
+
 ### SQLite's C interface: functions (2026-12-24, issue #67, second part)
 
 **Built** (ADR 0013; the engine's half is ADR 0010).

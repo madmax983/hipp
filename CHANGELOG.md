@@ -5,6 +5,30 @@ All notable changes to hipp. Versions follow the milestones in
 
 ## Unreleased (0.17)
 
+### hipp writes the same file as SQLite, byte for byte (ADR 0011)
+
+- The same statements now give the same database file: every row on the
+  same page at the same offset, the same page numbers and freelist, and the
+  same bytes in the parts of a page nothing uses. Before, files held the
+  same rows, but multi-page files differed in bytes and sometimes in page
+  count. This covers tables, indexes, WITHOUT ROWID tables, `CREATE INDEX`,
+  `REINDEX`, `VACUUM`, `ALTER TABLE`, `ANALYZE`, auto-vacuum files, R*Tree
+  and FTS5 shadow tables.
+- One difference is left: pages on the freelist may hold other old bytes,
+  because hipp's default page cache is much smaller than SQLite's. Nothing
+  reads them. A larger `Config::cache_pages` removes it.
+- **Fixed, wrong rowids:** `INSERT INTO d SELECT * FROM s` between tables of
+  the same shape keeps the rowids of `s` when `d` is empty, has an index and
+  has no INTEGER PRIMARY KEY, as SQLite does. hipp numbered the rows from 1.
+- `ANALYZE` also clears stale rows from the `sqlite_stat3` and
+  `sqlite_stat4` tables another build left in the file, as SQLite does.
+- `CREATE INDEX`, `REINDEX` and `VACUUM` sort an index's entries and pack
+  its pages, so a new index is smaller.
+- Bulk writes are faster: 1.8 to 2.2 times for appends and index builds, 4
+  times for random inserts, 5 to 7 times for bulk deletes and updates.
+- Every profile is smaller: `full` by 15 KB, `max` by 21 KB and `xl` by
+  23 KB.
+
 ### Custom SQL functions from C (issue #67, ADR 0013)
 
 - `hipp-capi`: `sqlite3_create_function()`, `_v2()` and `16()`,

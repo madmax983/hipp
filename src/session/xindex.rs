@@ -2111,12 +2111,27 @@ impl<S: Storage> Connection<S> {
 }
 
 impl<S: Storage> Connection<S> {
+    /// Whether a DELETE from `t` runs triggers or foreign-key work,
+    /// which make it collect its rows first (the pin's `bComplex`).
+    pub(super) fn delete_programs(&self, arena: &Arena, t: &crate::schema::TableDef) -> bool {
+        #[cfg(feature = "triggers")]
+        {
+            let (ca, ev) = (&self.catalog_arena, crate::sql::ast::TrigEvent::Delete);
+            let n = handle_bytes(ca, t.name);
+            if self.catalog.triggers_on(ca, n).any(|tr| tr.event == ev)
+                || super::trigger::foreign_fires(self, n, ev)
+            {
+                return true;
+            }
+        }
+        self.fk_required(arena, t, None)
+    }
+
     /// Whether a DELETE (`update` None) or UPDATE of `t` checks
     /// foreign keys, as the pin's `sqlite3FkRequired` decides
     /// (v0.16, `explain`): `PRAGMA foreign_keys` is on and a key
     /// refers to or from the table — for an UPDATE, one whose
     /// columns the SET changes.
-    #[cfg(feature = "explain")]
     pub(super) fn fk_required(
         &self,
         arena: &Arena,

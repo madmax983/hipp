@@ -868,6 +868,26 @@ async fn alter(db: &mut Db) {
     .await;
     check(db, "SELECT id, what FROM ticket", &["1|a", "3|c"]).await;
     check(db, "SELECT name, seq FROM sqlite_sequence", &["ticket|3"]).await;
+    // A whole-table copy into an empty indexed table keeps the rowids.
+    exec_all(
+        db,
+        &[
+            "CREATE TABLE src (a, b)",
+            "CREATE INDEX src_b ON src(b)",
+            "INSERT INTO src VALUES ('x', 1), ('y', 2), ('z', 3)",
+            "DELETE FROM src WHERE a = 'x'",
+            "CREATE TABLE dst (a, b)",
+            "CREATE INDEX dst_b ON dst(b)",
+            "INSERT INTO dst SELECT * FROM src",
+        ],
+    )
+    .await;
+    check(
+        db,
+        "SELECT rowid, a FROM dst ORDER BY rowid",
+        &["2|y", "3|z"],
+    )
+    .await;
 }
 
 async fn temp(db: &mut Db) {

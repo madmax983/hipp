@@ -621,6 +621,27 @@ other journal modes and `locking_mode` come with the `journal_modes` leaf
 `Config::vacuum_into` (a file under `std`). `REINDEX` rebuilds indexes, and
 `ANALYZE` writes `sqlite_stat1`.
 
+The file these statements leave is the file SQLite would leave, byte for
+byte. Only pages on the freelist may hold other old bytes, which nothing
+reads (a larger `Config::cache_pages` makes those match too).
+
+`INSERT INTO d SELECT * FROM s`, with both tables of the same shape, copies
+the rows as they are. If `d` was empty, has an index and has no INTEGER
+PRIMARY KEY, its rows keep the rowids they had in `s`:
+
+```text
+sqlite> CREATE TABLE src (a, b)
+sqlite> CREATE INDEX src_b ON src(b)
+sqlite> INSERT INTO src VALUES ('x', 1), ('y', 2), ('z', 3)
+sqlite> DELETE FROM src WHERE a = 'x'
+sqlite> CREATE TABLE dst (a, b)
+sqlite> CREATE INDEX dst_b ON dst(b)
+sqlite> INSERT INTO dst SELECT * FROM src
+sqlite> SELECT rowid, a FROM dst ORDER BY rowid
+2|y
+3|z
+```
+
 ## ALTER TABLE and AUTOINCREMENT
 
 ```sql

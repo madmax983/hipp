@@ -331,23 +331,32 @@ pub async fn derive<S: Storage>(pager: &mut Pager<S>) -> Result<Map, S::Error> {
         return corrupt(1);
     }
     let pend = pending_page(ps);
+    // (Not `largest_root`: every level of awaiting here counts towards
+    // the layout depth of a caller's task.)
+    let i = pager.load(1).await?;
+    let top = be_u32(pager.frame_data(i), 52);
     for p in 2..=n {
         if map.get(p).0 == 0 && p != pend && !is_ptrmap(usable, ps, p) {
-            return corrupt(p);
+            // A new table's root whose schema row is still to come: its
+            // automatic indexes take their roots first.
+            if p > top {
+                return corrupt(p);
+            }
+            map.put(p, PTRMAP_ROOTPAGE, 0);
         }
     }
     Ok(map)
 }
 
-/// Write `map` into the pointer-map pages (entries for pages past
-/// the end are left as they are, as on the pin). Only pages whose
-/// bytes change are written.
-pub async fn write_map<S: Storage>(pager: &mut Pager<S>, map: &Map) -> Result<(), S::Error> {
-    let n = pager.page_count();
+/// Write `map`'s entries for pages up to `n` into the pointer-map
+/// pages the file still has: a file just cut short keeps the entries of
+/// the pages it lost, as on the pin. Only pages whose bytes change are
+/// written.
+async fn write_map<S: Storage>(pager: &mut Pager<S>, map: &Map, n: u32) -> Result<(), S::Error> {
     let (usable, ps) = (pager.usable(), pager.page_size());
     let per = usable / 5 + 1;
     let mut pm = 2u32;
-    while pm <= n {
+    while pm <= n.min(pager.page_count()) {
         let p = ptrmap_pageno(usable, ps, pm);
         let mut want = page_copy(pager, p).await?;
         let mut q = p + 1;
@@ -386,7 +395,10 @@ pub async fn refresh_map<S: Storage>(pager: &mut Pager<S>) -> Result<(), S::Erro
         return Ok(());
     }
     match derive(pager).await {
-        Ok(map) => write_map(pager, &map).await,
+        Ok(map) => {
+            let n = pager.page_count();
+            write_map(pager, &map, n).await
+        }
         Err(_) => Ok(()),
     }
 }
@@ -741,9 +753,9 @@ async fn incr_vacuum_step<S: Storage>(
 pub async fn pre_commit<S: Storage>(pager: &mut Pager<S>) -> Result<(), S::Error> {
     ensure_header(pager).await?;
     let mut map = derive(pager).await?;
+    let orig = pager.page_count();
     if pager.header().auto_vacuum == 1 {
         let (usable, ps) = (pager.usable(), pager.page_size());
-        let orig = pager.page_count();
         if is_ptrmap(usable, ps, orig) || orig == pending_page(ps) {
             return corrupt(orig);
         }
@@ -766,7 +778,7 @@ pub async fn pre_commit<S: Storage>(pager: &mut Pager<S>) -> Result<(), S::Error
             h.page_count = fin;
         }
     }
-    write_map(pager, &map).await
+    write_map(pager, &map, orig).await
 }
 
 /// `PRAGMA incremental_vacuum(limit)`: up to `limit` steps of the
@@ -780,6 +792,7 @@ pub async fn incremental<S: Storage>(pager: &mut Pager<S>, limit: u32) -> Result
     pager.begin_write().await?;
     let mut map = derive(pager).await?;
     let (usable, ps) = (pager.usable(), pager.page_size());
+    let held = pager.page_count();
     let mut steps = 0;
     while steps < limit {
         let orig = pager.page_count();
@@ -799,17 +812,18 @@ pub async fn incremental<S: Storage>(pager: &mut Pager<S>, limit: u32) -> Result
         }
         steps += 1;
     }
+    write_map(pager, &map, held).await?;
     Ok(steps)
 }
 
 /// A new table's or index's root page (the pin's `btreeCreateTable`):
 /// in an auto-vacuum file the page after the largest root (skipping
 /// pointer-map pages and the lock-byte page), the page there moved
-/// out of the way; elsewhere any page. The page is zeroed and
-/// writable.
+/// out of the way; elsewhere any page. The page is writable and holds
+/// whatever it held.
 pub async fn alloc_root<S: Storage>(pager: &mut Pager<S>) -> Result<u32, S::Error> {
     if !pager.autovac() {
-        let (p, _) = pager.alloc_page().await?;
+        let (p, _) = pager.alloc_page(1).await?;
         return Ok(p);
     }
     pager.begin_write().await?;
@@ -831,104 +845,9 @@ pub async fn alloc_root<S: Storage>(pager: &mut Pager<S>) -> Result<u32, S::Erro
         }
         relocate(pager, &mut map, root, ty, parent, mv).await?;
     }
-    let idx = pager.dirty_page(root).await?;
-    pager.frame_data_mut(idx).fill(0);
+    pager.dirty_page(root).await?;
     set_largest_root(pager, root).await?;
     Ok(root)
-}
-
-/// Free every page of the tree rooted at `root` but the root, in the
-/// pin's order (`clearDatabasePage`: each cell's subtree, then its
-/// overflow chain, then the right subtree, then the page).
-async fn clear_tree<S: Storage>(pager: &mut Pager<S>, root: u32) -> Result<(), S::Error> {
-    let usable = pager.usable() as usize;
-    // Post-order without recursion: (page, next cell to visit).
-    let mut order: AVec<u32> = AVec::new();
-    let mut stack: AVec<(u32, AVec<u8>, usize)> = AVec::new();
-    let d = page_copy(pager, root).await?;
-    stack.push((root, d, 0));
-    let limit = pager.page_count() as usize;
-    while let Some((page, d, i)) = stack.pop() {
-        // Deeper than any B-tree the format allows: a cycle.
-        if stack.len() > 64 {
-            return corrupt(root);
-        }
-        let pcs = page_cells::<S::Error>(d.as_slice(), page)?;
-        let interior = pcs.kind == KIND_INTERIOR_TABLE || pcs.kind == KIND_INTERIOR_INDEX;
-        let ncell = pcs.cells.len();
-        if i < ncell {
-            let pc = pcs.cells.as_slice()[i];
-            let c =
-                cell_at(d.as_slice(), pc, pcs.kind, usable).ok_or(Error::CorruptPage { page })?;
-            if interior {
-                // Visit the child first, then come back for this
-                // cell's overflow (marked by i + ncell + 1).
-                let child = c.child;
-                stack.push((page, d, i + ncell + 1));
-                let cd = page_copy(pager, child).await?;
-                stack.push((child, cd, 0));
-            } else {
-                push_chain(pager, &c, pc, d.as_slice(), &mut order, limit).await?;
-                stack.push((page, d, i + 1));
-            }
-        } else if i > ncell && i <= 2 * ncell {
-            // Back from cell (i - ncell - 1)'s subtree.
-            let ci = i - ncell - 1;
-            let pc = pcs.cells.as_slice()[ci];
-            let c =
-                cell_at(d.as_slice(), pc, pcs.kind, usable).ok_or(Error::CorruptPage { page })?;
-            push_chain(pager, &c, pc, d.as_slice(), &mut order, limit).await?;
-            let nxt = if ci + 1 < ncell { ci + 1 } else { ncell };
-            stack.push((page, d, nxt));
-        } else if i == ncell && interior {
-            let right = be_u32(d.as_slice(), pcs.hdr + 8);
-            stack.push((page, d, 2 * ncell + 1));
-            let rd = page_copy(pager, right).await?;
-            stack.push((right, rd, 0));
-        } else {
-            if page != root {
-                order.push(page);
-            }
-        }
-        if order.len() > limit {
-            return corrupt(root);
-        }
-    }
-    for &p in order.iter() {
-        pager.free_page(p).await?;
-    }
-    Ok(())
-}
-
-/// Append a cell's overflow chain to `order`.
-async fn push_chain<S: Storage>(
-    pager: &mut Pager<S>,
-    c: &Cell,
-    pc: usize,
-    d: &[u8],
-    order: &mut AVec<u32>,
-    limit: usize,
-) -> Result<(), S::Error> {
-    let Some(at) = ovfl_ptr_at(c, pc) else {
-        return Ok(());
-    };
-    if at + 4 > d.len() {
-        return Err(Error::CorruptPage { page: 0 });
-    }
-    let usable = pager.usable() as u64;
-    let mut n = (c.payload - c.local as u64).div_ceil(usable - 4);
-    let mut p = be_u32(d, at);
-    while n > 0 {
-        n -= 1;
-        if p < 2 || p > pager.page_count() || order.len() > limit {
-            return Err(Error::CorruptPage { page: p });
-        }
-        order.push(p);
-        if n > 0 {
-            p = be_u32(page_copy(pager, p).await?.as_slice(), 0);
-        }
-    }
-    Ok(())
 }
 
 /// Drop the tree rooted at `root` (the pin's `btreeDropTable`): its
@@ -937,9 +856,8 @@ async fn push_chain<S: Storage>(
 /// page (0: none) — the caller points `sqlite_schema` at `root`
 /// instead. Roots are dropped largest first, so none of them moves.
 pub async fn drop_tree<S: Storage>(pager: &mut Pager<S>, root: u32) -> Result<u32, S::Error> {
-    clear_tree(pager, root).await?;
+    btree::clear_tree(pager, root, !pager.autovac()).await?;
     if !pager.autovac() {
-        pager.free_page(root).await?;
         return Ok(0);
     }
     let (usable, ps) = (pager.usable(), pager.page_size());
@@ -999,8 +917,7 @@ pub async fn schema_set_root<S: Storage>(
     let Some((rowid, rec)) = hit else {
         return corrupt(1);
     };
-    btree::btree_delete(pager, 1, rowid).await?;
-    btree::btree_insert(pager, 1, rowid, rec.as_slice()).await
+    btree::btree_replace(pager, 1, rowid, rec.as_slice()).await
 }
 
 /// Make an empty database an auto-vacuum one (`PRAGMA auto_vacuum =

@@ -1634,16 +1634,20 @@ impl<S: Storage> Connection<S> {
     }
 
     /// The indexes of table `t` in the pin's `pIndex` list order
-    /// (newest first).
-    fn table_indexes<'x>(&'x self, t: &'x [u8]) -> AVec<&'x crate::schema::IndexDef> {
+    /// (newest first, those of an ON CONFLICT REPLACE constraint last).
+    pub(super) fn table_indexes<'x>(&'x self, t: &'x [u8]) -> AVec<&'x crate::schema::IndexDef> {
         let ca = &self.catalog_arena;
         let mut v: AVec<&crate::schema::IndexDef> = AVec::new();
         for i in self.catalog.indexes_for(ca, t) {
             v.push(i);
         }
         let mut out = AVec::new();
-        for i in v.iter().rev() {
-            out.push(*i);
+        for last in [false, true] {
+            for i in v.iter().rev() {
+                if (i.conflict == Some(crate::sql::ConflictAction::Replace)) == last {
+                    out.push(*i);
+                }
+            }
         }
         out
     }

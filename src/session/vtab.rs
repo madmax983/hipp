@@ -1416,8 +1416,7 @@ impl<S: Storage> Statement<'_, S> {
                 ],
                 &mut rec,
             );
-            btree::btree_delete(&mut self.conn.pager, 1, *rowid).await?;
-            btree::btree_insert(&mut self.conn.pager, 1, *rowid, rec.as_slice()).await?;
+            btree::btree_replace(&mut self.conn.pager, 1, *rowid, rec.as_slice()).await?;
         }
         self.conn.pager.bump_schema_cookie();
         if !self.conn.explicit_txn {
@@ -1514,10 +1513,7 @@ impl<S: Storage> Statement<'_, S> {
             }
             return Ok(());
         }
-        let pages = btree::collect_table_pages(&mut self.conn.pager, root).await?;
-        for p in pages.iter() {
-            self.conn.pager.free_page(*p).await?;
-        }
+        btree::clear_tree(&mut self.conn.pager, root, true).await?;
         Ok(())
     }
 

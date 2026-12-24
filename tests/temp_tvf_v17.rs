@@ -132,8 +132,8 @@ fn oracle_run(path: &std::path::Path, stmts: &[String]) -> (Vec<String>, Vec<usi
 /// Run `stmts` on twin fresh files; rows, failing statements and the
 /// final files (the pin's dump and integrity check) must agree.
 fn same(tag: &str, stmts: &[String]) {
-    let h = common::temp_db(&format!("v17tt-{tag}-h"));
-    let o = common::temp_db(&format!("v17tt-{tag}-o"));
+    let h = common::temp_db(&format!("v17tvf-{tag}-h"));
+    let o = common::temp_db(&format!("v17tvf-{tag}-o"));
     let (hl, he) = hipp_run(&h, stmts);
     let (ol, oe) = oracle_run(&o, stmts);
     let script = stmts.join(";\n");
@@ -315,7 +315,7 @@ fn pragma_functions_with_temp_tables() {
 /// pragma function).
 #[test]
 fn refusals_stay_refusals() {
-    let p = common::temp_db("v17tt-refused");
+    let p = common::temp_db("v17tvf-refused");
     common::cli(&p, "CREATE TABLE m(a); INSERT INTO m VALUES (1);");
     block_on(async {
         let mut db = open(&p).await;

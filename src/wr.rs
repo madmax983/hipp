@@ -332,6 +332,15 @@ impl WrState {
         self.index_slot(root, key, i + 1);
     }
 
+    /// Every row of table `root` is gone.
+    pub fn kill_all(&mut self, root: u32) {
+        for h in self.handles.as_mut_slice() {
+            if h.root == root {
+                h.alive = false;
+            }
+        }
+    }
+
     fn kill(&mut self, h: i64) {
         if let Some(x) = usize::try_from(h)
             .ok()
@@ -624,46 +633,49 @@ pub async fn seek<S: Storage>(
     Ok(Some(out))
 }
 
-/// `btree_insert` on a WITHOUT ROWID table: the row handle `h`
-/// names becomes `payload` (its old entry, and any entry already at
-/// the new key, leave the tree first).
-pub async fn put<S: Storage>(
+fn table<S: Storage>(pager: &Pager<S>, t: usize) -> Result<WrTable, S::Error> {
+    let tb = pager.wr.tables.as_slice().get(t);
+    Ok(tb.ok_or(Error::CorruptRecord)?.clone())
+}
+
+/// The first half of storing `payload` as the row the handle `h` names:
+/// `h` takes the row's key, so its index entries can be written, and the
+/// row's old entry leaves the tree when that changes the key.
+pub async fn claim<S: Storage>(
     pager: &mut Pager<S>,
     t: usize,
     h: i64,
     payload: &[u8],
 ) -> Result<(), S::Error> {
-    let tb = pager
-        .wr
-        .tables
-        .as_slice()
-        .get(t)
-        .ok_or(Error::CorruptRecord)?
-        .clone();
-    let (disk, key) = to_disk::<S::Error>(&tb, payload)?;
+    let tb = table(pager, t)?;
+    let (_, key) = to_disk::<S::Error>(&tb, payload)?;
+    let k = canon(key.as_slice());
     if let Some(old) = pager.wr.key_values::<S::Error>(tb.root, h, true)?
+        && canon(old.as_slice()).as_slice() != k.as_slice()
         && let Some(e) = find_entry(pager, &tb, old.as_slice()).await?
     {
         let b = entry_bytes(&e);
         crate::btree::index_delete_core(pager, tb.root, b.as_slice(), tb.orders.as_slice()).await?;
     }
-    if let Some(e) = find_entry(pager, &tb, key.as_slice()).await? {
-        let k = canon(
-            e.values
-                .as_slice()
-                .get(..tb.npk)
-                .ok_or(Error::CorruptRecord)?,
-        );
-        if let Some(other) = pager.wr.find(tb.root, k.as_slice()) {
-            pager.wr.kill(other as i64);
-        }
-        let b = entry_bytes(&e);
-        crate::btree::index_delete_core(pager, tb.root, b.as_slice(), tb.orders.as_slice()).await?;
+    if let Some(other) = pager.wr.find(tb.root, k.as_slice())
+        && other as i64 != h
+    {
+        pager.wr.kill(other as i64);
     }
-    crate::btree::index_insert_core(pager, tb.root, disk.as_slice(), tb.orders.as_slice()).await?;
-    let k = canon(key.as_slice());
     pager.wr.bind(tb.root, h, k.as_slice());
     Ok(())
+}
+
+/// The second half: the entry goes in, in place of any at its key.
+pub async fn put<S: Storage>(
+    pager: &mut Pager<S>,
+    t: usize,
+    payload: &[u8],
+) -> Result<(), S::Error> {
+    let tb = table(pager, t)?;
+    let (disk, _) = to_disk::<S::Error>(&tb, payload)?;
+    let (rec, orders) = (disk.as_slice(), tb.orders.as_slice());
+    crate::btree::index_put(pager, tb.root, rec, orders, Some(tb.npk), false).await
 }
 
 /// `btree_delete` on a WITHOUT ROWID table.
@@ -932,8 +944,8 @@ pub async fn drop_field<S: Storage>(
         }
         let mut out = AVec::new();
         crate::record::encode_record_plain(keep.as_slice(), &mut out);
-        crate::btree::index_delete_core(pager, tb.root, r.as_slice(), tb.orders.as_slice()).await?;
-        crate::btree::index_insert_core(pager, tb.root, out.as_slice(), tb.orders.as_slice())
+        let orders = tb.orders.as_slice();
+        crate::btree::index_put(pager, tb.root, out.as_slice(), orders, Some(tb.npk), false)
             .await?;
     }
     Ok(())

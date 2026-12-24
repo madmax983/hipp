@@ -1375,26 +1375,46 @@ impl<'c, S: Storage> Statement<'c, S> {
                 changed.push((i, name, tbl, Some(new_sql.unwrap_or_else(|| copy_vec(sql)))));
             }
         }
-        // Phase 2: write the changed rows in place.
-        for (i, name, tbl, sql) in changed.iter() {
-            let row = &rows.as_slice()[*i];
-            let sql = match sql {
-                Some(s) => Some(s.as_slice()),
-                None => row.sql.as_ref().map(|s| s.as_slice()),
-            };
-            let mut vals: AVec<Value<'_>> = AVec::new();
-            vals.push(Value::Text(row.ty.as_slice()));
-            vals.push(Value::Text(name.as_slice()));
-            vals.push(Value::Text(tbl.as_slice()));
-            vals.push(Value::Integer(row.root));
-            vals.push(match sql {
-                Some(s) => Value::Text(s),
-                None => Value::Null,
-            });
-            let mut rec = AVec::new();
-            encode_record(vals.as_slice(), &mut rec);
-            btree::btree_delete(&mut self.conn.pager, 1, row.rowid).await?;
-            btree::btree_insert(&mut self.conn.pager, 1, row.rowid, rec.as_slice()).await?;
+        // Phase 2: write the rows in place, by the UPDATEs the pin runs.
+        // RENAME COLUMN is one over every row that may name the column,
+        // changed or not, and its records hold 0 and 1 as plain integers
+        // (its program writes the TEMP schema too, whose file format is
+        // the old one). RENAME sets the texts first, then the names.
+        let col = matches!(&op, AlterOp::RenameCol { .. });
+        let passes: &[bool] = match &op {
+            AlterOp::Rename { .. } => &[false, true],
+            _ => &[true],
+        };
+        for named in passes {
+            for (i, row) in rows.iter().enumerate() {
+                let new = changed.iter().find(|c| c.0 == i);
+                let own = row.name.as_slice().get(..7);
+                let all = col
+                    && !own.is_some_and(|n| eq_ci(n, b"sqlite_"))
+                    && (!eq_ci(row.ty.as_slice(), b"index") || eq_ci(row.tbl.as_slice(), tn));
+                let (name, tbl, sql) = match new {
+                    Some((_, name, tbl, sql)) if *named => (name, tbl, sql),
+                    Some((_, _, _, sql)) => (&row.name, &row.tbl, sql),
+                    None if all => (&row.name, &row.tbl, &row.sql),
+                    None => continue,
+                };
+                let vals = [
+                    Value::Text(row.ty.as_slice()),
+                    Value::Text(name.as_slice()),
+                    Value::Text(tbl.as_slice()),
+                    Value::Integer(row.root),
+                    sql.as_ref()
+                        .or(row.sql.as_ref())
+                        .map_or(Value::Null, |s| Value::Text(s.as_slice())),
+                ];
+                let mut rec = AVec::new();
+                if col {
+                    crate::record::encode_record_plain(&vals, &mut rec);
+                } else {
+                    encode_record(&vals, &mut rec);
+                }
+                btree::btree_replace(&mut self.conn.pager, 1, row.rowid, rec.as_slice()).await?;
+            }
         }
         // The AUTOINCREMENT counter follows the table's name.
         if let AlterOp::Rename { new } = &op
@@ -1424,8 +1444,7 @@ impl<'c, S: Storage> Statement<'c, S> {
                 vals.push(seq.as_value());
                 let mut rec = AVec::new();
                 encode_record(vals.as_slice(), &mut rec);
-                btree::btree_delete(&mut self.conn.pager, sroot, *rowid).await?;
-                btree::btree_insert(&mut self.conn.pager, sroot, *rowid, rec.as_slice()).await?;
+                btree::btree_replace(&mut self.conn.pager, sroot, *rowid, rec.as_slice()).await?;
             }
         }
         self.conn.pager.bump_schema_cookie();
@@ -1627,8 +1646,7 @@ impl<'c, S: Storage> Statement<'c, S> {
             }
             let mut rec = AVec::new();
             crate::record::encode_record_plain(refs.as_slice(), &mut rec);
-            btree::btree_delete(&mut self.conn.pager, root, rowid).await?;
-            btree::btree_insert(&mut self.conn.pager, root, rowid, rec.as_slice()).await?;
+            btree::btree_replace(&mut self.conn.pager, root, rowid, rec.as_slice()).await?;
         }
         Ok(())
     }
