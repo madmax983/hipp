@@ -78,6 +78,8 @@ pub mod func;
 pub mod function;
 #[cfg(feature = "json")]
 pub mod json;
+#[cfg(feature = "json")]
+mod jsub;
 #[cfg(feature = "math")]
 pub mod math;
 pub mod pager;

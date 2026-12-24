@@ -5218,6 +5218,8 @@ impl<'a> Parser<'a> {
             vflat: false,
             #[cfg(feature = "planner")]
             uflat: false,
+            #[cfg(feature = "json")]
+            merged: false,
         });
         s
     }
@@ -5565,6 +5567,8 @@ impl<'a> Parser<'a> {
             vflat: false,
             #[cfg(feature = "planner")]
             uflat: false,
+            #[cfg(feature = "json")]
+            merged: false,
         });
         SelectStmt {
             distinct: false,
@@ -5822,6 +5826,8 @@ impl<'a> Parser<'a> {
                     vflat: false,
                     #[cfg(feature = "planner")]
                     uflat: false,
+                    #[cfg(feature = "json")]
+                    merged: false,
                 }));
             }
         }
@@ -5904,6 +5910,8 @@ impl<'a> Parser<'a> {
             vflat: false,
             #[cfg(feature = "planner")]
             uflat: false,
+            #[cfg(feature = "json")]
+            merged: false,
         })
     }
 

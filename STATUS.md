@@ -179,6 +179,62 @@ with the application's functions among them.
 - `RETURNING` on UPDATE / DELETE and UPSERT are refused, as in the pin,
   but as `Unsupported`, without the pin's message.
 
+### Parity: JSON subtype, hidden columns, RIGHT JOIN (2026-12-22)
+
+**Built.** The group "JSON" of the 2026-12-22 gap audit.
+- *Subtype* (ungated wrong answers; `src/jsub.rs`). The pin keeps a
+  subtype on a register, so a value copied keeps it and a value stored
+  loses it. Under a function that reads subtypes, the result of a min() /
+  max() or scalar subquery is computed as `Op::Mark` (a byte saying
+  whether it has the subtype) and read through `Op::Unmark`. A scalar
+  subquery loses it when the last arm's expression can return one
+  (`sqlite3ExprCanReturnSubtype`) or when it sorts. A FROM subquery's
+  column keeps it when the pin flattens the subquery
+  (`FromSource::merged`, from `cte::flattens`) and the column is a
+  `json_each` value; any other expression loses it (`OP_ClrSubtype`),
+  also where hipp's own flattener splices the expression in
+  (`jsub::hide`: `SELECT json_array(v) FROM (SELECT json(a) v FROM t)`
+  kept it). A GROUP BY that sorts and a window's table lose it.
+- *Hidden columns* (new `xl` leaf `json_constraints`,
+  `json_tvf::plan_json_cons`; the pin's `jsonEachBestIndex`): the last
+  `=` / IN term on `json` and on `root` in WHERE, an inner join's ON or
+  the source's own ON becomes the call's argument and leaves the clause.
+  The IN extraction and its values are shared with the virtual tables'.
+  Without the leaf a clause that reads such a column is refused.
+- *RIGHT / FULL JOIN* of a call that reads the table before it: the pin's
+  loop for unmatched rows has no JSON argument, so none are added.
+- `subtype(X)`. NATURAL JOIN skips hidden columns.
+
+**Evidence.** `tests/json_parity_v17.rs`: 367 scripts against the live
+3.54.1 pin (built from better-sqlite3 13.2.0's amalgamation and
+`shell.c.in`), most of which failed before. A generator of nested
+subqueries, compounds, aggregates and windows over JSON values: 42 of
+15,000 queries differed before its findings were fixed, 20 of 31,000
+after. `examples/max.rs` and `examples/xl.rs` check the documented output.
+
+**Size.** tiny +0, full +8 B (layout), max +4,792 B, xl +6,896 B (under
+`justify_over`). `json_constraints` is an xl leaf because max has 1,324 B
+left under its hard budget.
+
+**Honest gaps.**
+- A virtual generated column whose expression returns JSON (`b AS
+  (json(a))`) keeps its subtype on the pin when read (`json_array(b)` is
+  `[[1]]`), as does a value being inserted, in a CHECK constraint; hipp
+  gives `["[1]"]`.
+- Lost where the pin keeps it: EXCEPT / INTERSECT whose left side is not
+  always JSON (`max(value)`), an ordered compound scalar subquery whose
+  arms have no FROM, and GROUP BY on the rowid of a table inside a
+  flattened subquery.
+- `(SELECT json, value FROM json_each) WHERE json = X` is refused: the pin
+  pushes the term into the subquery. So is a `root` constraint in the ON
+  of a RIGHT / FULL join whose call has its JSON argument.
+- `UPDATE t ... FROM u, json_each WHERE json = u.a` runs; the pin's FROM of
+  several sources hides the column ("no such column").
+- Without `planner` (max), a join whose GROUP BY the pin reads from an
+  index loses the subtype.
+- Found, not fixed here: `GROUP BY` over `A UNION B UNION ALL C` in FROM
+  splits equal groups.
+
 ### SQLite's C interface: functions (2026-12-24, issue #67, second part)
 
 **Built** (ADR 0013; the engine's half is ADR 0010).
@@ -14268,16 +14324,17 @@ patch, validity check, the `json_each` cursor) and its wiring.
   `json_each`'s `value` (`SELECT json_array(v) FROM (SELECT value v
   FROM json_each('[[1]]'))` is `["[1]"]`; the pin flattens the
   subquery and keeps it), nor an aggregate min / max whose argument
-  is only sometimes JSON (`min(json_extract(...))`).
+  is only sometimes JSON (`min(json_extract(...))`). (Closed in v0.17:
+  JSON parity.)
 - A `json_each` value column compares with no collation (it reads
   through the subtype wrapper), where the pin's column has BINARY:
   only a comparison against a NOCASE / RTRIM column differs.
 - `json_each` / `json_tree` without arguments (`FROM json_each WHERE
   json = ...`, the hidden-column constraint form) is refused
-  (`Unsupported`), as are arguments reading a source to the right
+  (`Unsupported`; closed in v0.17: `json_constraints`), as are arguments reading a source to the right
   (the pin reorders the join; closed in v0.17: the `join_order`
   planner runs that source first) and a lateral call on the right of a
-  RIGHT / FULL join; `json_each()` with empty parentheses has no
+  RIGHT / FULL join (closed in v0.17: JSON parity); `json_each()` with empty parentheses has no
   rows, as on the pin.
 - Rows stream on the pin: a statement that fails part-way prints the
   rows before the failure there, none in hipp (both fail). (Closed
@@ -14418,7 +14475,7 @@ lateral dead-slot planning and the compound-subtype rule.
 - A compound scalar subquery with an arm that may return plain text
   (`SELECT json('[1]') UNION ALL SELECT 'x'`) drops the subtype even
   when the JSON arm produced the value (hipp does not track which
-  arm a row came from).
+  arm a row came from). (Closed in v0.17: JSON parity.)
 
 ### Expression indexes, partial indexes and index-aware planning (2026-11-03)
 

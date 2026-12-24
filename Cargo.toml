@@ -33,7 +33,7 @@ default = ["std", "xl"]
 # `max`'s 1 MiB budget (ADR 0003 closed it to leaves that do not
 # fit). Std builds (the CLI, the differential tests) use it; CI
 # ratchets its size separately (budget 1.25 MiB).
-xl = ["max", "fts5_delete", "fts4", "planner", "temp_triggers", "functions"]
+xl = ["max", "fts5_delete", "fts4", "planner", "temp_triggers", "functions", "json_constraints"]
 # Everything (ADR 0002): `full` plus the heavyweight leaves (window
 # functions, triggers, foreign keys, JSON, ...) that do not fit
 # `full`'s 512 KiB embedded budget. Std builds (the CLI, the
@@ -385,6 +385,14 @@ fts4 = ["fts5"]
 # CREATE TEMP TRIGGER is refused (`Unsupported`). Implies `triggers`
 # and `attach`.
 temp_triggers = ["triggers", "attach"]
+# Constraints on the hidden columns of the JSON table-valued functions
+# (v0.17, in `xl` only: `max` has no room for it): `FROM json_each WHERE
+# json = X`, `root = X`, `json IN (...)`, and the same in ON and USING,
+# give the call the arguments it left out, as the pin's
+# `jsonEachBestIndex` does. Without it a WHERE or ON clause that reads a
+# hidden column whose argument was left out is refused (`Unsupported`).
+# Implies `json`.
+json_constraints = ["json"]
 # Application-defined SQL functions (issue #67; ADR 0010: in `xl`), as
 # the pin's sqlite3_create_function_v2 / sqlite3_create_window_function
 # register them -- `Connection::create_scalar_function`,

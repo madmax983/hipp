@@ -709,6 +709,8 @@ impl<S: Storage> Connection<S> {
                         vflat: false,
                         #[cfg(feature = "planner")]
                         uflat: false,
+                        #[cfg(feature = "json")]
+                        merged: false,
                     });
                     probe.filter = None;
                     probe.group_by = AVec::new();

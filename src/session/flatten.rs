@@ -155,6 +155,18 @@ fn if_null_row(src: usize, x: RExpr, is_col: &dyn Fn(&RExpr) -> bool) -> RExpr {
 /// then given up).
 fn fill_expr(e: &mut RExpr, xs: &[RExpr], nested: bool) -> bool {
     let f = |x: &mut RExpr| fill_expr(x, xs, nested);
+    #[cfg(all(feature = "json", feature = "functions"))]
+    let user = matches!(e, RExpr::Scalar(crate::query::ScalarFn::User(_), _));
+    #[cfg(all(feature = "json", not(feature = "functions")))]
+    let user = false;
+    #[cfg(feature = "json")]
+    let json = user
+        || matches!(e, RExpr::Scalar(crate::query::ScalarFn::Json(j), _)
+        if j.op.reads_subtype()
+            || matches!(
+                j.op,
+                crate::json::Op::Frag | crate::json::Op::ObjFrag | crate::json::Op::Mark
+            ));
     match e {
         RExpr::Column(slot, ..) => {
             if let Some(c) = slot.checked_sub(SENT) {
@@ -189,6 +201,19 @@ fn fill_expr(e: &mut RExpr, xs: &[RExpr], nested: bool) -> bool {
                 && whens.as_mut_slice().iter_mut().all(|(w, t)| f(w) && f(t))
         }
         RExpr::Scalar(_, args) | RExpr::Agg { args, .. } | RExpr::Win(_, args) => {
+            // (A JSON function sees no subtype of the subquery's
+            // expressions: the pin's `OP_ClrSubtype`.)
+            #[cfg(feature = "json")]
+            if json {
+                for a in args.as_mut_slice() {
+                    crate::jsub::hide(a, &|x| match x {
+                        RExpr::Column(slot, ..) => {
+                            slot.checked_sub(SENT).and_then(|c| xs.get(c)).cloned()
+                        }
+                        _ => None,
+                    });
+                }
+            }
             args.as_mut_slice().iter_mut().all(f)
         }
     }

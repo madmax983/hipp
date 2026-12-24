@@ -690,59 +690,7 @@ impl<S: Storage> Connection<S> {
                         RExpr::InList(..) | RExpr::InSub(..) | RExpr::Binary(BinOp::Or, ..)
                             if in_loops =>
                         {
-                            let mut items = AVec::new();
-                            let mut col = None;
-                            let rhs = match t {
-                                RExpr::InList(x, l, false, f) => {
-                                    col = col_of(x);
-                                    RExpr::InList(
-                                        Box::new(RExpr::Literal(OwnedValue::Null)),
-                                        l.clone(),
-                                        false,
-                                        *f,
-                                    )
-                                }
-                                RExpr::InSub(x, p, false) => {
-                                    col = col_of(x);
-                                    RExpr::InSub(
-                                        Box::new(RExpr::Literal(OwnedValue::Null)),
-                                        p.clone(),
-                                        false,
-                                    )
-                                }
-                                _ => {
-                                    let mut stack: AVec<&RExpr> = AVec::new();
-                                    stack.push(t);
-                                    while let Some(e) = stack.pop() {
-                                        match e {
-                                            RExpr::Binary(BinOp::Or, l, r) => {
-                                                stack.push(r);
-                                                stack.push(l);
-                                            }
-                                            RExpr::Binary(BinOp::Eq, l, r) => {
-                                                let (c, v) = match (col_of(l), col_of(r)) {
-                                                    (Some(c), None) => (c, r),
-                                                    (None, Some(c)) => (c, l),
-                                                    _ => return,
-                                                };
-                                                if col.is_some_and(|k| k != c) {
-                                                    return;
-                                                }
-                                                col = Some(c);
-                                                items.push((**v).clone());
-                                            }
-                                            _ => return,
-                                        }
-                                    }
-                                    RExpr::InList(
-                                        Box::new(RExpr::Literal(OwnedValue::Null)),
-                                        items,
-                                        false,
-                                        false,
-                                    )
-                                }
-                            };
-                            if let Some(c) = col
+                            if let Some((c, rhs)) = super::json_tvf::in_constraint(t, &col_of)
                                 && (hidden.as_slice().contains(&(c as usize)) || (docids && c < 0))
                             {
                                 cands.push((
@@ -1780,30 +1728,7 @@ impl<S: Storage> Statement<'_, S> {
             if (vt.in_mask >> k.min(7)) & 1 == 0 || k > 7 {
                 continue;
             }
-            let vals = self.compute_sub_values(e, row).await?;
-            let e2 = crate::query::substitute(e, vals.as_slice(), &mut 0);
-            let RExpr::InList(_, items, _, sub) = &e2 else {
-                return Err(Error::Unsupported);
-            };
-            // (A written one-item list is the pin's `=`: a NULL is
-            // passed.)
-            let one = items.len() == 1 && !sub;
-            let mut vs: AVec<OwnedValue> = AVec::new();
-            for it in items.iter() {
-                // (The argument columns' type `HIDDEN` is NUMERIC
-                // affinity, which the pin's IN index applies.)
-                let v = crate::record::apply_affinity(
-                    crate::query::eval::<S::Error>(it, &Ctx::of(row).with(&self.conn.env))?,
-                    crate::record::Affinity::Numeric,
-                );
-                let cmp =
-                    |a: &OwnedValue| crate::record::compare_values(&a.as_value(), &v.as_value());
-                if (one || v != OwnedValue::Null)
-                    && let Err(at) = vs.as_slice().binary_search_by(cmp)
-                {
-                    vs.insert_at(at, v);
-                }
-            }
+            let vs = self.in_values(e, row).await?;
             if vs.is_empty() {
                 return Ok((AVec::new(), None));
             }

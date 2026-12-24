@@ -23,6 +23,7 @@ xl is [max](max.md) plus the five leaves that do not fit max's 1 MiB
 | `fts5_delete` | FTS5 deletes on `contentless_delete=1` tables (tombstone pages) and `secure-delete` |
 | `fts4` | FTS3 and FTS4 full-text search, with SQLite's shadow tables, plus the `fts4aux` and `fts3tokenize` modules |
 | `temp_triggers` | TEMP triggers on main tables: bodies that write main, TEMP and attached tables, undone together, committed through one super-journal |
+| `json_constraints` | `FROM json_each WHERE json = X`: the JSON table-valued functions take their arguments from constraints on their hidden columns |
 | `functions` | SQL functions the application defines: scalar, aggregate and window ones, in place of a built-in one if it likes, the REGEXP operator, and collating sequences |
 
 **The planner changes speed, never results.** Without it (in full and max)
@@ -420,6 +421,34 @@ whose body writes another database, and `ALTER TABLE` RENAME, RENAME
 COLUMN or DROP COLUMN of a main table that has TEMP triggers (ADD COLUMN
 works). Without `temp_triggers` (in max) any TEMP trigger on a main table
 is refused.
+
+## Hidden columns of `json_each` (`json_constraints`)
+
+`json_each`, `json_tree` and their `jsonb_` forms have two hidden columns,
+`json` and `root`. An equality (or `IN` list) on one of them in WHERE, ON or
+USING gives the call the argument it left out:
+
+```sql
+CREATE TABLE note (id INTEGER PRIMARY KEY, tags TEXT);
+INSERT INTO note (tags) VALUES ('["red","big"]'), ('["blue"]');
+```
+
+```text
+sqlite> SELECT note.id, value FROM note JOIN json_each ON json = tags
+1|red
+1|big
+2|blue
+sqlite> SELECT fullkey, value FROM json_each WHERE json = '{"a":[5,6]}' AND root = '$.a'
+$.a[0]|5
+$.a[1]|6
+```
+
+Without a constraint on `json` there are no rows, as on SQLite. Still
+refused (`Error::Unsupported`), where SQLite answers: a constraint on the
+hidden columns of a FROM subquery or view that shows them (`SELECT value
+FROM (SELECT json, value FROM json_each) WHERE json = X`), and a `root`
+constraint in the ON clause of a RIGHT or FULL join whose call has its JSON
+argument. Without `json_constraints` (in max) all of them are refused.
 
 ## Application-defined functions (`functions`)
 

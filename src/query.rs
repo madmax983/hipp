@@ -654,6 +654,10 @@ pub struct SourceDesc {
     /// object (`json::Op::EachValue`).
     #[cfg(feature = "json")]
     pub json_tvf: u8,
+    /// A FROM subquery's columns that hold `json::Op::Mark` values
+    /// (v0.17, `json`; `jsub::mark_derived`): read through `Unmark`.
+    #[cfg(feature = "json")]
+    pub marked: AVec<usize>,
     /// A virtual table's columns `*` shows (v0.16, `vtab`): the
     /// rest are HIDDEN. 0: all.
     #[cfg(feature = "vtab")]
@@ -787,6 +791,8 @@ impl SourceDesc {
             dbname: AVec::new(),
             #[cfg(feature = "json")]
             json_tvf: 0,
+            #[cfg(feature = "json")]
+            marked: AVec::new(),
             #[cfg(feature = "vtab")]
             vt_visible: 0,
             #[cfg(feature = "fts5")]
@@ -880,6 +886,10 @@ impl SourceDesc {
                 a,
             );
         }
+        #[cfg(feature = "json")]
+        if self.marked.iter().any(|m| *m == ci) {
+            return crate::jsub::wrap(crate::json::Op::Unmark, false, r);
+        }
         // A register reads as `+value`: no comparison affinity.
         if self.registers {
             RExpr::Pos(Box::new(r))
@@ -893,6 +903,25 @@ impl SourceDesc {
         self.columns
             .iter()
             .position(|(c, _)| eq_ci(c.as_slice(), name))
+    }
+
+    /// Whether column `ci` is a table-valued function's or virtual
+    /// table's hidden one, which `*` and NATURAL leave out (v0.16).
+    #[cfg_attr(
+        not(any(feature = "json", feature = "vtab")),
+        allow(unused_variables, clippy::unused_self)
+    )]
+    #[inline]
+    pub fn is_hidden(&self, ci: usize) -> bool {
+        #[cfg(feature = "json")]
+        if self.json_tvf != 0 && ci >= crate::json::TVF_VISIBLE {
+            return true;
+        }
+        #[cfg(feature = "vtab")]
+        if self.vt_visible != 0 && ci >= self.vt_visible {
+            return true;
+        }
+        false
     }
 }
 
@@ -1153,6 +1182,12 @@ pub enum Hint {
 /// so the rows are computed per row of the sources before it.
 #[cfg(any(feature = "json", feature = "vtab"))]
 pub const TVF_LATERAL: u8 = 0x80;
+
+/// `SubSource::tvf` of a JSON table-valued source (v0.17, `json`): its
+/// JSON argument is an IN constraint's values (`json_tvf_in`); shifted
+/// by one, its root argument.
+#[cfg(feature = "json_constraints")]
+pub const TVF_IN: u8 = 0x10;
 
 /// `SubSource::tvf` of a virtual-table source (v0.16, `vtab`).
 #[cfg(feature = "vtab")]
@@ -1527,6 +1562,10 @@ pub fn item_result_affinity(r: &RExpr) -> Option<Affinity> {
         // (v0.16 review fix: `(SELECT (SELECT i FROM c)) = '1'`
         // over INTEGER i was 0).
         RExpr::SubScalar(p) => result_affinity(p),
+        #[cfg(feature = "json")]
+        RExpr::Scalar(ScalarFn::Json(f), a) if f.op.is_wrapper() => {
+            a.as_slice().first().and_then(item_result_affinity)
+        }
         #[cfg(feature = "json")]
         RExpr::Scalar(ScalarFn::Json(f), _) => f.op.each_affinity(),
         _ => None,
@@ -2141,13 +2180,7 @@ pub fn expand_star<E>(
             if qual.is_none() && si > 0 && src.uses(n) {
                 continue;
             }
-            // A table-valued function's hidden columns (v0.16).
-            #[cfg(feature = "json")]
-            if src.json_tvf != 0 && ci >= crate::json::TVF_VISIBLE {
-                continue;
-            }
-            #[cfg(feature = "vtab")]
-            if src.vt_visible != 0 && ci >= src.vt_visible {
+            if src.is_hidden(ci) {
                 continue;
             }
             let joined = qual.is_none()
@@ -3535,10 +3568,13 @@ fn resolve_named<E>(
                 ));
             }
             // (`f(*)` is `f()`, and DISTINCT is ignored.)
-            return Ok(RExpr::Scalar(
-                ScalarFn::User(f),
-                resolve_args::<E>(args, arena, cur, enclosing, planner)?,
-            ));
+            #[cfg_attr(not(feature = "json"), allow(unused_mut))]
+            let mut args = resolve_args::<E>(args, arena, cur, enclosing, planner)?;
+            #[cfg(feature = "json")]
+            for x in args.as_mut_slice() {
+                crate::jsub::carry(x);
+            }
+            return Ok(RExpr::Scalar(ScalarFn::User(f), args));
         }
         #[cfg(feature = "window")]
         let was = cur.win.ok.replace(false);
@@ -3663,6 +3699,9 @@ pub(crate) fn json_agg_args(
     let mut out: AVec<RExpr> = AVec::new();
     if distinct && !a.object {
         out.extend_from_slice(own.as_slice());
+    }
+    for x in own.as_mut_slice() {
+        crate::jsub::carry(x);
     }
     out.push(RExpr::Scalar(ScalarFn::Json(a.frag_fn()), own));
     let k = out.len();
@@ -3906,6 +3945,12 @@ fn resolve_call_body<E>(
             0.9375
         };
         rargs.push(RExpr::Literal(OwnedValue::Real(p)));
+    }
+    #[cfg(feature = "json")]
+    if matches!(f, ScalarFn::Json(j) if j.op.reads_subtype()) {
+        for x in rargs.as_mut_slice() {
+            crate::jsub::carry(x);
+        }
     }
     Ok(RExpr::Scalar(f, rargs))
 }
@@ -4641,7 +4686,12 @@ pub(crate) fn walk_aggs_mut(
     f: &mut dyn FnMut(&mut RExpr, u8) -> core::result::Result<bool, ()>,
 ) -> core::result::Result<(), ()> {
     let fold = f;
-    if matches!(e, RExpr::Agg { .. }) && fold(e, d)? {
+    // (The JSON wrappers too: `jsub::drop_subtypes`.)
+    #[cfg(feature = "json")]
+    let hit = matches!(e, RExpr::Agg { .. } | RExpr::Scalar(ScalarFn::Json(_), _));
+    #[cfg(not(feature = "json"))]
+    let hit = matches!(e, RExpr::Agg { .. });
+    if hit && fold(e, d)? {
         return Ok(());
     }
     match e {
@@ -5123,99 +5173,13 @@ fn in_sub_list(x: &RExpr, plan: &SubPlan, sx: RExpr, value: &SubValue, neg: bool
 
 /// `values` is consumed in `collect_subs` order; the caller
 /// guarantees the counts match.
-/// A scalar subquery node `e`'s value `v` as a literal. A compound
-/// subquery's text keeps the JSON subtype when every arm's result
-/// carries it or is never text (v0.16 review fix, `json`; probed:
-/// `json_array((SELECT json('[1]') UNION ALL SELECT 2))` is
-/// `[[1]]`, and so for UNION / EXCEPT, not INTERSECT; a plain
-/// subquery drops it).
-fn sub_literal(e: &RExpr, v: &OwnedValue) -> RExpr {
-    #[cfg(feature = "json")]
-    if let (RExpr::SubScalar(p), OwnedValue::Text(_)) = (e, v)
-        && compound_keeps_json(p)
-    {
-        let mut a = AVec::new();
-        a.push(RExpr::Literal(v.clone()));
-        return RExpr::Scalar(
-            ScalarFn::Json(crate::json::JsonFn {
-                op: crate::json::Op::Subtyped,
-                blob: false,
-            }),
-            a,
-        );
-    }
-    let _ = e;
-    RExpr::Literal(v.clone())
-}
-
-/// `sub_literal`'s test: `p` is a compound without INTERSECT whose
-/// arms' result columns (`scalar_col`) are each a JSON text result
-/// (a JSON function or aggregate that always is) or never text (a
-/// numeric or NULL literal, a `jsonb` result), at least one the
-/// former. An arm whose column might be plain text leaves the
-/// value without the subtype (hipp does not track which arm a row
-/// came from).
-#[cfg(feature = "json")]
-fn compound_keeps_json(p: &SubPlan) -> bool {
-    if p.compound.is_empty()
-        || p.compound
-            .iter()
-            .any(|(op, _)| *op == crate::sql::CompoundOp::Intersect)
-    {
-        return false;
-    }
-    // Some(true): JSON text; Some(false): never text; None: either.
-    fn class(e: &RExpr) -> Option<bool> {
-        match e {
-            RExpr::Scalar(ScalarFn::Json(f), _) if f.always_json() => Some(true),
-            RExpr::Scalar(ScalarFn::Json(f), _) if f.blob => Some(false),
-            RExpr::Agg {
-                kind: AggKind::Json(a),
-                ..
-            } => Some(!a.blob),
-            RExpr::Literal(OwnedValue::Integer(_) | OwnedValue::Real(_) | OwnedValue::Null)
-            | RExpr::AffLiteral(
-                OwnedValue::Integer(_) | OwnedValue::Real(_) | OwnedValue::Null,
-                ..,
-            ) => Some(false),
-            _ => None,
-        }
-    }
-    let col = p.scalar_col;
-    let mut json = false;
-    let arms = core::iter::once(p).chain(p.compound.iter().map(|(_, t)| &**t));
-    for arm in arms {
-        let mut cells: AVec<&RExpr> = AVec::new();
-        if arm.values.is_empty()
-            && let Some(c) = arm.items.as_slice().get(col)
-        {
-            cells.push(c);
-        }
-        for r in arm.values.iter() {
-            if let Some(c) = r.as_slice().get(col) {
-                cells.push(c);
-            }
-        }
-        if cells.is_empty() {
-            return false;
-        }
-        for c in cells.iter() {
-            match class(c) {
-                Some(j) => json |= j,
-                None => return false,
-            }
-        }
-    }
-    json
-}
-
 pub fn substitute(e: &RExpr, values: &[SubValue], pos: &mut usize) -> RExpr {
     match e {
         RExpr::SubScalar(_) | RExpr::SubExists(_) => {
             let v = match &values[*pos] {
                 SubValue::One(v, aff) => match aff {
                     Some(a) => RExpr::AffLiteral(v.clone(), Some(*a), None),
-                    None => sub_literal(e, v),
+                    None => RExpr::Literal(v.clone()),
                 },
                 SubValue::Many(_, _) => RExpr::Literal(OwnedValue::Null),
                 SubValue::Fail(k) => RExpr::Raise(*k),
@@ -5531,7 +5495,7 @@ pub fn substitute_group(
             let v = match &values[*pos] {
                 SubValue::One(v, aff) => match aff {
                     Some(a) => RExpr::AffLiteral(v.clone(), Some(*a), None),
-                    None => sub_literal(e, v),
+                    None => RExpr::Literal(v.clone()),
                 },
                 SubValue::Many(_, _) => RExpr::Literal(OwnedValue::Null),
                 SubValue::Fail(k) => RExpr::Raise(*k),
@@ -6335,6 +6299,10 @@ fn cmp_class(e: &RExpr) -> CmpClass {
         // column (oracle-probed: `rowid = '1'` matches rowid 1).
         RExpr::Rowid(_) => CmpClass::Numeric,
         #[cfg(feature = "json")]
+        RExpr::Scalar(ScalarFn::Json(f), a) if f.op.is_wrapper() => {
+            a.as_slice().first().map_or(CmpClass::None, cmp_class)
+        }
+        #[cfg(feature = "json")]
         RExpr::Scalar(ScalarFn::Json(f), _) => {
             f.op.each_affinity()
                 .map_or(CmpClass::None, class_of_affinity)
@@ -6623,6 +6591,8 @@ pub fn expr_coll(e: &RExpr) -> Option<Coll> {
             RExpr::AffLiteral(_, _, Some(c)) => return Some(*c),
             RExpr::Collate(_, c) => return Some(*c),
             RExpr::Cast(x, _) | RExpr::Pos(x) => p = x,
+            #[cfg(feature = "json")]
+            RExpr::Scalar(ScalarFn::Json(f), a) if f.op.is_wrapper() => p = a.as_slice().first()?,
             // (A table column's, declared without one.)
             #[cfg(feature = "json")]
             RExpr::Scalar(ScalarFn::Json(f), _) if f.op.is_each_column() => {
@@ -8311,10 +8281,11 @@ pub(crate) fn json_arg16(
 /// function's text result does, and so does a value passed on
 /// unchanged by `+x`, COLLATE, CAST to TEXT, CASE, coalesce /
 /// ifnull, iif, nullif, the multi-argument min / max and likely /
-/// unlikely / likelihood, as on the pin; so does a JSON
-/// aggregate's text result. Anything else — a column (but a
-/// `json_each` value, see `json::Op::EachValue`), a subquery, any
-/// other function, a value read back from a table — does not.
+/// unlikely / likelihood, as on the pin. A JSON aggregate, min / max,
+/// a scalar subquery and a FROM subquery's `json_each` value come
+/// wrapped by `jsub` (v0.17). Anything else — a column (but a
+/// `json_each` value, see `json::Op::EachValue`), any other function,
+/// a value read back from a table — does not.
 #[cfg(feature = "json")]
 pub(crate) fn eval_json_arg<E>(e: &RExpr, ctx: &Ctx<'_>) -> Result<(OwnedValue, bool), E> {
     let plain =
@@ -8448,26 +8419,6 @@ pub(crate) fn eval_json_arg<E>(e: &RExpr, ctx: &Ctx<'_>) -> Result<(OwnedValue, 
                 Some(o) => eval_json_arg::<E>(o, ctx),
                 None => Ok((OwnedValue::Null, false)),
             }
-        }
-        RExpr::Agg {
-            kind: AggKind::Json(a),
-            ..
-        } if !a.blob => {
-            let v = eval_body::<E>(e, ctx)?;
-            let sub = matches!(v, OwnedValue::Text(_));
-            Ok((v, sub))
-        }
-        // An aggregate min / max is one of its argument's values,
-        // subtype and all (when the argument is always JSON).
-        RExpr::Agg {
-            kind: AggKind::Min | AggKind::Max,
-            args,
-            ..
-        } if matches!(args.as_slice().first(), Some(RExpr::Scalar(ScalarFn::Json(f), _)) if f.always_json()) =>
-        {
-            let v = eval_body::<E>(e, ctx)?;
-            let sub = matches!(v, OwnedValue::Text(_));
-            Ok((v, sub))
         }
         _ => plain(e),
     }

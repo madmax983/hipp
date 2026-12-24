@@ -227,6 +227,7 @@ justify_over = 4096
 # subquery column has no affinity (`Affinity::None`).
 # +104 B (v0.17, #67): layout (`query::resolve_agg` is its own function
 # so that `functions`, in xl, can share it).
+# +8 B (v0.17, JSON parity): layout only.
 # -264 B (v0.17, #67): `Storage::read_only` (a write to such a database
 # is refused before it starts) and no result columns for a PRAGMA that
 # sets a value. The step's write check, regrouped, is smaller. STATUS.md.
@@ -242,7 +243,7 @@ justify_over = 4096
 # ORDER BY's calls too (ungated: `merge_member`, `window::class_keys`).
 # +8 B (v0.17 fix): a WITHOUT ROWID table's INTEGER PRIMARY KEY is
 # numbered after its UNIQUE sets (`dedupe_sets`).
-ratchet = 506912
+ratchet = 506920
 budget = 524288
 statics_budget = 8192
 justify_over = 16384
@@ -457,7 +458,14 @@ justify_over = 16384
 # +208 B (v0.17, #89): a wrong answer fixed ungated: a computed
 # subquery column has no affinity (`Affinity::None`), and `json_each`
 # columns compare as the table columns they are.
+# +4,688 B (v0.17, JSON parity; ungated wrong answers): the subtype
+# through flattened FROM subqueries, min() / max() and scalar subqueries
+# (`jsub`), lost by a GROUP BY's sorter and windows; `subtype()`; the
+# refusal of hidden-column constraints, which are the `xl` leaf
+# `json_constraints`.
 # +4 B (v0.17, #67): layout (`query::resolve_agg` is its own function).
+# Merged with main (#67, PR #119): measured 1,047,084 (+4,808 B over
+# its figure).
 # +184 B (v0.17, #67): `Storage::read_only` (a write to such a database
 # is refused before it starts) and no result columns for a PRAGMA that
 # sets a value. STATUS.md.
@@ -479,7 +487,8 @@ justify_over = 16384
 # numbered after its UNIQUE sets (`dedupe_sets`).
 # +144 B: merged with main (#67, PR #119), layout.
 # +16 B: merged with main (#67, PR #122), layout.
-ratchet = 1024260
+# Merged (PR #122): measured 1,047,252.
+ratchet = 1029052
 budget = 1048576
 statics_budget = 8192
 justify_over = 32768
@@ -674,12 +683,17 @@ justify_over = 32768
 # subquery column has no affinity (`Affinity::None`), `json_each` columns
 # compare as BLOB / BINARY table columns, a merged LEFT JOIN keeps a
 # CAST column's affinity.
+# +7,216 B (v0.17, JSON parity): most of max's +4,688 B, and the leaf
+# `json_constraints` (`json_tvf::plan_json_cons`, the IN calls).
 # +32,504 B (v0.17, #67): the `functions` leaf (application-defined
 # scalar, aggregate and window functions: registry, lookup, the REGEXP
 # and MATCH operators, flags, errors; ADR 0010). STATUS.md.
+# Merged with main (#67, PR #119): measured 1,203,652 (+6,872 B over
+# its figure).
 # +128 B (v0.17, #67): `Storage::read_only` (a write to such a database
 # is refused before it starts) and no result columns for a PRAGMA that
 # sets a value. STATUS.md.
+# Merged (PR #122): measured 1,203,796.
 # -64 B (v0.17, #67): a window aggregate's `finish` cannot fail the
 # statement.
 # +7,064 B (v0.17, #67): application-defined collations (`Coll::User`,
@@ -704,7 +718,8 @@ justify_over = 32768
 # +64 B (v0.17 fix): a WITHOUT ROWID table's INTEGER PRIMARY KEY is
 # numbered after its UNIQUE sets (`dedupe_sets`).
 # Merged with main (#67, PRs #122 and #128): measured 1,213,964.
-ratchet = 1310464
+# Merged (PR #128): measured 1,203,740.
+ratchet = 1317360
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768

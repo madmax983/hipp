@@ -228,6 +228,16 @@ fn a_subtype_travels_with_a_value() {
         ),
         "'[[1],\"[1]\"]'|74|0|74|0"
     );
+    // Through a subquery and an aggregate, but not out of FROM (as the
+    // pin's own `subtype()`: `tests/json_parity_v17.rs`).
+    assert_eq!(
+        one(
+            &mut db,
+            "SELECT sub((SELECT json('1') UNION ALL SELECT 'x')), sub(max(json('1'))), \
+             sub(max(v)), json_array(max(as_json('[1]'))) FROM (SELECT json('1') v)"
+        ),
+        "74|74|0|'[[1]]'"
+    );
 }
 
 #[test]

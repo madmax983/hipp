@@ -844,10 +844,7 @@ fn path_order(
                 {
                     return a == k;
                 }
-                crate::query::holds_unconverted(
-                    crate::query::item_result_affinity(&t.key),
-                    &t.val,
-                )
+                crate::query::holds_unconverted(crate::query::item_result_affinity(&t.key), &t.val)
             });
             if hit {
                 ob_sat |= 1u64 << i;

@@ -1807,12 +1807,7 @@ impl<S: Storage> Connection<S> {
         }
         // Terms on columns a `x = y` term makes equivalent (the pin's
         // `whereScan` equivalence classes): `y op value` probes `x`.
-        let equiv = equivalences(
-            conj.as_slice(),
-            on_of.as_slice(),
-            srcs_s.as_slice(),
-            outer,
-        );
+        let equiv = equivalences(conj.as_slice(), on_of.as_slice(), srcs_s.as_slice(), outer);
         for (i, js) in jsrcs.as_mut_slice().iter_mut().enumerate() {
             for _ in js.ts.iter() {
                 js.derived.push(false);

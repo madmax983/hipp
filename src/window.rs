@@ -716,15 +716,7 @@ pub fn fill(e: &mut RExpr, vals: &[OwnedValue]) {
         if let WinFn::Agg(AggKind::Json(j)) = c.func
             && !j.blob
         {
-            let mut a = AVec::new();
-            a.push(RExpr::Literal(v));
-            *e = RExpr::Scalar(
-                crate::query::ScalarFn::Json(crate::json::JsonFn {
-                    op: crate::json::Op::Subtyped,
-                    blob: false,
-                }),
-                a,
-            );
+            *e = crate::jsub::wrap(crate::json::Op::Subtyped, false, RExpr::Literal(v));
             return;
         }
         *e = RExpr::Literal(v);

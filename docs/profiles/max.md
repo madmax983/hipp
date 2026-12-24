@@ -4,7 +4,7 @@
 hipp = { git = "https://github.com/madmax983/hipp", default-features = false, features = ["max"] }
 ```
 
-**Budget:** 1 MiB of code on thumbv7em (ratchet 1,042,256 B). `no_std`.
+**Budget:** 1 MiB of code on thumbv7em (ratchet 1,047,252 B). `no_std`.
 **Example:** [`examples/max.rs`](../../examples/max.rs).
 
 ```bash
@@ -186,6 +186,8 @@ sqlite> SELECT json_group_array(region) FROM (SELECT DISTINCT region FROM sales 
 ["east","north","south","west"]
 sqlite> SELECT hex(jsonb('[1,"a"]')), json(jsonb('[1,"a"]'))
 4B13311761|[1,"a"]
+sqlite> SELECT json_array(max(v)), subtype(max(v)), subtype('[1]') FROM (SELECT value v FROM json_each('[[1],[2]]'))
+[[2]]|74|0
 ```
 
 The functions are `json`, `jsonb`, `json_array`, `json_object`,
@@ -193,8 +195,13 @@ The functions are `json`, `jsonb`, `json_array`, `json_object`,
 `json_remove` / `json_array_insert` (and their `jsonb_` forms), `json_patch`,
 `json_type`, `json_valid`, `json_quote`, `json_array_length`,
 `json_error_position`, `json_pretty`, `json_group_array`,
-`json_group_object`, `json_each` and `json_tree`. JSON5 input, the JSON
-subtype rules and the 1000-level nesting limit behave as on SQLite.
+`json_group_object`, `subtype`, `json_each` and `json_tree`. JSON5 input,
+the JSON subtype rules and the 1000-level nesting limit behave as on SQLite.
+
+A `json_each` or `json_tree` call without a JSON argument has no rows. A
+WHERE or ON clause on its hidden columns (`FROM json_each WHERE json = X`),
+from which SQLite takes the argument, is the [xl](xl.md) leaf
+`json_constraints`; max refuses it (`Error::Unsupported`).
 
 ## Expression and partial indexes (`expr_index`)
 
