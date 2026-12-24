@@ -1026,7 +1026,7 @@ impl<S: Storage> Connection<S> {
                             None => match a.items.as_slice() {
                                 // (`SELECT * FROM (...)`: the column by
                                 // its name, v0.17 review fix.)
-                                [SelectItem::Star] => {
+                                [SelectItem::Star(_)] => {
                                     let n = q.result_names.as_slice().get(c)?;
                                     Some((
                                         c,
@@ -1251,7 +1251,7 @@ fn passes_on(d: &SelectStmt) -> bool {
 /// subquery that reads a compound).
 fn star_arm(a: &SelectStmt, q: &SubPlan) -> bool {
     let n = q.result_names.as_slice();
-    matches!(a.items.as_slice(), [SelectItem::Star])
+    matches!(a.items.as_slice(), [SelectItem::Star(_)])
         && a.from.len() == 1
         && n.iter().enumerate().all(|(i, x)| {
             !n.iter()

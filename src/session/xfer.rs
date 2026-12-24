@@ -138,7 +138,7 @@ impl<S: Storage> Statement<'_, S> {
             return None;
         };
         // ---- `SELECT * FROM s` and no more ----
-        let ([SelectItem::Star], [src], [from]) = (
+        let ([SelectItem::Star(_)], [src], [from]) = (
             sel.items.as_slice(),
             sel.from.as_slice(),
             plan.sources.as_slice(),

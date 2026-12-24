@@ -196,6 +196,20 @@ Statements that were refused and now run:
   argument count; hipp said "not supported" (every profile with aggregates).
 - Changed (`error_text`): CREATE TABLE / INDEX / VIEW of a name in use fails
   in `prepare`, as in SQLite, rather than in the first `step`.
+- The same for the features added beside it: ambiguous columns of `*` over
+  joins (`ambiguous column name: main.t.a`), writes to `json_each` or a
+  `pragma_*` function (`table json_each may not be modified`), ALTER TABLE
+  beside TEMP views and triggers, and the place of an out-of-range ORDER BY
+  or GROUP BY number.
+- Fixed: `DROP TABLE IF EXISTS json_each` succeeded and did nothing; it is an
+  error, as in SQLite (`error_text`).
+- Fixed: a column of a table named `true` or `false` can be written `true.x`
+  (full, max and xl).
+- Fixed: when an ALTER TABLE breaks several views and triggers, the error
+  names the one SQLite names, the first in the schema (max, xl).
+- A lone `@`, `$`, `:` or `#` is an `unrecognized token`, and an
+  out-of-range `?NNN` has no error offset, as in SQLite (every profile with
+  parameters).
 
 ### The shell: the rest of the pin's commands, options and modes (issue #65)
 

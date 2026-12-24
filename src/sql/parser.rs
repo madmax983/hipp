@@ -23,6 +23,7 @@ use super::ast::CompoundOp;
 use super::ast::IndexHint;
 #[cfg(feature = "query")]
 use super::ast::SortOrder;
+use super::ast::StarAt;
 #[cfg(feature = "sql")]
 use super::ast::UpsertAction;
 use super::ast::{
@@ -1208,6 +1209,18 @@ impl<'a> Parser<'a> {
         self.arena.say(crate::error::Key::parse(kind), at, text);
     }
 
+    /// The place of the `*` just read.
+    #[cfg_attr(not(feature = "error_text"), allow(clippy::unused_self))]
+    fn star_at(&self) -> StarAt {
+        StarAt {
+            #[cfg(feature = "error_text")]
+            at: self
+                .pos
+                .checked_sub(1)
+                .and_then(|i| self.arena.handle_of(self.written(i))),
+        }
+    }
+
     /// `sql[a..b]`, or nothing when the range is not inside it.
     fn span(&self, a: usize, b: usize) -> &'a [u8] {
         self.sql.get(a..b.min(self.sql.len())).unwrap_or(&[])
@@ -1593,6 +1606,17 @@ impl<'a> Parser<'a> {
                     Err(perr(self.cur().offset, ParseKind::UnsupportedStatement))
                 }
             } else {
+                // (`CREATE TEMP`, of a statement that has it, is cut
+                // before it comes here.)
+                #[cfg(feature = "error_text")]
+                {
+                    self.pos += 1;
+                    if self.cur_is_kw(b"TEMP") || self.cur_is_kw(b"TEMPORARY") {
+                        self.pos += 1;
+                    }
+                    Err(perr(self.cur().offset, ParseKind::UnexpectedToken))
+                }
+                #[cfg(not(feature = "error_text"))]
                 Err(perr(self.cur().offset, ParseKind::UnsupportedStatement))
             }
         } else if self.cur_is_kw(b"DROP") {
@@ -2713,8 +2737,12 @@ impl<'a> Parser<'a> {
             Tok::Blob(h) => Literal::Blob(h),
             Tok::Ident(h, false) => {
                 let b = handle_bytes(self.arena, h);
+                // (`true.x` is a column of a table named so.)
+                let table = toks.get(j + 1).is_some_and(|t| t.tok == Tok::Dot);
                 if eq_ci(b, b"NULL") {
                     Literal::Null
+                } else if table && cfg!(feature = "query") {
+                    return None;
                 } else if eq_ci(b, b"TRUE") {
                     Literal::truth(true)
                 } else if eq_ci(b, b"FALSE") {
@@ -3169,7 +3197,7 @@ impl<'a> Parser<'a> {
         }
         loop {
             if self.eat(Tok::Star) {
-                items.push(SelectItem::Star);
+                items.push(SelectItem::Star(self.star_at()));
             } else if let Some(h) = self.table_star_at() {
                 self.pos += 3;
                 items.push(SelectItem::TableStar(h));
@@ -3251,7 +3279,7 @@ impl<'a> Parser<'a> {
         self.expect_kw::<E>(b"SELECT")?;
         let mut items = AVec::new();
         if self.eat(Tok::Star) {
-            items.push(SelectItem::Star);
+            items.push(SelectItem::Star(self.star_at()));
         } else {
             loop {
                 let n = self.name::<E>()?;
@@ -3331,6 +3359,8 @@ impl<'a> Parser<'a> {
             group_by: AVec::new(),
             having: None,
             order_by: AVec::new(),
+            #[cfg(feature = "error_text")]
+            ordinals: AVec::new(),
             limit: None,
             offset: None,
             compound: AVec::new(),
@@ -4774,7 +4804,12 @@ impl<'a> Parser<'a> {
         // `idj LP distinct exprlist ORDER BY sortlist`.
         let order_by = if !star && self.eat_kw(b"ORDER") {
             self.expect_kw::<E>(b"BY")?;
-            let terms = self.order_terms::<E>(self.held + 6, false)?;
+            let terms = self.order_terms::<E>(
+                self.held + 6,
+                false,
+                #[cfg(feature = "error_text")]
+                &mut AVec::new(),
+            )?;
             if no_args { AVec::new() } else { terms }
         } else {
             AVec::new()
@@ -4929,7 +4964,12 @@ impl<'a> Parser<'a> {
         }
         let order_by = if self.eat_kw(b"ORDER") {
             self.expect_kw::<E>(b"BY")?;
-            self.order_terms::<E>(held + 3, false)?
+            self.order_terms::<E>(
+                held + 3,
+                false,
+                #[cfg(feature = "error_text")]
+                &mut AVec::new(),
+            )?
         } else {
             AVec::new()
         };
@@ -5443,6 +5483,8 @@ impl<'a> Parser<'a> {
             group_by: AVec::new(),
             having: None,
             order_by: AVec::new(),
+            #[cfg(feature = "error_text")]
+            ordinals: AVec::new(),
             limit: None,
             offset: None,
             compound: AVec::new(),
@@ -5478,7 +5520,7 @@ impl<'a> Parser<'a> {
     #[cfg(feature = "sql")]
     fn chain_wrap(&self, chain: SelectStmt) -> SelectStmt {
         let mut s = self.values_select(AVec::new());
-        s.items.push(SelectItem::Star);
+        s.items.push(SelectItem::Star(StarAt::default()));
         s.from.push(FromSource {
             table: ABytes::EMPTY,
             alias: None,
@@ -5519,7 +5561,7 @@ impl<'a> Parser<'a> {
         let mut core_h = 1usize;
         loop {
             if self.eat(Tok::Star) {
-                items.push(SelectItem::Star);
+                items.push(SelectItem::Star(self.star_at()));
             } else if let Some(h) = self.table_star_at() {
                 self.pos += 3;
                 items.push(SelectItem::TableStar(h));
@@ -5579,12 +5621,19 @@ impl<'a> Parser<'a> {
         #[cfg(not(feature = "sql"))]
         let _ = wh;
         let mut group_by = AVec::new();
+        #[cfg(feature = "error_text")]
+        let mut ordinals = AVec::new();
         if self.eat_kw(b"GROUP") {
             self.expect_kw::<E>(b"BY")?;
             loop {
                 // `... where_opt GROUP BY [nexprlist COMMA] expr`.
                 let at = if group_by.is_empty() { 7 } else { 9 };
-                group_by.push(self.sort_item::<E>(base + at)?);
+                #[cfg(feature = "error_text")]
+                let from = self.pos;
+                let term = self.sort_item::<E>(base + at)?;
+                #[cfg(feature = "error_text")]
+                self.ordinal(&term, from, (true, group_by.len()), &mut ordinals);
+                group_by.push(term);
                 if self.eat(Tok::Comma) {
                     continue;
                 }
@@ -5615,6 +5664,8 @@ impl<'a> Parser<'a> {
             group_by,
             having,
             order_by: AVec::new(),
+            #[cfg(feature = "error_text")]
+            ordinals,
             limit: None,
             offset: None,
             compound: AVec::new(),
@@ -5669,12 +5720,22 @@ impl<'a> Parser<'a> {
     /// (`sortlist COMMA` two more below the others); a statement's
     /// terms are resolved on their own (`resolve`), an aggregate's
     /// are part of its call.
-    fn order_terms<E>(&mut self, held: usize, resolve: bool) -> Result<AVec<(Expr, SortOrder)>, E> {
+    fn order_terms<E>(
+        &mut self,
+        held: usize,
+        resolve: bool,
+        #[cfg(feature = "error_text")] ordinals: &mut AVec<(bool, usize, ABytes)>,
+    ) -> Result<AVec<(Expr, SortOrder)>, E> {
         let mut order_by = AVec::new();
         loop {
             let at = if order_by.is_empty() { held } else { held + 2 };
             let e = if resolve {
-                self.sort_item::<E>(at)?
+                #[cfg(feature = "error_text")]
+                let from = self.pos;
+                let e = self.sort_item::<E>(at)?;
+                #[cfg(feature = "error_text")]
+                self.ordinal(&e, from, (false, order_by.len()), ordinals);
+                e
             } else {
                 let h0 = self.held;
                 self.held = at;
@@ -5729,6 +5790,31 @@ impl<'a> Parser<'a> {
         Ok(order_by)
     }
 
+    /// Keep where term `which` of a GROUP BY or ORDER BY, read from token
+    /// `from` on, has its number, when it is one (`SelectStmt::ordinals`).
+    #[cfg(feature = "error_text")]
+    fn ordinal(
+        &self,
+        mut e: &Expr,
+        from: usize,
+        which: (bool, usize),
+        out: &mut AVec<(bool, usize, ABytes)>,
+    ) {
+        while let Expr::Collate(x, _) = e {
+            e = x;
+        }
+        if !matches!(e, Expr::Literal(Literal::Integer(_))) {
+            return;
+        }
+        let toks = self.toks.as_slice().get(from..self.pos).unwrap_or(&[]);
+        let sign = |t: &Token| matches!(t.tok, Tok::LParen | Tok::Plus | Tok::Minus);
+        let at = toks.iter().position(|t| !sign(t));
+        let at = at.and_then(|i| self.arena.handle_of(self.written(from + i)));
+        if let Some(h) = at {
+            out.push((which.0, which.1, h));
+        }
+    }
+
     /// The trailing ORDER BY / LIMIT of a select statement,
     /// parsed into `head` after its core(s) (v0.9 split: cores
     /// carry none of their own). `base` is the last core's.
@@ -5738,7 +5824,12 @@ impl<'a> Parser<'a> {
         if self.eat_kw(b"ORDER") {
             self.expect_kw::<E>(b"BY")?;
             // `... having_opt ORDER BY sortlist`.
-            order_by = self.order_terms::<E>(base + 9, true)?;
+            order_by = self.order_terms::<E>(
+                base + 9,
+                true,
+                #[cfg(feature = "error_text")]
+                &mut head.ordinals,
+            )?;
         }
         let mut limit = None;
         let mut offset = None;
@@ -5826,7 +5917,7 @@ impl<'a> Parser<'a> {
     #[cfg(feature = "sql")]
     fn table_select(&self, table: ABytes, qualified: bool, in_temp: bool) -> SelectStmt {
         let mut items = AVec::new();
-        items.push(SelectItem::Star);
+        items.push(SelectItem::Star(StarAt::default()));
         let mut from = AVec::new();
         from.push(FromSource {
             table,
@@ -5860,6 +5951,8 @@ impl<'a> Parser<'a> {
             group_by: AVec::new(),
             having: None,
             order_by: AVec::new(),
+            #[cfg(feature = "error_text")]
+            ordinals: AVec::new(),
             limit: None,
             offset: None,
             compound: AVec::new(),

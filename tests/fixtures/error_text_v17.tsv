@@ -576,7 +576,7 @@ CREATE TABLE t(a) ;; CREATE TRIGGER nosuch.tr AFTER INSERT ON t BEGIN SELECT 1; 
 CREATE TABLE t(a) ;; CREATE TRIGGER tr AFTER INSERT ON nosuch.t BEGIN SELECT 1; END;	15	trigger tr cannot reference objects in database nosuch
 CREATE TABLE t(a) ;; CREATE TEMP TABLE u(a) ;; CREATE TRIGGER main.tr AFTER INSERT ON temp.u BEGIN SELECT 1; END;	20	trigger tr cannot reference objects in database temp
 CREATE TABLE t(a) ;; CREATE TRIGGER tr AFTER INSERT ON zz BEGIN SELECT 1; END;	-	no such table: main.zz
-CREATE TABLE t(a) ;; CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT 1; END; ;; CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT 1; END;	-	trigger tr already exists
+CREATE TABLE t(a) ;; CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT 1; END; ;; CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT 1; END;	15	trigger tr already exists
 CREATE TABLE t(a) ;; CREATE TEMP TRIGGER tr AFTER INSERT ON zz BEGIN SELECT 1; END;	-	no such table: zz
 CREATE TABLE t(a) ;; CREATE TRIGGER tr AFTER INSERT ON t BEGIN UPDATE t SET zz=1; END; ;; INSERT INTO t VALUES(1)	-	no such column: zz
 CREATE TABLE t(a) ;; CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT new.zz; END; ;; INSERT INTO t VALUES(1)	-	no such column: new.zz
@@ -761,3 +761,232 @@ CREATE TABLE t(a) ;; SELECT sum(*) FROM t	7	wrong number of arguments to functio
 SELECT group_concat(*)	7	wrong number of arguments to function group_concat()
 VALUES(1),(sum(1))	11	misuse of aggregate: sum()
 SELECT "abs"(1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1)	-	too many arguments on function "abs"
+create table t(a) ;; insert into pragma_table_info values(1)	-	table pragma_table_info may not be modified
+create table t(a) ;; update pragma_table_info set name=1	-	table pragma_table_info may not be modified
+create table t(a) ;; delete from pragma_table_info	-	table pragma_table_info may not be modified
+insert into json_each values(1)	-	table json_each may not be modified
+create virtual table f using fts5(a) ;; insert into f values('x') ;; select highlight(f) from f where f match 'x'	-	wrong number of arguments to function highlight()
+create table t(a,b) ;; select * from (t join t) where a	7	ambiguous column name: main.t.a
+create table t(a,b) ;; create table u(a,c) ;; select * from (t join u) as x where x.a	7	ambiguous column name: a
+create table t(a,b) ;; select * from (t join t as u using(a)) as q where q.b	7	ambiguous column name: b
+create table t(a,b) ;; select * from t right join (t as u) on nosuch	7	ambiguous column name: main.t.a
+create table t(a) ;; create table a(true) ;; select true.x from a	7	no such column: true.x
+select 1 union select 2 order by 3	33	1st ORDER BY term out of range - should be between 1 and 1
+create virtual table f using fts5(a) ;; alter table f_data rename to x	-	table f_data may not be altered
+select sum(a) over (rows between current row and 1 preceding) from (select 1 a)	-	unsupported frame specification
+create tabel t(a)	7	near "tabel": syntax error
+select #1	-	near "#1": syntax error
+create table t(a,b) ;; create table u(a,c) ;; select a from (t join u)	7	ambiguous column name: a
+create table t(a,b) ;; create table u(a,c) ;; select a from (t join u) as x	7	ambiguous column name: a
+create table t(a,b) ;; create table u(a,c) ;; select * from (t join u) as x where a	7	ambiguous column name: a
+create table t(a,b) ;; create table u(a,c) ;; select 1 from (t join u) as x group by a	39	ambiguous column name: a
+create table t(a,b) ;; create table u(a,c) ;; select * from (t join u) as x	7	ambiguous column name: a
+create table t(a,b) ;; create table u(a,c) ;; select * from (t join t)	7	ambiguous column name: main.t.a
+create table t(a,b) ;; select * from (t join t)	7	ambiguous column name: main.t.a
+create table t(a,b) ;; select b from (t join t as u)	7	ambiguous column name: b
+create table t(a,b) ;; select t.b from (t join t)	7	ambiguous column name: t.b
+create table t(a,b) ;; select * from t join t	7	ambiguous column name: main.t.a
+create table t(a,b) ;; select * from t right join (t as u) on 1	7	ambiguous column name: main.t.a
+create table t(a,b) ;; select * from t right join (t as u) on t.a=u.a	7	ambiguous column name: main.t.a
+create table t(a,b) ;; select * from t left join (t as u) on 1	7	ambiguous column name: main.t.a
+create table t(a,b) ;; select a from t right join (t as u) on 1	7	ambiguous column name: a
+create table t(a,b) ;; select u.a from t right join (t as u) on 1	7	no such column: u.a
+create table t(a,b) ;; select t.* from t join t	9	ambiguous column name: main.t.a
+create table t(a,b) ;; select a from (select a from t join t)	22	ambiguous column name: a
+create table t(a,b) ;; create temp trigger r after insert on t begin select nosuch from t; end ;; alter table t rename to u	-	error in trigger r after rename: no such column: nosuch
+create table t(a,b) ;; create temp trigger r after insert on t begin select a from nosuch; end ;; alter table t rename to u	-	error in trigger r after rename: no such table: nosuch
+create table t(a,b) ;; create temp trigger r after insert on t begin select a from nosuch; end ;; alter table t rename a to c	-	error in trigger r: no such table: nosuch
+create table t(a,b) ;; create temp trigger r after insert on t begin select a from nosuch; end ;; alter table t drop b	-	error in trigger r: no such table: nosuch
+create table t(a,b) ;; create temp view v as select * from nosuch ;; alter table t rename to u	-	error in view v: no such table: nosuch
+create table t(a,b) ;; create temp view v as select * from nosuch ;; alter table t drop b	-	error in view v: no such table: nosuch
+create table t(a,b) ;; create temp view v as select * from main.nosuch ;; alter table t rename a to c	-	error in view v: no such table: main.nosuch
+create table t(a,b) ;; create temp view v as select * from temp.nosuch ;; alter table t rename a to c	-	error in view v: no such table: temp.nosuch
+create table t(a,b) ;; create view v as select * from nosuch ;; alter table t rename a to c	-	error in view v: no such table: main.nosuch
+create table t(a,b) ;; create view v as select * from main.nosuch ;; alter table t rename a to c	-	error in view v: no such table: main.nosuch
+create table t(a,b) ;; create view v as select * from nosuch ;; create temp view w as select * from no2 ;; alter table t rename a to c	-	error in view v: no such table: main.nosuch
+create table t(a,b) ;; create temp view w as select * from no2 ;; create view v as select * from nosuch ;; alter table t rename to c	-	error in view v: no such table: main.nosuch
+create table t(a,b) ;; create temp view w as select b from t ;; create view v as select b from t ;; alter table t drop b	-	error in view v after drop column: no such column: b
+create table t(a,b) ;; create trigger r after insert on t begin select b from t; end ;; create view v as select b from t ;; alter table t drop b	-	error in trigger r after drop column: no such column: b
+create table t(a,b) ;; create view v as select b from t ;; create trigger r after insert on t begin select b from t; end ;; alter table t drop b	-	error in view v after drop column: no such column: b
+create table t(a,b) ;; create temp trigger r after insert on t begin select b from t; end ;; create temp view v as select b from t ;; alter table t drop b	-	error in trigger r after drop column: no such column: b
+create table t(a,b) ;; create temp table s(x) ;; create temp trigger r after insert on t begin select nosuch from t; end ;; alter table s rename to u	-	error in trigger r: no such column: nosuch
+create table t(a,b) ;; create table s(x) ;; create temp trigger r after insert on t begin select nosuch from t; end ;; alter table s rename to u	-	error in trigger r: no such column: nosuch
+create temp table t(a,b) ;; create temp trigger r after insert on t begin select nosuch from t; end ;; alter table t rename to u	-	error in trigger r: no such column: nosuch
+create table t(a,b) ;; create temp trigger r after insert on T begin insert into nosuch values(1); end ;; alter table t rename to u	-	error in trigger r after rename: no such table: nosuch
+create table t(a,b) ;; create temp trigger r after insert on T begin delete from nosuch; end ;; alter table t rename a to u	-	error in trigger r: no such table: nosuch
+create table t(a,b) ;; create temp trigger r after insert on T begin update nosuch set a=1; end ;; alter table t rename a to u	-	error in trigger r: no such table: nosuch
+create table t(a,b) ;; create trigger r after insert on T begin update nosuch set a=1; end ;; alter table t rename a to u	-	error in trigger r: no such table: main.nosuch
+attach ':memory:' as x ;; create view x.v as select * from nosuch ;; select * from x.v	-	no such table: x.nosuch
+attach ':memory:' as x ;; create view x.v as select * from nosuch ;; select * from v	-	no such table: x.nosuch
+attach ':memory:' as x ;; create view x.v as select * from x.nosuch ;; select * from x.v	-	no such table: x.nosuch
+attach ':memory:' as x ;; create table x.t(a) ;; create trigger x.r after insert on t begin select * from nosuch; end ;; insert into x.t values(1)	-	no such table: x.nosuch
+attach ':memory:' as x ;; create table x.t(a) ;; create view x.v as select * from nosuch ;; alter table x.t rename a to b	-	error in view v: no such table: x.nosuch
+attach ':memory:' as x ;; create table x.t(a) ;; create trigger x.r after insert on t begin select * from nosuch; end ;; alter table x.t rename to b	-	error in trigger r: no such table: x.nosuch
+attach ':memory:' as x ;; create table x.t(a,b) ;; create temp trigger r after insert on x.t begin select * from nosuch; end ;; alter table x.t rename to b	-	error in trigger r after rename: no such table: nosuch
+create temp view v as select * from nosuch ;; select * from v	-	no such table: nosuch
+create temp table t(a) ;; create temp view v as select * from nosuch ;; alter table t rename to u	-	error in view v: no such table: nosuch
+create	-	incomplete input
+create foo	7	near "foo": syntax error
+create 5	7	near "5": syntax error
+create unique t	14	near "t": syntax error
+create unique tabel t	14	near "tabel": syntax error
+create temp	-	incomplete input
+create temp foo x	12	near "foo": syntax error
+create virtual foo x	15	near "foo": syntax error
+create temp unique index i on t(a)	12	near "unique": syntax error
+create or replace view v	7	near "or": syntax error
+alter foo	6	near "foo": syntax error
+drop foo	5	near "foo": syntax error
+drop	-	incomplete input
+explain	-	incomplete input
+explain query plan	-	incomplete input
+explain query	-	incomplete input
+explain query foo	14	near "foo": syntax error
+explain foo	8	near "foo": syntax error
+select ?0	-	variable number must be between ?1 and ?32766
+select ?32767	-	variable number must be between ?1 and ?32766
+select ?32766+	-	incomplete input
+select #	7	unrecognized token: "#"
+select #1a	-	near "#1a": syntax error
+select $	7	unrecognized token: "$"
+select :	7	unrecognized token: ":"
+select @	7	unrecognized token: "@"
+select @ from t	7	unrecognized token: "@"
+select : from t	7	unrecognized token: ":"
+select $+1	7	unrecognized token: "$"
+select :a:b	9	near ":b": syntax error
+select a from (select 1 a) order by 2	-	1st ORDER BY term out of range - should be between 1 and 1
+select a from (select 1 a) order by a, 2	-	2nd ORDER BY term out of range - should be between 1 and 1
+select 1 group by 2	-	1st GROUP BY term out of range - should be between 1 and 1
+select 1 union select 2 order by 1, 5	36	2nd ORDER BY term out of range - should be between 1 and 1
+select 1 union select 2 order by x	-	1st ORDER BY term does not match any column in the result set
+select 1 union select 2 order by 1,x	-	2nd ORDER BY term does not match any column in the result set
+select 1 union select 2 order by -1	34	1st ORDER BY term out of range - should be between 1 and 1
+select 1 union select 2 order by 'a'	-	1st ORDER BY term does not match any column in the result set
+select 1 union select 2 order by 0	33	1st ORDER BY term out of range - should be between 1 and 1
+select 1 union select 2 order by (3)	34	1st ORDER BY term out of range - should be between 1 and 1
+select 1 union select 2 order by 3 collate nocase	33	1st ORDER BY term out of range - should be between 1 and 1
+select a from (select 1 a) group by 1, 7	-	2nd GROUP BY term out of range - should be between 1 and 1
+select a from (select 1 a) group by 1 collate nocase, 7	-	2nd GROUP BY term out of range - should be between 1 and 1
+select a, count(*) from (select 1 a) group by 2	-	aggregate functions are not allowed in the GROUP BY clause
+select sum(a) over (rows between unbounded following and current row) from (select 1 a)	43	near "following": syntax error
+select sum(a) over (range between 1 preceding and current row) from (select 1 a)	-	RANGE with offset PRECEDING/FOLLOWING requires one ORDER BY expression
+select sum(a) over (order by a range between 1 preceding and current row exclude foo) from (select 1 a)	81	near "foo": syntax error
+select true.true.true	7	no such column: true.true.true
+create table t(a) ;; create temp trigger r after insert on t begin select 1; end ;; create temp trigger  "r" after insert on t begin select 1; end	21	trigger "r" already exists
+create table t(a) ;; create trigger r after insert on t begin select 1; end ;; create trigger r after insert on t begin select 1; end	15	trigger r already exists
+create table t(a) ;; create trigger r after insert on t begin select 1; end ;; create trigger main.r after insert on t begin select 1; end	20	trigger r already exists
+create table t(a) ;; create temp trigger r after insert on t begin select 1; end ;; create trigger temp.r after insert on t begin select 1; end	20	trigger r already exists
+create temp table t(a) ;; create trigger r after insert on t begin select 1; end ;; create trigger r after insert on t begin select 1; end	15	trigger r already exists
+alter table sqlite_master rename to x	-	table sqlite_master may not be altered
+alter table sqlite_schema rename a to x	-	table sqlite_master may not be altered
+alter table sqlite_schema drop column a	-	table sqlite_master may not be altered
+alter table sqlite_schema add column a	-	table sqlite_master may not be altered
+create temp table t(a) ;; alter table sqlite_temp_schema rename to x	-	table sqlite_temp_master may not be altered
+alter table sqlite_temp_master rename to x	-	table sqlite_temp_master may not be altered
+alter table temp.sqlite_schema rename to x	-	table sqlite_temp_master may not be altered
+insert into sqlite_schema values(1)	-	table sqlite_master may not be modified
+delete from sqlite_schema	-	table sqlite_master may not be modified
+drop table sqlite_schema	-	table sqlite_master may not be dropped
+drop table sqlite_temp_schema	-	table sqlite_temp_master may not be dropped
+create index i on sqlite_schema(a)	-	table sqlite_master may not be indexed
+create trigger r after insert on sqlite_schema begin select 1; end	-	cannot create trigger on system table
+create virtual table f using fts5(a) ;; alter table f_data rename id to x	-	table f_data may not be altered
+create virtual table f using fts5(a) ;; alter table f_data drop column id	-	table f_data may not be altered
+create virtual table f using fts5(a) ;; alter table f_data add column x	-	table f_data may not be altered
+create virtual table f using fts5(a) ;; drop table f_data	-	table f_data may not be dropped
+create virtual table f using fts5(a) ;; update f_data set id=1	-	table f_data may not be modified
+create virtual table f using fts5(a) ;; create trigger r after insert on f_data begin select 1; end	-	cannot create triggers on shadow tables
+insert into json_tree values(1)	-	table json_tree may not be modified
+insert into main.json_each values(1)	-	table json_each may not be modified
+insert into temp.json_each values(1)	-	table json_each may not be modified
+insert into pragma_nosuch values(1)	-	no such table: pragma_nosuch
+insert into pragma_foreign_keys values(1)	-	table pragma_foreign_keys may not be modified
+delete from PRAGMA_foreign_keys	-	table PRAGMA_foreign_keys may not be modified
+drop table json_each	-	table json_each may not be dropped
+drop table pragma_table_info	-	table pragma_table_info may not be dropped
+alter table json_each rename to x	-	table json_each may not be altered
+create index i on json_each(key)	-	virtual tables may not be indexed
+create trigger r after insert on json_each begin select 1; end	-	cannot create triggers on virtual tables
+drop view json_each	-	table json_each may not be dropped
+create view json_each as select 1 ;; insert into json_each values(1)	-	cannot modify json_each because it is a view
+insert into fts5vocab values(1)	-	no such table: fts5vocab
+insert into sqlite_stmt values(1)	-	no such table: sqlite_stmt
+insert into bytecode values(1)	-	no such table: bytecode
+select a from (select 1 a) order by 0	36	1st ORDER BY term out of range - should be between 1 and 1
+select a from (select 1 a) order by a,-0	39	2nd ORDER BY term out of range - should be between 1 and 1
+select a from (select 1 a) order by 65535	-	1st ORDER BY term out of range - should be between 1 and 1
+select a from (select 1 a) order by 65536	36	1st ORDER BY term out of range - should be between 1 and 1
+select a from (select 1 a) order by -5	37	1st ORDER BY term out of range - should be between 1 and 1
+select a from (select 1 a) group by -5	37	1st GROUP BY term out of range - should be between 1 and 1
+select a from (select 1 a) group by 70000	36	1st GROUP BY term out of range - should be between 1 and 1
+select a from (select 1 a) group by 0 collate nocase	36	1st GROUP BY term out of range - should be between 1 and 1
+select 1 group by 0	18	1st GROUP BY term out of range - should be between 1 and 1
+select 1 from (select 1 union select 2 order by 7)	48	1st ORDER BY term out of range - should be between 1 and 1
+create view v as select 1 union select 2 order by 7 ;; select * from v	-	1st ORDER BY term out of range - should be between 1 and 1
+values(1),(2) order by 5	14	near "order": syntax error
+values(1) union values(2) order by 5	26	near "order": syntax error
+select 1 union select 2 order by 1, +4	37	2nd ORDER BY term out of range - should be between 1 and 1
+select ?32766, ?	-	too many SQL variables
+select ?32766, ?32766, :a	-	too many SQL variables
+drop table if exists json_each	-	table json_each may not be dropped
+drop view if exists json_each	-	table json_each may not be dropped
+insert into JSON_each values(1)	-	table json_each may not be modified
+insert into dbstat values(1)	-	table dbstat may not be modified
+drop table dbstat	-	table dbstat may not be dropped
+create index i on dbstat(name)	-	virtual tables may not be indexed
+create index i on pragma_table_info(name)	-	virtual tables may not be indexed
+create index temp.i on json_each(name)	-	cannot create a TEMP index on non-TEMP table "json_each"
+alter table json_each add column x	-	virtual tables may not be altered
+alter table json_each drop column key	-	table json_each may not be altered
+alter table json_each rename key to x	-	table json_each may not be altered
+alter table pragma_table_info rename to x	-	table pragma_table_info may not be altered
+create temp trigger r after insert on json_each begin select 1; end	-	cannot create triggers on virtual tables
+create trigger r instead of insert on json_each begin select 1; end	-	cannot create triggers on virtual tables
+create virtual table f using fts5(a) ;; delete from f_data	-	table f_data may not be modified
+create virtual table f using fts5(a) ;; insert into f values('x') ;; select highlight(f,1) from f	-	wrong number of arguments to function highlight()
+create virtual table f using fts5(a) ;; insert into f values('x') ;; select snippet(f) from f	-	wrong number of arguments to function snippet()
+create virtual table f using fts5(a) ;; insert into f values('x') ;; select snippet(f,1,2) from f where f match 'x'	-	wrong number of arguments to function snippet()
+drop table temp.sqlite_schema	-	table sqlite_temp_master may not be dropped
+drop table sqlite_temp_master	-	table sqlite_temp_master may not be dropped
+drop table temp.sqlite_master	-	table sqlite_temp_master may not be dropped
+create temp trigger r after insert on sqlite_schema begin select 1; end	-	cannot create trigger on system table
+attach ':memory:' as x ;; alter table x.sqlite_schema rename to y	-	table sqlite_master may not be altered
+attach ':memory:' as x ;; drop table x.sqlite_schema	-	table sqlite_master may not be dropped
+insert into sqlite_temp_schema values(1)	-	table sqlite_temp_master may not be modified
+delete from sqlite_temp_master	-	table sqlite_temp_master may not be modified
+update temp.sqlite_schema set sql=1	-	table sqlite_temp_master may not be modified
+alter table sqlite_schema add column x	-	table sqlite_master may not be altered
+alter table sqlite_temp_schema drop column x	-	table sqlite_temp_master may not be altered
+alter table sqlite_temp_schema rename sql to x	-	table sqlite_temp_master may not be altered
+alter table sqlite_temp_schema add column x	-	table sqlite_temp_master may not be altered
+create view v as select 1 ;; drop table v	-	use DROP VIEW to delete view v
+create table t(a default true.x)	29	near ".": syntax error
+select true.	-	incomplete input
+select null.x	11	near ".": syntax error
+create table t(a,b) ;; select * from t t1, t t1	7	ambiguous column name: main.t1.a
+create temporary foo x	17	near "foo": syntax error
+create temp table t(a,,b)	22	near ",": syntax error
+create temp table t(a	-	incomplete input
+create temp table t(a) foo	-	unknown table option: foo
+create  temp   view v as select 1 from	-	incomplete input
+create temp view v as select @	29	unrecognized token: "@"
+create temp trigger r after foo on t begin select 1; end	28	near "foo": syntax error
+create table t(a) ;; create temp trigger r after insert on t begin insert into main.nosuch values(1); end ;; alter table t rename to u	-	error in trigger r after rename: no such table: main.nosuch
+create table t(a) ;; create temp trigger r after insert on t begin insert into temp.nosuch values(1); end ;; alter table t rename to u	-	error in trigger r after rename: no such table: temp.nosuch
+create table t(a) ;; create temp trigger r after insert on t begin insert into nosuch values(1); end ;; alter table t rename to u	-	error in trigger r after rename: no such table: nosuch
+create table t(a) ;; create temp trigger r after insert on t begin update main.nosuch set a=1; end ;; alter table t rename to u	-	error in trigger r after rename: no such table: main.nosuch
+create table t(a) ;; create temp trigger r after insert on t begin delete from main.nosuch; end ;; alter table t rename a to u	-	error in trigger r: no such table: main.nosuch
+attach ':memory:' as x ;; create temp table t(a) ;; create temp trigger r after insert on t begin delete from x.nosuch; end ;; alter table t rename a to u	-	error in trigger r: no such table: x.nosuch
+attach ':memory:' as x ;; create table x.t(a,,b)	19	near ",": syntax error
+attach ':memory:' as x ;; create table x.t(a) foo	-	unknown table option: foo
+SELECT $a(x y)	7	unrecognized token: "$a(x"
+SELECT $a(	7	unrecognized token: "$a("
+SELECT $a(x) , $	15	unrecognized token: "$"
+SELECT $a::(b	7	unrecognized token: "$a::(b"
+SELECT $a::b(c	7	unrecognized token: "$a::b(c"
+SELECT 1 $a::b(c)	9	near "$a::b(c)": syntax error
+SELECT 1 $a::b	9	near "$a::b": syntax error
+SELECT 1 @a(b)	9	near "@a(b)": syntax error
+SELECT :::	7	unrecognized token: ":::"
+SELECT $::	7	unrecognized token: "$::"

@@ -1448,6 +1448,22 @@ macro_rules! says {
 }
 pub(crate) use says;
 
+/// Note `ambiguous column name: a.b.c`, a name in `parts`, placed at
+/// `at`: an error of a column `*` stands for.
+#[cfg(feature = "error_text")]
+pub(crate) fn say_ambiguous(arena: &crate::arena::Arena, at: Option<&[u8]>, parts: &[&[u8]]) {
+    let mut name = crate::arena::AVec::new();
+    for (i, p) in parts.iter().enumerate() {
+        if i > 0 {
+            name.push(b'.');
+        }
+        name.extend_from_slice(p);
+    }
+    let key = Key::Schema(SchemaKind::AmbiguousColumn);
+    let name = Nm(name.as_slice());
+    arena.say(key, at, format_args!("ambiguous column name: {name}"));
+}
+
 /// `$r`, a `Result`: with `error_text`, `$note` runs first when it is an
 /// error matching `$p`. Without the feature it is `$r` alone, which
 /// costs a build nothing.

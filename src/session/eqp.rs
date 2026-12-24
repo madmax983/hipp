@@ -50,6 +50,17 @@ pub(super) type EqpRows = AVec<(i64, i64, AVec<u8>)>;
 /// as it is.
 const COUNT_MARK: u8 = 0;
 
+/// Whether `word` is one a statement starts with.
+#[cfg(feature = "error_text")]
+fn starts_statement(word: &[u8]) -> bool {
+    const WORDS: &str = " SELECT VALUES WITH INSERT REPLACE UPDATE DELETE CREATE DROP ALTER \
+        BEGIN COMMIT END ROLLBACK SAVEPOINT RELEASE PRAGMA ATTACH DETACH VACUUM REINDEX ANALYZE ";
+    !word.is_empty()
+        && WORDS
+            .split_ascii_whitespace()
+            .any(|w| w.as_bytes().eq_ignore_ascii_case(word))
+}
+
 /// Where the statement after a leading `EXPLAIN QUERY PLAN` starts,
 /// if `sql` has one; plain `EXPLAIN` is refused
 /// (`ParseKind::ExplainBytecode`).
@@ -87,6 +98,12 @@ pub(super) fn query_plan_prefix<E>(sql: &[u8]) -> Result<Option<usize>, E> {
         if !word.eq_ignore_ascii_case(w) {
             return match k {
                 0 => Ok(None),
+                // (Of nothing the grammar has, a syntax error.)
+                #[cfg(feature = "error_text")]
+                1 if !starts_statement(word) => Err(Error::Parse {
+                    offset: start,
+                    kind: crate::error::ParseKind::UnexpectedToken,
+                }),
                 // `EXPLAIN <statement>`: the pin's bytecode listing.
                 1 => Err(Error::Parse {
                     offset: words[0],

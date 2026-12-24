@@ -396,10 +396,18 @@ pub struct CreateTrigger {
     pub end: usize,
 }
 
+/// Where a `*` result column was written: a build with `error_text`
+/// places the errors of its columns there.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StarAt {
+    #[cfg(feature = "error_text")]
+    pub at: Option<ABytes>,
+}
+
 /// One SELECT result item (v0.4).
 #[derive(Debug, Clone)]
 pub enum SelectItem {
-    Star,
+    Star(StarAt),
     /// A parenthesised join's `*` (v0.17, `nested_from`): the one item
     /// of the subquery `FROM (a JOIN b)` stands for (`crate::nested`).
     #[cfg(feature = "nested_from")]
@@ -871,6 +879,10 @@ pub struct SelectStmt {
     /// (expression, direction) pairs (v0.16: the direction
     /// carries the NULLS FIRST / LAST placement).
     pub order_by: AVec<(Expr, SortOrder)>,
+    /// Where the GROUP BY (`true`) and ORDER BY terms that are a number
+    /// have it, by their index in the clause.
+    #[cfg(feature = "error_text")]
+    pub ordinals: AVec<(bool, usize, ABytes)>,
     /// `LIMIT` expression (v0.16: a general expression under
     /// the `sql` feature; an integer literal before it).
     pub limit: Option<Box<Expr>>,

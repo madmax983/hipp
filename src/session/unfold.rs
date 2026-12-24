@@ -655,7 +655,7 @@ impl<S: Storage> Connection<S> {
                     });
                     continue;
                 }
-                SelectItem::Star => None,
+                SelectItem::Star(_) => None,
                 SelectItem::TableStar(t) => Some(handle_bytes(arena, *t)),
                 #[cfg(feature = "nested_from")]
                 SelectItem::Nested => return None,

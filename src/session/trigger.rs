@@ -211,7 +211,7 @@ impl Target {
 pub(super) type Row<'x> = Option<(&'x [OwnedValue], i64)>;
 
 /// A trigger ON one of SQLite's own tables.
-fn on_system<E>(arena: &Arena) -> Error<E> {
+pub(super) fn on_system<E>(arena: &Arena) -> Error<E> {
     says!(arena, SystemTable, "cannot create trigger on system table")
 }
 
@@ -685,6 +685,17 @@ impl<S: Storage> Connection<S> {
                     foreign,
                 });
             }
+            #[cfg(feature = "error_text")]
+            return Err(says!(
+                @at name;
+                arena,
+                DuplicateTrigger,
+                "trigger {} already exists",
+                Nm(arena
+                    .text_of(t.name)
+                    .map_or(name, |sql| as_written(arena, sql, t.name)))
+            ));
+            #[cfg(not(feature = "error_text"))]
             return Err(crate::error::named(
                 arena,
                 SchemaKind::DuplicateTrigger,

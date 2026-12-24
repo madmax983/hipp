@@ -171,6 +171,10 @@ struct Expander<'c> {
     /// a TEMP table's (the pin's `sqlite3FixSrcList`), so a temp
     /// table neither shadows them nor is read for a missing one.
     fix_main: bool,
+    /// On the connection ALTER TABLE resolves the TEMP database's texts
+    /// on (`alter::texts`), where names stay as written.
+    #[cfg(feature = "temp_triggers")]
+    scratch: bool,
     /// Walking the SELECT of an `x IN (SELECT ...)` (v0.17 review
     /// fix, `planner`; see `cte`).
     #[cfg(feature = "planner")]
@@ -233,6 +237,8 @@ impl<S: Storage> Connection<S> {
             fix_main: self.trig.fix_main.get(),
             #[cfg(not(feature = "triggers"))]
             fix_main: false,
+            #[cfg(feature = "temp_triggers")]
+            scratch: self.trig.scratch.is_some(),
             #[cfg(feature = "planner")]
             in_rhs: false,
             #[cfg(feature = "attach")]
@@ -1354,7 +1360,11 @@ impl Expander<'_> {
         if self.att_source::<E>(f, name.as_slice())? {
             return Ok(());
         }
-        if self.fix_main {
+        #[cfg(feature = "temp_triggers")]
+        let bind = self.fix_main && !self.scratch;
+        #[cfg(not(feature = "temp_triggers"))]
+        let bind = self.fix_main;
+        if bind {
             f.qualified = true;
         }
         if self.catalog.find(self.ca, name.as_slice()).is_some() {

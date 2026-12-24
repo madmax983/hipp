@@ -223,6 +223,18 @@ impl Arena {
         t.get(from..).filter(|w| !w.is_empty())
     }
 
+    /// The `*` of `h.*`, in the text being prepared.
+    #[cfg(feature = "error_text")]
+    pub(crate) fn star_after(&self, h: ABytes) -> Option<&[u8]> {
+        let at = (h.pos as usize).checked_add(h.len as usize)?;
+        let notes = self.notes.as_ref()?;
+        let from = notes.text_before(self.slice_at(h.pos as usize, h.len as usize)?)?;
+        let left = notes.text_len().checked_sub(from + h.len as usize)?;
+        let rest = self.slice_at(at, left)?;
+        let star = rest.iter().position(|b| *b == b'*')?;
+        rest.get(star..=star)
+    }
+
     /// Whether the router cut a schema name before name `h`
     /// (`Notes::cut_before`).
     #[cfg(feature = "error_text")]
@@ -238,6 +250,17 @@ impl Arena {
     #[cfg(feature = "error_text")]
     pub(crate) fn holds(&self, b: &[u8]) -> bool {
         self.handle_of(b).is_some()
+    }
+
+    /// The text being prepared, when name `h` lies in it.
+    #[cfg(all(feature = "error_text", feature = "triggers"))]
+    pub(crate) fn text_of(&self, h: ABytes) -> Option<ABytes> {
+        let notes = self.notes.as_ref()?;
+        let at = notes.text_before(self.slice_at(h.pos as usize, h.len as usize)?)?;
+        Some(ABytes {
+            pos: h.pos.checked_sub(u32::try_from(at).ok()?)?,
+            len: u32::try_from(notes.text_len()).ok()?,
+        })
     }
 
     /// Whether name `h` is double-quoted in the text being prepared.
@@ -455,7 +478,7 @@ impl Arena {
 
     /// `handle_or_copy`'s lookup.
     #[cfg(feature = "query")]
-    fn handle_of(&self, data: &[u8]) -> Option<ABytes> {
+    pub(crate) fn handle_of(&self, data: &[u8]) -> Option<ABytes> {
         let inner = unsafe { &*self.inner.get() };
         let at = data.as_ptr() as usize;
         let mut base = 0usize;

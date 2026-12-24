@@ -1549,7 +1549,7 @@ fn select_is_simple(stmt: &SelectStmt) -> bool {
     let mut stars = 0usize;
     for it in stmt.items.iter() {
         match it {
-            SelectItem::Star => stars += 1,
+            SelectItem::Star(_) => stars += 1,
             SelectItem::Expr(Expr::Column { table: None, .. }, None, _) => {}
             _ => return false,
         }
@@ -2729,7 +2729,8 @@ impl<S: Storage> Connection<S> {
                     return Err(says!(
                         arena,
                         SchemaTableReadOnly,
-                        "table sqlite_master may not be {}",
+                        "table {} may not be {}",
+                        Nm(self.schema_name()),
                         target_verb(ast).0
                     ));
                 }
@@ -3840,6 +3841,7 @@ impl<S: Storage> Connection<S> {
             let prog = self.trig.fix_main.get();
             #[cfg(not(feature = "triggers"))]
             let prog = false;
+            let prog = prog && !self.text_only();
             match own {
                 Some(o) if prog || arena.cut_before(h).unwrap_or(!self.is_temp) => Some(o),
                 None if prog => Some(&b"main"[..]),
@@ -3915,8 +3917,18 @@ impl<S: Storage> Connection<S> {
         }
     }
 
+    /// The schema table of this database, as the pin's messages name it.
+    #[cfg(feature = "sql")]
+    const fn schema_name(&self) -> &'static [u8] {
+        if cfg!(feature = "error_text") && self.is_temp {
+            b"sqlite_temp_master"
+        } else {
+            b"sqlite_master"
+        }
+    }
+
     /// `n`, an object of this database.
-    #[cfg(all(feature = "error_text", any(feature = "indexes", feature = "triggers")))]
+    #[cfg(feature = "error_text")]
     fn qn_in<'a>(&'a self, n: &'a [u8]) -> Qn<'a> {
         #[cfg(feature = "attach")]
         if let Some(own) = &self.alias {
@@ -3925,14 +3937,37 @@ impl<S: Storage> Connection<S> {
         Qn(Some(if self.is_temp { b"temp" } else { b"main" }), n)
     }
 
+    /// Whether this is the connection ALTER TABLE resolves the TEMP
+    /// database's texts on, whose names are the text's as written.
+    #[cfg(feature = "error_text")]
+    const fn text_only(&self) -> bool {
+        #[cfg(feature = "temp_triggers")]
+        return self.trig.scratch.is_some();
+        #[cfg(not(feature = "temp_triggers"))]
+        false
+    }
+
+    /// Whether this is an attached database's connection.
+    #[cfg(feature = "error_text")]
+    const fn is_other(&self) -> bool {
+        #[cfg(feature = "attach")]
+        return self.alias.is_some();
+        #[cfg(not(feature = "attach"))]
+        false
+    }
+
     /// `no_such_source`, with this database's name when the router cut
     /// it.
     #[cfg(feature = "sql")]
     #[inline(always)]
     fn no_such_from(&self, arena: &Arena, s: &crate::sql::FromSource) -> Error<S::Error> {
         #[cfg(feature = "error_text")]
-        if !s.in_temp && !s.qualified {
-            let q = self.qn(arena, s.table);
+        if !s.in_temp && (!s.qualified || self.is_other()) {
+            let q = if s.qualified {
+                self.qn_in(handle_bytes(arena, s.table))
+            } else {
+                self.qn(arena, s.table)
+            };
             if q.0.is_some() {
                 return says!(arena, UnknownTable, "no such table: {q}");
             }
@@ -4996,7 +5031,7 @@ impl<S: Storage> Connection<S> {
         let mut out = AVec::new();
         for it in items.iter() {
             match it {
-                SelectItem::Star => {
+                SelectItem::Star(_) => {
                     let src = &cur.sources.as_slice()[0];
                     // A virtual table's hidden columns are not in `*`.
                     #[cfg(feature = "vtab")]
@@ -5933,7 +5968,7 @@ impl<S: Storage> Connection<S> {
         };
         let mut out = AVec::new();
         let mut aff = AVec::new();
-        if stmt.items.len() == 1 && matches!(stmt.items.as_slice()[0], SelectItem::Star) {
+        if stmt.items.len() == 1 && matches!(stmt.items.as_slice()[0], SelectItem::Star(_)) {
             for (i, c) in t.columns.iter().enumerate() {
                 out.push(i);
                 aff.push(c.affinity);
@@ -6302,7 +6337,7 @@ impl<S: Storage> Connection<S> {
                 }
                 #[cfg(feature = "nested_from")]
                 SelectItem::Nested => None,
-                SelectItem::Star => None,
+                SelectItem::Star(_) => None,
                 SelectItem::TableStar(q) => Some(handle_bytes(arena, *q)),
             };
             // `*` over no FROM clause (v0.16 review fix: one row of
@@ -6319,13 +6354,30 @@ impl<S: Storage> Connection<S> {
             let mut expanded = AVec::new();
             #[cfg(feature = "nested_from")]
             let hit = if matches!(it, SelectItem::Nested) {
-                nest = crate::nested::expand::<S::Error>(&cur, &mut expanded)?;
+                nest = crate::nested::expand::<S::Error>(
+                    &cur,
+                    &mut expanded,
+                    #[cfg(feature = "error_text")]
+                    arena,
+                )?;
                 true
             } else {
-                crate::query::expand_star::<S::Error>(&cur, qual, &mut expanded)?
+                crate::query::expand_star::<S::Error>(
+                    &cur,
+                    qual,
+                    &mut expanded,
+                    #[cfg(feature = "error_text")]
+                    (arena, star_text(arena, it)),
+                )?
             };
             #[cfg(not(feature = "nested_from"))]
-            let hit = crate::query::expand_star::<S::Error>(&cur, qual, &mut expanded)?;
+            let hit = crate::query::expand_star::<S::Error>(
+                &cur,
+                qual,
+                &mut expanded,
+                #[cfg(feature = "error_text")]
+                (arena, star_text(arena, it)),
+            )?;
             if !hit && qual.is_some() {
                 return Err(says!(
                     arena,
@@ -6484,7 +6536,7 @@ impl<S: Storage> Connection<S> {
                 &mut planner,
             );
             #[cfg(feature = "error_text")]
-            nth_term(&r, arena, group_by.len(), "GROUP", items.len());
+            nth_term(&r, arena, (true, group_by.len()), stmt, items.len());
             let r = r?;
             // A window call there (through an ordinal or alias):
             // the pin's "misuse of window function" (v0.16,
@@ -6585,7 +6637,7 @@ impl<S: Storage> Connection<S> {
                     &mut planner,
                 );
                 #[cfg(feature = "error_text")]
-                nth_term(&r, arena, order_by.len(), "ORDER", items.len());
+                nth_term(&r, arena, (false, order_by.len()), stmt, items.len());
                 let r = r?;
                 #[cfg(feature = "window")]
                 order_refs.push(order_ref(
@@ -8337,6 +8389,16 @@ pub(crate) fn as_written(
     handle_bytes(arena, h)
 }
 
+/// The `*` of result column `it`, in the statement's text.
+#[cfg(feature = "error_text")]
+fn star_text<'a>(arena: &'a Arena, it: &SelectItem) -> Option<&'a [u8]> {
+    match it {
+        SelectItem::Star(s) => s.at.map(|h| handle_bytes(arena, h)),
+        SelectItem::TableStar(q) => arena.star_after(*q),
+        _ => None,
+    }
+}
+
 /// The pin's `no such table: [db.]name` for FROM source `s` (v0.17,
 /// #54): the qualifier as written, or the one the router cut.
 #[cfg(feature = "sql")]
@@ -8695,19 +8757,59 @@ fn compound_width<E>(arena: &Arena, op: crate::sql::CompoundOp, values: bool) ->
     )
 }
 
-/// Note `resolve_term`'s `TermOutOfRange` for the `k`th (from 0) term
-/// of `clause` over `width` result columns.
+/// Whether term `e` is a number from 1 to 65535.
 #[cfg(feature = "error_text")]
-fn nth_term<E>(r: &Result<RExpr, E>, arena: &Arena, k: usize, clause: &str, width: usize) {
+fn small_ordinal(mut e: &Expr) -> bool {
+    while let Expr::Collate(x, _) = e {
+        e = x;
+    }
+    matches!(e, Expr::Literal(Literal::Integer(1..=0xffff)))
+}
+
+/// The number that is term `k` of `stmt`'s GROUP BY (`group`) or ORDER
+/// BY, as written.
+#[cfg(feature = "error_text")]
+fn ordinal_text<'a>(
+    arena: &'a Arena,
+    stmt: &SelectStmt,
+    (group, k): (bool, usize),
+) -> Option<&'a [u8]> {
+    let of = |o: &&(bool, usize, crate::arena::ABytes)| o.0 == group && o.1 == k;
+    let o = stmt.ordinals.iter().find(of)?;
+    Some(handle_bytes(arena, o.2))
+}
+
+/// Note `resolve_term`'s `TermOutOfRange` for term `which` (GROUP BY, its
+/// index) of `stmt`, over `width` result columns.
+#[cfg(feature = "error_text")]
+fn nth_term<E>(
+    r: &Result<RExpr, E>,
+    arena: &Arena,
+    which: (bool, usize),
+    stmt: &SelectStmt,
+    width: usize,
+) {
     if let Err(Error::Schema {
         kind: SchemaKind::TermOutOfRange,
     }) = r
     {
-        let _: Error<E> = says!(
-            arena,
-            TermOutOfRange,
-            "{} {clause} BY term out of range - should be between 1 and {width}",
-            crate::error::Nth(k + 1)
+        // (Of a number from 1 to 65535 the pin gives no place.)
+        let at = ordinal_text(arena, stmt, which).filter(|_| {
+            let e = if which.0 {
+                stmt.group_by.as_slice().get(which.1)
+            } else {
+                stmt.order_by.as_slice().get(which.1).map(|o| &o.0)
+            };
+            !e.is_some_and(small_ordinal)
+        });
+        arena.say(
+            crate::error::Key::Schema(SchemaKind::TermOutOfRange),
+            at,
+            format_args!(
+                "{} {} BY term out of range - should be between 1 and {width}",
+                crate::error::Nth(which.1 + 1),
+                if which.0 { "GROUP" } else { "ORDER" }
+            ),
         );
     }
 }
@@ -18566,12 +18668,18 @@ fn resolve_compound_order<E>(
                 out.push((i, o));
             }
             None => {
+                let fault =
+                    TermFault(matches!(e, Expr::Literal(Literal::Integer(_))).then_some(width));
+                #[cfg(feature = "error_text")]
+                if let Some(at) = ordinal_text(arena, stmt, (false, out.len())) {
+                    let n = crate::error::Nth(out.len() + 1);
+                    return Err(says!(@at at; arena, UnknownColumn, "{n} ORDER BY term {fault}"));
+                }
                 return Err(says!(
                     arena,
                     UnknownColumn,
-                    "{} ORDER BY term {}",
-                    crate::error::Nth(out.len() + 1),
-                    TermFault(matches!(e, Expr::Literal(Literal::Integer(_))).then_some(width))
+                    "{} ORDER BY term {fault}",
+                    crate::error::Nth(out.len() + 1)
                 ));
             }
         }

@@ -1112,6 +1112,87 @@ impl<S: Storage> Connection<S> {
         Ok(consumed)
     }
 
+    /// Whether `n` names a table every database has without a schema row
+    /// for it (`json_each`, `pragma_table_info`), and no object made
+    /// here has the name. The answer is the name as the pin gives it.
+    #[cfg(feature = "error_text")]
+    pub(super) fn eponymous_name<'a>(&self, n: &'a [u8]) -> Option<&'a [u8]> {
+        const JSON: [&[u8]; 4] = [b"json_each", b"json_tree", b"jsonb_each", b"jsonb_tree"];
+        if self.catalog.taken(&self.catalog_arena, n).is_some() {
+            return None;
+        }
+        #[cfg(feature = "json")]
+        if let Some(j) = JSON.iter().find(|j| eq_ci(j, n)) {
+            return Some(j);
+        }
+        #[cfg(not(feature = "json"))]
+        let _ = JSON;
+        #[cfg(feature = "pragma_tables")]
+        if super::pragma::tvf_tab(n).is_some() {
+            return Some(n);
+        }
+        crate::vtab::Module::lookup(n)
+            .filter(|m| m.eponymous())
+            .map(|_| n)
+    }
+
+    /// The pin refuses to write, drop, alter or index such a table, or to
+    /// give it a trigger.
+    #[cfg(feature = "error_text")]
+    fn no_eponymous(&self, arena: &Arena, ast: &Ast) -> Result<(), S::Error> {
+        let (h, what) = match ast {
+            Ast::Insert { table, .. } | Ast::Update { table, .. } | Ast::Delete { table, .. } => {
+                (*table, "modified")
+            }
+            Ast::DropTable { name, .. } | Ast::DropView { name, .. } => (*name, "dropped"),
+            Ast::CreateIndex { table, .. } => (*table, "indexed"),
+            Ast::AlterAddColumn { table, .. } => (*table, ""),
+            Ast::AlterRename { table, .. }
+            | Ast::AlterRenameColumn { table, .. }
+            | Ast::AlterDropColumn { table, .. } => (*table, "altered"),
+            #[cfg(feature = "triggers")]
+            Ast::CreateTrigger(t) => return self.no_eponymous_trigger(arena, t),
+            _ => return Ok(()),
+        };
+        let Some(n) = self.eponymous_name(handle_bytes(arena, h)) else {
+            return Ok(());
+        };
+        let n = Nm(n);
+        Err(match what {
+            "indexed" if self.is_temp => says!(
+                arena,
+                VtabNotIndexable,
+                "cannot create a TEMP index on non-TEMP table \"{n}\""
+            ),
+            "indexed" => says!(arena, VtabNotIndexable, "virtual tables may not be indexed"),
+            "" => says!(arena, VtabNotAlterable, "virtual tables may not be altered"),
+            "altered" => says!(arena, VtabNotAlterable, "table {n} may not be altered"),
+            _ => says!(arena, VtabReadOnly, "table {n} may not be {what}"),
+        })
+    }
+
+    #[cfg(all(feature = "error_text", feature = "triggers"))]
+    fn no_eponymous_trigger(
+        &self,
+        arena: &Arena,
+        t: &crate::sql::ast::CreateTrigger,
+    ) -> Result<(), S::Error> {
+        // (A TEMP trigger's table is another database's:
+        // `foreign_trigger_table`.)
+        #[cfg(feature = "temp_triggers")]
+        if self.trig.create_on.get().is_some() {
+            return Ok(());
+        }
+        match self.eponymous_name(handle_bytes(arena, t.table)) {
+            None => Ok(()),
+            Some(_) => Err(says!(
+                arena,
+                VtabNotIndexable,
+                "cannot create triggers on virtual tables"
+            )),
+        }
+    }
+
     /// The statements that name a virtual table or a shadow table
     /// (`None`: any other statement): CREATE VIRTUAL TABLE, DROP
     /// TABLE, writes, and the pin's refusals (a shadow table may
@@ -1122,6 +1203,8 @@ impl<S: Storage> Connection<S> {
         arena: &Arena,
         ast: &Ast,
     ) -> Result<Option<Plan>, S::Error> {
+        #[cfg(feature = "error_text")]
+        self.no_eponymous(arena, ast)?;
         if self.is_temp {
             return Ok(None);
         }
@@ -1178,6 +1261,14 @@ impl<S: Storage> Connection<S> {
             let n = Nm(t);
             return Err(if what == 1 {
                 says!(arena, ShadowNoDrop, "table {n} may not be dropped")
+            } else if cfg!(feature = "error_text") && what == 3 {
+                says!(arena, ShadowReadOnly, "table {n} may not be altered")
+            } else if cfg!(feature = "error_text") && what == 4 {
+                says!(
+                    arena,
+                    ShadowReadOnly,
+                    "cannot create triggers on shadow tables"
+                )
             } else {
                 says!(arena, ShadowReadOnly, "table {n} may not be modified")
             });
