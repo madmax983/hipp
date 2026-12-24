@@ -5,13 +5,16 @@ All notable changes to hipp. Versions follow the milestones in
 
 ## Unreleased (0.17)
 
-### Joins: a constant-false ON before a RIGHT / FULL JOIN keeps its rows
+### Custom SQL functions from C (issue #67, ADR 0013)
 
-- `SELECT * FROM a JOIN b ON 0 RIGHT JOIN c ON 1` returned no rows; it now
-  returns every row of `c` padded with NULLs, as SQLite does. The same held
-  for any inner join whose ON clause was false without reading a column
-  (`ON NULL`, `ON 1=2`), before or after a RIGHT or FULL JOIN. Every profile
-  had it.
+- `hipp-capi`: `sqlite3_create_function()`, `_v2()` and `16()`,
+  `sqlite3_create_window_function()`, `sqlite3_overload_function()`,
+  `sqlite3_aggregate_context()`, `sqlite3_user_data()`, the auxiliary data
+  calls and every `sqlite3_result_*()` work. A function cannot run SQL on
+  the connection that calls it.
+- Fixed: an error from a window aggregate's `finish` after an OVER clause
+  failed the statement. SQLite does not look at it there, and neither does
+  hipp now.
 
 ### SQLite's C interface (issue #67, ADR 0013)
 
@@ -23,7 +26,7 @@ All notable changes to hipp. Versions follow the milestones in
   `sqlite3_deserialize()`, checkpoints, `sqlite3_mprintf()` and the rest of
   the interface that the engine can serve. This supersedes decision D3
   ("no C ABI, ever").
-- What the engine lacks returns an error: custom functions and collations,
+- What the engine lacks returns an error: custom collations,
   online backup, incremental blob I/O, virtual tables in C, extensions and
   authorizers. The four commit, rollback, update and WAL hooks cannot return
   one, so they are not exported.
@@ -66,6 +69,14 @@ All notable changes to hipp. Versions follow the milestones in
   leaves split every few rows, `examples/bolt_overflow` (new) runs 6.4% to
   12.8% fewer instructions at 500 to 2,000 rows and makes 59% fewer
   allocations. File bytes are unchanged.
+
+### Joins: a constant-false ON before a RIGHT / FULL JOIN keeps its rows
+
+- `SELECT * FROM a JOIN b ON 0 RIGHT JOIN c ON 1` returned no rows; it now
+  returns every row of `c` padded with NULLs, as SQLite does. The same held
+  for any inner join whose ON clause was false without reading a column
+  (`ON NULL`, `ON 1=2`), before or after a RIGHT or FULL JOIN. Every profile
+  had it.
 
 ### TEMP triggers on main tables (issue #57, first part)
 

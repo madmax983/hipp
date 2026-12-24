@@ -15,35 +15,36 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
-### Parity: constant ON beside a RIGHT / FULL JOIN (2026-12-22)
+### SQLite's C interface: functions (2026-12-24, issue #67, second part)
 
-**Built** (ungated, ADR 0001: a silent wrong answer).
-`query::join_constants_hold` tests the constant terms once, ahead of the
-join, and took every inner join's ON clause for one, so `a JOIN b ON 0
-RIGHT JOIN c ON 1` ended before `c`'s unmatched rows. The pin's
-False-WHERE-Term-Bypass (`sqlite3WhereBegin`, condition 3) leaves ON
-terms out when the FROM clause has a RIGHT / FULL JOIN; they are now
-tested per row there. The WHERE clause's constants now propagate beside
-a RIGHT / FULL JOIN too (`propagateConstants`' `mExcludeOn` leaves out
-only the ON clauses), which closes that part of the older gap.
+**Built** (ADR 0013; the engine's half is ADR 0010).
+`hipp-capi/src/function.rs`: registration, `sqlite3_context` and the
+`sqlite3_result_*()` calls over `Connection::create_*_function`. An
+aggregate that has memory is always finished, so `xFinal` frees what it
+holds when the statement fails. `Db::enter` marks the engine as running,
+and every entry point that uses the connection's state checks it. In the
+core, a window aggregate's `finish` error is dropped, as the pin does (it
+releases the state and ignores the outcome); a frame with EXCLUDE is the
+same.
 
-**Evidence.** `query_shape_v16` (`constant_on_beside_a_right_join_keeps_
-its_rows`, `where_constants_propagate_beside_a_right_join`). Random joins
-over tables and views, two to four sources, against the 3.54.1 library
-(apsw): 3,267 of 135,750 queries had wrong row sets on main, 0 of 257,000
-now. Size: full +8 B (layout), max and xl -24 B, tiny unchanged.
+**Evidence.** `hipp-capi/probes/functions.c` prints the same on the pin and
+on hipp (412 lines): accessors on every type, each way to return, error
+codes and messages, lookup, replacing and removing, busy statements, misuse,
+flags, aggregates, windows, stand-ins, the REGEXP operator, and how many
+destructors and `xFinal` calls ran at each point. `tests/api.rs`: calls back
+into the connection, and functions across `sqlite3_deserialize()`. By hand:
+valgrind finds no memory error in the probe, and Python 3.12's `sqlite3`
+tests go from 330 to 384 passing of 466 (5 skipped, 77 failing; ADR 0013
+says on what).
 
-**Honest gaps.**
-- RIGHT / FULL joins still take no index path (the pin scans a covering
-  index or searches one), so an unordered query's rows can come in another
-  order and EXPLAIN QUERY PLAN differs: about 1.5% of the same queries.
-- The pin's `OP_IfEmpty` (a third or later source that is empty ends the
-  join first) is not modelled: an ON clause that fails to compute raises
-  in hipp where the pin returns no row.
-- The other way round, the pin computes a constant operand of a WHERE
-  clause ahead of the RIGHT / FULL JOIN's second pass (`a RIGHT JOIN b ON 1
-  WHERE x=2 OR json('[') IS NULL` fails over empty tables); hipp returns
-  no row.
+**Size.** tiny, full and max +0, xl -64 B.
+
+**Honest gaps.** SQL inside a function on its own connection is refused
+(the engine cannot be re-entered; two of the Python tests do it).
+`sqlite3_value_frombind()`, pointer values, auxiliary data across rows and
+one definition per encoding are as ADR 0013 lists.
+`SQLITE_LIMIT_FUNCTION_ARG` is stored and not enforced, and "too many
+arguments on function" leaves out the name.
 
 ### SQLite's C interface (2026-12-22, issue #67, first part)
 
@@ -131,6 +132,36 @@ kinds are matched). About 2.7% of xl's code, inside its 1.25 MiB budget.
   When a statement fails, a running aggregate is dropped, not finished.
 - `INNOCUOUS` has no effect until `PRAGMA trusted_schema` exists.
 - The rest of #67 (custom collations next) is separate.
+
+### Parity: constant ON beside a RIGHT / FULL JOIN (2026-12-22)
+
+**Built** (ungated, ADR 0001: a silent wrong answer).
+`query::join_constants_hold` tests the constant terms once, ahead of the
+join, and took every inner join's ON clause for one, so `a JOIN b ON 0
+RIGHT JOIN c ON 1` ended before `c`'s unmatched rows. The pin's
+False-WHERE-Term-Bypass (`sqlite3WhereBegin`, condition 3) leaves ON
+terms out when the FROM clause has a RIGHT / FULL JOIN; they are now
+tested per row there. The WHERE clause's constants now propagate beside
+a RIGHT / FULL JOIN too (`propagateConstants`' `mExcludeOn` leaves out
+only the ON clauses), which closes that part of the older gap.
+
+**Evidence.** `query_shape_v16` (`constant_on_beside_a_right_join_keeps_
+its_rows`, `where_constants_propagate_beside_a_right_join`). Random joins
+over tables and views, two to four sources, against the 3.54.1 library
+(apsw): 3,267 of 135,750 queries had wrong row sets on main, 0 of 257,000
+now. Size: full +8 B (layout), max and xl -24 B, tiny unchanged.
+
+**Honest gaps.**
+- RIGHT / FULL joins still take no index path (the pin scans a covering
+  index or searches one), so an unordered query's rows can come in another
+  order and EXPLAIN QUERY PLAN differs: about 1.5% of the same queries.
+- The pin's `OP_IfEmpty` (a third or later source that is empty ends the
+  join first) is not modelled: an ON clause that fails to compute raises
+  in hipp where the pin returns no row.
+- The other way round, the pin computes a constant operand of a WHERE
+  clause ahead of the RIGHT / FULL JOIN's second pass (`a RIGHT JOIN b ON 1
+  WHERE x=2 OR json('[') IS NULL` fails over empty tables); hipp returns
+  no row.
 
 ### Parity: TEMP triggers on main tables (2026-12-14, issue #57, first part)
 
