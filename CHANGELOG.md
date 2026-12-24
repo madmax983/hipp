@@ -29,6 +29,17 @@ All notable changes to hipp. Versions follow the milestones in
   and dropping a table that does not exist but has a shadow table's name
   is "no such table" rather than "may not be dropped".
 
+### Custom SQL functions from C (issue #67, ADR 0013)
+
+- `hipp-capi`: `sqlite3_create_function()`, `_v2()` and `16()`,
+  `sqlite3_create_window_function()`, `sqlite3_overload_function()`,
+  `sqlite3_aggregate_context()`, `sqlite3_user_data()`, the auxiliary data
+  calls and every `sqlite3_result_*()` work. A function cannot run SQL on
+  the connection that calls it.
+- Fixed: an error from a window aggregate's `finish` after an OVER clause
+  failed the statement. SQLite does not look at it there, and neither does
+  hipp now.
+
 ### SQLite's C interface (issue #67, ADR 0013)
 
 - New crate `hipp-capi`: a shared and a static `libsqlite3` whose
@@ -39,7 +50,7 @@ All notable changes to hipp. Versions follow the milestones in
   `sqlite3_deserialize()`, checkpoints, `sqlite3_mprintf()` and the rest of
   the interface that the engine can serve. This supersedes decision D3
   ("no C ABI, ever").
-- What the engine lacks returns an error: custom functions and collations,
+- What the engine lacks returns an error: custom collations,
   online backup, incremental blob I/O, virtual tables in C, extensions and
   authorizers. The four commit, rollback, update and WAL hooks cannot return
   one, so they are not exported.

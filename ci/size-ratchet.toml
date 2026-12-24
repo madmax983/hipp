@@ -642,6 +642,8 @@ justify_over = 32768
 # +128 B (v0.17, #67): `Storage::read_only` (a write to such a database
 # is refused before it starts) and no result columns for a PRAGMA that
 # sets a value. STATUS.md.
+# -64 B (v0.17, #67): a window aggregate's `finish` cannot fail the
+# statement.
 # +110,808 B (v0.17, #62): the `fts4` leaf (FTS3 / FTS4: tokenizers,
 # options, query language and cursor, segment reader / writer /
 # incremental merge, snippet / offsets / matchinfo, integrity check,
@@ -649,7 +651,7 @@ justify_over = 32768
 # +2,300 B: the two leaves together (merge): a full-text query and
 # its auxiliary functions keep working beside an application's own
 # `match` or `snippet`, +472 B, and one more variant in each dispatch.
-ratchet = 1309912
+ratchet = 1309864
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768

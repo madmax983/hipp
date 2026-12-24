@@ -233,7 +233,9 @@ pub trait Aggregate {
 
     /// The aggregate's result (`xFinal`). A group without rows is
     /// finished without a step. When the statement fails first, the
-    /// state is dropped unfinished.
+    /// state is dropped unfinished. After an OVER clause this only ends
+    /// the state: the results came from [`WindowAggregate::value`], and
+    /// this one, or an error, is not used.
     ///
     /// # Errors
     /// Ends the statement.
