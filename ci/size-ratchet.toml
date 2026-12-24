@@ -647,10 +647,12 @@ justify_over = 32768
 # +128 B (v0.17, #67): `Storage::read_only` (a write to such a database
 # is refused before it starts) and no result columns for a PRAGMA that
 # sets a value. STATUS.md.
-# +7,704 B (v0.17 small SQL gaps; STATUS.md): max's +1,388 B and the
+# -64 B (v0.17, #67): a window aggregate's `finish` cannot fail the
+# statement.
+# +7,712 B (v0.17 small SQL gaps; STATUS.md): max's +1,388 B and the
 # `nested_from` leaf (parenthesised joins: the source list in
 # parentheses, the columns' origins, `*` and name lookup through them).
-ratchet = 1204612
+ratchet = 1204556
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768

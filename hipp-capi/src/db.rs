@@ -19,9 +19,10 @@ use hipp::storage::block_on;
 use hipp::{Config, Connection, Error, SchemaKind, Statement, Step};
 
 use crate::abi::*;
+use crate::function::Defs;
 use crate::mutex::sqlite3_mutex;
 use crate::stmt::{Parked, Phase, sqlite3_stmt};
-use crate::storage::{Fault, OpenError, Stop, Store, bytes_path};
+use crate::storage::{Fault, Inside, OpenError, Seen, Stop, Store, bytes_path};
 use crate::uri::{self, Name};
 use crate::value::{Buf, NATIVE, Val, from_utf16, to_utf16, wide_bytes};
 use crate::{guard, mem};
@@ -42,6 +43,8 @@ pub struct sqlite3 {
     magic: AtomicU32,
     pub mutex: sqlite3_mutex,
     pub stop: Arc<Stop>,
+    /// Apart from the rest, for functions to use while the engine runs.
+    client: UnsafeCell<Vec<ClientData>>,
     inner: UnsafeCell<Db>,
 }
 
@@ -157,7 +160,8 @@ pub struct Db {
     /// Text returned by `sqlite3_db_name()` and the like, kept until the
     /// connection closes.
     names: Vec<Buf>,
-    client: Vec<ClientData>,
+    /// The application's SQL functions.
+    pub functions: Defs,
     /// The bytes `sqlite3_deserialize()` gave the main database.
     pub image: Option<(Vec<u8>, bool)>,
     stop: Arc<Stop>,
@@ -290,7 +294,7 @@ impl Db {
             limits,
             main_name: ptr::null(),
             names: Vec::new(),
-            client: Vec::new(),
+            functions: Defs::default(),
             image: None,
             stop,
         }
@@ -335,6 +339,45 @@ impl Db {
 
     pub const fn mask(&self, code: c_int) -> c_int {
         if self.extended { code } else { code & 0xff }
+    }
+
+    /// Marks the engine as running, for as long as the result lives. What
+    /// it calls meanwhile (functions, destructors, a progress handler)
+    /// finds the connection in use: SQL and settings are refused, and
+    /// counters read as they were.
+    pub fn enter(&self) -> Inside {
+        if !self.stop.running.get() {
+            self.stop.seen.set(self.seen());
+        }
+        Inside::new(&self.stop)
+    }
+
+    pub fn seen(&self) -> Seen {
+        let c = self.peek();
+        Seen {
+            rowid: c.map_or(0, Connection::last_insert_rowid),
+            changes: c.map_or(0, Connection::changes),
+            total: c.map_or(0, Connection::total_changes),
+            explicit: c.is_some_and(Connection::in_explicit_transaction),
+            limits: self.limits,
+        }
+    }
+
+    pub fn stop_handle(&self) -> Arc<Stop> {
+        Arc::clone(&self.stop)
+    }
+
+    pub const fn is_open(&self) -> bool {
+        !self.conn.is_null()
+    }
+
+    /// Drops the live statement. (An aggregate cut short is finished: the
+    /// application is called.)
+    pub fn drop_live(&mut self) {
+        if self.live.is_some() {
+            let _inside = self.enter();
+            self.live = None;
+        }
     }
 
     /// The engine's connection, opened on first use, with no statement
@@ -401,11 +444,12 @@ impl Db {
                 }
             }
         };
-        let conn = block_on(Connection::open(store, config())).map_err(|e| match e {
+        let mut conn = block_on(Connection::open(store, config())).map_err(|e| match e {
             Error::Storage(Fault::ReadOnly) => Fail::code(SQLITE_READONLY),
             Error::Storage(_) => Fail::code(SQLITE_IOERR),
             e => Fail::new(e.result_code().get(), e.message()),
         })?;
+        self.functions.register(&mut conn)?;
         self.conn = Box::into_raw(Box::new(conn));
         Ok(())
     }
@@ -415,6 +459,10 @@ impl Db {
     /// would otherwise change the pages under its cursor. (SQLite leaves
     /// undefined whether such a query sees the write: this one does not.)
     pub fn park(&mut self) {
+        if self.live.is_none() {
+            return;
+        }
+        let _inside = self.enter();
         let Some(mut live) = self.live.take() else {
             return;
         };
@@ -446,7 +494,9 @@ impl Db {
 
     /// Prepares `owner`'s statement on the engine and makes it live.
     pub fn compile(&mut self, owner: *mut sqlite3_stmt, sql: &str) -> Result<(), Fail> {
-        let conn = ptr::from_mut(self.engine()?);
+        self.engine()?;
+        let _inside = self.enter();
+        let conn = self.conn;
         // SAFETY: `conn` stays boxed at this address, and is not touched
         // but through the statement, until `live` is dropped: `engine`
         // parks first, `peek` goes through the statement, and `Drop` and
@@ -481,6 +531,8 @@ impl Db {
 
     /// Runs one statement and returns its rows.
     pub fn query(&mut self, sql: &str) -> Result<Vec<Vec<Val>>, Fail> {
+        self.engine()?;
+        let _inside = self.enter();
         let conn = self.engine()?;
         let mut rows = Vec::new();
         let r = block_on(async {
@@ -511,8 +563,9 @@ impl Db {
 
     /// Closes the engine's connection.
     pub fn shut(&mut self) {
-        self.live = None;
+        self.drop_live();
         if !self.conn.is_null() {
+            let _inside = self.enter();
             // SAFETY: from `Box::into_raw`, and nothing borrows it now.
             let c = unsafe { Box::from_raw(self.conn) };
             self.conn = ptr::null_mut();
@@ -599,7 +652,7 @@ pub unsafe fn with(db: *mut sqlite3, f: impl FnOnce(&mut Db) -> c_int) -> c_int 
     unsafe { with_or(db, SQLITE_MISUSE, f) }
 }
 
-/// [`with`], returning `bad` for a bad pointer.
+/// [`with`], returning `bad` for a bad pointer and while the engine runs.
 ///
 /// # Safety
 ///
@@ -610,6 +663,9 @@ pub unsafe fn with_or<T>(db: *mut sqlite3, bad: T, f: impl FnOnce(&mut Db) -> T)
         match sqlite3::of(db) {
             Some(d) => {
                 let _held = d.hold();
+                if d.stop.running.get() {
+                    return bad;
+                }
                 f(d.db())
             }
             None => bad,
@@ -632,6 +688,7 @@ fn open(name: &[u8], out: *mut *mut sqlite3, flags: c_int, vfs: Option<&[u8]>) -
         magic: AtomicU32::new(OPEN),
         mutex: sqlite3_mutex::new(),
         stop,
+        client: UnsafeCell::new(Vec::new()),
         inner: UnsafeCell::new(db),
     }));
     // SAFETY: the callers checked `out`.
@@ -758,6 +815,9 @@ unsafe fn close(p: *mut sqlite3, zombie: bool) -> c_int {
             return SQLITE_MISUSE;
         };
         let held = d.hold();
+        if d.stop.running.get() {
+            return SQLITE_MISUSE;
+        }
         let trace = d.db().trace;
         if let Trace::V2(mask, f, arg) = trace
             && mask & SQLITE_TRACE_CLOSE != 0
@@ -772,7 +832,7 @@ unsafe fn close(p: *mut sqlite3, zombie: bool) -> c_int {
         }
         // (Dropped with no reference to the state in use: they call the
         // application.)
-        let client = core::mem::take(&mut d.db().client);
+        let client = core::mem::take(&mut *d.client.get());
         drop(client);
         d.magic.store(ZOMBIE, Relaxed);
         let last = d.db().stmts.is_empty();
@@ -824,13 +884,19 @@ pub unsafe extern "C" fn sqlite3_close_v2(db: *mut sqlite3) -> c_int {
     guard(SQLITE_ERROR, || unsafe { close(db, true) })
 }
 
+/// `sqlite3_errmsg()` in a function that asks why its call was refused.
+const INSIDE: &CStr = c"hipp cannot use a connection from inside an SQL function it runs";
+
 /// The state of a connection that may be a zombie, for the error calls.
-unsafe fn any<T>(p: *mut sqlite3, null: T, f: impl FnOnce(&mut Db) -> T) -> T {
+unsafe fn any<T>(p: *mut sqlite3, null: T, inside: T, f: impl FnOnce(&mut Db) -> T) -> T {
     // SAFETY: the callers' promise.
     unsafe {
         match p.as_ref() {
             Some(d) => {
                 let _held = d.hold();
+                if d.stop.running.get() {
+                    return inside;
+                }
                 f(d.db())
             }
             None => null,
@@ -862,7 +928,7 @@ macro_rules! db_fns {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_errcode(db: *mut sqlite3) -> c_int {
     // SAFETY: the caller's promise.
-    unsafe { any(db, SQLITE_NOMEM, |d| d.mask(d.err.code)) }
+    unsafe { any(db, SQLITE_NOMEM, SQLITE_MISUSE, |d| d.mask(d.err.code)) }
 }
 
 /// # Safety
@@ -871,7 +937,7 @@ pub unsafe extern "C" fn sqlite3_errcode(db: *mut sqlite3) -> c_int {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_extended_errcode(db: *mut sqlite3) -> c_int {
     // SAFETY: the caller's promise.
-    unsafe { any(db, SQLITE_NOMEM, |d| d.err.code) }
+    unsafe { any(db, SQLITE_NOMEM, SQLITE_MISUSE, |d| d.err.code) }
 }
 
 /// The last call's message, valid until the next call.
@@ -883,10 +949,15 @@ pub unsafe extern "C" fn sqlite3_extended_errcode(db: *mut sqlite3) -> c_int {
 pub unsafe extern "C" fn sqlite3_errmsg(db: *mut sqlite3) -> *const c_char {
     // SAFETY: the caller's promise.
     unsafe {
-        any(db, errstr(SQLITE_NOMEM).as_ptr(), |d| match &d.err.msg {
-            Some(m) if d.err.code != SQLITE_OK => m.ptr(),
-            _ => errstr(d.err.code).as_ptr(),
-        })
+        any(
+            db,
+            errstr(SQLITE_NOMEM).as_ptr(),
+            INSIDE.as_ptr(),
+            |d| match &d.err.msg {
+                Some(m) if d.err.code != SQLITE_OK => m.ptr(),
+                _ => errstr(d.err.code).as_ptr(),
+            },
+        )
     }
 }
 
@@ -897,7 +968,7 @@ pub unsafe extern "C" fn sqlite3_errmsg(db: *mut sqlite3) -> *const c_char {
 pub unsafe extern "C" fn sqlite3_errmsg16(db: *mut sqlite3) -> *const c_void {
     // SAFETY: the caller's promise.
     unsafe {
-        any(db, ptr::null(), |d| {
+        any(db, ptr::null(), ptr::null(), |d| {
             let e = &mut d.err;
             let text = match &e.msg {
                 Some(m) if e.code != SQLITE_OK => m.bytes(),
@@ -919,7 +990,14 @@ pub unsafe extern "C" fn sqlite3_errmsg16(db: *mut sqlite3) -> *const c_void {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_error_offset(db: *mut sqlite3) -> c_int {
     // SAFETY: the caller's promise.
-    unsafe { any(db, -1, |d| if d.err.code == 0 { -1 } else { d.err.offset }) }
+    unsafe {
+        any(
+            db,
+            -1,
+            -1,
+            |d| if d.err.code == 0 { -1 } else { d.err.offset },
+        )
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -942,20 +1020,6 @@ db_fns! {
         d.extended = on != 0;
         SQLITE_OK
     };
-    /// Reads a limit, and sets it when `value` is not negative.
-    sqlite3_limit(id: c_int, value: c_int) -> c_int, -1, |d| {
-        let Some(k) = usize::try_from(id).ok().filter(|&k| k < LIMITS.len()) else {
-            return -1;
-        };
-        let old = d.limits[k];
-        if value >= 0 {
-            let min = if id == SQLITE_LIMIT_LENGTH { 30 } else { 0 };
-            d.limits[k] = value.clamp(min, LIMITS[k]);
-        }
-        old
-    };
-    /// The rowid of the last row inserted.
-    sqlite3_last_insert_rowid() -> i64, 0, |d| d.peek().map_or(0, Connection::last_insert_rowid);
     /// Sets what `sqlite3_last_insert_rowid()` returns.
     sqlite3_set_last_insert_rowid(rowid: i64) -> (), (), |d| {
         if d.ensure_open().is_ok()
@@ -963,16 +1027,6 @@ db_fns! {
         {
             c.set_last_insert_rowid(rowid);
         }
-    };
-    /// The rows the last INSERT, UPDATE or DELETE changed.
-    sqlite3_changes64() -> i64, 0, |d| d.peek().map_or(0, Connection::changes);
-    sqlite3_changes() -> c_int, 0, |d| d.peek().map_or(0, Connection::changes) as c_int;
-    /// The rows changed since the connection opened.
-    sqlite3_total_changes64() -> i64, 0, |d| d.peek().map_or(0, Connection::total_changes);
-    sqlite3_total_changes() -> c_int, 0, |d| d.peek().map_or(0, Connection::total_changes) as c_int;
-    /// 0 inside BEGIN ... COMMIT, else 1.
-    sqlite3_get_autocommit() -> c_int, 0, |d| {
-        c_int::from(!d.peek().is_some_and(Connection::in_explicit_transaction))
     };
     /// Sets the function asked whether to wait for a busy file.
     sqlite3_busy_handler(
@@ -1107,15 +1161,125 @@ db_fns! {
             SQLITE_TXN_NONE
         }
     };
-    /// The data kept under `name`.
-    sqlite3_get_clientdata(name: *const c_char) -> *mut c_void, ptr::null_mut(), |d| {
-        let n = CStr::from_ptr(name).to_bytes();
-        d.client.iter().find(|c| c.name == n).map_or(ptr::null_mut(), |c| c.data)
-    };
-    /// Whether a call to `sqlite3_interrupt()` is in effect.
-    sqlite3_is_interrupted() -> c_int, 0, |d| c_int::from(d.stop.interrupt.load(Relaxed));
     /// Memory hipp could give back: none is kept beyond its page cache.
     sqlite3_db_release_memory() -> c_int, SQLITE_MISUSE, |_| SQLITE_OK;
+}
+
+/// The connection's counters, now or as they were when the engine
+/// started if it is running; zeros for a bad pointer.
+unsafe fn seen(db: *mut sqlite3) -> Seen {
+    // SAFETY: the callers' promise.
+    unsafe {
+        sqlite3::of(db).map_or_else(Seen::default, |d| {
+            let _held = d.hold();
+            if d.stop.running.get() {
+                d.stop.seen.get()
+            } else {
+                d.db().seen()
+            }
+        })
+    }
+}
+
+macro_rules! counters {
+    ($($(#[$m:meta])* $name:ident -> $r:ty = $f:expr;)*) => {$(
+        $(#[$m])*
+        ///
+        /// # Safety
+        ///
+        /// `db` is null or a live connection.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $name(db: *mut sqlite3) -> $r {
+            let get: fn(Seen) -> $r = $f;
+            // SAFETY: the caller's promise.
+            get(unsafe { seen(db) })
+        }
+    )*};
+}
+
+counters! {
+    /// The rowid of the last row inserted.
+    sqlite3_last_insert_rowid -> i64 = |s| s.rowid;
+    /// The rows the last INSERT, UPDATE or DELETE changed.
+    sqlite3_changes64 -> i64 = |s| s.changes;
+    sqlite3_changes -> c_int = |s| s.changes as c_int;
+    /// The rows changed since the connection opened.
+    sqlite3_total_changes64 -> i64 = |s| s.total;
+    sqlite3_total_changes -> c_int = |s| s.total as c_int;
+}
+
+/// 0 inside BEGIN ... COMMIT, else 1.
+///
+/// # Safety
+///
+/// `db` is null or a live connection.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_get_autocommit(db: *mut sqlite3) -> c_int {
+    // SAFETY: the caller's promise.
+    unsafe { c_int::from(sqlite3::of(db).is_some() && !seen(db).explicit) }
+}
+
+/// Reads a limit, and sets it when `value` is not negative.
+///
+/// # Safety
+///
+/// `db` is null or a live connection.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_limit(db: *mut sqlite3, id: c_int, value: c_int) -> c_int {
+    let Some(k) = usize::try_from(id).ok().filter(|&k| k < LIMITS.len()) else {
+        return -1;
+    };
+    // SAFETY: the caller's promise.
+    unsafe {
+        if sqlite3::of(db).is_none() {
+            return -1;
+        }
+        let old = seen(db).limits[k];
+        if value >= 0 {
+            let min = if id == SQLITE_LIMIT_LENGTH { 30 } else { 0 };
+            with(db, |d| {
+                d.limits[k] = value.clamp(min, LIMITS[k]);
+                SQLITE_OK
+            });
+        }
+        old
+    }
+}
+
+/// Whether a call to `sqlite3_interrupt()` is in effect.
+///
+/// # Safety
+///
+/// `db` is null or a live connection.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_is_interrupted(db: *mut sqlite3) -> c_int {
+    // SAFETY: the caller's promise.
+    unsafe { sqlite3::of(db) }.map_or(0, |d| c_int::from(d.stop.interrupt.load(Relaxed)))
+}
+
+/// The data kept under `name`.
+///
+/// # Safety
+///
+/// `db` is a live connection, `name` a C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_get_clientdata(
+    db: *mut sqlite3,
+    name: *const c_char,
+) -> *mut c_void {
+    // SAFETY: the caller's promise; the list is used under the mutex, by
+    // no reference that a call into the application outlives.
+    unsafe {
+        let Some(d) = sqlite3::of(db) else {
+            return ptr::null_mut();
+        };
+        let _held = d.hold();
+        let n = CStr::from_ptr(name).to_bytes();
+        let list = &*d.client.get();
+        list.iter()
+            .find(|c| c.name == n)
+            .map_or(ptr::null_mut(), |c| c.data)
+    }
 }
 
 /// Stops the running statements. May be called from any thread.
@@ -1162,11 +1326,11 @@ pub unsafe extern "C" fn sqlite3_set_clientdata(
         };
         let _held = d.hold();
         let n = CStr::from_ptr(name).to_bytes();
-        let at = d.db().client.iter().position(|c| c.name == n);
-        let old = at.map(|i| d.db().client.remove(i));
+        let at = (*d.client.get()).iter().position(|c| c.name == n);
+        let old = at.map(|i| (*d.client.get()).remove(i));
         drop(old);
         if !data.is_null() {
-            d.db().client.push(ClientData {
+            (*d.client.get()).push(ClientData {
                 name: n.to_vec(),
                 data,
                 del,
