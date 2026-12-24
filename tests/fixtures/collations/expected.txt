@@ -375,3 +375,137 @@ SELECT n FROM t WHERE n > 'w9'
 = 'v100'
 PRAGMA integrity_check
 = 'ok'
+# stored schemas read again
+< rev rev
+CREATE TABLE t(a TEXT COLLATE rev PRIMARY KEY, b, c DEFAULT 7, UNIQUE(b COLLATE rev))
+INSERT INTO t VALUES('a', 1, 'x'), ('b', 2, 'y')
+CREATE TABLE w(a TEXT COLLATE rev PRIMARY KEY, b REFERENCES t, UNIQUE(b COLLATE rev)) WITHOUT ROWID
+CREATE INDEX ti ON t(c COLLATE rev, a || 'x' COLLATE rev) WHERE a > 'x' COLLATE rev
+CREATE TABLE g(a COLLATE rev CHECK(a < 'x'), b AS (a < 'm') STORED, c AS (a < 'm'), n COLLATE rev NOT NULL DEFAULT 'q')
+INSERT INTO g(a) VALUES('y'), ('z')
+SELECT * FROM g
+= 'y'|1|1|'q'
+= 'z'|1|1|'q'
+PRAGMA table_info(t)
+= 0|'a'|'TEXT'|0|NULL|1
+= 1|'b'|''|0|NULL|0
+= 2|'c'|''|0|'7'|0
+PRAGMA table_xinfo(g)
+= 0|'a'|''|0|NULL|0|0
+= 1|'b'|''|0|NULL|0|3
+= 2|'c'|''|0|NULL|0|2
+= 3|'n'|''|1|''q''|0|0
+PRAGMA index_list(t)
+= 0|'ti'|0|'c'|1
+= 1|'sqlite_autoindex_t_2'|1|'u'|0
+= 2|'sqlite_autoindex_t_1'|1|'pk'|0
+PRAGMA index_list(w)
+= 0|'sqlite_autoindex_w_2'|1|'u'|0
+= 1|'sqlite_autoindex_w_1'|1|'pk'|0
+PRAGMA index_xinfo(ti)
+= 0|2|'c'|0|'rev'|1
+= 1|-2|NULL|0|'BINARY'|1
+= 2|-1|NULL|0|'BINARY'|0
+PRAGMA foreign_key_list(w)
+= 0|0|'t'|'b'|NULL|'NO ACTION'|'NO ACTION'|'NONE'
+PRAGMA foreign_key_check
+PRAGMA integrity_check
+= 'ok'
+PRAGMA quick_check
+= 'ok'
+ALTER TABLE t ADD COLUMN d COLLATE rev DEFAULT 'dd'
+ALTER TABLE t ADD COLUMN e COLLATE rev CHECK(e < 'x')
+ALTER TABLE t RENAME COLUMN b TO bb
+ALTER TABLE g RENAME COLUMN a TO aa
+ALTER TABLE t RENAME TO tt
+ALTER TABLE tt DROP COLUMN d
+SELECT sql FROM sqlite_schema
+= 'CREATE TABLE "tt"(a TEXT COLLATE rev PRIMARY KEY, bb, c DEFAULT 7, e COLLATE rev CHECK(e < 'x'), UNIQUE(bb COLLATE rev))'
+= NULL
+= NULL
+= 'CREATE TABLE w(a TEXT COLLATE rev PRIMARY KEY, b REFERENCES "tt", UNIQUE(b COLLATE rev)) WITHOUT ROWID'
+= NULL
+= 'CREATE INDEX ti ON "tt"(c COLLATE rev, a || 'x' COLLATE rev) WHERE a > 'x' COLLATE rev'
+= 'CREATE TABLE g(aa COLLATE rev CHECK(aa < 'x'), b AS (aa < 'm') STORED, c AS (aa < 'm'), n COLLATE rev NOT NULL DEFAULT 'q')'
+PRAGMA table_info(tt)
+= 0|'a'|'TEXT'|0|NULL|1
+= 1|'bb'|''|0|NULL|0
+= 2|'c'|''|0|'7'|0
+= 3|'e'|''|0|NULL|0
+VACUUM
+SELECT * FROM tt ORDER BY a
+= 'b'|2|'y'|NULL
+= 'a'|1|'x'|NULL
+ANALYZE
+REINDEX rev
+CREATE TEMP TABLE tm(a COLLATE rev PRIMARY KEY, b)
+PRAGMA table_info(tm)
+= 0|'a'|''|0|NULL|1
+= 1|'b'|''|0|NULL|0
+ALTER TABLE tm RENAME COLUMN b TO c
+CREATE TEMP TRIGGER tg AFTER INSERT ON tt WHEN new.a < 'm' BEGIN INSERT INTO tm VALUES(new.a, 1); END
+INSERT INTO tt(a, bb) VALUES('p', 7)
+SELECT * FROM tm
+= 'p'|1
+ATTACH ':memory:' AS x
+CREATE TABLE x.y(a COLLATE rev PRIMARY KEY, b)
+INSERT INTO x.y SELECT a, bb FROM tt
+SELECT * FROM x.y ORDER BY a
+= 'p'|7
+= 'b'|2
+= 'a'|1
+PRAGMA x.table_info(y)
+= 0|'a'|''|0|NULL|1
+= 1|'b'|''|0|NULL|0
+ALTER TABLE x.y ADD COLUMN c COLLATE rev
+PRAGMA x.integrity_check
+= 'ok'
+CREATE TABLE cc AS SELECT a FROM tt
+SELECT sql FROM sqlite_schema WHERE name = 'cc'
+= 'CREATE TABLE cc(a TEXT)'
+# foreign keys on such tables
+< rev rev
+< fold fold
+PRAGMA foreign_keys = ON
+CREATE TABLE p(k TEXT PRIMARY KEY, n COLLATE rev)
+CREATE TABLE c(k TEXT COLLATE fold REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, m COLLATE rev)
+CREATE TABLE d(k COLLATE rev REFERENCES p ON DELETE SET NULL)
+CREATE TABLE q(x COLLATE rev PRIMARY KEY, y COLLATE fold REFERENCES q)
+INSERT INTO p VALUES('a', 1), ('b', 2), ('c', 3), ('e', 5)
+INSERT INTO c VALUES('a', 1), ('b', 2)
+INSERT INTO c VALUES('A', 1)
+! 787 FOREIGN KEY constraint failed
+INSERT INTO c VALUES('z', 1)
+! 787 FOREIGN KEY constraint failed
+INSERT INTO d VALUES('c'), ('e')
+INSERT INTO d VALUES('z')
+! 787 FOREIGN KEY constraint failed
+INSERT INTO q VALUES('r', 'r'), ('s', 'r')
+INSERT INTO q VALUES('t', 'u')
+! 787 FOREIGN KEY constraint failed
+UPDATE q SET y = 'n'
+! 787 FOREIGN KEY constraint failed
+DELETE FROM p WHERE k = 'a'
+DELETE FROM p WHERE k = 'c'
+UPDATE p SET k = 'bb' WHERE k = 'b'
+SELECT * FROM c
+= 'bb'|2
+SELECT * FROM d
+= NULL
+= 'e'
+DELETE FROM q WHERE x = 'r'
+! 787 FOREIGN KEY constraint failed
+PRAGMA foreign_key_list(c)
+= 0|0|'p'|'k'|NULL|'CASCADE'|'CASCADE'|'NONE'
+PRAGMA foreign_key_list(q)
+= 0|0|'q'|'y'|NULL|'NO ACTION'|'NO ACTION'|'NONE'
+PRAGMA foreign_key_check
+PRAGMA foreign_keys = OFF
+INSERT INTO c VALUES('zz', 1)
+INSERT INTO q VALUES('zz', 'yy')
+PRAGMA foreign_key_check
+= 'q'|3|'q'|0
+= 'c'|3|'p'|0
+PRAGMA foreign_key_check(c)
+= 'c'|3|'p'|0
+DROP TABLE p

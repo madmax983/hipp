@@ -511,7 +511,7 @@ impl<S: Storage> Connection<S> {
             parent: AVec::new(),
             alias: t.rowid_alias,
         };
-        let sc = Arena::new(Scope::Statement, 0, 1 << 20);
+        let sc = Arena::new(Scope::Statement, 0, 1 << 20).with_functions(&self.env.notes);
         // An UPDATE changing any key "requires" foreign keys: the pin
         // then locates every key referring to the table (its
         // `sqlite3FkOldmask`), so an unusable one fails it.
@@ -851,7 +851,7 @@ impl<S: Storage> Connection<S> {
     ) -> Result<AVec<CheckTable>, S::Error> {
         let ca = &self.catalog_arena;
         let mut out = AVec::new();
-        let sc = Arena::new(Scope::Statement, 0, 1 << 20);
+        let sc = Arena::new(Scope::Statement, 0, 1 << 20).with_functions(&self.env.notes);
         for name in tables.iter() {
             let Some(t) = self.catalog.find(ca, name.as_slice()) else {
                 continue;
@@ -1393,7 +1393,7 @@ struct SimAt<'x> {
 impl<S: Storage> Connection<S> {
     /// Whether some key of the schema has a SET NULL action.
     fn fk_set_null_exists(&self) -> bool {
-        let sc = Arena::new(Scope::Statement, 0, 1 << 20);
+        let sc = Arena::new(Scope::Statement, 0, 1 << 20).with_functions(&self.env.notes);
         self.catalog.tables.iter().any(|t| {
             sc.reset();
             self.fk_clauses(t, &sc).is_ok_and(|fks| {
@@ -1823,7 +1823,7 @@ impl<S: Storage> Connection<S> {
         let Some(t) = self.catalog.find(ca, table) else {
             return false;
         };
-        let sc = Arena::new(Scope::Statement, 0, 1 << 20);
+        let sc = Arena::new(Scope::Statement, 0, 1 << 20).with_functions(&self.env.notes);
         let names_hit = |hs: &[crate::arena::ABytes], sc: &Arena| {
             assigned.is_none_or(|a| {
                 hs.iter()
@@ -2706,7 +2706,7 @@ impl<'c, S: Storage> Statement<'c, S> {
     /// (`None`: every table) reads a table with foreign keys.
     fn pragma_reads_keys(&self, table: Option<&[u8]>) -> bool {
         let ca = &self.conn.catalog_arena;
-        let sc = Arena::new(Scope::Statement, 0, 1 << 20);
+        let sc = Arena::new(Scope::Statement, 0, 1 << 20).with_functions(&self.conn.env.notes);
         self.conn.catalog.tables.iter().any(|t| {
             sc.reset();
             table.is_none_or(|n| eq_ci(handle_bytes(ca, t.name), n))
@@ -2731,7 +2731,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         let Some(t) = self.conn.catalog.find(ca, name) else {
             return Ok(());
         };
-        let sc = Arena::new(Scope::Statement, 0, 1 << 20);
+        let sc = Arena::new(Scope::Statement, 0, 1 << 20).with_functions(&self.conn.env.notes);
         let mut parent = false;
         for c in self.conn.catalog.tables.iter() {
             sc.reset();

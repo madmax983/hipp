@@ -28,11 +28,12 @@ the catalog builder), REINDEX and the routers. A change makes the next
 `fixtures/collations/cases.txt` against the 3.54.1 pin's recorded answers:
 operators, columns, indexes (expression, partial, UNIQUE, WITHOUT ROWID),
 constraints, a file opened without its collation, replaced collations,
-attached and TEMP databases, triggers, views, foreign keys and UTF-16. Other
-tests cover the closure's lifetime over reused slots and a comparison that is
-no order at all.
+attached and TEMP databases, triggers, views, foreign keys, the pragmas and
+ALTER statements that parse stored text again, and UTF-16. Other tests cover
+the closure's lifetime over reused slots and a comparison that is no order
+at all.
 
-**Size.** tiny +0, full +48 B, max +96 B (layout), xl +6,720 B.
+**Size.** tiny +0, full +48 B, max +112 B (layout), xl +7,064 B.
 
 **Honest gaps.**
 - A table whose collation is not defined cannot be used at all, and its

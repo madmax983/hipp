@@ -1444,7 +1444,7 @@ impl<S: Storage> Connection<S> {
         }
         if let Some(t) = self.catalog.find(ca, name) {
             let t = t.usable::<S::Error>()?;
-            let sc = scratch();
+            let sc = self.ddl_scratch();
             let Ast::CreateTable {
                 columns,
                 pk_columns,
@@ -1834,6 +1834,15 @@ impl<S: Storage> Connection<S> {
         Ok(rows)
     }
 
+    /// An arena to parse stored SQL in, which may name the application's
+    /// collations.
+    fn ddl_scratch(&self) -> Arena {
+        #[cfg(feature = "sql")]
+        return scratch().with_functions(&self.env.notes);
+        #[cfg(not(feature = "sql"))]
+        scratch()
+    }
+
     /// The parsed FOREIGN KEY clauses of one table.
     fn fk_rows(&self, name: &[u8]) -> Result<Rows, S::Error> {
         let ca = &self.catalog_arena;
@@ -1842,7 +1851,7 @@ impl<S: Storage> Connection<S> {
             return Ok(rows);
         };
         let t = t.usable::<S::Error>()?;
-        let sc = scratch();
+        let sc = self.ddl_scratch();
         let Ast::CreateTable { fkeys, .. } =
             crate::sql::parse::<S::Error>(handle_bytes(ca, t.sql), &sc, self.lim())?
         else {
@@ -1889,7 +1898,7 @@ impl<S: Storage> Connection<S> {
             return Ok(());
         }
         let ca = &self.catalog_arena;
-        let sc = scratch();
+        let sc = self.ddl_scratch();
         for t in self.catalog.tables.iter() {
             sc.reset();
             let Ok(Ast::CreateTable { fkeys, .. }) =
