@@ -292,6 +292,7 @@ impl Db {
         if found.is_empty() && s.may_return() {
             let literal = |_, out: &mut Vec<u8>| out.extend_from_slice(b"1");
             let text = replace_params(s.run.as_bytes(), &s.names, literal);
+            let _inside = self.engine().is_ok().then(|| self.enter());
             if let (Ok(conn), Ok(text)) = (self.engine(), String::from_utf8(text)) {
                 found =
                     block_on(conn.prepare(&text)).map_or_else(|_| Vec::new(), |st| columns(&st));
@@ -391,7 +392,7 @@ fn compile(
     }
     let most = d.limits[SQLITE_LIMIT_VARIABLE_NUMBER as usize] as usize;
     if s.names.len() > most {
-        d.live = None;
+        d.drop_live();
         return Err(Fail::new(SQLITE_ERROR, "too many SQL variables"));
     }
     s.binds.resize_with(s.names.len(), Default::default);
@@ -534,9 +535,13 @@ fn begin(d: &mut Db, p: *mut sqlite3_stmt) -> Result<(), Fail> {
             return Err(f.clone());
         }
     }
+    let inside = d.enter();
     match d.live_of(p) {
         Some(st) => st.reset(),
-        None => d.compile(p, &s.run)?,
+        None => {
+            drop(inside);
+            d.compile(p, &s.run)?;
+        }
     }
     let Some(st) = d.live_of(p) else {
         return Err(Fail::code(SQLITE_ERROR));
@@ -583,6 +588,7 @@ fn advance(d: &mut Db, p: *mut sqlite3_stmt) -> Result<bool, Fail> {
         };
     }
     d.stop().reading.store(s.kind.readonly, Relaxed);
+    let _inside = d.enter();
     let Some(st) = d.live_of(p) else {
         // (Parked always leaves its rows: this cannot be.)
         return Err(Fail::code(SQLITE_ABORT));
@@ -650,6 +656,7 @@ unsafe fn rewind(d: &sqlite3, p: *mut sqlite3_stmt) -> c_int {
         s.parked = None;
         s.row.clear();
         let db = d.db();
+        let _inside = db.enter();
         if let Some(st) = db.live_of(p) {
             st.reset();
         }
@@ -667,6 +674,9 @@ unsafe fn step(p: *mut sqlite3_stmt) -> c_int {
     unsafe {
         let d = &*(*p).db;
         let _held = d.hold();
+        if d.stop.running.get() {
+            return SQLITE_MISUSE;
+        }
         if (*p).phase == Phase::Halt {
             rewind(d, p);
         }
@@ -773,6 +783,9 @@ pub unsafe extern "C" fn sqlite3_reset(p: *mut sqlite3_stmt) -> c_int {
     guard(SQLITE_INTERNAL, || unsafe {
         let d = &*(*p).db;
         let _held = d.hold();
+        if d.stop.running.get() {
+            return SQLITE_MISUSE;
+        }
         rewind(d, p)
     })
 }
@@ -792,10 +805,13 @@ pub unsafe extern "C" fn sqlite3_finalize(p: *mut sqlite3_stmt) -> c_int {
         let db = (*p).db;
         let d = &*db;
         let held = d.hold();
+        if d.stop.running.get() {
+            return SQLITE_MISUSE;
+        }
         let rc = rewind(d, p);
         let state = d.db();
         if state.live_of(p).is_some() {
-            state.live = None;
+            state.drop_live();
         }
         state.stmts.retain(|&s| s != p);
         // (With no reference to the state in use: a bound pointer's
@@ -823,6 +839,9 @@ unsafe fn on<T>(
             Some(s) => {
                 let d = &*s.db;
                 let _held = d.hold();
+                if d.stop.running.get() {
+                    return null;
+                }
                 f(d.db(), s)
             }
             None => null,

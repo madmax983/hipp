@@ -186,13 +186,17 @@ fn an_aggregate_may_fail_at_every_call() {
             format!("! 1 failed in {at}")
         );
     }
-    for at in ["step", "inverse", "value", "finish"] {
+    for at in ["step", "inverse", "value"] {
         let sql = format!("SELECT fails('{at}') OVER (ORDER BY x ROWS 1 PRECEDING) FROM t");
         assert_eq!(
             run(&mut db, &sql).pop(),
             Some(format!("! 1 failed in {at}"))
         );
     }
+    // A window's results come from `value`: `finish` only ends it, and
+    // the pin does not look at its outcome.
+    let sql = "SELECT fails('finish') OVER (ORDER BY x ROWS 1 PRECEDING) FROM t";
+    assert_eq!(run(&mut db, sql), ["= 1", "= 1", "= 1"]);
 }
 
 #[test]

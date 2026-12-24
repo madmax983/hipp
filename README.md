@@ -167,7 +167,7 @@ These are left out of every profile on purpose:
   runs as SQLite's `locking_mode=EXCLUSIVE` does: the wal-index lives in heap
   memory and no `-shm` file is written. Open each database from one
   connection.
-- **The C interface covers what the engine does.** Custom functions and
+- **The C interface covers what the engine does.** Custom
   collations, hooks, online backup, incremental blob I/O and virtual tables
   in C are missing from it (the table in
   [ADR 0013](docs/adr/0013-a-sqlite3-c-interface.md)).

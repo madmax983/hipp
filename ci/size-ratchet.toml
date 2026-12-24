@@ -640,9 +640,11 @@ justify_over = 32768
 # +128 B (v0.17, #67): `Storage::read_only` (a write to such a database
 # is refused before it starts) and no result columns for a PRAGMA that
 # sets a value. STATUS.md.
-# +6,712 B (v0.17, #67): application-defined collations (`Coll::User`,
+# -64 B (v0.17, #67): a window aggregate's `finish` cannot fail the
+# statement.
+# +6,720 B (v0.17, #67): application-defined collations (`Coll::User`,
 # the closure slots, the schema read again after a change; ADR 0014).
-ratchet = 1203620
+ratchet = 1203564
 budget = 1310720
 statics_budget = 8192
 justify_over = 32768

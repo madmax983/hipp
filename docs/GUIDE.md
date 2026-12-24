@@ -743,8 +743,7 @@ cc app.c $(PKG_CONFIG_PATH=/opt/hipp/lib/pkgconfig pkg-config --cflags --libs sq
 LD_LIBRARY_PATH=/opt/hipp/lib ./a.out
 ```
 
-What the engine lacks returns an error there, and so do custom functions, which
-are not connected to it yet. The table is in
+What the engine lacks returns an error there. The table is in
 [ADR 0013](adr/0013-a-sqlite3-c-interface.md).
 
 ## 15. The CLI
