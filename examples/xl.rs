@@ -642,7 +642,9 @@ async fn temp_triggers(db: &mut Db) {
         &["tasks", "gone"],
     )
     .await;
+    // (One whose table is gone would fail any later ALTER TABLE.)
     exec(db, "DROP TRIGGER put_back").await;
+    exec(db, "DROP TRIGGER keep_gone").await;
     exec(db, "DETACH archive").await;
     // The attached file holds what the trigger wrote.
     let image = files.borrow()[&b"archive.db"[..]].snapshot();
