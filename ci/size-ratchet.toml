@@ -810,8 +810,8 @@ justify_over = 32768
 # +1,952 B (v0.17): `max`'s views and CTEs across databases and scalar
 # subquery probes.
 # +12,424 B (v0.17, #99): writes of attached and TEMP tables that read
-# main's table-valued functions (`trigger::xdb::MainFn`, three more
-# statements run beside main: prepare, explain, run), and the indexes of
+# main's table-valued functions (`trigger::xdb::MainFn`, three more ways
+# to run beside main: prepare, explain, run), and the indexes of
 # other databases read under TEMP triggers (`far::reach`, `lend_again`:
 # the access paths over an attached database's pager from another's).
 ratchet = 1488320

@@ -27,7 +27,7 @@
 //! A statement of another database that reads a table-valued function
 //! which answers for the whole connection (`pragma_*`, `dbstat`:
 //! `MainFn`) runs in the same two ways, and asks main for its rows
-//! (`from_main`).
+//! (`call_main`).
 //!
 //! All databases a top-level statement writes end together: each one
 //! joins the statement's frame (`Joined`, `xdb_enter`) and is
@@ -1397,7 +1397,7 @@ impl<S: Storage> Connection<S> {
     /// statement of this database (`reaches_main`), and an error met
     /// after them.
     #[cfg(feature = "vtab")]
-    pub(in crate::session) fn from_main(&mut self, f: MainFn) -> Boxed<'_, FnRows<S>> {
+    pub(in crate::session) fn call_main(&mut self, f: MainFn) -> Boxed<'_, FnRows<S>> {
         Box::pin(async move {
             if self.host.is_some() {
                 return match self.host_temp(Ask::Func(f)).await? {
@@ -1411,7 +1411,7 @@ impl<S: Storage> Connection<S> {
         })
     }
 
-    /// `from_main`, on main: inside a statement that reads nothing.
+    /// `call_main`, on main: inside a statement that reads nothing.
     #[cfg(feature = "vtab")]
     async fn main_fn(&mut self, f: MainFn) -> FnRows<S> {
         #[cfg(feature = "without_rowid")]

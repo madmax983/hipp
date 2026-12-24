@@ -22,7 +22,7 @@ below.
   an attached or TEMP table that names one, or whose database has a view or
   trigger that does, runs as one with TEMP triggers across databases
   does (`trigger::xdb`: in main's place, or beside main), and asks main
-  for the function's rows at each filter (`MainFn`, `from_main`), so its
+  for the function's rows at each filter (`MainFn`, `call_main`), so its
   arguments may be the row's own columns. It was refused, or, through a
   TEMP view, answered by the TEMP database: a silent wrong answer.
 - *A stored view written into such a write* (`expand_views`) is first

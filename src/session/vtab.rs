@@ -2064,7 +2064,7 @@ impl<S: Storage> Statement<'_, S> {
     ) -> Result<(VRows, Option<Error<S::Error>>), S::Error> {
         let vt = vt.clone();
         self.conn
-            .from_main(super::trigger::xdb::MainFn { vt, argv, need })
+            .call_main(super::trigger::xdb::MainFn { vt, argv, need })
             .await
     }
 
