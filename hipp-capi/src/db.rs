@@ -19,6 +19,7 @@ use hipp::storage::block_on;
 use hipp::{Config, Connection, Error, SchemaKind, Statement, Step};
 
 use crate::abi::*;
+use crate::collation::Collations;
 use crate::function::Defs;
 use crate::mutex::sqlite3_mutex;
 use crate::stmt::{Parked, Phase, sqlite3_stmt};
@@ -162,6 +163,8 @@ pub struct Db {
     names: Vec<Buf>,
     /// The application's SQL functions.
     pub functions: Defs,
+    /// The application's collations.
+    pub collations: Collations,
     /// The bytes `sqlite3_deserialize()` gave the main database.
     pub image: Option<(Vec<u8>, bool)>,
     stop: Arc<Stop>,
@@ -295,6 +298,7 @@ impl Db {
             main_name: ptr::null(),
             names: Vec::new(),
             functions: Defs::default(),
+            collations: Collations::default(),
             image: None,
             stop,
         }
@@ -450,6 +454,7 @@ impl Db {
             e => Fail::new(e.result_code().get(), e.message()),
         })?;
         self.functions.register(&mut conn)?;
+        self.collations.register(&mut conn)?;
         self.conn = Box::into_raw(Box::new(conn));
         Ok(())
     }

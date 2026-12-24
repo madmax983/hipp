@@ -15,6 +15,30 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### SQLite's C interface: collations (2026-12-24, issue #67, third part)
+
+**Built** (ADR 0013; the engine's half is ADR 0014).
+`hipp-capi/src/collation.rs`: the connection keeps each definition by name
+and encoding and gives the engine the preferred one, turned to UTF-16 at each
+call if that is what it takes. With `sqlite3_collation_needed()`, a prepare
+asks the application for the unknown names of its text first, and once more
+for those of the schemas if a table turns out to lack one.
+
+**Evidence.** `hipp-capi/probes/collations.c` prints the same on the pin and
+on hipp (119 lines): order, comparison, indexes, integrity check, replacing
+and removing, busy statements, misuse, each encoding's bytes, destructors,
+and collations defined when asked for. `tests/api.rs`: calls back into the
+connection from a comparison, BINARY, and a table that lacks its collation.
+By hand: valgrind finds no memory error in the probe, and Python 3.12's
+`sqlite3` tests go from 384 to 390 passing of 466 (71 fail; ADR 0013 says on
+what).
+
+**Size.** No change outside `hipp-capi`.
+
+**Honest gaps.** As ADR 0013 lists: UTF-8 is preferred whatever the
+database's encoding, BINARY cannot be replaced, a table that lacks its
+collation cannot be read, and more names may be asked for than SQLite does.
+
 ### Merge: thirteen parity units in one (2026-12-24)
 
 PRs #109, #110, #113 to #118, #120, #121 and #123 to #125 changed the same

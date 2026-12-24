@@ -167,8 +167,8 @@ These are left out of every profile on purpose:
   connections and processes, SQLite's included, needs the `locking` feature
   ([`xl`](docs/profiles/xl.md#several-connections-on-one-database-locking), the
   default). Smaller builds take no locks: open each database once.
-- **The C interface covers what the engine does.** Custom
-  collations, hooks, online backup, incremental blob I/O and virtual tables
+- **The C interface covers what the engine does.**
+  Hooks, online backup, incremental blob I/O and virtual tables
   in C are missing from it (the table in
   [ADR 0013](docs/adr/0013-a-sqlite3-c-interface.md)).
 - **No loadable extensions.** An application defines its own SQL functions in

@@ -65,8 +65,9 @@ flowchart LR
   cannot be defined in stable Rust. One C file (`csrc/variadic.c`) reads
   their arguments into an array. It needs a C compiler and the `cc` build
   dependency, in this crate only.
-- **Functions** are kept with the C connection and given to the engine each
-  time it opens its own, so registering one does not read the file. While the
+- **Functions and collations** are kept with the C connection and given to
+  the engine each time it opens its own, so registering one does not read the
+  file. While the
   engine runs, a flag outside the connection's state turns away every call
   that would touch that state: the engine has it, and a second reference
   would be undefined behaviour. What a function may read (the counters, the
@@ -81,8 +82,7 @@ flowchart LR
 
 | Missing | What a program sees |
 |---|---|
-| Application-defined collations | `sqlite3_create_collation*()` fail (to be connected when the engine has them) |
-| SQL on a connection from inside a function it runs | the call returns `SQLITE_MISUSE`; reading counters, limits and client data works |
+| SQL on a connection from inside a function or a collation it runs | the call returns `SQLITE_MISUSE`; reading counters, limits and client data works |
 | Update, commit, rollback and WAL hooks | not exported |
 | Online backup, incremental blob I/O | `sqlite3_backup_init()` returns null, `sqlite3_blob_open()` fails |
 | Virtual tables in C, extensions, authorizers, VFSes, custom allocators | registering one fails |
@@ -108,6 +108,15 @@ Smaller differences:
   next row.
 - A function is registered for every text encoding at once, the last
   registration winning; SQLite keeps one for each encoding.
+- A collation defined for several encodings is always used in its UTF-8 form,
+  then its UTF-16BE one; SQLite goes by the database's encoding. BINARY cannot
+  be replaced.
+- A table whose collation is not defined cannot be read or written, where
+  SQLite fails only when it compares (ADR 0014). The message names the
+  collation only when the statement does.
+- The callback of `sqlite3_collation_needed()` is called for each unknown
+  collation that the statement names, then, if a table lacks one, for those
+  that any table names; SQLite calls it for the ones it comes to compare with.
 - When clean-up runs (`xFinal` of a statement that failed, destructors) can
   differ. SQLite does not promise it.
 - SQL text that is not valid UTF-8 is refused.
@@ -135,9 +144,9 @@ Smaller differences:
 
 - hipp can stand in for `libsqlite3` in programs that stay within the table
   above. Ubuntu's own Python runs on it unchanged: of the 466 tests of
-  Python 3.12's `sqlite3` module, 384 pass and 5 are skipped. Of the 77 that
-  fail, 74 need a feature in the table, one needed `PRAGMA count_changes`
-  (the engine has it since), one sets `SQLITE_LIMIT_FUNCTION_ARG`, and one
-  needs FTS4 (it fails on the compared SQLite build too).
+  Python 3.12's `sqlite3` module, 390 pass and 5 are skipped. Of the 71 that
+  fail, 68 need a feature in the table, one needs `PRAGMA count_changes`,
+  one sets `SQLITE_LIMIT_FUNCTION_ARG`, and one needs FTS4 (it fails on the
+  compared SQLite build too).
 - Each engine feature that SQLite exposes through C now has a second half: its
   entry points here and a probe.
