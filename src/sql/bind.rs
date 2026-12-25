@@ -188,7 +188,7 @@ impl Binder<'_> {
                 self.expr::<E>(a)?
             }
             #[cfg(feature = "sql")]
-            Expr::Collate(a, _) | Expr::BitNot(a) | Expr::RowItem(a, ..) => self.expr::<E>(a)?,
+            Expr::Collate(a, ..) | Expr::BitNot(a) | Expr::RowItem(a, ..) => self.expr::<E>(a)?,
             #[cfg(feature = "sql")]
             Expr::Vector(l) => {
                 for x in l.as_mut_slice() {
@@ -282,7 +282,7 @@ impl Binder<'_> {
         #[cfg_attr(not(feature = "sql"), allow(unused_mut))]
         let mut core = &mut *e;
         #[cfg(feature = "sql")]
-        while let Expr::Collate(inner, _) = core {
+        while let Expr::Collate(inner, ..) = core {
             core = inner;
         }
         if let Expr::Param(idx, _) = core {
@@ -371,7 +371,7 @@ fn bare_param(e: &Expr) -> Option<(u16, ABytes)> {
     #[cfg_attr(not(feature = "sql"), allow(unused_mut))]
     let mut core = e;
     #[cfg(feature = "sql")]
-    while let Expr::Collate(inner, _) = core {
+    while let Expr::Collate(inner, ..) = core {
         core = inner;
     }
     match core {
@@ -464,7 +464,7 @@ fn constant(e: &Expr) -> bool {
             constant(a)
         }
         #[cfg(feature = "sql")]
-        Expr::Collate(a, _) | Expr::BitNot(a) | Expr::RowItem(a, ..) => constant(a),
+        Expr::Collate(a, ..) | Expr::BitNot(a) | Expr::RowItem(a, ..) => constant(a),
         #[cfg(feature = "sql")]
         Expr::Vector(l) => l.iter().all(constant),
         Expr::InList(a, l, _) => constant(a) && l.iter().all(constant),
@@ -499,7 +499,7 @@ fn starts_coroutine(row: &[Expr]) -> bool {
             #[cfg_attr(not(feature = "sql"), allow(unused_mut))]
             let mut core = e;
             #[cfg(feature = "sql")]
-            while let Expr::Collate(inner, _) = core {
+            while let Expr::Collate(inner, ..) = core {
                 core = inner;
             }
             !matches!(core, Expr::Cast(..))

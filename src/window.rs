@@ -278,7 +278,7 @@ fn each_child_mut(e: &mut RExpr, f: &mut dyn FnMut(&mut RExpr)) {
         | RExpr::Not(x)
         | RExpr::IsNull(x, _)
         | RExpr::Cast(x, _)
-        | RExpr::Collate(x, _) => f(x),
+        | RExpr::Collate(x, ..) => f(x),
         RExpr::Binary(_, a, b) | RExpr::Like(a, b, _) => {
             f(a);
             f(b);

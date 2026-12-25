@@ -440,7 +440,7 @@ fn propagate(
 fn left_kept(was: &RExpr, now: &RExpr) -> Option<RExpr> {
     fn bare(e: &RExpr) -> &RExpr {
         match e {
-            RExpr::Collate(x, _) => bare(x),
+            RExpr::Collate(x, ..) => bare(x),
             _ => e,
         }
     }
@@ -531,7 +531,7 @@ fn rewrite(
         | RExpr::Not(a)
         | RExpr::IsNull(a, _)
         | RExpr::Cast(a, _)
-        | RExpr::Collate(a, _) => kids.push(a),
+        | RExpr::Collate(a, ..) => kids.push(a),
         RExpr::InList(x, l, ..) => {
             kids.push(x);
             for i in l.as_mut_slice() {

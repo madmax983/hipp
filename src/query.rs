@@ -482,7 +482,7 @@ pub fn any_scalar(e: &RExpr, f: &dyn Fn(ScalarFn) -> bool) -> bool {
         | RExpr::Not(a)
         | RExpr::IsNull(a, _)
         | RExpr::Cast(a, _)
-        | RExpr::Collate(a, _) => any(a),
+        | RExpr::Collate(a, ..) => any(a),
         RExpr::InList(x, l, ..) => any(x) || l.iter().any(any),
         RExpr::Between(x, a, b, _) => any(x) || any(a) || any(b),
         RExpr::Case {
@@ -577,7 +577,7 @@ pub enum RExpr {
     /// operand wins over column collations). Also produced by
     /// `substitute` to carry an IN subquery's comparison
     /// collation onto its left operand.
-    Collate(Box<RExpr>, Coll),
+    Collate(Box<RExpr>, Coll, crate::record::Implicit),
     Agg {
         kind: AggKind,
         distinct: bool,
@@ -702,6 +702,9 @@ pub struct SourceDesc {
     /// `DB_ANY`, which every schema part reaches.
     #[cfg(feature = "sql")]
     pub db: u8,
+    /// How the pin's flattener treats this FROM subquery (#112).
+    #[cfg(feature = "sql")]
+    pub merge: Merge,
     /// The attached database's name a three-part name reaches this
     /// source by (v0.16, `attach`; empty for main / temp sources).
     #[cfg(feature = "attach")]
@@ -827,6 +830,58 @@ pub fn trace_star(cur: &ScopeGroup, q: crate::arena::ABytes, arena: &Arena) {
     }
 }
 
+/// Whether the pin merges a FROM subquery into its reader, where its
+/// computed columns are then expressions rather than columns: its
+/// constant propagation fixes only columns (`fix_constants`).
+#[cfg(feature = "sql")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Merge {
+    Never,
+    /// A UNION ALL, merged arm by arm into a reader that neither
+    /// aggregates nor is DISTINCT.
+    Arms,
+    /// One the reader joins with a RIGHT or FULL JOIN: merged where the
+    /// WHERE clause makes that an inner join, as a term comparing it
+    /// with the other side does. (hipp keeps such a join as written.)
+    Inner,
+    Always,
+}
+
+#[cfg(feature = "sql")]
+impl Merge {
+    /// Of a subquery planned as `d`. `flat`: the flattener's model
+    /// merges it, when it is one core.
+    pub fn of(d: &SubPlan, flat: bool) -> Merge {
+        // (No aggregate, DISTINCT or FROM-less core merges.)
+        let plain =
+            |c: &SubPlan| !c.has_agg && !c.distinct && !c.sources.is_empty() && c.limit.is_none();
+        if d.compound.is_empty() {
+            return if flat && !d.has_agg && !d.distinct && !d.sources.is_empty() {
+                Merge::Always
+            } else {
+                Merge::Never
+            };
+        }
+        let same = |c: &SubPlan| {
+            c.items.len() == d.items.len()
+                && c.items
+                    .iter()
+                    .zip(d.items.iter())
+                    .all(|(a, b)| item_result_affinity(a) == item_result_affinity(b))
+        };
+        if d.mat == 0
+            && plain(d)
+            && d.compound
+                .iter()
+                .all(|(op, c)| *op == crate::sql::CompoundOp::UnionAll && plain(c) && same(c))
+        {
+            Merge::Arms
+        } else {
+            Merge::Never
+        }
+    }
+}
+
 impl SourceDesc {
     /// A source joined as an inner join with no USING columns
     /// (the planner fills `kind` / `using` for joined sources).
@@ -850,6 +905,8 @@ impl SourceDesc {
             trace: None,
             #[cfg(feature = "sql")]
             db: 0,
+            #[cfg(feature = "sql")]
+            merge: Merge::Never,
             #[cfg(feature = "attach")]
             dbname: AVec::new(),
             #[cfg(feature = "json")]
@@ -1530,7 +1587,7 @@ pub fn expr_refs_range(e: &RExpr, r: &RefRange) -> bool {
         | RExpr::Not(a)
         | RExpr::IsNull(a, _)
         | RExpr::Cast(a, _)
-        | RExpr::Collate(a, _) => f(a),
+        | RExpr::Collate(a, ..) => f(a),
         RExpr::InList(x, l, ..) => f(x) || l.iter().any(f),
         RExpr::Between(x, a, b, _) => f(x) || f(a) || f(b),
         RExpr::Case {
@@ -1648,7 +1705,7 @@ pub fn item_result_affinity(r: &RExpr) -> Option<Affinity> {
         RExpr::Column(_, aff, _) | RExpr::Cast(_, aff) | RExpr::AffLiteral(_, Some(aff), _) => {
             Some(*aff)
         }
-        RExpr::Collate(x, _) => item_result_affinity(x),
+        RExpr::Collate(x, ..) => item_result_affinity(x),
         RExpr::Rowid(_) => Some(Affinity::Integer),
         // A scalar subquery carries its own result's affinity
         // (v0.16 review fix: `(SELECT (SELECT i FROM c)) = '1'`
@@ -2060,7 +2117,7 @@ pub(crate) fn remap_expr(e: &mut RExpr, m: &dyn Fn(usize, bool) -> usize) {
         | RExpr::Not(a)
         | RExpr::IsNull(a, _)
         | RExpr::Cast(a, _)
-        | RExpr::Collate(a, _) => remap_expr(a, m),
+        | RExpr::Collate(a, ..) => remap_expr(a, m),
         RExpr::InList(x, l, ..) => {
             remap_expr(x, m);
             for i in l.as_mut_slice() {
@@ -2579,9 +2636,10 @@ fn resolve_node<E>(
             crate::record::cast_affinity(handle_bytes(arena, *ty)),
         ),
         #[cfg(feature = "sql")]
-        Expr::Collate(e, c) => RExpr::Collate(
+        Expr::Collate(e, c, i) => RExpr::Collate(
             Box::new(resolve_node::<E>(e, arena, cur, enclosing, &mut *planner)?),
             *c,
+            *i,
         ),
         // Everything else (subqueries, row values, lists, CASE,
         // calls) is resolved out of line: this function is on the
@@ -2707,11 +2765,11 @@ fn binary_or_truth(op: BinOp, l: RExpr, r: RExpr, src: &Expr) -> RExpr {
     #[cfg_attr(not(feature = "sql"), allow(unused_mut))]
     let mut s = src;
     #[cfg(feature = "sql")]
-    while let Expr::Collate(x, _) = s {
+    while let Expr::Collate(x, ..) = s {
         s = x;
     }
     let mut v = &r;
-    while let RExpr::Collate(x, _) = v {
+    while let RExpr::Collate(x, ..) = v {
         v = x;
     }
     if let (BinOp::Is | BinOp::IsNot, Expr::Literal(Literal::Bool(b))) = (op, s)
@@ -4818,7 +4876,7 @@ pub fn same_expr(a: &RExpr, b: &RExpr) -> bool {
         | (RExpr::Not(x), RExpr::Not(y)) => same_expr(x, y),
         (RExpr::IsNull(x, n), RExpr::IsNull(y, m)) => n == m && same_expr(x, y),
         (RExpr::Cast(x, f), RExpr::Cast(y, g)) => f == g && same_expr(x, y),
-        (RExpr::Collate(x, c), RExpr::Collate(y, d)) => c == d && same_expr(x, y),
+        (RExpr::Collate(x, c, i), RExpr::Collate(y, d, j)) => c == d && i == j && same_expr(x, y),
         (RExpr::Scalar(f, x), RExpr::Scalar(g, y)) => f == g && all(x.as_slice(), y.as_slice()),
         (RExpr::Between(x, p, q, n), RExpr::Between(y, r, s, m)) => {
             n == m && same_expr(x, y) && same_expr(p, r) && same_expr(q, s)
@@ -4996,7 +5054,7 @@ fn visit_all_aggs<'x>(e: &'x RExpr, d: u8, f: &mut dyn FnMut(&'x RExpr, u8)) {
         | RExpr::Not(a)
         | RExpr::IsNull(a, _)
         | RExpr::Cast(a, _)
-        | RExpr::Collate(a, _) => visit_aggs(a, d, f),
+        | RExpr::Collate(a, ..) => visit_aggs(a, d, f),
         RExpr::InList(x, l, ..) => {
             visit_aggs(x, d, f);
             for i in l.iter() {
@@ -5201,7 +5259,7 @@ pub(crate) fn agg_skippable(e: &RExpr) -> bool {
         | RExpr::Not(a)
         | RExpr::IsNull(a, _)
         | RExpr::Cast(a, _)
-        | RExpr::Collate(a, _) => f(a),
+        | RExpr::Collate(a, ..) => f(a),
         RExpr::Between(x, a, b, _) => f(x) || f(a) || f(b),
         RExpr::Scalar(_, args) => args.iter().any(f),
         _ => false,
@@ -5251,7 +5309,7 @@ fn direct_agg(e: &RExpr, p: &dyn Fn(&RExpr) -> bool) -> bool {
         | RExpr::Not(a)
         | RExpr::IsNull(a, _)
         | RExpr::Cast(a, _)
-        | RExpr::Collate(a, _) => f(a),
+        | RExpr::Collate(a, ..) => f(a),
         RExpr::InList(x, l, ..) => f(x) || l.iter().any(f),
         RExpr::Between(x, a, b, _) => f(x) || f(a) || f(b),
         RExpr::Case {
@@ -5387,7 +5445,7 @@ pub(crate) fn walk_aggs_mut(
         | RExpr::Not(a)
         | RExpr::IsNull(a, _)
         | RExpr::Cast(a, _)
-        | RExpr::Collate(a, _) => walk_aggs_mut(a, d, fold),
+        | RExpr::Collate(a, ..) => walk_aggs_mut(a, d, fold),
         RExpr::InList(x, l, ..) => {
             walk_aggs_mut(x, d, fold)?;
             for i in l.as_mut_slice() {
@@ -5546,7 +5604,7 @@ pub fn has_sub(e: &RExpr) -> bool {
         | RExpr::Not(a)
         | RExpr::IsNull(a, _)
         | RExpr::Cast(a, _)
-        | RExpr::Collate(a, _) => has_sub(a),
+        | RExpr::Collate(a, ..) => has_sub(a),
         RExpr::InList(x, l, ..) => has_sub(x) || l.iter().any(has_sub),
         RExpr::Between(x, a, b, _) => has_sub(x) || has_sub(a) || has_sub(b),
         RExpr::Like(a, b, _) => has_sub(a) || has_sub(b),
@@ -5583,7 +5641,7 @@ pub fn has_corr_sub(e: &RExpr) -> bool {
         | RExpr::Not(a)
         | RExpr::IsNull(a, _)
         | RExpr::Cast(a, _)
-        | RExpr::Collate(a, _) => f(a),
+        | RExpr::Collate(a, ..) => f(a),
         RExpr::InList(x, l, ..) => f(x) || l.iter().any(f),
         RExpr::Between(x, a, b, _) => f(x) || f(a) || f(b),
         RExpr::Case {
@@ -5690,7 +5748,7 @@ pub fn collect_subs<'x>(e: &'x RExpr, out: &mut AVec<SubKind<'x>>) {
         | RExpr::Not(a)
         | RExpr::IsNull(a, _)
         | RExpr::Cast(a, _)
-        | RExpr::Collate(a, _) => collect_subs(a, out),
+        | RExpr::Collate(a, ..) => collect_subs(a, out),
         RExpr::InList(x, l, ..) => {
             collect_subs(x, out);
             for i in l.iter() {
@@ -5756,7 +5814,7 @@ fn in_sub_lhs(x: &RExpr, plan: &SubPlan, sx: RExpr) -> RExpr {
         Some(i) => binary_coll(x, i),
         None => expr_coll(x).unwrap_or_default(),
     };
-    RExpr::Collate(Box::new(sx), coll)
+    RExpr::Collate(Box::new(sx), coll, crate::record::Implicit::NO)
 }
 
 /// The collation `x IN (SELECT ...)` compares under (v0.16 review
@@ -5810,7 +5868,11 @@ fn in_sub_list(x: &RExpr, plan: &SubPlan, sx: RExpr, value: &SubValue, neg: bool
                 Some(i) => binary_coll(xe, i),
                 None => expr_coll(xe).unwrap_or_default(),
             };
-            lhs.push(RExpr::Collate(Box::new(se.clone()), coll));
+            lhs.push(RExpr::Collate(
+                Box::new(se.clone()),
+                coll,
+                crate::record::Implicit::NO,
+            ));
             affs.push(sub_col_affinity(plan, j));
         }
         let vals: &[OwnedValue] = match value {
@@ -5938,7 +6000,7 @@ pub fn substitute(e: &RExpr, values: &[SubValue], pos: &mut usize) -> RExpr {
             RExpr::Scalar(*f, out)
         }
         RExpr::Cast(a, aff) => RExpr::Cast(Box::new(substitute(a, values, pos)), *aff),
-        RExpr::Collate(a, c) => RExpr::Collate(Box::new(substitute(a, values, pos)), *c),
+        RExpr::Collate(a, c, i) => RExpr::Collate(Box::new(substitute(a, values, pos)), *c, *i),
         RExpr::Agg {
             kind,
             distinct,
@@ -5994,7 +6056,7 @@ pub fn sub_in_agg_args(e: &RExpr) -> bool {
         | RExpr::Not(a)
         | RExpr::IsNull(a, _)
         | RExpr::Cast(a, _)
-        | RExpr::Collate(a, _) => sub_in_agg_args(a),
+        | RExpr::Collate(a, ..) => sub_in_agg_args(a),
         RExpr::InList(x, l, ..) => sub_in_agg_args(x) || l.iter().any(sub_in_agg_args),
         RExpr::Between(x, a, b, _) => {
             sub_in_agg_args(x) || sub_in_agg_args(a) || sub_in_agg_args(b)
@@ -6036,7 +6098,7 @@ pub fn collect_outer_aggs<'x>(e: &'x RExpr, out: &mut AVec<&'x RExpr>) {
         | RExpr::Not(a)
         | RExpr::IsNull(a, _)
         | RExpr::Cast(a, _)
-        | RExpr::Collate(a, _) => collect_outer_aggs(a, out),
+        | RExpr::Collate(a, ..) => collect_outer_aggs(a, out),
         RExpr::InList(x, l, ..) => {
             collect_outer_aggs(x, out);
             for i in l.iter() {
@@ -6105,7 +6167,7 @@ pub fn collect_subs_outside_agg<'x>(e: &'x RExpr, out: &mut AVec<SubKind<'x>>) {
         | RExpr::Not(a)
         | RExpr::IsNull(a, _)
         | RExpr::Cast(a, _)
-        | RExpr::Collate(a, _) => collect_subs_outside_agg(a, out),
+        | RExpr::Collate(a, ..) => collect_subs_outside_agg(a, out),
         RExpr::InList(x, l, ..) => {
             collect_subs_outside_agg(x, out);
             for i in l.iter() {
@@ -6275,9 +6337,10 @@ pub fn substitute_group(
             Box::new(substitute_group(a, values, pos, agg_values, agg_pos)),
             *aff,
         ),
-        RExpr::Collate(a, c) => RExpr::Collate(
+        RExpr::Collate(a, c, i) => RExpr::Collate(
             Box::new(substitute_group(a, values, pos, agg_values, agg_pos)),
             *c,
+            *i,
         ),
     }
 }
@@ -6995,7 +7058,7 @@ fn cmp_class(e: &RExpr) -> CmpClass {
             class_of_affinity(*aff)
         }
         // COLLATE is transparent to affinity (the pin's EP_Skip).
-        RExpr::Collate(x, _) => cmp_class(x),
+        RExpr::Collate(x, ..) => cmp_class(x),
         // A rowid reference behaves as an INTEGER-affinity
         // column (oracle-probed: `rowid = '1'` matches rowid 1).
         RExpr::Rowid(_) => CmpClass::Numeric,
@@ -7187,7 +7250,7 @@ pub fn values_equal_coll(a: &OwnedValue, b: &OwnedValue, c: Coll) -> bool {
 pub fn has_explicit_coll(e: &RExpr) -> bool {
     let f = has_explicit_coll;
     match e {
-        RExpr::Collate(..) => true,
+        RExpr::Collate(_, _, implicit) => !implicit.get(),
         RExpr::Literal(_)
         | RExpr::AffLiteral(..)
         | RExpr::Column(..)
@@ -7290,7 +7353,7 @@ pub fn expr_coll(e: &RExpr) -> Option<Coll> {
             RExpr::Column(_, _, c) => return *c,
             #[cfg(any(feature = "triggers", feature = "foreign_keys"))]
             RExpr::AffLiteral(_, _, Some(c)) => return Some(*c),
-            RExpr::Collate(_, c) => return Some(*c),
+            RExpr::Collate(_, c, _) => return Some(*c),
             RExpr::Cast(x, _) | RExpr::Pos(x) => p = x,
             #[cfg(feature = "json")]
             RExpr::Scalar(ScalarFn::Json(f), a) if f.op.is_wrapper() => p = a.as_slice().first()?,
@@ -7338,7 +7401,7 @@ pub(crate) fn each_child<'x>(e: &'x RExpr, f: &mut dyn FnMut(&'x RExpr)) {
         | RExpr::Not(x)
         | RExpr::IsNull(x, _)
         | RExpr::Cast(x, _)
-        | RExpr::Collate(x, _) => f(x),
+        | RExpr::Collate(x, ..) => f(x),
         RExpr::Binary(_, a, b) | RExpr::Like(a, b, _) => {
             f(a);
             f(b);
@@ -7476,7 +7539,7 @@ pub fn is_constant(e: &RExpr) -> bool {
         | RExpr::Not(x)
         | RExpr::IsNull(x, _)
         | RExpr::Cast(x, _)
-        | RExpr::Collate(x, _) => is_constant(x),
+        | RExpr::Collate(x, ..) => is_constant(x),
         RExpr::Binary(_, a, b) | RExpr::Like(a, b, _) => is_constant(a) && is_constant(b),
         RExpr::InList(x, l, ..) => is_constant(x) && l.iter().all(is_constant),
         RExpr::Between(x, a, b, _) => is_constant(x) && is_constant(a) && is_constant(b),
@@ -7546,7 +7609,7 @@ fn has_raise(e: &RExpr) -> bool {
         | RExpr::Not(x)
         | RExpr::IsNull(x, _)
         | RExpr::Cast(x, _)
-        | RExpr::Collate(x, _) => has_raise(x),
+        | RExpr::Collate(x, ..) => has_raise(x),
         RExpr::Binary(_, a, b) | RExpr::Like(a, b, _) => has_raise(a) || has_raise(b),
         RExpr::InList(x, l, ..) => has_raise(x) || l.iter().any(has_raise),
         RExpr::Between(x, a, b, _) => has_raise(x) || has_raise(a) || has_raise(b),
@@ -9079,7 +9142,7 @@ pub(crate) fn eval_json_arg<E>(e: &RExpr, ctx: &Ctx<'_>) -> Result<(OwnedValue, 
             let json = sub == JSON_SUBTYPE && matches!(v, OwnedValue::Text(_));
             Ok((v, json))
         }
-        RExpr::Pos(x) | RExpr::Collate(x, _) => eval_json_arg::<E>(x, ctx),
+        RExpr::Pos(x) | RExpr::Collate(x, ..) => eval_json_arg::<E>(x, ctx),
         RExpr::Cast(x, Affinity::Text) => {
             let (v, sub) = eval_json_arg::<E>(x, ctx)?;
             Ok(match v {
@@ -9519,7 +9582,7 @@ pub(crate) fn eval_body<E>(e: &RExpr, ctx: &Ctx<'_>) -> Result<OwnedValue, E> {
         RExpr::Cast(x, aff) => cast_in(eval_body::<E>(x, ctx)?, *aff, ctx),
         #[cfg(not(feature = "utf16"))]
         RExpr::Cast(x, aff) => cast_value(&eval_body::<E>(x, ctx)?, *aff),
-        RExpr::Collate(x, _) => eval_body::<E>(x, ctx)?,
+        RExpr::Collate(x, ..) => eval_body::<E>(x, ctx)?,
         // Everything else out of line: this function is on the
         // stack once per level of the expression tree, so its own
         // frame is kept to the common nodes (v0.16: see
@@ -9719,6 +9782,9 @@ pub fn constant_terms_hold<E>(filter: &RExpr, ctx: &Ctx<'_>) -> Result<bool, E> 
 /// it failed) and the column's affinity.
 pub(crate) type ConstBind = (usize, usize, RExpr, Affinity);
 
+/// What stands in for a column: `prop_binds`' `with`.
+type Fix<'f> = dyn FnMut(usize, &RExpr, Affinity, Option<Coll>) -> Option<RExpr> + 'f;
+
 /// A column (or a table's rowid: the INTEGER PRIMARY KEY column
 /// resolves to it) as a constant-propagation key, with its affinity
 /// and collation.
@@ -9788,27 +9854,18 @@ pub fn join_constants_hold<E>(
     ctx: &Ctx<'_>,
 ) -> Result<bool, E> {
     let mut terms: AVec<&RExpr> = AVec::new();
-    if let Some(f) = filter {
-        and_terms(f, &mut terms);
-    }
-    if !sources.iter().any(|s| s.kind.pads_left()) {
-        for s in sources {
-            if let Some(on) = &s.on
-                && !s.kind.pads_right()
-            {
-                and_terms(on, &mut terms);
-            }
-        }
-    }
-    let binds = prop_binds(terms.as_slice(), &mut |v, aff, coll| {
-        match match v {
-            RExpr::Literal(x) => Ok(x.clone()),
-            _ => eval::<E>(v, ctx),
-        } {
-            Ok(x) => RExpr::AffLiteral(crate::record::apply_affinity(x, aff), Some(aff), coll),
-            // It fails again wherever a term reads it.
-            Err(_) => v.clone(),
-        }
+    where_terms(filter, sources, &mut terms);
+    let binds = prop_binds(terms.as_slice(), &mut |_, v, aff, coll| {
+        Some(
+            match match v {
+                RExpr::Literal(x) => Ok(x.clone()),
+                _ => eval::<E>(v, ctx),
+            } {
+                Ok(x) => RExpr::AffLiteral(crate::record::apply_affinity(x, aff), Some(aff), coll),
+                // It fails again wherever a term reads it.
+                Err(_) => v.clone(),
+            },
+        )
     });
     for (i, t) in terms.iter().enumerate() {
         let mut t2;
@@ -9826,13 +9883,35 @@ pub fn join_constants_hold<E>(
     Ok(true)
 }
 
+/// The AND terms of the WHERE clause `filter` and of each inner
+/// join's ON clause, which the pin moves there; beside a RIGHT JOIN,
+/// which keeps every ON clause out of its constant propagation, the
+/// WHERE clause's alone. Whether there is one.
+fn where_terms<'e>(
+    filter: Option<&'e RExpr>,
+    sources: &'e [SubSource],
+    terms: &mut AVec<&'e RExpr>,
+) -> bool {
+    if let Some(f) = filter {
+        and_terms(f, terms);
+    }
+    let right_join = sources.iter().any(|s| s.kind.pads_left());
+    if !right_join {
+        for s in sources {
+            if let Some(on) = &s.on
+                && !s.kind.pads_right()
+            {
+                and_terms(on, terms);
+            }
+        }
+    }
+    right_join
+}
+
 /// The columns the pin's `findConstInWhere` fixes among the AND
-/// terms `terms`, each standing in as `with(constant, affinity,
-/// collation)`.
-fn prop_binds(
-    terms: &[&RExpr],
-    with: &mut dyn FnMut(&RExpr, Affinity, Option<Coll>) -> RExpr,
-) -> AVec<ConstBind> {
+/// terms `terms`, each standing in as `with(key, constant,
+/// affinity, collation)` (None: not fixed).
+fn prop_binds(terms: &[&RExpr], with: &mut Fix<'_>) -> AVec<ConstBind> {
     let mut binds: AVec<ConstBind> = AVec::new();
     if terms.len() > 1 {
         for (i, t) in terms.iter().enumerate().rev() {
@@ -9845,8 +9924,9 @@ fn prop_binds(
                     && !matches!(v, RExpr::AffLiteral(..))
                     && factorable(v)
                     && (one || item_result_affinity(v).is_none())
+                    && let Some(w) = with(key, v, aff, coll)
                 {
-                    binds.push((key, i, with(v, aff, coll), aff));
+                    binds.push((key, i, w, aff));
                 }
             }
         }
@@ -9854,17 +9934,104 @@ fn prop_binds(
     binds
 }
 
+/// Constant `v`'s value while a statement is prepared: None if it
+/// fails to compute, or calls an application's function, which does not
+/// run then.
+#[cfg(feature = "sql")]
+fn plan_const<E>(v: &RExpr, env: &Env) -> Option<OwnedValue> {
+    #[cfg(feature = "functions")]
+    if any_scalar(v, &|f| matches!(f, ScalarFn::User(_))) {
+        return None;
+    }
+    eval::<E>(v, &Ctx::of(&RowData::empty()).with(env)).ok()
+}
+
+/// Stands the constants a SELECT core's AND terms give its computed
+/// subquery columns (`Affinity::None`) in for those columns, as the
+/// pin's `propagateConstants` does (v0.17, #112). Over `s.m = 2` the
+/// comparison `s.m = t.f` reads the term's 2, not the 2.0 the
+/// subquery returned: a TEXT `f` of '2' matches and '2.0' does not.
+/// A column of any other affinity compares the same as its constant,
+/// so its terms stay as written. A subquery the pin merged first has
+/// no columns left to fix (`Merge`): `cur` is the core's own scope,
+/// which aggregates or is DISTINCT when `folds`.
+#[cfg(feature = "sql")]
+#[inline(never)]
+pub(crate) fn fix_constants<E>(
+    filter: Option<&mut RExpr>,
+    sources: &mut [SubSource],
+    cur: &ScopeGroup,
+    enclosing: &[ScopeGroup],
+    folds: bool,
+    env: &Env,
+) {
+    let mut terms: AVec<&RExpr> = AVec::new();
+    let right_join = where_terms(filter.as_deref(), sources, &mut terms);
+    let binds = prop_binds(terms.as_slice(), &mut |slot, v, aff, coll| {
+        if aff != Affinity::None
+            || merged_slot(cur, slot, folds, true)
+            || enclosing.iter().any(|g| merged_slot(g, slot, false, false))
+        {
+            return None;
+        }
+        // (A constant that fails to compute fails in its own term.)
+        let x = plan_const::<E>(v, env)?;
+        Some(RExpr::AffLiteral(x, Some(aff), coll))
+    });
+    if binds.is_empty() {
+        return;
+    }
+    let mut i = 0;
+    if let Some(f) = filter {
+        fix_terms(f, binds.as_slice(), &mut i);
+    }
+    for s in sources {
+        if let Some(on) = &mut s.on
+            && !right_join
+            && !s.kind.pads_right()
+        {
+            fix_terms(on, binds.as_slice(), &mut i);
+        }
+    }
+}
+
+/// Whether column `slot` is one of a FROM subquery of `g` the pin
+/// merged into its reader (one hipp merged too has no slot left).
+/// `own`: the core's own scope.
+#[cfg(feature = "sql")]
+fn merged_slot(g: &ScopeGroup, slot: usize, folds: bool, own: bool) -> bool {
+    g.sources.iter().zip(g.offsets.iter()).any(|(d, o)| {
+        slot.checked_sub(*o).is_some_and(|i| i < d.columns.len())
+            && match d.merge {
+                Merge::Never => false,
+                Merge::Arms => !folds,
+                Merge::Inner => own,
+                Merge::Always => true,
+            }
+    })
+}
+
+/// `propagate` over each AND term of `e`; `i` counts them.
+#[cfg(feature = "sql")]
+fn fix_terms(e: &mut RExpr, binds: &[ConstBind], i: &mut usize) {
+    if let RExpr::Binary(BinOp::And, l, r) = e {
+        fix_terms(l, binds, i);
+        fix_terms(r, binds, i);
+    } else {
+        propagate(e, binds, *i, false);
+        *i += 1;
+    }
+}
+
 /// The columns the pin's constant propagation fixes over the AND terms
 /// `terms` (v0.17, `planner`), for `prop_value`.
 #[cfg(feature = "planner")]
-pub(crate) fn prop_columns(terms: &[&RExpr]) -> AVec<ConstBind> {
-    prop_binds(terms, &mut |v, aff, coll| match v {
-        RExpr::Literal(x) => RExpr::AffLiteral(
-            crate::record::apply_affinity(x.clone(), aff),
-            Some(aff),
-            coll,
-        ),
-        _ => RExpr::Raise(SchemaKind::UnknownColumn),
+pub(crate) fn prop_columns<E>(terms: &[&RExpr], env: &Env) -> AVec<ConstBind> {
+    prop_binds(terms, &mut |_, v, aff, coll| {
+        Some(match plan_const::<E>(v, env) {
+            Some(x) => RExpr::AffLiteral(crate::record::apply_affinity(x, aff), Some(aff), coll),
+            None => RExpr::Raise(SchemaKind::UnknownColumn),
+        })
     })
 }
 
@@ -9873,15 +10040,16 @@ pub(crate) fn prop_columns(terms: &[&RExpr]) -> AVec<ConstBind> {
 pub(crate) type FixedCol<'b> = (&'b OwnedValue, Affinity, Option<Coll>);
 
 /// What stands for column `e` in term `i` of the terms `binds` came
-/// from: its constant with its affinity (`EP_FixedCol`); `Err` when
-/// the term is not to be rewritten here (a constant other than a
-/// literal; a BLOB affinity column, which the pin fixes only as some
-/// operands: `propagateConstantExprRewrite`).
+/// from: its constant with its affinity (`EP_FixedCol`). A BLOB or
+/// computed column is fixed only as an `operand` the pin rewrites
+/// (`propagateConstantExprRewrite`, see `propagate`). `Err` when the
+/// term is not to be rewritten here (a constant not computed).
 #[cfg(feature = "planner")]
 pub(crate) fn prop_value<'b>(
     binds: &'b [ConstBind],
     i: usize,
     e: &RExpr,
+    operand: bool,
 ) -> core::result::Result<Option<FixedCol<'b>>, ()> {
     let Some((key, ..)) = prop_key(e) else {
         return Ok(None);
@@ -9890,7 +10058,8 @@ pub(crate) fn prop_value<'b>(
         return Ok(None);
     };
     match with {
-        RExpr::AffLiteral(v, _, c) if *aff != Affinity::Blob => Ok(Some((v, *aff, *c))),
+        _ if aff.untyped() && !operand => Ok(None),
+        RExpr::AffLiteral(v, _, c) => Ok(Some((v, *aff, *c))),
         _ => Err(()),
     }
 }
@@ -9934,7 +10103,7 @@ fn propagate(e: &mut RExpr, binds: &[ConstBind], i: usize, operand: bool) {
         | RExpr::Not(a)
         | RExpr::IsNull(a, _)
         | RExpr::Cast(a, _)
-        | RExpr::Collate(a, _) => kids.push((a, false)),
+        | RExpr::Collate(a, ..) => kids.push((a, false)),
         RExpr::InList(x, l, ..) => {
             kids.push((x, one));
             for v in l.as_mut_slice() {

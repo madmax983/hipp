@@ -781,7 +781,7 @@ enum OCol<'x> {
 
 fn strip(e: &RExpr) -> &RExpr {
     match e {
-        RExpr::Collate(x, _) => strip(x),
+        RExpr::Collate(x, ..) => strip(x),
         RExpr::Scalar(crate::query::ScalarFn::Likely, a) => match a.as_slice().first() {
             Some(x) => strip(x),
             None => e,

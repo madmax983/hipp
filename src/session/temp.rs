@@ -228,7 +228,7 @@ fn expr_names(e: &Expr, out: &mut AVec<(ABytes, Kind)>, ctes: &mut AVec<ABytes>)
         X::Neg(a) | X::Pos(a) | X::Not(a) | X::IsNull(a, _) | X::Cast(a, _) => {
             expr_names(a, out, ctes)
         }
-        X::Collate(a, _) | X::BitNot(a) | X::RowItem(a, _, _) => expr_names(a, out, ctes),
+        X::Collate(a, ..) | X::BitNot(a) | X::RowItem(a, _, _) => expr_names(a, out, ctes),
         X::InList(a, l, _) => {
             expr_names(a, out, ctes);
             for x in l.iter() {

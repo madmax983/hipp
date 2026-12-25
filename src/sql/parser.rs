@@ -435,7 +435,7 @@ fn mark_ctx(e: &mut Expr, h: usize) {
             | Expr::Not(a)
             | Expr::IsNull(a, _)
             | Expr::Cast(a, _)
-            | Expr::Collate(a, _)
+            | Expr::Collate(a, ..)
             | Expr::BitNot(a)
             | Expr::RowItem(a, ..) => todo.push(a),
             Expr::Vector(l) => {
@@ -509,7 +509,7 @@ fn ordinal_term(e: &mut Expr, word: bool) {
     #[cfg_attr(not(feature = "sql"), allow(unused_mut))]
     let mut t = e;
     #[cfg(feature = "sql")]
-    while let Expr::Collate(inner, _) = t {
+    while let Expr::Collate(inner, ..) = t {
         t = inner;
     }
     let mut neg = false;
@@ -2093,7 +2093,7 @@ impl<'a> Parser<'a> {
             let (inner, coll) = match &e {
                 // (An index key's collation is always looked up.)
                 #[cfg(feature = "sql")]
-                Expr::Collate(_, c)
+                Expr::Collate(_, c, _)
                     if c.unknown()
                         && (cfg!(not(feature = "functions")) || self.user_text())
                         && c.refused() =>
@@ -2102,7 +2102,7 @@ impl<'a> Parser<'a> {
                         kind: crate::error::SchemaKind::UnknownCollation,
                     });
                 }
-                Expr::Collate(x, c) => (x.as_ref(), Some(*c)),
+                Expr::Collate(x, c, _) => (x.as_ref(), Some(*c)),
                 x => (x, None),
             };
             let col = match inner {
@@ -3116,7 +3116,7 @@ impl<'a> Parser<'a> {
             loop {
                 let e = self.item::<E>(INS_BASE + 9 + held)?;
                 let (inner, coll) = match e {
-                    Expr::Collate(x, c) => (*x, Some(c)),
+                    Expr::Collate(x, c, _) => (*x, Some(c)),
                     x => (x, None),
                 };
                 match inner {
@@ -3877,7 +3877,7 @@ impl<'a> Parser<'a> {
             self.need::<E>(3)?;
             self.node::<E>(0, EK_CONST)?;
             self.ek |= EK_COLLATE;
-            return Ok(Expr::Collate(Box::new(l), c));
+            return Ok(Expr::Collate(Box::new(l), c, crate::record::Implicit::NO));
         }
         // `expr -> expr` / `expr ->> expr` (v0.16, `json`): the pin
         // parses them as calls of its functions `->` / `->>`.
@@ -5391,7 +5391,7 @@ impl<'a> Parser<'a> {
         fn aff(e: &Expr) -> bool {
             match e {
                 Expr::Cast(..) => true,
-                Expr::Collate(x, _) => aff(x),
+                Expr::Collate(x, ..) => aff(x),
                 Expr::ScalarSubquery(q) => {
                     match (q.values.as_slice().first(), q.items.as_slice().first()) {
                         (Some(r), _) => r.as_slice().first().is_some_and(aff),
@@ -7924,7 +7924,7 @@ fn offset_is_constant(e: &Expr) -> bool {
         | Expr::BitNot(x)
         | Expr::IsNull(x, _)
         | Expr::Cast(x, _)
-        | Expr::Collate(x, _) => offset_is_constant(x),
+        | Expr::Collate(x, ..) => offset_is_constant(x),
         Expr::Binary(_, a, b) | Expr::Like(a, b, _) => {
             offset_is_constant(a) && offset_is_constant(b)
         }
@@ -8725,7 +8725,9 @@ mod tests {
         let Expr::Binary(BinOp::Concat, _, r) = e else {
             panic!("concat on top");
         };
-        assert!(matches!(*r, Expr::Collate(ref x, Coll::NoCase) if matches!(**x, Expr::Neg(_))));
+        assert!(
+            matches!(*r, Expr::Collate(ref x, Coll::NoCase, crate::record::Implicit::NO) if matches!(**x, Expr::Neg(_)))
+        );
         let e = parse_expr_text::<()>(b"x NOT GLOB 'a*'", &arena, Limits::PIN).expect("parses");
         let Expr::Not(call) = e else {
             panic!("NOT GLOB negates the call");

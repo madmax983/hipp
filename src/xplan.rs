@@ -325,7 +325,7 @@ impl Src {
             | RExpr::Pos(a)
             | RExpr::Not(a)
             | RExpr::Cast(a, _)
-            | RExpr::Collate(a, _)
+            | RExpr::Collate(a, ..)
             | RExpr::Between(a, ..) => self.non_null_row(a),
             _ => false,
         }
@@ -354,7 +354,7 @@ impl Src {
 pub(crate) fn has_collate(e: &RExpr) -> bool {
     let f = has_collate;
     match e {
-        RExpr::Collate(..) => true,
+        RExpr::Collate(_, _, implicit) => !implicit.get(),
         RExpr::Literal(_)
         | RExpr::AffLiteral(..)
         | RExpr::Column(..)
@@ -402,7 +402,7 @@ pub fn skip_collate_likely(e: &RExpr) -> &RExpr {
     let mut p = e;
     loop {
         match p {
-            RExpr::Collate(a, _) => p = a,
+            RExpr::Collate(a, ..) => p = a,
             RExpr::Scalar(crate::query::ScalarFn::Likely, a) => match a.as_slice().first() {
                 Some(x) => p = x,
                 None => return p,
@@ -534,7 +534,7 @@ fn and_terms<'x>(e: &'x RExpr, out: &mut AVec<&'x RExpr>) {
 
 pub(crate) fn strip(e: &RExpr) -> &RExpr {
     match e {
-        RExpr::Collate(x, _) => strip(x),
+        RExpr::Collate(x, ..) => strip(x),
         _ => e,
     }
 }
@@ -1192,7 +1192,7 @@ impl IdxModel {
             | RExpr::Not(a)
             | RExpr::IsNull(a, _)
             | RExpr::Cast(a, _)
-            | RExpr::Collate(a, _) => f(a),
+            | RExpr::Collate(a, ..) => f(a),
             RExpr::InList(x, l, ..) => f(x) || l.iter().any(f),
             RExpr::Between(x, a, b, _) => f(x) || f(a) || f(b),
             RExpr::Case {
@@ -1240,7 +1240,7 @@ impl IdxModel {
             | RExpr::Not(a)
             | RExpr::IsNull(a, _)
             | RExpr::Cast(a, _)
-            | RExpr::Collate(a, _) => [&**a].into_iter().collect(),
+            | RExpr::Collate(a, ..) => [&**a].into_iter().collect(),
             RExpr::InList(x, l, ..) => core::iter::once(&**x).chain(l.iter()).collect(),
             RExpr::Between(x, a, b, _) => [&**x, &**a, &**b].into_iter().collect(),
             RExpr::Case {
@@ -1420,7 +1420,7 @@ fn not_null(c: &RExpr, x: &RExpr) -> bool {
                 stack.push((l, sn));
                 stack.push((r, sn));
             }
-            RExpr::Collate(l, _) | RExpr::Pos(l) | RExpr::Neg(l) => stack.push((l, seen_not)),
+            RExpr::Collate(l, ..) | RExpr::Pos(l) | RExpr::Neg(l) => stack.push((l, seen_not)),
             RExpr::Not(l) => stack.push((l, true)),
             RExpr::Scalar(crate::query::ScalarFn::BitNot, args) => {
                 if let Some(l) = args.as_slice().first() {

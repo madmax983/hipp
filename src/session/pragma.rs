@@ -1838,7 +1838,7 @@ impl<S: Storage> Connection<S> {
     /// rowid's `INTEGER`.
     fn ztype(&self, plan: &crate::query::SubPlan, e: &RExpr) -> Option<AVec<u8>> {
         match e {
-            RExpr::Collate(x, _) => self.ztype(plan, x),
+            RExpr::Collate(x, ..) => self.ztype(plan, x),
             RExpr::Rowid(_) => Some(copy_vec(b"INTEGER")),
             RExpr::Column(slot, ..) => {
                 let mut base = 0usize;
@@ -2501,7 +2501,7 @@ fn sql_has_where<E>(sql: &[u8]) -> bool {
 /// derived source's comparison affinity says BLOB.
 fn item_aff(plan: &crate::query::SubPlan, e: &RExpr) -> Option<Affinity> {
     match e {
-        RExpr::Collate(x, _) => item_aff(plan, x),
+        RExpr::Collate(x, ..) => item_aff(plan, x),
         RExpr::Column(slot, ..) => {
             let mut base = 0usize;
             for sp in plan.sources.iter() {

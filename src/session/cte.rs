@@ -1092,9 +1092,7 @@ impl Expander<'_> {
     /// `planner`): `flattens` and the restrictions it leaves to the
     /// planner — no shared materialization, MATERIALIZED or recursive
     /// CTE (28, 22), no window function on either side (25), no
-    /// compound reader. hipp's own limits: no compound body, no
-    /// top-level COLLATE result column (the pin's substituted column
-    /// keeps an implicit collation hipp's expressions cannot carry),
+    /// compound reader. hipp's own limits: no compound body,
     /// and only tables read in place (main's; with `attach_index` another
     /// database's) and FROM subqueries in the body. What an outer join
     /// forbids is left to `Connection::flatten_core`: the WHERE clause
@@ -1151,16 +1149,12 @@ impl Expander<'_> {
             && flattens(d, o, f.kind, idx, next, self.arena)
     }
 
-    /// Whether hipp's flattener can merge body `d` as far as its result
-    /// list and sources go.
+    /// Whether hipp's flattener can merge body `d` as far as its
+    /// sources go.
     #[cfg(feature = "planner")]
     fn arm_ok(&self, d: &SelectStmt) -> bool {
         d.values.is_empty()
             && !core_win(d)
-            && !d
-                .items
-                .iter()
-                .any(|it| matches!(it, SelectItem::Expr(Expr::Collate(..), ..)))
             && d.from.iter().all(|g| self.plain_src(g))
     }
 
@@ -1842,7 +1836,7 @@ impl Expander<'_> {
             | Expr::Not(a)
             | Expr::IsNull(a, _)
             | Expr::Cast(a, _)
-            | Expr::Collate(a, _)
+            | Expr::Collate(a, ..)
             | Expr::BitNot(a)
             | Expr::RowItem(a, ..) => self.expr::<E>(a)?,
             Expr::Vector(l) => {

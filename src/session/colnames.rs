@@ -534,7 +534,7 @@ impl<'a, S: Storage> Namer<'a, S> {
     fn expr_name(&self, e: &Expr, srcs: &[Src], sub: bool, text: crate::arena::ABytes) -> AVec<u8> {
         let mut e = e;
         if sub {
-            while let Expr::Collate(inner, _) = e {
+            while let Expr::Collate(inner, ..) = e {
                 e = inner;
             }
         }

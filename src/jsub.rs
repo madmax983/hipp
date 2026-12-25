@@ -55,7 +55,7 @@ fn mark(e: &mut RExpr, arm: usize, plain: bool) {
 /// as `query::eval_json_arg` does.
 fn passed(e: &mut RExpr, f: &mut dyn FnMut(&mut RExpr)) {
     match e {
-        RExpr::Pos(x) | RExpr::Collate(x, _) | RExpr::Cast(x, Affinity::Text) => {
+        RExpr::Pos(x) | RExpr::Collate(x, ..) | RExpr::Cast(x, Affinity::Text) => {
             f(x);
         }
         RExpr::Scalar(
@@ -107,7 +107,7 @@ fn makes(f: JsonFn) -> bool {
 /// unary `+`, CASE, CAST and COLLATE.
 fn can_return(e: &RExpr) -> bool {
     match e {
-        RExpr::Pos(x) | RExpr::Collate(x, _) | RExpr::Cast(x, _) => can_return(x),
+        RExpr::Pos(x) | RExpr::Collate(x, ..) | RExpr::Cast(x, _) => can_return(x),
         RExpr::Case {
             base,
             whens,
@@ -274,11 +274,18 @@ pub(crate) fn hide(e: &mut RExpr, of: &dyn Fn(&RExpr) -> Option<RExpr>) {
 /// (`FromSource::merged`), that are a `json_each` value in any of its
 /// UNION ALL arms, and return them (`SourceDesc::marked`).
 pub(crate) fn mark_derived(p: &mut SubPlan) -> AVec<usize> {
+    // (The collation a merged column carries is no COLLATE of its own.)
+    fn bare(e: &RExpr) -> &RExpr {
+        match e {
+            RExpr::Collate(x, _, i) if i.get() => bare(x),
+            e => e,
+        }
+    }
     fn column(e: &RExpr) -> bool {
-        let RExpr::Scalar(ScalarFn::Json(f), a) = e else {
+        let RExpr::Scalar(ScalarFn::Json(f), a) = bare(e) else {
             return false;
         };
-        let x = a.as_slice().first();
+        let x = a.as_slice().first().map(bare);
         !f.blob
             && match f.op {
                 Op::EachValue => true,

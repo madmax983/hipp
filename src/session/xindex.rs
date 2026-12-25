@@ -186,7 +186,7 @@ impl<S: Storage> Connection<S> {
             let cur = scope(b"", false);
             let mut r = resolve_scoped::<S::Error>(&e, arena, &cur, &[], &mut refuse)?;
             check(&e, &r, "index expressions")?;
-            if let RExpr::Collate(inner, _) = r {
+            if let RExpr::Collate(inner, ..) = r {
                 r = *inner;
             }
             out.push(Some(r));

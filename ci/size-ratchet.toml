@@ -273,6 +273,9 @@ justify_over = 4096
 # (`lexer::token_end`): `INTEGER /* c */ PRIMARY KEY` was no rowid
 # alias, so SQLite's files read back a NULL key (ADR 0001: ungated).
 # An automatic index of such a key is refused.
+# +1,296 B (v0.17, #112): wrong answers fixed. #112: a constant
+# a WHERE term gives a computed subquery column stands in for it
+# (`query::fix_constants`, and `query::Merge` for what the pin merges).
 ratchet = 507072
 budget = 524288
 statics_budget = 8192
@@ -551,6 +554,9 @@ justify_over = 16384
 # +344 B (v0.17): a comment after a column's type is no part of it
 # (`lexer::token_end`): `INTEGER /* c */ PRIMARY KEY` was no rowid
 # alias, so SQLite's files read back a NULL key (ADR 0001: ungated).
+# +1,240 B (v0.17, #112): wrong answers fixed. #112: a constant
+# a WHERE term gives a computed subquery column stands in for it
+# (`query::fix_constants`, and `query::Merge` for what the pin merges).
 ratchet = 1035164
 budget = 1048576
 statics_budget = 8192
@@ -826,6 +832,13 @@ justify_over = 32768
 # +9,944 B (v0.17): index paths, join order and subquery merging for
 # RIGHT / FULL joins (`join::lone_access`, `SubSource::unmatched`,
 # `JoinState::keys`, the per-source outer-join simplification). STATUS.md.
+# +3,080 B (v0.17, #112, #108, #111): wrong answers fixed. #112: a constant
+# a WHERE term gives a computed subquery column stands in for it
+# (`query::fix_constants`, and `query::Merge` for what the pin merges).
+# #108: a substituted subquery column's collation is implicit
+# (`record::Implicit`). #111: the terms of an EXISTS made a join are
+# pushed down (`flatten::exists_bodies`), and UNION ALL arms of
+# different collations merge.
 ratchet = 1473936
 # (1.5 MiB since 2026-12-23, 1.25 MiB before: ADR 0004.)
 budget = 1572864
