@@ -1208,3 +1208,60 @@ of them need a real SQLite oracle (pin version, parser-stack messages,
 documented differences, the pin's freeblock layout).
 
 Size gates: tiny -160 B, full -208 B, max +16 B (a codegen shift), xl -24 B.
+
+## An fts5 write copies every pending term (baseline at 7e09232)
+
+Workload: `examples/bolt_search.rs` (new). It loads n notes of 20 to 80
+words (a skewed 5,000-word vocabulary) into an fts5 table through one
+bound INSERT in one transaction, runs 20 ranked searches, edits and
+deletes some notes in a second transaction, and checks the index.
+`MemStorage`, release with debuginfo:
+
+```
+CARGO_PROFILE_RELEASE_DEBUG=true cargo build --release --example bolt_search
+valgrind --tool=callgrind --callgrind-out-file=cg.out target/release/examples/bolt_search 1000
+valgrind --tool=dhat --dhat-out-file=dh.json target/release/examples/bolt_search 1000
+callgrind_annotate --inclusive=yes cg.out | grep FtState
+```
+
+In an explicit transaction, `exec_fts5_write_impl` clones the table's
+`FtState` before each statement, to put it back if the statement fails.
+The state holds the pending-terms hash: two heap buffers for every
+distinct term written since the last flush. Each INSERT therefore costs
+O(terms pending), whatever the size of its own row, and the copy is
+dropped unused when the statement succeeds.
+
+| n    | total Ir       | `FtState::clone` incl. | drop of `FtState` incl. | together |
+|------|----------------|------------------------|-------------------------|----------|
+| 500  | 2,282,260,364  | 699,702,036 (30.66%)   | 511,663,487 (22.42%)    | 53.08%   |
+| 1000 | 4,958,250,617  | 1,708,518,452 (34.46%) | 1,244,471,018 (25.10%)  | 59.56%   |
+| 2000 | 10,825,864,523 | 3,867,216,537 (35.72%) | 2,842,412,681 (26.26%)  | 61.98%   |
+
+dhat, n=1000: 9,359,495 blocks / 737,817,528 B, peak 19,503,727 B.
+Checksums: 48455 / 90611 / 202323.
+
+### After: the hash logs how to take a statement back
+
+`Hash::begin` starts a log. The first time a statement touches a term,
+`Hash::write` records the entry's fields and its open position list (a
+write never changes the bytes before it), or that the entry is new. A
+failed statement replays the log backwards; a successful one drops it.
+If the statement flushes, the flushed entries move into the log. The
+cost is in the terms a statement writes, not in the terms pending. The
+rest of `FtState` is still copied, and is small. `Hash` is no longer
+`Clone`: searches and `PRAGMA integrity_check` borrow the pending terms,
+and a flush reads them in place.
+
+| n    | Ir before      | Ir after      | Δ Ir        |
+|------|----------------|---------------|-------------|
+| 500  | 2,282,260,364  | 1,044,158,367 | **-54.25%** |
+| 1000 | 4,958,250,617  | 1,900,346,690 | **-61.67%** |
+| 2000 | 10,825,864,523 | 3,777,708,358 | **-65.11%** |
+
+dhat, n=1000: 9,359,495 → 2,497,619 blocks (**-73.3%**), 737,817,528 →
+301,430,152 B (**-59.1%**), peak unchanged (19,503,727 → 19,570,072 B).
+Checksums are identical. The largest remaining cost is `Reader::new`
+(757,096,972 Ir, 39.8% at n=1000), which decodes the whole index for
+each search.
+
+Size gates: tiny and full unchanged (no `fts5`), max +576 B, xl +816 B.

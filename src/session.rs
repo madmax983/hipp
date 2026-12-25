@@ -10627,7 +10627,7 @@ impl<'c, S: Storage> Statement<'c, S> {
                     kept!(self.conn.fts_spread(None).await)?;
                 }
             }
-            Some(self.conn.fts.clone())
+            Some(self.conn.fts_snapshot())
         } else {
             None
         };

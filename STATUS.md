@@ -15,6 +15,37 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### Performance: fts5 statements undo from a log (2026-12-25)
+
+**Built.** `fts5::Hash` logs what the running statement does to it
+(`begin` / `commit` / `rollback`), and `FtState::end` puts a failed
+statement's state back from that and a copy of the state's few other
+fields. Before, each write in an explicit transaction cloned the whole
+pending-terms hash. `Hash` and `FtState` are no longer `Clone`; searches
+and integrity checks borrow the pending terms.
+
+**Evidence.** `examples/bolt_search` (new): instructions -54.2% / -61.7% /
+-65.1% at n=500 / 1000 / 2000, dhat blocks -73.3%, checksums unchanged
+(`docs/perf-baselines.md`). `fts5::tests::hash_undo_matches_a_copy`
+compares the undo with a full copy over 9,000 random statements in the
+three `detail` modes, with flushes inside statements.
+`failed_statement_restores_pending_terms` fails inserts after their terms
+are in, and requires the index of a run without them. Both fail when the
+log is not replayed. The pin could not be downloaded in the session, so the
+workspace suite ran against the `hipp` CLI built from the baseline commit,
+before and after: the same 22 tests, which need the real pin, fail in both
+runs, and the other 1,771 pass in both.
+
+**Size.** tiny and full unchanged; max +576 B (212 B under its budget), xl
++816 B.
+
+**Honest gaps.**
+
+- fts3 / fts4 tables (`ft3_exec`) still copy their pending terms per
+  statement.
+- A search still decodes the whole index (`Reader::new`, 39.8% of the
+  workload after this change).
+
 ### Merge: thirteen follow-up units in one (2026-12-25)
 
 PRs #130 and #132 to #143, each by its own merge commit. Their entries below

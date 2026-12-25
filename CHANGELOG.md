@@ -565,6 +565,15 @@ Statements that were refused and now run:
 - **On Windows**, a rollback journal deleted while another connection had it
   open could stay and undo the commit. It is now emptied first.
 
+### Performance: full-text writes no longer copy the pending terms
+
+- In an explicit transaction, every INSERT, UPDATE or DELETE of an fts5
+  table copied all the terms the transaction had not yet written to the
+  index, in case the statement failed. It now logs only what it changes.
+  Loading notes one INSERT at a time in a transaction and searching them,
+  `examples/bolt_search` (new) runs 54% to 65% fewer instructions at 500 to
+  2,000 rows and makes 73% fewer allocations. File bytes are unchanged.
+
 ### Performance: table interior pages are written without a per-cell allocation
 
 - Rewriting a table B-tree interior page (on every leaf split) used to

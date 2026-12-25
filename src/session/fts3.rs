@@ -2040,7 +2040,7 @@ impl<S: Storage> Statement<'_, S> {
             let stmt_level = explicit && multi && !self.conn.fts_in_program();
             let sp = user_sp + usize::from(stmt_level);
             let mut st = self.conn.ft3_take(&t, sp);
-            let snapshot = explicit.then(|| st.clone());
+            let snapshot = explicit.then(|| st.snapshot());
             if stmt_level {
                 st.sp = sp;
             }
