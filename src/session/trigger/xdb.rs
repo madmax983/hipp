@@ -844,11 +844,32 @@ struct Check {
     event: TrigEvent,
     /// An UPDATE's assigned columns.
     assigned: Option<AVec<AVec<u8>>>,
-    /// An INSERT with a DO UPDATE clause.
-    upsert: bool,
+    /// The columns an INSERT names, and those its DO UPDATE clauses
+    /// that may run assign (`Connection::upsert_runs`).
+    columns: Option<AVec<AVec<u8>>>,
+    upsert: Option<AVec<AVec<u8>>>,
     conflict: ConflictAction,
+    /// What it hands to its triggers (`inherited`).
+    passes: Option<ConflictAction>,
     /// Its database's own triggers are not checked yet either.
     deep: bool,
+}
+
+impl Check {
+    /// The columns this write's UPDATE assigns.
+    fn sets(&self) -> Option<&AVec<AVec<u8>>> {
+        self.assigned.as_ref().or(self.upsert.as_ref())
+    }
+
+    /// What a trigger for `event` inherits from this write: a REPLACE's
+    /// deletions and an upsert's UPDATE run under their own action.
+    fn hands(&self, event: TrigEvent) -> Option<ConflictAction> {
+        match event {
+            e if e == self.event => self.passes,
+            TrigEvent::Delete => Some(ConflictAction::Replace),
+            _ => Some(ConflictAction::Abort),
+        }
+    }
 }
 
 /// The write `ast` is (`None`: it is none).
@@ -858,20 +879,33 @@ fn check_of(ast: &Ast, arena: &Arena, db: usize) -> Option<Check> {
         Ast::With { body, .. } => body.as_ref(),
         a => a,
     };
-    let upsert = match body {
-        Ast::Insert { upsert, .. } => upsert
-            .iter()
-            .flat_map(|u| u.chain())
-            .any(|u| matches!(u.action, crate::sql::UpsertAction::Update { .. })),
-        _ => false,
-    };
+    let mut upsert = None;
+    let mut columns = None;
+    if let Ast::Insert {
+        upsert: Some(u),
+        columns: c,
+        ..
+    } = body
+    {
+        for u in u.chain() {
+            if let crate::sql::UpsertAction::Update { assignments, .. } = &u.action {
+                let sets = upsert.get_or_insert_with(AVec::new);
+                for (n, _) in assignments.iter() {
+                    sets.push(copy_vec(handle_bytes(arena, *n)));
+                }
+            }
+        }
+        columns = super::super::copy_names(c, arena);
+    }
     Some(Check {
         db,
         table: copy_vec(handle_bytes(arena, table)),
         event,
         assigned: update_names(ast, arena),
+        columns,
         upsert,
         conflict,
+        passes: super::handed_on(ast),
         deep: false,
     })
 }
@@ -887,14 +921,12 @@ fn check_trigs<T: Storage>(
     arena: &Arena,
 ) -> Result<Option<(Rc<Target>, AVec<Trig>)>, T::Error> {
     let table = w.table.as_slice();
-    let replace = w.event != TrigEvent::Delete
-        && c.prag.recursive_triggers
-        && c.table_replaces(table, w.conflict, w.assigned.as_ref().map(|a| a.as_slice()));
+    let replace = c.fires_replaced(w);
     let fires = |t: &crate::schema::TriggerDef, ca: &Arena| {
         (t.event == w.event
-            || (w.upsert && t.event == TrigEvent::Update)
+            || (w.upsert.is_some() && t.event == TrigEvent::Update)
             || (replace && t.event == TrigEvent::Delete))
-            && match (&w.assigned, t.event) {
+            && match (w.sets(), t.event) {
                 (Some(cols), TrigEvent::Update) if !t.of_cols.is_empty() => {
                     t.of_cols.iter().any(|o| {
                         let o = handle_bytes(ca, *o);
@@ -919,8 +951,11 @@ fn check_trigs<T: Storage>(
     }
     let mut new = AVec::new();
     for t in trigs.into_iter() {
-        if !seen.iter().any(|k| k.as_slice() == t.key.as_slice()) {
-            seen.push(t.key.clone());
+        // (Once per conflict action it inherits.)
+        let mut key = t.key.clone();
+        key.push(w.hands(t.event).map_or(0, |c| c as u8 + 1));
+        if !seen.iter().any(|k| k.as_slice() == key.as_slice()) {
+            seen.push(key);
             new.push(t);
         }
     }
@@ -1798,6 +1833,29 @@ impl<S: Storage> Connection<S> {
         Ok(())
     }
 
+    /// Whether write `w`'s REPLACE deletions fire DELETE triggers.
+    fn fires_replaced(&self, w: &Check) -> bool {
+        let sets = w.assigned.as_ref().map(|a| a.as_slice());
+        w.event != TrigEvent::Delete
+            && self.prag.recursive_triggers
+            && self.table_replaces(w.table.as_slice(), w.conflict, sets)
+    }
+
+    /// `validate_triggers` for each event of write `w` of this database.
+    fn validate_write(&self, w: &Check, arena: &Arena) -> Result<(), S::Error> {
+        for event in [TrigEvent::Insert, TrigEvent::Update, TrigEvent::Delete] {
+            if event == w.event
+                || (event == TrigEvent::Update && w.upsert.is_some())
+                || (event == TrigEvent::Delete && self.fires_replaced(w))
+            {
+                let sets = w.sets().filter(|_| event == TrigEvent::Update);
+                let sets = sets.map(|s| s.as_slice());
+                self.validate_triggers(w.table.as_slice(), event, sets, w.hands(event), arena)?;
+            }
+        }
+        Ok(())
+    }
+
     /// The writes of the foreign-key actions that write `w` of this
     /// database may run, each to be checked once.
     #[cfg(feature = "foreign_keys")]
@@ -1808,8 +1866,8 @@ impl<S: Storage> Connection<S> {
         let table = w.table.as_slice();
         let cols = w.assigned.as_ref().map(|a| a.as_slice());
         let mut acts = AVec::new();
-        if w.event == TrigEvent::Update && cols.is_some() {
-            acts = self.fk_action_writes(table, cols);
+        if let Some(sets) = w.sets() {
+            acts = self.fk_action_writes(table, Some(sets.as_slice()));
         }
         if w.event == TrigEvent::Delete || self.table_replaces(table, w.conflict, cols) {
             for a in self.fk_action_writes(table, None) {
@@ -1835,8 +1893,10 @@ impl<S: Storage> Connection<S> {
                 table: child,
                 event,
                 assigned: cols,
-                upsert: false,
+                columns: None,
+                upsert: None,
                 conflict: ConflictAction::Abort,
+                passes: (event == TrigEvent::Update).then_some(ConflictAction::Abort),
                 deep: true,
             });
         }
@@ -1844,14 +1904,23 @@ impl<S: Storage> Connection<S> {
 
     async fn validate_one(
         &mut self,
-        w: Check,
+        mut w: Check,
         seen: &mut AVec<AVec<u8>>,
         work: &mut AVec<Check>,
         arena: &Arena,
     ) -> Result<(), S::Error> {
-        let assigned = w.assigned.as_ref().map(|a| a.as_slice());
-        let table = w.table.as_slice();
         let tc = self.temp.as_deref();
+        let runs = match (w.db, tc) {
+            (XDB_TEMP, Some(c)) => c.upsert_runs(w.table.as_slice(), w.columns.as_ref()),
+            _ => {
+                let a = self.attached.as_slice().get(w.db);
+                let c = a.map_or(&*self, |a| &*a.conn);
+                c.upsert_runs(w.table.as_slice(), w.columns.as_ref())
+            }
+        };
+        if !runs {
+            w.upsert = None;
+        }
         #[cfg(feature = "foreign_keys")]
         if let XDB_TEMP = w.db {
             if let Some(c) = tc {
@@ -1866,7 +1935,7 @@ impl<S: Storage> Connection<S> {
             XDB_TEMP => {
                 let Some(c) = tc else { return Ok(()) };
                 if w.deep {
-                    c.validate_triggers(table, w.event, assigned, arena)
+                    c.validate_write(&w, arena)
                         .map_err(super::super::temp::mem_err)?;
                 }
                 check_trigs(c, None, &w, seen, arena).map_err(super::super::temp::mem_err)?
@@ -1878,7 +1947,7 @@ impl<S: Storage> Connection<S> {
                 };
                 if w.deep {
                     // (Its stack is empty: see below.)
-                    c.validate_triggers(table, w.event, assigned, arena)?;
+                    c.validate_write(&w, arena)?;
                 }
                 check_trigs(c, tc, &w, seen, arena)?
             }
@@ -1908,6 +1977,8 @@ impl<S: Storage> Connection<S> {
                     old: (t.event != TrigEvent::Insert).then_some(row),
                 },
             );
+            // (What its statements run under.)
+            let force = w.hands(t.event);
             for (when, a, b) in spans(t.when, t.steps.as_slice()).iter() {
                 let text = step_text(t.sql.as_slice(), *when, *a, *b);
                 if t.foreign {
@@ -1917,11 +1988,13 @@ impl<S: Storage> Connection<S> {
                     // (Prepared as a program's: `RAISE()` parses, and
                     // this check does not start over.)
                     let outer = self.trig.nested.replace(Rc::clone(&nested));
+                    let outer_force = core::mem::replace(&mut self.trig.force, force);
                     self.trig.stack.push(copy_vec(b"\xff"));
                     let prep: Prep<'_, '_, S> = Box::pin(self.prepare(sql));
                     let r = prep.await.err();
                     self.trig.stack.pop();
                     self.trig.nested = outer;
+                    self.trig.force = outer_force;
                     if let Some(e) = r
                         && !value_error(&e)
                     {
@@ -1942,6 +2015,12 @@ impl<S: Storage> Connection<S> {
                 .ok()
                 .and_then(|(ast, toks)| {
                     let mut c = check_of(&ast, arena, w.db)?;
+                    if let Some(f) = force
+                        && c.event != TrigEvent::Delete
+                    {
+                        c.conflict = f;
+                        c.passes = force;
+                    }
                     if t.foreign {
                         c.db = self.target_db(&ast, toks.as_slice(), c.table.as_slice(), arena)?;
                         c.deep = true;
