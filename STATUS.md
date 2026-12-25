@@ -761,6 +761,61 @@ says on what).
 one definition per encoding are as ADR 0013 lists.
 `SQLITE_LIMIT_FUNCTION_ARG` is stored and not enforced.
 
+### Parity: RIGHT and FULL joins in the planner (2026-12-24)
+
+**Built (`planner`: xl).**
+- The sources of a RIGHT / FULL join go through the join planner: a
+  source left of one, or its right side, is searched by its own ON terms
+  only; no automatic index, OR loop or expression-index scan on the right
+  side; constant propagation leaves every ON term alone and `IS` makes no
+  equivalence.
+- The right side's unmatched rows are read in a loop of their own through
+  the WHERE clause's best path (`join::lone_access`,
+  `SubSource::unmatched`). A matched row is known by its rowid, or its
+  values without one (`JoinState::keys`), as neither loop need read the
+  whole table.
+- Outer joins are simplified per source, interleaved with flattening, as
+  `sqlite3Select` does (`simplify_at`, `flatten_core`): RIGHT to inner,
+  FULL to LEFT, RIGHT or inner. FROM subqueries beside a RIGHT / FULL
+  join are merged under restrictions 3, 26 and 27, and take pushed terms
+  where the pin pushes them.
+- EXPLAIN QUERY PLAN names the right side's table on the `RIGHT-JOIN`
+  line and shows the loop's path and subqueries below it.
+- The FROM clause of an UPDATE with a RIGHT / FULL join is joined on its
+  own, not with the target, so the WHERE cannot drop its unmatched rows.
+- Found on the way, for other joins: probes on columns fixed to a
+  constant, Bloom filters on lookups left of a full scan costed first,
+  WITHOUT ROWID tables' loops, and the last loop read in ORDER BY
+  direction when no order is delivered.
+
+**Evidence.** `hipp-cli/tests/cli_v17_right_join.rs` (rows and plans
+byte-for-byte the pin's), `tests/eqp_v16.rs` (a former documented
+difference now matches), `tests/query_shape_v16.rs` (UPDATE ... FROM) and
+`examples/xl.rs`. A random comparison outside the repository (67,200
+queries over RIGHT / FULL joins with indexes, subqueries and WITHOUT
+ROWID tables) finds no difference in the set of rows; about 10 differ in
+the order of tied rows and about 1% in the plan (85% before). 4,500
+random UPDATE ... FROM statements change the same rows as the pin; 61
+take another of several matching rows' values, as before.
+
+**Size.** tiny, full and max +0 B, xl +9,944 B.
+
+**Honest gaps** (plans and tied rows' order only).
+- A WITHOUT ROWID table's secondary index is not probed on the PRIMARY
+  KEY columns it ends with, nor a rowid range after an index's equalities.
+- Join orders of equal cost can differ.
+- The unmatched rows' path does not use transitive equalities.
+- A Bloom filter on some rowid lookups, and `AUTOMATIC PARTIAL` against
+  `AUTOMATIC` with fixed columns, can differ.
+- A CTE or view read twice, whose right side the WHERE makes an inner
+  join, stays materialized. So does a subquery beside a virtual table; a
+  virtual table beside a RIGHT / FULL join keeps FROM
+  order.
+- UPDATE ... FROM with a RIGHT / FULL join reads its tables whole and
+  shows no `MATERIALIZE` line.
+- Builds below `xl` read these joins' tables whole.
+- The frozen `vm` feature falls back when the right side has a path.
+
 ### Fix: automatic index names of WITHOUT ROWID tables (2026-12-22)
 
 **Built** (`without_rowid`: max, xl). The pin makes the index of a

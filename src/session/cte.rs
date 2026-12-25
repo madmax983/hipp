@@ -109,6 +109,10 @@ struct Outer {
     /// function (whose rewrite moves the FROM clause into a subquery
     /// of its own).
     omit: bool,
+    /// How many of its first sources are left of a RIGHT / FULL JOIN
+    /// (the pin's `JT_LTORJ`): their rows are padded with NULLs too.
+    #[cfg(feature = "planner")]
+    right: usize,
 }
 
 /// The expansion walk (see the module docs).
@@ -929,15 +933,12 @@ impl Expander<'_> {
         let n = from.len();
         // v0.17 (`planner`): which sources hipp's flattener may
         // splice next to (a table of main or a FROM subquery; no
-        // virtual table, table-valued function or RIGHT / FULL join).
+        // virtual table or table-valued function).
         #[cfg(feature = "planner")]
         let plain: AVec<bool> = {
-            let rf = from
-                .iter()
-                .any(|f| matches!(f.kind, JoinKind::Right | JoinKind::Full));
             let mut v = AVec::new();
             for f in from.iter() {
-                v.push(!rf && self.plain_src(f));
+                v.push(self.plain_src(f));
             }
             v
         };
@@ -1094,10 +1095,10 @@ impl Expander<'_> {
     /// compound reader. hipp's own limits: no compound body, no
     /// top-level COLLATE result column (the pin's substituted column
     /// keeps an implicit collation hipp's expressions cannot carry),
-    /// only tables read in place (main's; with `attach_index` another
-    /// database's) and FROM subqueries in the body, and a
-    /// LEFT JOIN's right side only as one table with a rowid (whose
-    /// NULL row guards the substituted expressions).
+    /// and only tables read in place (main's; with `attach_index` another
+    /// database's) and FROM subqueries in the body. What an outer join
+    /// forbids is left to `Connection::flatten_core`: the WHERE clause
+    /// may make it an inner join first.
     #[cfg(feature = "planner")]
     fn flat_ok(&self, f: &FromSource, o: &Outer, idx: usize, next: Option<JoinKind>) -> bool {
         if self.returning || o.win {
@@ -1118,18 +1119,11 @@ impl Expander<'_> {
         if !d.compound.is_empty() || !self.arm_ok(d) {
             return false;
         }
-        if f.kind == JoinKind::Left {
-            let Some(g) = d.from.as_slice().first() else {
-                return false;
-            };
-            let t = self
-                .catalog
-                .find(self.ca, handle_bytes(self.arena, g.table));
-            #[cfg(feature = "attach_index")]
-            let t = self.foreign_table(g).unwrap_or(t);
-            if g.derived.is_some() || !t.is_some_and(|t| t.has_rowid()) {
-                return false;
-            }
+        // (Without a WHERE clause, or an inner join's ON, no outer join
+        // is simplified.)
+        if o.filter || o.nsrc > 2 {
+            let o = Outer { right: 0, ..*o };
+            return flattens(d, &o, JoinKind::Inner, idx, next, self.arena);
         }
         flattens(d, o, f.kind, idx, next, self.arena)
     }
@@ -1167,10 +1161,7 @@ impl Expander<'_> {
                 .items
                 .iter()
                 .any(|it| matches!(it, SelectItem::Expr(Expr::Collate(..), ..)))
-            && !d
-                .from
-                .iter()
-                .any(|g| matches!(g.kind, JoinKind::Right | JoinKind::Full) || !self.plain_src(g))
+            && d.from.iter().all(|g| self.plain_src(g))
     }
 
     /// Whether FROM subquery `f` of a reader shaped `o` is a multi-row
@@ -1984,6 +1975,12 @@ fn outer_of(s: &SelectStmt, tail: bool, compound: bool, arena: &Arena) -> Outer 
         omit: (tail && !s.order_by.is_empty() || s.from.len() > 1)
             && !core_win(s)
             && !order_reqd(s, arena),
+        #[cfg(feature = "planner")]
+        right: s
+            .from
+            .iter()
+            .rposition(|f| matches!(f.kind, JoinKind::Right | JoinKind::Full))
+            .unwrap_or(0),
     }
 }
 
@@ -2128,8 +2125,18 @@ fn flattens(
 ) -> bool {
     // The right operand of a RIGHT or FULL JOIN never is (26); a
     // LEFT JOIN's only as one source, under a reader that is not
-    // DISTINCT (3a, 3c — probed: a GROUP BY reader flattens it).
+    // DISTINCT (3a, 3c — probed: a GROUP BY reader flattens it), and
+    // so a source left of a RIGHT or FULL JOIN (`planner`: smaller
+    // builds read either whole).
     let outer_rhs = matches!(kind, JoinKind::Left);
+    #[cfg(feature = "planner")]
+    let outer_rhs = outer_rhs || idx < o.right;
+    // (27: a body with a RIGHT JOIN only as the first source.)
+    let right = |c: &SelectStmt| {
+        c.from
+            .iter()
+            .any(|f| matches!(f.kind, JoinKind::Right | JoinKind::Full))
+    };
     if matches!(kind, JoinKind::Right | JoinKind::Full) {
         return false;
     }
@@ -2167,6 +2174,10 @@ fn flattens(
         if d.was_union {
             return false;
         }
+        #[cfg(feature = "planner")]
+        if idx > 0 && (right(d) || d.compound.iter().any(|(_, c)| right(c))) {
+            return false;
+        }
         return !order
             && !o.agg
             && !o.distinct
@@ -2182,14 +2193,7 @@ fn flattens(
     if outer_rhs && (d.from.len() > 1 || o.distinct) {
         return false;
     }
-    if idx > 0
-        && d.from
-            .iter()
-            .any(|f| matches!(f.kind, JoinKind::Right | JoinKind::Full))
-    {
-        return false;
-    }
-    true
+    !(idx > 0 && right(d))
 }
 
 /// `flattens`, for `FromSource::merged`: a UNION ALL's LIMIT under an
@@ -2579,6 +2583,10 @@ impl<S: Storage> Connection<S> {
             exists: false,
             #[cfg(feature = "planner")]
             vclause: false,
+            #[cfg(feature = "planner")]
+            unmatched: None,
+            #[cfg(feature = "planner")]
+            nullable: false,
         });
         Ok(w)
     }

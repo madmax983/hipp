@@ -644,6 +644,10 @@ pub(super) struct Walk<'a> {
     /// its own table's loop, runs them again (`planner`).
     #[cfg(feature = "planner")]
     again: AVec<usize>,
+    /// The terms being shown are a RIGHT JOIN's no-match loop's, which
+    /// runs a correlated subquery again too (`planner`).
+    #[cfg(feature = "planner")]
+    no_match: bool,
     /// Where the compound just shown left the pin's explain stack, when
     /// not at its caller's node (`compound`).
     leak: Option<i64>,
@@ -684,6 +688,8 @@ impl<'a> Walk<'a> {
             seen: AVec::new(),
             #[cfg(feature = "planner")]
             again: AVec::new(),
+            #[cfg(feature = "planner")]
+            no_match: false,
             leak: None,
             mats: AVec::new(),
             update_from: false,
@@ -1554,19 +1560,7 @@ impl<'a> Walk<'a> {
             }
             #[cfg(feature = "expr_index")]
             if let Some(a) = sp.access.as_deref() {
-                for p in a.eq.iter() {
-                    // A scalar subquery a probe's value or bound holds
-                    // is coded with the loop too (v0.17 review fix).
-                    self.exprs(p.vals.as_slice(), parent, &[]);
-                    if let Some(e) = &p.sub {
-                        self.probing = true;
-                        self.exprs(core::slice::from_ref(e), parent, &[]);
-                        self.probing = false;
-                    }
-                }
-                for b in a.lo.iter().chain(a.hi.iter()) {
-                    self.exprs(core::slice::from_ref(&b.e), parent, &[]);
-                }
+                self.probe_exprs(a, parent);
             }
             // A table-valued function's arguments' subqueries (v0.17
             // review fix: an IN argument's LIST SUBQUERY was lost).
@@ -1597,6 +1591,7 @@ impl<'a> Walk<'a> {
                 self.again = AVec::new();
             }
         }
+        #[cfg(not(feature = "planner"))]
         for (i, sp) in c.sources.iter().enumerate() {
             if i > 0 && sp.kind.pads_left() {
                 let mut name = AVec::new();
@@ -1639,6 +1634,8 @@ impl<'a> Walk<'a> {
             if !grouped {
                 self.add(parent, &[b"USE TEMP B-TREE FOR GROUP BY"]);
             }
+            #[cfg(feature = "planner")]
+            self.right_loops(c, parent, wterms.as_slice());
         }
         if let Some(h) = c.having {
             self.exprs(core::slice::from_ref(h), parent, &[]);
@@ -1646,6 +1643,13 @@ impl<'a> Walk<'a> {
         self.exprs(c.items, parent, &[]);
         if !c.group_by.is_empty() {
             self.agg_lines(aggs, parent);
+        }
+        #[cfg(feature = "planner")]
+        if c.group_by.is_empty() && c.sources.iter().any(|s| s.kind.pads_left()) {
+            if own_order && !c.has_agg {
+                self.order_exprs(c, parent);
+            }
+            self.right_loops(c, parent, wterms.as_slice());
         }
         // The pin turns a DISTINCT whose ORDER BY is its result list
         // (any directions, default NULLS placements: `ob_grp`) into a
@@ -1813,6 +1817,85 @@ impl<'a> Walk<'a> {
         match sp.derived.as_deref() {
             Some(d) => self.sub_name(out, sp.eqp.scan.as_slice(), d),
             None => out.extend_from_slice(sp.eqp.scan.as_slice()),
+        }
+    }
+
+    /// The subqueries access path `a`'s probes and bounds hold, coded
+    /// with its loop (v0.17 review fix: a scalar subquery's too).
+    #[cfg(feature = "expr_index")]
+    fn probe_exprs(&mut self, a: &crate::xplan::IdxAccess, parent: i64) {
+        for p in a.eq.iter() {
+            self.exprs(p.vals.as_slice(), parent, &[]);
+            if let Some(e) = &p.sub {
+                self.probing = true;
+                self.exprs(core::slice::from_ref(e), parent, &[]);
+                self.probing = false;
+            }
+        }
+        for b in a.lo.iter().chain(a.hi.iter()) {
+            self.exprs(core::slice::from_ref(&b.e), parent, &[]);
+        }
+    }
+
+    /// Each RIGHT / FULL JOIN's no-match loop, coded where the pin ends
+    /// the join's loops (`sqlite3WhereEnd`): a loop over its right side
+    /// alone, which tests the WHERE clause's terms (`wterms`, each with
+    /// the last source it reads) again, unless it is left of another.
+    #[cfg(feature = "planner")]
+    fn right_loops(&mut self, c: &Core<'_>, parent: i64, wterms: &[(&RExpr, usize)]) {
+        for (i, sp) in c.sources.iter().enumerate() {
+            if i == 0 || !sp.kind.pads_left() {
+                continue;
+            }
+            let mut name = AVec::new();
+            self.own_name(sp, &mut name);
+            let r = self.add(parent, &[b"RIGHT-JOIN ", name.as_slice()]);
+            let mut line = AVec::new();
+            let mut lone = sp.clone();
+            lone.access = lone.unmatched.take();
+            let mut probes: AVec<usize> = AVec::new();
+            self.loop_line(&lone, &mut line, &mut probes);
+            let id = self.add(r, &[line.as_slice()]);
+            self.again = self.seen.clone();
+            self.no_match = true;
+            if let Some(a) = lone.access.as_deref() {
+                if let Some(o) = a.or.as_deref() {
+                    self.or_branches(&lone, o, id, false);
+                }
+                self.probe_exprs(a, r);
+            }
+            let last = !c.sources.iter().skip(i + 1).any(|s| s.kind.pads_left());
+            for (p, at) in wterms.iter() {
+                if last && *at <= i {
+                    self.exprs(core::slice::from_ref(*p), r, probes.as_slice());
+                }
+            }
+            self.no_match = false;
+            self.again = AVec::new();
+        }
+    }
+
+    /// The name a RIGHT JOIN's no-match loop gives its right side: the
+    /// table's, view's or CTE's own, whatever its alias (v0.17,
+    /// `planner`; smaller builds print the alias).
+    #[cfg(feature = "planner")]
+    fn own_name(&mut self, sp: &SubSource, out: &mut AVec<u8>) {
+        #[cfg(feature = "attach")]
+        let was = self.enter(sp);
+        match sp.derived.as_deref() {
+            Some(d) if sp.eqp.mat.as_slice() != b"\0" => {
+                self.sub_name(out, sp.eqp.mat.as_slice(), d);
+            }
+            _ => match self.cat.tables.iter().find(|t| t.root == sp.root) {
+                Some(t) if sp.derived.is_none() && sp.root > 1 => {
+                    out.extend_from_slice(handle_bytes(self.ca, t.name));
+                }
+                _ => self.scan_name(sp, out),
+            },
+        }
+        #[cfg(feature = "attach")]
+        {
+            (self.cat, self.ca) = was;
         }
     }
 
@@ -2250,7 +2333,9 @@ impl<'a> Walk<'a> {
                 _ => continue,
             };
             #[cfg(feature = "planner")]
-            let again = p.id != 0 && p.uncorrelated && self.again.iter().any(|x| *x == p.id);
+            let again = p.id != 0
+                && (p.uncorrelated || self.no_match)
+                && self.again.iter().any(|x| *x == p.id);
             #[cfg(not(feature = "planner"))]
             let again = false;
             if !again
@@ -2417,6 +2502,10 @@ fn placeholder(name: &[u8]) -> SubSource {
         exists: false,
         #[cfg(feature = "planner")]
         vclause: false,
+        #[cfg(feature = "planner")]
+        unmatched: None,
+        #[cfg(feature = "planner")]
+        nullable: false,
     }
 }
 

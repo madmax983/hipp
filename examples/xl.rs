@@ -63,6 +63,7 @@ fn main() {
             .expect("open");
         setup(&mut db).await;
         join_order(&mut db).await;
+        right_join(&mut db).await;
         automatic_index(&mut db).await;
         values_join(&mut db).await;
         subquery_join(&mut db).await;
@@ -148,6 +149,42 @@ async fn join_order(db: &mut Db) {
         db,
         "SELECT count(*) FROM product p JOIN orders o ON o.product = p.id WHERE p.price > 480",
         &["80"],
+    )
+    .await;
+}
+
+async fn right_join(db: &mut Db) {
+    section("RIGHT and FULL joins");
+    // The matched rows come through customer's rowid; the customers no
+    // order matched come last, through the WHERE clause's index.
+    plan(
+        db,
+        "SELECT c.name, o.id FROM orders o RIGHT JOIN customer c
+         ON o.customer = c.id AND o.qty > 4 WHERE c.country = 'no'",
+        &[
+            "SCAN o",
+            "SEARCH c USING INTEGER PRIMARY KEY (rowid=?)",
+            "RIGHT-JOIN customer",
+            "SEARCH c USING INDEX customer_country (country=?)",
+        ],
+    )
+    .await;
+    check(
+        db,
+        "SELECT count(*), count(o.id) FROM orders o RIGHT JOIN customer c
+         ON o.customer = c.id AND o.qty > 4 WHERE c.country = 'no'",
+        &["140|100"],
+    )
+    .await;
+    // The WHERE rejects the rows without an order: an inner join.
+    plan(
+        db,
+        "SELECT o.id, c.name FROM orders o RIGHT JOIN customer c
+         ON o.customer = c.id WHERE o.day = '2026-01-05'",
+        &[
+            "SEARCH o USING INDEX orders_day (day=?)",
+            "SEARCH c USING INTEGER PRIMARY KEY (rowid=?)",
+        ],
     )
     .await;
 }

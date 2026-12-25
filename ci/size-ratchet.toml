@@ -823,6 +823,9 @@ justify_over = 32768
 # +10,960 B (v0.17): the `alter_constraints` leaf (ALTER TABLE adding
 # and dropping NOT NULL / CHECK constraints, `session::alter::cons`,
 # with SQLite's messages) and the comment after a column's type (see tiny).
+# +9,944 B (v0.17): index paths, join order and subquery merging for
+# RIGHT / FULL joins (`join::lone_access`, `SubSource::unmatched`,
+# `JoinState::keys`, the per-source outer-join simplification). STATUS.md.
 ratchet = 1473936
 # (1.5 MiB since 2026-12-23, 1.25 MiB before: ADR 0004.)
 budget = 1572864

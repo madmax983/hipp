@@ -408,11 +408,6 @@ fn writes_match_pin() {
 fn documented_differences() {
     let path = db("eqp-diff", SCHEMA);
     let cases: &[(&str, &str)] = &[
-        // RIGHT / FULL joins read whole tables.
-        (
-            "SELECT * FROM u RIGHT JOIN t ON u.x=t.b",
-            "|--SCAN u\n|--SCAN t\n`--RIGHT-JOIN t\n   `--SCAN t\n",
-        ),
         // DELETE without WHERE deletes row by row.
         ("DELETE FROM u", "`--SCAN u\n"),
         // count(DISTINCT x) dedups in a temp B-tree even over x's index.
@@ -422,8 +417,8 @@ fn documented_differences() {
         ),
     ];
     // (v0.17, `planner`: join reordering, automatic indexes, the
-    // MULTI-INDEX OR, the min() / max() lookup, flattened views and
-    // EXISTS-to-join now print the pin's plans.)
+    // MULTI-INDEX OR, the min() / max() lookup, flattened views,
+    // RIGHT / FULL joins and EXISTS-to-join now print the pin's plans.)
     same_plans(
         &path,
         &[
@@ -431,6 +426,8 @@ fn documented_differences() {
             "SELECT * FROM t WHERE EXISTS (SELECT 1 FROM u WHERE y > 3)",
             "SELECT * FROM t, u WHERE t.a = u.x",
             "SELECT * FROM t LEFT JOIN u ON t.b=u.y",
+            "SELECT * FROM u RIGHT JOIN t ON u.x=t.b",
+            "SELECT * FROM u FULL JOIN t ON u.x=t.b",
             "SELECT * FROM t WHERE b = 1 OR c = 2",
             "SELECT max(b) FROM t",
             // (v0.17 review: the IN operator reads a UNIQUE index in

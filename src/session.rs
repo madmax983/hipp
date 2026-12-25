@@ -5555,7 +5555,9 @@ impl<S: Storage> Connection<S> {
     /// for that order, FROM subqueries flattened first
     /// (`flatten_update`). `None` when the planner does not take the
     /// join: the FROM sources are then joined onto each target row in
-    /// FROM order.
+    /// FROM order. So is a FROM clause with a RIGHT / FULL JOIN: it is a
+    /// subquery of its own on the pin, whose unmatched rows no WHERE
+    /// term on the target may turn away before they are joined to it.
     #[cfg(feature = "planner")]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
@@ -5571,6 +5573,14 @@ impl<S: Storage> Connection<S> {
         filter: Option<&RExpr>,
         sets: &[(Target, RExpr)],
     ) -> Result<Option<Box<FromJoin>>, S::Error> {
+        if from.iter().any(|sp| {
+            matches!(
+                sp.kind,
+                crate::sql::JoinKind::Right | crate::sql::JoinKind::Full
+            )
+        }) {
+            return Ok(None);
+        }
         let target = crate::sql::FromSource {
             table: *table,
             alias: *alias,
@@ -7562,6 +7572,10 @@ impl<S: Storage> Connection<S> {
             exists: false,
             #[cfg(feature = "planner")]
             vclause,
+            #[cfg(feature = "planner")]
+            unmatched: None,
+            #[cfg(feature = "planner")]
+            nullable: false,
         });
         Ok(w)
     }
@@ -7804,6 +7818,10 @@ impl<S: Storage> Connection<S> {
                 exists: false,
                 #[cfg(feature = "planner")]
                 vclause: false,
+                #[cfg(feature = "planner")]
+                unmatched: None,
+                #[cfg(feature = "planner")]
+                nullable: false,
             });
             total += t.columns.len();
         }
@@ -16972,6 +16990,11 @@ impl<'c, S: Storage> Statement<'c, S> {
         let mut st = JoinState {
             matched: right_match_flags(sources, src_rows),
             #[cfg(feature = "planner")]
+            keys: sources
+                .iter()
+                .map(|sp| keyed_match(sp).then(alloc::collections::BTreeSet::new))
+                .collect(),
+            #[cfg(feature = "planner")]
             bloom: AVec::new(),
         };
         self.join_step(sources, filter, src_rows, 0, outer.clone(), &mut st, out)
@@ -16980,7 +17003,46 @@ impl<'c, S: Storage> Statement<'c, S> {
             if !sp.kind.pads_left() {
                 continue;
             }
-            for (ri, (vals, rowid)) in rows.iter().enumerate() {
+            // v0.17 (`planner`): read through the WHERE clause's own
+            // access path, the sources before it NULL rows.
+            #[cfg(feature = "planner")]
+            if keyed_match(sp) {
+                let rows = match sp.unmatched.as_deref() {
+                    Some(a) => {
+                        let mut padded = outer.clone();
+                        pad_sources(&mut padded, sources);
+                        self.access_rows(sp, a, &padded).await?
+                    }
+                    None => self.scan_source(sp).await?,
+                };
+                for (vals, rowid) in rows.iter() {
+                    let key = row_key(vals, *rowid);
+                    if st
+                        .keys
+                        .as_slice()
+                        .get(i)
+                        .and_then(Option::as_ref)
+                        .is_some_and(|k| k.contains(&key))
+                    {
+                        continue;
+                    }
+                    let acc = left_padded(outer, sources, i, vals, *rowid);
+                    self.join_step(sources, filter, src_rows, i + 1, acc, &mut st, out)
+                        .await?;
+                }
+                continue;
+            }
+            // (A FROM subquery the join read backwards comes forwards
+            // here, as every no-match loop reads.)
+            #[cfg(feature = "planner")]
+            let back = sp.derived.as_deref().is_some_and(|d| d.backwards);
+            for (ri, row) in rows.iter().enumerate() {
+                #[cfg(feature = "planner")]
+                let (ri, row) = match rows.len() - 1 - ri {
+                    k if back => (k, rows.as_slice().get(k).unwrap_or(row)),
+                    _ => (ri, row),
+                };
+                let (vals, rowid) = row;
                 if row_matched(&st.matched, i, ri) {
                     continue;
                 }
@@ -17141,6 +17203,10 @@ impl<'c, S: Storage> Statement<'c, S> {
                 if on_ok {
                     any = true;
                     mark_matched(&mut st.matched, idx, ri);
+                    #[cfg(feature = "planner")]
+                    if let Some(Some(k)) = st.keys.as_mut_slice().get_mut(idx) {
+                        k.insert(row_key(vals, *rowid));
+                    }
                     #[cfg(feature = "planner")]
                     let before = out.len();
                     self.join_step(
@@ -20282,6 +20348,11 @@ fn dup_row(kept: &[Produced], vals: &[OwnedValue], colls: &[crate::record::Coll]
 #[cfg(feature = "sql")]
 struct JoinState {
     matched: AVec<AVec<bool>>,
+    /// Per RIGHT / FULL source with an access path: the keys of its
+    /// matched rows (`row_key`), as neither loop over it need read the
+    /// whole table in one order (v0.17, `planner`).
+    #[cfg(feature = "planner")]
+    keys: AVec<Option<alloc::collections::BTreeSet<alloc::vec::Vec<u8>>>>,
     #[cfg(feature = "planner")]
     bloom: AVec<Option<AVec<u8>>>,
 }
@@ -20305,6 +20376,28 @@ fn right_match_flags(
         m.push(f);
     }
     m
+}
+
+/// Whether RIGHT / FULL source `sp` tells its matched rows by key
+/// (`JoinState::keys`): either loop over it has an access path.
+#[cfg(feature = "planner")]
+fn keyed_match(sp: &SourcePlan) -> bool {
+    sp.kind.pads_left() && (sp.access.is_some() || sp.unmatched.is_some())
+}
+
+/// What tells a table's row from its others (v0.17, `planner`): its
+/// rowid, else (a WITHOUT ROWID table's, read whole) its values.
+#[cfg(feature = "planner")]
+fn row_key(vals: &AVec<OwnedValue>, rowid: Option<i64>) -> alloc::vec::Vec<u8> {
+    match rowid {
+        Some(r) => r.to_le_bytes().to_vec(),
+        None => {
+            let mut key = AVec::new();
+            let vals: AVec<Value<'_>> = vals.iter().map(OwnedValue::as_value).collect();
+            crate::record::encode_record(vals.as_slice(), &mut key);
+            key.as_slice().to_vec()
+        }
+    }
 }
 
 /// Record that row `ri` of source `idx` was matched (v0.16; a

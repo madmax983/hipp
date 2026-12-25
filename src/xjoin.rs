@@ -82,8 +82,13 @@ pub struct JSrc<'x> {
     /// Per table column: whether no index starts with it
     /// (`columnIsGoodIndexCandidate`).
     pub good: AVec<bool>,
-    /// The right side of a LEFT JOIN (not made inner by the WHERE).
+    /// The right side of a LEFT or FULL JOIN (not made inner by the
+    /// WHERE).
     pub left: bool,
+    /// The right side of a RIGHT or FULL JOIN.
+    pub right: bool,
+    /// Left of a RIGHT or FULL JOIN (the pin's `JT_LTORJ`).
+    pub ltorj: bool,
     /// An explicit `CROSS JOIN`.
     pub cross: bool,
     /// The sources a semi-join source must follow (v0.17, `planner`:
@@ -118,17 +123,29 @@ pub struct JSrc<'x> {
     pub sub_rev: bool,
 }
 
+impl JSrc<'_> {
+    /// Whether only the terms of its own ON clause may constrain the
+    /// source (the pin's `constraintCompatibleWithOuterJoin`): an
+    /// operand of an outer join, but for the left one of a LEFT JOIN.
+    pub fn own_only(&self) -> bool {
+        self.left || self.right || self.ltorj
+    }
+}
+
 /// The statement around the join.
 pub struct JQuery<'x> {
     /// The WHERE clause's terms: the WHERE's AND terms, then each
     /// source's ON terms in FROM order (the pin's `WhereClause`).
     pub conj: &'x [&'x RExpr],
+    /// `xplan::JMask`.
+    pub written: &'x [&'x RExpr],
+    pub same: &'x [bool],
     /// Per term: its truth probability (`xplan::conj_truth`).
     pub truth: &'x [i32],
     /// Per term: the sources it reads; whether it reads nothing else
     /// (no enclosing query, subquery or non-deterministic call: the
-    /// pin's table-constant test); and the LEFT JOIN source whose ON
-    /// clause it is.
+    /// pin's table-constant test); and the source whose ON clause it
+    /// is when that source takes no other terms (`JSrc::own_only`).
     pub cmask: &'x [u64],
     pub pure: &'x [bool],
     pub on_of: &'x [Option<usize>],
@@ -141,6 +158,9 @@ pub struct JQuery<'x> {
     pub obgrp: bool,
     /// `order` is the DISTINCT result set (`WHERE_DISTINCTBY`).
     pub distinct_by: bool,
+    /// `path_order` checks the last loop alone, its IN columns held
+    /// constant (`WHERE_ORDERBY_LIMIT`).
+    pub inner: bool,
     pub distinct: bool,
     pub ncols_out: usize,
     pub limit: Option<i32>,
@@ -173,6 +193,10 @@ pub(crate) struct JLoop {
     pub idx_only: bool,
     /// A virtual table's loop (`WHERE_VIRTUALTABLE`).
     pub vt: bool,
+    /// A lookup whose index the pin costed a full scan of first (as it
+    /// does the table's): the flags that scan got stay on the lookup
+    /// (`self_cull`).
+    pub scan: bool,
 }
 
 /// The chosen plan: per position, the loop (its source in
@@ -204,28 +228,35 @@ pub(crate) struct JPlan {
 /// Whether loop `jl` of source `i` is self-culling (`WHERE_SELFCULL`,
 /// `whereLoopOutputAdjust`): a WHERE term it does not use reads its
 /// table alone, and is a comparison or the table is no LEFT JOIN's
-/// right side.
+/// right side. A term is unused in the loops the pin costs on the way
+/// to this one, which pass the flag on: every term in a full scan
+/// (`JLoop::scan`), one on a later column in a shorter lookup.
 fn self_cull(js: &JSrc<'_>, jq: &JQuery<'_>, i: usize, jl: &JLoop) -> bool {
     use crate::sql::BinOp;
     let me = 1u64 << i;
     let used = |ci: usize| {
-        lterms(jl)
-            .iter()
-            .any(|t| js.ts.as_slice().get(*t).is_some_and(|t| t.parent == ci))
+        !jl.scan
+            && lterms(jl)
+                .as_slice()
+                .first()
+                .and_then(|t| js.ts.as_slice().get(*t))
+                .is_some_and(|t| t.parent == ci)
     };
     let col = |e: &RExpr| matches!(strip(e), RExpr::Column(..) | RExpr::Rowid(_));
     jq.conj.iter().enumerate().any(|(ci, c)| {
         if jq.cmask.get(ci).copied() != Some(me) || used(ci) {
             return false;
         }
-        let cmp = match strip(c) {
-            RExpr::Binary(BinOp::Eq | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, l, r) => {
-                col(l) || col(r)
-            }
-            RExpr::InList(x, _, false, _) => col(x),
-            _ => false,
-        };
-        cmp || !js.left
+        let same = jq.same.get(ci).copied().unwrap_or(false);
+        let cmp = !same
+            && match strip(c) {
+                RExpr::Binary(BinOp::Eq | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, l, r) => {
+                    col(l) || col(r)
+                }
+                RExpr::InList(x, _, false, _) => col(x),
+                _ => false,
+            };
+        cmp || !(js.left || js.ltorj)
     })
 }
 
@@ -275,7 +306,7 @@ fn blooms(srcs: &[JSrc<'_>], jq: &JQuery<'_>, loops: &[JLoop]) -> AVec<Option<us
             }
             for (q, ql) in loops.iter().enumerate().skip(pos + 1) {
                 let Some(qs) = srcs.get(ql.src) else { break };
-                if qs.left || ql.prereq & !ready_before != 0 {
+                if qs.left || qs.ltorj || ql.prereq & !ready_before != 0 {
                     continue;
                 }
                 let has_in = ql.l.eq.iter().any(|t| {
@@ -348,8 +379,9 @@ fn wc_pos(js: &JSrc<'_>, ti: usize, nconj: usize) -> usize {
 /// The FROM-order prerequisites of each source (`whereLoopAddAll`):
 /// a LEFT JOIN's right side and an explicit CROSS JOIN need every
 /// source before them (and so does each one after it in such a run);
-/// a plain join resets them (no RIGHT JOIN reaches the planner) —
-/// unless a CROSS JOIN came before it: every later source then keeps
+/// a source left of a RIGHT JOIN and the first one past it are tied
+/// too; a plain join resets them unless a CROSS JOIN (or a source left
+/// of a RIGHT JOIN) came before it: every later source then keeps
 /// the CROSS JOIN's prerequisites (v0.17 review fix, probed on the
 /// pin: `c CROSS JOIN d JOIN b ON b.x = 1` scans c before it searches
 /// b, where `c LEFT JOIN d ... JOIN b` searches b first).
@@ -358,10 +390,12 @@ pub fn from_prereqs(srcs: &[JSrc<'_>]) -> AVec<u64> {
     let mut pre = 0u64;
     let mut prior = 0u64;
     let mut crossed = false;
+    let mut past_right = false;
     for (i, js) in srcs.iter().enumerate() {
-        crossed |= js.cross;
-        if js.left || js.cross {
+        crossed |= js.cross || js.ltorj;
+        if past_right || js.own_only() || js.cross {
             pre |= prior;
+            past_right = js.right;
         } else if !crossed {
             pre = 0;
         }
@@ -404,6 +438,7 @@ pub(crate) fn all_loops(srcs: &[JSrc<'_>], jq: &JQuery<'_>, pre: &[u64]) -> AVec
                     sort_idx: 0,
                     idx_only: false,
                     vt: true,
+                    scan: false,
                 };
                 insert(&mut out, js.ts.as_slice(), jl);
             }
@@ -447,6 +482,7 @@ pub(crate) fn all_loops(srcs: &[JSrc<'_>], jq: &JQuery<'_>, pre: &[u64]) -> AVec
                     sort_idx,
                     idx_only: false,
                     vt: false,
+                    scan: false,
                 };
                 insert(&mut out, js.ts.as_slice(), jl);
             }
@@ -463,6 +499,8 @@ pub(crate) fn all_loops(srcs: &[JSrc<'_>], jq: &JQuery<'_>, pre: &[u64]) -> AVec
             me,
             pre: mpre,
             pconj: pconj.as_slice(),
+            written: jq.written,
+            same: jq.same,
         };
         let mut needed: AVec<bool> = AVec::new();
         for u in js.used.iter() {
@@ -505,7 +543,19 @@ pub(crate) fn all_loops(srcs: &[JSrc<'_>], jq: &JQuery<'_>, pre: &[u64]) -> AVec
                 }
             }
         };
-        for l in candidates(&q, &js.s, &js.tab, js.ts.as_slice()).iter() {
+        let cands = candidates(&q, &js.s, &js.tab, js.ts.as_slice());
+        let full = |l: &Loop| l.eq.is_empty() && l.lo.is_none() && l.hi.is_none();
+        for l in cands.iter() {
+            // (No scan of an expression index for a RIGHT JOIN's right
+            // side: the pin's no-match loop could not read it.)
+            if js.right
+                && full(l)
+                && l.ix
+                    .and_then(|x| js.tab.indexes.get(x))
+                    .is_some_and(|m| m.keys.iter().any(|k| matches!(k, IdxKey::Expr(_))))
+            {
+                continue;
+            }
             let mut p = mpre;
             for t in l.eq.iter().chain(l.lo.iter()).chain(l.hi.iter()) {
                 p |= js.tmask.as_slice().get(*t).copied().unwrap_or(0);
@@ -521,6 +571,7 @@ pub(crate) fn all_loops(srcs: &[JSrc<'_>], jq: &JQuery<'_>, pre: &[u64]) -> AVec
                 sort_idx: class(l.ix),
                 idx_only: m.is_some_and(|m| m.covers(needed.as_slice())),
                 vt: false,
+                scan: cands.iter().any(|x| x.ix == l.ix && full(x)),
             };
             insert(&mut out, js.ts.as_slice(), jl);
         }
@@ -552,6 +603,7 @@ pub(crate) fn all_loops(srcs: &[JSrc<'_>], jq: &JQuery<'_>, pre: &[u64]) -> AVec
                     sort_idx: 0,
                     idx_only: false,
                     vt: false,
+                    scan: false,
                 };
                 insert(&mut out, js.ts.as_slice(), jl);
             }
@@ -802,6 +854,10 @@ fn path_order(
                 ready |= 1u64 << p.src;
             }
         }
+        if jq.inner && i_loop < nloop {
+            i_loop += 1;
+            continue;
+        }
         let Some(jl) = loops.get(li) else { break };
         let Some(js) = srcs.get(jl.src) else { break };
         // ORDER BY columns held constant by a `col = value` / `col IS
@@ -816,7 +872,10 @@ fn path_order(
             let mask = |ti: usize| js.tmask.as_slice().get(ti).copied().unwrap_or(0);
             let found = |all: bool| {
                 js.ts.iter().enumerate().find(|(ti, t)| {
-                    matches!(t.op, TOp::Eq | TOp::Is)
+                    let held = jq.inner
+                        && matches!(t.op, TOp::In(_) | TOp::InSub(_))
+                        && lterms(jl).iter().any(|u| u == ti);
+                    (held || matches!(t.op, TOp::Eq | TOp::Is))
                         && (if all {
                             mask(*ti) & !ready == 0
                         } else {
@@ -922,6 +981,7 @@ fn path_order(
                             .and_then(|t| js.ts.as_slice().get(*t));
                     match t.map(|t| (&t.op, t.isnull)) {
                         Some((TOp::Eq, false)) => continue,
+                        Some((TOp::In(_) | TOp::InSub(_), _)) if jq.inner => continue,
                         Some((TOp::Is, _)) | Some((TOp::Eq, true)) => {
                             distinct = false;
                             continue;
@@ -1086,7 +1146,7 @@ fn mx_choice(srcs: &[JSrc<'_>], loops: &mut [JLoop]) -> usize {
         for f in 0..n {
             let m = 1u64 << f;
             let Some(fact) = srcs.get(f) else { break };
-            if fact.left || fact.cross {
+            if fact.left || fact.right || fact.cross {
                 if f + 3 > n {
                     break;
                 }
@@ -1099,7 +1159,7 @@ fn mx_choice(srcs: &[JSrc<'_>], loops: &mut [JLoop]) -> usize {
             let mut selfj = 0u64;
             for l in loops.get(start..).unwrap_or(&[]).iter() {
                 let Some(ls) = srcs.get(l.src) else { break };
-                if ls.left || ls.cross {
+                if ls.left || ls.right || ls.cross {
                     break;
                 }
                 let lm = 1u64 << l.src;
@@ -1417,6 +1477,31 @@ pub(crate) fn plan(srcs: &[JSrc<'_>], jq: &JQuery<'_>) -> Option<JPlan> {
         }
     }
     let mut rev = if jq.group { 0 } else { best.rev };
+    // The pin's "ordered inner loop" (`bOrderedInnerLoop`): a path in no
+    // order whose last loop alone delivers the ORDER BY is read in its
+    // directions; the rows are then sorted.
+    if !jq.group
+        && !jq.order.is_empty()
+        && ob_sat == 0
+        && let Some((last, path)) = best.loops.as_slice().split_last()
+        && let Some(jl) = loops.as_slice().get(*last)
+        && let Some(js) = srcs.get(jl.src)
+        && !one_row(js, jl)
+        && !(jl.l.ix.is_none()
+            && jl.l.eq.iter().any(|t| {
+                js.ts
+                    .as_slice()
+                    .get(*t)
+                    .is_some_and(|t| matches!(t.op, TOp::In(_) | TOp::InSub(_)))
+            }))
+    {
+        let o = JQuery { inner: true, ..*jq };
+        let mut r = 0u64;
+        let k = path_order(srcs, &o, loops.as_slice(), path, *last, false, &mut r, None);
+        if usize::try_from(k).is_ok_and(|k| k >= jq.order.len()) {
+            rev = r;
+        }
+    }
     // The pin's `WHERE_SORTBYGROUP` check (v0.17 review fix): a path
     // delivering a GROUP BY the ORDER BY repeats is checked for the
     // ORDER BY, read in its directions.
@@ -1516,12 +1601,13 @@ pub fn auto_index(js: &JSrc<'_>, jq: &JQuery<'_>, i: usize, ready: u64) -> crate
 /// Whether WHERE-clause term `ci` filters source `i` itself (the
 /// pin's `whereUsablePartialIndex` / partial automatic index test):
 /// no other source's LEFT JOIN ON term, and only its own ON terms
-/// when it is a LEFT JOIN's right side.
+/// when it is an outer join's right side; none left of a RIGHT JOIN.
 fn owns(js: &JSrc<'_>, jq: &JQuery<'_>, i: usize, ci: usize) -> bool {
-    match jq.on_of.get(ci).copied().flatten() {
-        Some(o) => js.left && o == i,
-        None => !js.left,
-    }
+    !js.ltorj
+        && match jq.on_of.get(ci).copied().flatten() {
+            Some(o) => o == i,
+            None => !js.own_only(),
+        }
 }
 
 /// Whether column `c` is in a WITHOUT ROWID table's PRIMARY KEY.
