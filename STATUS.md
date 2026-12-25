@@ -59,7 +59,7 @@ write TEMP, attached and full-text tables that read virtual tables of the
 others, with and without triggers, and the pin checks the integrity of
 every file they leave.
 
-**Size.** tiny +0, full +0, max +136 B (652 B left; most of it
+**Size.** tiny +0, full +0, max +136 B (636 B left; most of it
 the full-text flush of `commit_all`), xl +15,808 B.
 
 **Honest gaps.**
@@ -1424,6 +1424,31 @@ kinds are matched). About 2.7% of xl's code, inside its 1.25 MiB budget.
 - No `sqlite3_get_auxdata`, and an aggregate's result carries no subtype.
   When a statement fails, a running aggregate is dropped, not finished.
 - The rest of #67 is separate (custom collations: the next unit up).
+
+### Parity: constants of merged subqueries in pushed terms (2026-12-25)
+
+**Built** (`planner`). The pin merges subqueries before it pushes WHERE
+terms down; hipp pushes first, on the statement as written. So
+`flatten::merged_exprs` lists what the merges will put in place of a
+column. A constant stands in the candidate terms, before constant
+propagation: `s2.x <= s1.x` over `(SELECT 1 x FROM b) s2` is `1 <= s1.x`,
+which each arm of a UNION ALL `s1` takes. Any other expression is no
+column that propagation may fix. One an outer join pads at the moment of
+its merge stays out (the pin's `TK_IF_NULL_ROW`). `Src::non_null_row`:
+a BETWEEN also rejects NULL rows through both its bounds.
+
+**Evidence.** `tests/sub_constants_v17.rs`, rows from the 3.54.1 shell.
+Random joins of a UNION ALL, DISTINCT, grouped or LIMITed subquery with one
+of constants, against that shell: 83 of 6,000 with wrong rows before, none
+of 26,400 after.
+
+**Size.** tiny +0, full +0, max +16 B, xl +1,352 B.
+
+**Honest gaps.**
+- Plans still differ from the pin's in about 3% of those queries (4.6%
+  before), and the row order in 0.1%: mostly the join order.
+- `full` and `max` push no terms down, so they keep the old rows.
+- A constant that calls an application's function is not pushed.
 
 ### Parity: rows of compared subquery columns (2026-12-24, issues #108, #111, #112)
 

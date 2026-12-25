@@ -325,8 +325,11 @@ impl Src {
             | RExpr::Pos(a)
             | RExpr::Not(a)
             | RExpr::Cast(a, _)
-            | RExpr::Collate(a, ..)
-            | RExpr::Between(a, ..) => self.non_null_row(a),
+            | RExpr::Collate(a, ..) => self.non_null_row(a),
+            // (Or both of its bounds; v0.17 fix.)
+            RExpr::Between(a, x, y, _) => {
+                self.non_null_row(a) || (self.non_null_row(x) && self.non_null_row(y))
+            }
             _ => false,
         }
     }
