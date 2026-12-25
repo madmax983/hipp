@@ -10488,7 +10488,7 @@ fn prop_binds(terms: &[&RExpr], with: &mut Fix<'_>) -> AVec<ConstBind> {
 /// fails to compute, or calls an application's function, which does not
 /// run then.
 #[cfg(feature = "sql")]
-fn plan_const<E>(v: &RExpr, env: &Env) -> Option<OwnedValue> {
+pub(crate) fn plan_const<E>(v: &RExpr, env: &Env) -> Option<OwnedValue> {
     #[cfg(feature = "functions")]
     if any_scalar(v, &|f| matches!(f, ScalarFn::User(_))) {
         return None;
