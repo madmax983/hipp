@@ -480,7 +480,7 @@ impl Store {
 // The pending terms (fts5_hash.c)
 // ---------------------------------------------------------------
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct HEntry {
     /// Index byte (`'0'` main, `'1'...` prefix indexes) and token.
     key: AVec<u8>,
@@ -492,15 +492,36 @@ struct HEntry {
     content: bool,
     col: i32,
     pos: i32,
+    /// The statement ([`Undo::stmt`]) that last logged the entry.
+    stmt: u64,
 }
 
 /// The pending terms of a transaction (`Fts5Hash`), sorted by key.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Hash {
     e: AVec<HEntry>,
     detail: Detail,
     /// `nPendingData`.
     pub bytes: i64,
+    undo: Undo,
+}
+
+/// How to take back the running statement's writes, at a cost in the
+/// terms it writes and not in the terms pending.
+#[derive(Debug, Default)]
+struct Undo {
+    /// Whether writes are logged: from the statement's beginning until
+    /// it ends or flushes.
+    on: bool,
+    stmt: u64,
+    /// What each write changed first, at the index it had then: a new
+    /// entry (`None`), or an entry as it was, less its key and its
+    /// `data` before `isz` (which never change).
+    log: AVec<(usize, Option<HEntry>)>,
+    bytes: i64,
+    /// The entries the statement flushed first: `log` leads back from
+    /// these.
+    flushed: Option<AVec<HEntry>>,
 }
 
 impl Hash {
@@ -509,7 +530,70 @@ impl Hash {
             e: AVec::new(),
             detail,
             bytes: 0,
+            undo: Undo::default(),
         }
+    }
+
+    /// Forget every entry (they were flushed, or are not wanted).
+    pub fn clear(&mut self) {
+        let e = core::mem::take(&mut self.e);
+        if self.undo.on {
+            self.undo.on = false;
+            self.undo.flushed = Some(e);
+        }
+        self.bytes = 0;
+    }
+
+    /// A statement that may fail begins: [`Self::commit`] ends it,
+    /// after [`Self::rollback`] if it failed.
+    pub fn begin(&mut self) {
+        self.undo.on = true;
+        self.undo.stmt += 1;
+        self.undo.bytes = self.bytes;
+    }
+
+    /// The statement's writes stay.
+    pub fn commit(&mut self) {
+        let u = &mut self.undo;
+        u.on = false;
+        u.log.clear();
+        u.flushed = None;
+    }
+
+    /// The entries as they were at [`Self::begin`], for
+    /// [`Self::commit`] to keep.
+    pub fn rollback(&mut self) {
+        if let Some(e) = self.undo.flushed.take() {
+            self.e = e;
+        }
+        while let Some((i, was)) = self.undo.log.pop() {
+            let Some(mut was) = was else {
+                self.e.remove_at(i);
+                continue;
+            };
+            let e = &mut self.e[i];
+            core::mem::swap(&mut e.key, &mut was.key);
+            e.data.truncate(was.isz);
+            e.data.extend_from_slice(was.data.as_slice());
+            core::mem::swap(&mut e.data, &mut was.data);
+            *e = was;
+        }
+        self.bytes = self.undo.bytes;
+    }
+
+    /// Log entry `i` before the statement's first change to it.
+    fn log(&mut self, i: usize) {
+        let (u, e) = (&mut self.undo, &mut self.e[i]);
+        if !u.on || e.stmt == u.stmt {
+            return;
+        }
+        e.stmt = u.stmt;
+        let was = HEntry {
+            key: AVec::new(),
+            data: copy(&e.data.as_slice()[e.isz..]),
+            ..*e
+        };
+        u.log.push((i, Some(was)));
     }
 
     pub fn is_empty(&self) -> bool {
@@ -570,6 +654,7 @@ impl Hash {
         let i = match at {
             Ok(i) => {
                 self.bytes -= Self::cost(&self.e[i]);
+                self.log(i);
                 i
             }
             Err(i) => {
@@ -585,6 +670,7 @@ impl Hash {
                     content: false,
                     col: 0,
                     pos: 0,
+                    stmt: self.undo.stmt,
                 };
                 if detail != Detail::None {
                     e.data.push(0);
@@ -594,6 +680,9 @@ impl Hash {
                 // start on the pin; only its position in `data`
                 // matters here (never 0: a rowid precedes it).
                 self.e.insert_at(i, e);
+                if self.undo.on {
+                    self.undo.log.push((i, None));
+                }
                 i
             }
         };
@@ -641,21 +730,13 @@ impl Hash {
         self.bytes += Self::cost(&self.e[i]);
     }
 
-    /// The finished doclist of entry `i`.
-    fn doclist(&self, i: usize) -> AVec<u8> {
-        let e = &self.e[i];
-        let mut d = e.data.clone();
-        Self::finish(self.detail, e, &mut d);
-        d
-    }
-
-    /// Every (key, finished doclist), in key order.
-    pub fn entries(&self) -> AVec<(AVec<u8>, AVec<u8>)> {
-        let mut out = AVec::new();
-        for i in 0..self.e.len() {
-            out.push((self.e[i].key.clone(), self.doclist(i)));
-        }
-        out
+    /// Every key and finished doclist, in key order.
+    fn entries(&self) -> impl Iterator<Item = (&[u8], AVec<u8>)> {
+        self.e.iter().map(|e| {
+            let mut d = e.data.clone();
+            Self::finish(self.detail, e, &mut d);
+            (e.key.as_slice(), d)
+        })
     }
 }
 
@@ -993,14 +1074,14 @@ pub fn flush(
         let segid = s.alloc_segid().ok_or(Corrupt)?;
         let pgsz = t.pgsz;
         let mut w = Writer::new(segid, pgsz);
-        for (key, dl) in h.entries().iter() {
+        for (key, dl) in h.entries() {
             let dl = dl.as_slice();
             #[cfg(feature = "fts5_delete")]
             if x.secure {
-                sdel::flush_term(st, &mut w, &s, key.as_slice(), dl, detail, x)?;
+                sdel::flush_term(st, &mut w, &s, key, dl, detail, x)?;
                 continue;
             }
-            w.append_term(st, key.as_slice());
+            w.append_term(st, key);
             if pgsz > w.room() + dl.len() {
                 w.buf.extend_from_slice(dl);
             } else {
@@ -2030,21 +2111,20 @@ impl Reader {
 /// The pending terms as a decoded segment.
 fn hash_terms(h: &Hash, detail: Detail) -> Result<AVec<TermRec>, Corrupt> {
     let mut out = AVec::new();
-    for (key, dl) in h.entries().iter() {
-        let mut tr = TermRec {
-            term: key.clone(),
+    for (key, dl) in h.entries() {
+        let a = dl.as_slice();
+        let mut off = 0;
+        let mut rowid = 0i64;
+        let mut one: AVec<TermRec> = AVec::new();
+        one.push(TermRec {
+            term: copy(key),
             pg: 0,
             off: 0,
             eod: 0,
             pgidx_off: 0,
             first_pg: 0,
             entries: AVec::new(),
-        };
-        let a = dl.as_slice();
-        let mut off = 0;
-        let mut rowid = 0i64;
-        let mut one: AVec<TermRec> = AVec::new();
-        one.push(tr.clone());
+        });
         while off < a.len() {
             rowid = rowid.wrapping_add(gv(a, &mut off).ok_or(Corrupt)? as i64);
             let left = read_entry(a, &mut off, a.len(), a.len(), rowid, detail, &mut one)?;
@@ -2053,9 +2133,8 @@ fn hash_terms(h: &Hash, detail: Detail) -> Result<AVec<TermRec>, Corrupt> {
             }
         }
         if let Some(t) = one.pop() {
-            tr.entries = t.entries;
+            out.push(t);
         }
-        out.push(tr);
     }
     Ok(out)
 }
@@ -2142,4 +2221,69 @@ pub(crate) fn union_hits(a: &AVec<Hit>, b: &AVec<Hit>, detail: Detail) -> AVec<H
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec::Vec;
+
+    type Fields = (Vec<u8>, Vec<u8>, i64, usize, bool, bool, i32, i32);
+
+    fn state(h: &Hash) -> (Vec<Fields>, i64) {
+        let f = |e: &HEntry| {
+            let (k, d) = (e.key.as_slice().to_vec(), e.data.as_slice().to_vec());
+            (k, d, e.rowid, e.isz, e.del, e.content, e.col, e.pos)
+        };
+        (h.e.iter().map(f).collect(), h.bytes)
+    }
+
+    /// A statement's undo gives back what a copy of the whole hash
+    /// would, whatever the statement wrote or flushed, and writes after
+    /// it go on alike.
+    #[test]
+    fn hash_undo_matches_a_copy() {
+        let mut seed = 7u64;
+        let mut rnd = move |m: u64| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % m
+        };
+        for detail in [Detail::Full, Detail::Column, Detail::None] {
+            let mut h = Hash::new(detail);
+            let mut rowid = 1;
+            let (mut undone, mut undone_flush) = (0, 0);
+            for _ in 0..3_000 {
+                let copy = state(&h);
+                h.begin();
+                let mut flushed = false;
+                for _ in 0..rnd(4) {
+                    rowid += rnd(200) as i64;
+                    let del = rnd(3) == 0;
+                    // (A poslist past 63 bytes has a longer size field.)
+                    for pos in 0..rnd(90) as i32 {
+                        let col = if del { -1 } else { pos / 40 };
+                        let tok = [b'a' + rnd(5) as u8, b'a' + rnd(3) as u8];
+                        h.write(rowid, col, pos % 40, b'0', &tok[..1 + rnd(2) as usize]);
+                    }
+                    if rnd(12) == 0 {
+                        h.clear();
+                        flushed = true;
+                    }
+                }
+                if rnd(2) == 0 {
+                    h.rollback();
+                    h.commit();
+                    assert_eq!(state(&h), copy);
+                    undone += 1;
+                    undone_flush += usize::from(flushed);
+                } else {
+                    h.commit();
+                }
+                assert!(!h.undo.on && h.undo.log.is_empty());
+            }
+            assert!(undone > 1_000 && undone_flush > 100);
+        }
+    }
 }

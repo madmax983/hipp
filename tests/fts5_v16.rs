@@ -2153,3 +2153,60 @@ fn generated_near_or_queries_match() {
         same(&format!("nearor{seed}"), &stmts);
     }
 }
+
+/// A statement that fails after it changed the pending terms leaves
+/// them as they were: the index is the one built without it. (A
+/// `contentless_delete` table's insert reads the structure record once
+/// the row's terms are in: without the record it fails there.)
+#[test]
+fn failed_statement_restores_pending_terms() {
+    let build = |tag: &str, fail: bool| {
+        let path = common::temp_db(tag);
+        block_on(async {
+            let mut db = open(&path).await;
+            let mut run = async |sql: &str| {
+                let mut st = db.prepare(sql).await.expect(sql);
+                loop {
+                    match st.step().await {
+                        Ok(Step::Row) => {}
+                        Ok(Step::Done) => return true,
+                        Err(_) => return false,
+                    }
+                }
+            };
+            for sql in [
+                "CREATE VIRTUAL TABLE t USING fts5(a, b, prefix=2, content='', contentless_delete=1)",
+                "BEGIN",
+            ] {
+                assert!(run(sql).await, "{sql}");
+            }
+            for i in 1..=30 {
+                let row =
+                    |a: &str| format!("INSERT INTO t(rowid, a, b) VALUES ({i}, '{a}', 'two one')");
+                if fail {
+                    assert!(run("PRAGMA writable_schema = ON").await);
+                    assert!(run("UPDATE t_data SET id = 11 WHERE rowid = 10").await);
+                    assert!(!run(&row(&format!("one gone{i} one"))).await);
+                    assert!(run("UPDATE t_data SET id = 10 WHERE rowid = 11").await);
+                }
+                assert!(run(&row(&format!("one w{i}"))).await);
+            }
+            assert!(run("COMMIT").await);
+            assert!(run("INSERT INTO t(t) VALUES('integrity-check')").await);
+            let mut st = db
+                .prepare("SELECT id, hex(block) FROM t_data ORDER BY id")
+                .await
+                .expect("prepare");
+            let mut out = String::new();
+            while st.step().await.expect("step") == Step::Row {
+                render(&st, &mut out);
+                out.push('\n');
+            }
+            out
+        })
+    };
+    assert_eq!(
+        build("fts5_undo_fail", true),
+        build("fts5_undo_none", false)
+    );
+}

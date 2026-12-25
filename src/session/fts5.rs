@@ -41,7 +41,7 @@ pub(super) fn corrupt<E>() -> Error<E> {
 /// A table's place in the open transaction: the pin's pending terms
 /// (`Fts5Index`), totals (`Fts5Storage`) and savepoint depth
 /// (`Fts5FullTable::iSavepoint`).
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(super) struct FtState {
     name: AVec<u8>,
     hash: Hash,
@@ -66,6 +66,8 @@ pub(super) struct FtState {
     /// above but the name, depth and epoch).
     #[cfg(feature = "fts4")]
     pub(super) three: Option<Box<super::fts3::Ft3>>,
+    /// What to put back if the running statement fails.
+    was: Option<Box<FtState>>,
 }
 
 impl FtState {
@@ -85,12 +87,13 @@ impl FtState {
             ncdel: 0,
             #[cfg(feature = "fts4")]
             three: None,
+            was: None,
         }
     }
 
     /// `fts5IndexDiscardData` (and the structure cache dropped).
     fn discard(&mut self) {
-        self.hash = Hash::new(self.hash.detail());
+        self.hash.clear();
         self.nrows = 0;
         #[cfg(feature = "fts5_delete")]
         {
@@ -101,6 +104,46 @@ impl FtState {
         if let Some(t) = self.three.as_deref_mut() {
             t.clear();
         }
+    }
+
+    /// A copy of all but the pending terms, which can be many. A
+    /// statement that may fail needs no copy of them: they were just
+    /// flushed, or the hash logs its own way back ([`Self::begin`]).
+    pub(super) fn snapshot(&self) -> FtState {
+        let mut s = FtState::new(self.name.clone(), self.hash.detail(), self.sp, self.epoch);
+        s.write_rowid = self.write_rowid;
+        s.bdelete = self.bdelete;
+        s.nrows = self.nrows;
+        s.totals = self.totals.clone();
+        #[cfg(feature = "fts5_delete")]
+        {
+            s.pstruct = self.pstruct.clone();
+            s.ncdel = self.ncdel;
+        }
+        #[cfg(feature = "fts4")]
+        {
+            s.three = self.three.clone();
+        }
+        s
+    }
+
+    /// A statement begins that may fail; [`Self::end`] ends it.
+    fn begin(&mut self) {
+        self.hash.begin();
+        self.was = Some(Box::new(self.snapshot()));
+    }
+
+    /// The statement [`Self::begin`] began, if any, ends: its changes
+    /// stay (`keep`), or the state is again what it was.
+    fn end(&mut self, keep: bool) {
+        if let Some(mut was) = self.was.take()
+            && !keep
+        {
+            self.hash.rollback();
+            core::mem::swap(&mut was.hash, &mut self.hash);
+            *self = *was;
+        }
+        self.hash.commit();
     }
 
     /// Whether a flush has anything to write (`nPendingData ||
@@ -1043,6 +1086,16 @@ impl<S: Storage> Connection<S> {
         }
         self.fts = kept;
         Ok(())
+    }
+
+    /// Every table's state, once [`Self::fts_savepoint`] has flushed
+    /// the pending terms.
+    pub(super) fn fts_snapshot(&self) -> AVec<FtState> {
+        let mut out = AVec::new();
+        for st in self.fts.iter() {
+            out.push(st.snapshot());
+        }
+        out
     }
 
     /// `xRelease(level)`.
@@ -2163,7 +2216,9 @@ impl<S: Storage> Statement<'_, S> {
         let stmt_level = explicit && multi && !in_prog;
         let init_sp = user_sp + usize::from(stmt_level);
         let mut st = self.conn.ft_take(name.as_slice(), cfg.detail, init_sp);
-        let snapshot = if explicit { Some(st.clone()) } else { None };
+        if explicit {
+            st.begin();
+        }
         let r = self
             .ft_write_rows(
                 &t,
@@ -2188,6 +2243,7 @@ impl<S: Storage> Statement<'_, S> {
                     self.conn.ft_sync(&t, &rt, &mut st).await?;
                     self.conn.ft_leave(&st);
                 } else {
+                    st.end(true);
                     self.conn.fts.push(st);
                 }
                 if !self.conn.explicit_txn {
@@ -2223,10 +2279,9 @@ impl<S: Storage> Statement<'_, S> {
                 if flushed {
                     self.keep_stmt();
                 }
-                if kept || flushed {
+                if kept || explicit {
+                    st.end(kept || flushed);
                     self.conn.fts.push(st);
-                } else if let Some(s) = snapshot {
-                    self.conn.fts.push(s);
                 }
                 Err(e)
             }
@@ -2249,7 +2304,7 @@ impl<S: Storage> Statement<'_, S> {
         let lent = !subs.is_empty();
         let name = st.name.clone();
         if lent {
-            let blank = FtState::new(AVec::new(), Detail::Full, st.sp, st.epoch);
+            let blank = st.snapshot();
             self.conn.fts.push(core::mem::replace(st, blank));
         }
         let v = Box::pin(self.eval_returning(ret, rd)).await;
@@ -2775,7 +2830,7 @@ impl<S: Storage> Statement<'_, S> {
     ) -> Result<bool, S::Error> {
         let t = self.conn.ft_tab(name, cfg)?;
         let mut st = match self.conn.ft_pending(name) {
-            Some(s) => s.clone(),
+            Some(s) => s.snapshot(),
             None => FtState::new(copy_vec(name), cfg.detail, 0, 0),
         };
         match self.ft_integrity(&t, &mut st, false).await {
@@ -2799,8 +2854,11 @@ impl<S: Storage> Statement<'_, S> {
         #[cfg(feature = "fts5_delete")]
         st.overlay(&mut store);
         let detail = t.cfg.detail;
+        // (The command took the state from the connection; the PRAGMA
+        // has a snapshot, and leaves the terms there.)
+        let pending = self.conn.ft_pending(t.name.as_slice()).unwrap_or(st);
         let reader =
-            crate::fts5::Reader::new(&store, Some(&st.hash), detail).map_err(|_| corrupt())?;
+            crate::fts5::Reader::new(&store, Some(&pending.hash), detail).map_err(|_| corrupt())?;
         if t.cfg.contentless() || (t.cfg.content == Content::External && !arg) {
             return Ok(());
         }
@@ -3094,12 +3152,9 @@ impl<S: Storage> Statement<'_, S> {
         };
         // A full-text query.
         let store = self.conn.ft_store(&t).await?;
-        let pending = self
-            .conn
-            .ft_pending(t.name.as_slice())
-            .map(|s| s.hash.clone());
-        let reader = crate::fts5::Reader::new(&store, pending.as_ref(), cfg.detail)
-            .map_err(|_| corrupt())?;
+        let pending = self.conn.ft_pending(t.name.as_slice()).map(|s| &s.hash);
+        let reader =
+            crate::fts5::Reader::new(&store, pending, cfg.detail).map_err(|_| corrupt())?;
         let detail = cfg.detail;
         // A prefix scan of the pending terms closes their position
         // lists; the pin then clears bDelete (`fts5SegIterHashInit`),
@@ -3380,12 +3435,9 @@ impl<S: Storage> Statement<'_, S> {
         // An fts5vocab cursor flushes the table (sqlite3Fts5FlushToDisk).
         self.conn.fts5_sync_one(table.as_slice(), &cfg).await?;
         let store = self.conn.ft_store(&t).await?;
-        let pending = self
-            .conn
-            .ft_pending(table.as_slice())
-            .map(|s| s.hash.clone());
-        let reader = crate::fts5::Reader::new(&store, pending.as_ref(), cfg.detail)
-            .map_err(|_| corrupt())?;
+        let pending = self.conn.ft_pending(table.as_slice()).map(|s| &s.hash);
+        let reader =
+            crate::fts5::Reader::new(&store, pending, cfg.detail).map_err(|_| corrupt())?;
         let detail = cfg.detail;
         let ncol = cfg.cols.len();
         let mut out = AVec::new();

@@ -1239,3 +1239,29 @@ dropped unused when the statement succeeds.
 
 dhat, n=1000: 9,359,495 blocks / 737,817,528 B, peak 19,503,727 B.
 Checksums: 48455 / 90611 / 202323.
+
+### After: the hash logs how to take a statement back
+
+`Hash::begin` starts a log. The first time a statement touches a term,
+`Hash::write` records the entry's fields and its open position list (a
+write never changes the bytes before it), or that the entry is new. A
+failed statement replays the log backwards; a successful one drops it.
+If the statement flushes, the flushed entries move into the log. The
+cost is in the terms a statement writes, not in the terms pending. The
+rest of `FtState` is still copied, and is small. `Hash` is no longer
+`Clone`: searches and `PRAGMA integrity_check` borrow the pending terms,
+and a flush reads them in place.
+
+| n    | Ir before      | Ir after      | Δ Ir        |
+|------|----------------|---------------|-------------|
+| 500  | 2,282,260,364  | 1,044,158,367 | **-54.25%** |
+| 1000 | 4,958,250,617  | 1,900,346,690 | **-61.67%** |
+| 2000 | 10,825,864,523 | 3,777,708,358 | **-65.11%** |
+
+dhat, n=1000: 9,359,495 → 2,497,619 blocks (**-73.3%**), 737,817,528 →
+301,430,152 B (**-59.1%**), peak unchanged (19,503,727 → 19,570,072 B).
+Checksums are identical. The largest remaining cost is `Reader::new`
+(757,096,972 Ir, 39.8% at n=1000), which decodes the whole index for
+each search.
+
+Size gates: tiny and full unchanged (no `fts5`), max +576 B, xl +816 B.
