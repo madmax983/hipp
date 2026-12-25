@@ -210,7 +210,9 @@ impl<S: Storage> Pager<S> {
             match r {
                 Err(e) if fresh => {
                     lk.release();
-                    if !matches!(e, Error::DatabaseBusy) || !self.wait(n).await {
+                    if !matches!(e, Error::DatabaseBusy | Error::BusySnapshot)
+                        || !self.wait(n).await
+                    {
                         return Err(e);
                     }
                 }

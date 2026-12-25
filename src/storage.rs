@@ -1100,8 +1100,12 @@ mod file_storage {
 
     impl Drop for FileStorage {
         /// A private temporary database (`FileStorage::anonymous`)
-        /// leaves nothing behind.
+        /// leaves nothing behind. A claim on a WAL-mode database goes at
+        /// once: by itself it would stay while a process being started
+        /// still has a copy of the handle.
         fn drop(&mut self) {
+            #[cfg(all(feature = "wal", unix))]
+            let _ = self.file.unlock();
             if self.anon.is_some() {
                 let _ = std::fs::remove_file(&self.path);
                 for suffix in ["-journal", "-wal", "-shm"] {

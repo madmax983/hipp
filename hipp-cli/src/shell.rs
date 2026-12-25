@@ -650,9 +650,10 @@ impl Shell {
                 };
             }
             "timeout" => {
-                // (hipp waits for no lock: another connection's is an
-                // error at once.)
-                self.need_db()?;
+                let ms = if n >= 2 { integer_value(arg) } else { 0 };
+                // (An `int` there, and one below 1 means no wait.)
+                let ms = u32::try_from(ms as i32).unwrap_or(0);
+                self.need_db()?.conn.set_busy_timeout(ms);
             }
             "headers" => {
                 if n != 2 {

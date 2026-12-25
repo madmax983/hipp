@@ -5,11 +5,13 @@
 //! the pager's (`pager::share`).
 
 use super::{Connection, Phase, Plan, Statement, Step, maint, pragma};
-use crate::error::{Error, Result, SchemaKind};
+use crate::arena::Arena;
+use crate::error::{Error, Result, SchemaKind, Scope};
 use crate::lock::ReadUse;
 use crate::pager::CommitStage;
 use crate::pager::share::{Access, Busy, boxed};
 use crate::sql::Ast;
+use crate::sql::lexer::Tok;
 use crate::storage::Storage;
 use alloc::rc::Rc;
 
@@ -58,6 +60,36 @@ impl<S: Storage> Connection<S> {
     /// Any of the connection's files is shared.
     pub(super) fn any_shared(&self) -> bool {
         self.pager.shared() || self.attached.iter().any(|a| a.conn.pager.shared())
+    }
+
+    /// The schema is still to be read and `sql` does without it: BEGIN
+    /// and its kin, and the pragmas the pin prepares without the schema
+    /// (its `PragFlg_NeedSchema`). Programs set `busy_timeout` first,
+    /// so that a locked file is waited for.
+    pub(super) fn needs_no_look(&self, sql: &[u8]) -> bool {
+        if self.pager.loaded() && self.catalog_fresh() {
+            return false;
+        }
+        let arena = Arena::new(Scope::Statement, 0, 1 << 20);
+        let Ok(toks) = crate::sql::parser::tokens::<S::Error>(sql, &arena) else {
+            return false;
+        };
+        let toks = toks.as_slice();
+        let word = |i: usize| match toks.get(i).map(|t| &t.tok) {
+            Some(&Tok::Ident(h, _)) => super::handle_bytes(&arena, h),
+            _ => &[],
+        };
+        let is = |w: &[u8]| word(0).eq_ignore_ascii_case(w);
+        if is(b"begin") || is(b"commit") || is(b"end") || is(b"rollback") || is(b"savepoint") {
+            return true;
+        }
+        let name = if matches!(toks.get(2).map(|t| &t.tok), Some(Tok::Dot)) {
+            word(3)
+        } else {
+            word(1)
+        };
+        is(b"pragma")
+            && matches!(pragma::lookup::<S::Error>(name), Ok(Some(p)) if p.needs_no_schema())
     }
 
     /// Bring the catalogs up to date before a `prepare`, which does
@@ -346,7 +378,7 @@ impl<S: Storage> Statement<'_, S> {
         }
         // An autocommit write that could not get the file to itself is
         // undone, as the pin's halt undoes it.
-        if matches!(r, Err(Error::DatabaseBusy))
+        if matches!(r, Err(Error::DatabaseBusy | Error::BusySnapshot))
             && !self.conn.explicit_txn
             && self.conn.pager.stage() == CommitStage::Writing
         {

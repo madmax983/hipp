@@ -32,7 +32,11 @@ impl Pin {
             .spawn()
             .expect("oracle");
         let out = BufReader::new(child.stdout.take().expect("stdout"));
-        Pin { child, out }
+        let mut pin = Pin { child, out };
+        // The shell reads the schema as it starts, under a lock that a
+        // commit of the test could meet: wait until it is done.
+        pin.run("");
+        pin
     }
 
     /// Run `sql`; its rows joined by ` / `, an error as `ERR: message`.
@@ -625,6 +629,78 @@ fn busy_timeout_and_handler() {
     assert_eq!(a.run("COMMIT"), "");
 }
 
+/// A connection opened while another has the file to itself: what the
+/// pin prepares without the schema works, `busy_timeout` first of all.
+#[test]
+fn a_file_locked_since_the_open() {
+    same(
+        "unread",
+        "a: CREATE TABLE t(a); INSERT INTO t VALUES(1);
+         a: BEGIN EXCLUSIVE;
+         b: PRAGMA busy_timeout;
+         b: PRAGMA busy_timeout = 7;
+         b: PRAGMA main.busy_timeout;
+         b: PRAGMA foreign_keys = 1;
+         b: PRAGMA foreign_keys;
+         b: PRAGMA recursive_triggers;
+         b: PRAGMA locking_mode;
+         b: PRAGMA secure_delete;
+         b: PRAGMA mmap_size;
+         b: PRAGMA query_only;
+         b: PRAGMA temp_store;
+         b: PRAGMA wal_autocheckpoint;
+         b: PRAGMA journal_size_limit;
+         b: PRAGMA cache_size;
+         b: PRAGMA encoding;
+         b: PRAGMA user_version;
+         b: SELECT 1;
+         b: SELECT * FROM t;
+         b: BEGIN;
+         b: SELECT * FROM t;
+         b: SAVEPOINT s;
+         b: COMMIT;
+         b: BEGIN IMMEDIATE;
+         a: CREATE TABLE u(b); INSERT INTO u VALUES(2);
+         a: COMMIT;
+         b: BEGIN;
+         b: SELECT * FROM t, u;
+         b: INSERT INTO u VALUES(3);
+         b: COMMIT;
+         b: PRAGMA busy_timeout;
+         c: SELECT * FROM u;",
+    );
+}
+
+/// A write from an outdated WAL snapshot has its own code, and does not
+/// wait; beside a writer it is plain busy.
+#[test]
+fn an_outdated_snapshot_is_told_apart() {
+    let db = temp_db("locking-snapshot-code");
+    let mut a = Hipp::open(&db);
+    a.run("PRAGMA journal_mode = WAL; CREATE TABLE t(a); INSERT INTO t VALUES(1)");
+    let mut b = Hipp::open(&db);
+    b.0.set_busy_handler(|_| panic!("asked"));
+    b.run("BEGIN; SELECT * FROM t");
+    a.run("BEGIN IMMEDIATE");
+    let insert = |b: &mut Hipp| {
+        block_on(async {
+            let mut st = b.0.prepare("INSERT INTO t VALUES(3)").await.expect("prep");
+            let e = st.step().await.expect_err("busy");
+            e.result_code().get()
+        })
+    };
+    assert_eq!(insert(&mut b), 5);
+    a.run("INSERT INTO t VALUES(2); COMMIT");
+    assert_eq!(insert(&mut b), 517);
+    b.run("COMMIT");
+    assert_eq!(
+        b.run("INSERT INTO t VALUES(3); SELECT count(*) FROM t"),
+        "3"
+    );
+    let st = block_on(b.0.prepare("PRAGMA busy_timeout")).expect("prep");
+    assert_eq!(st.column_name(0), Some(&b"timeout"[..]));
+}
+
 /// A statement dropped with rows left gives its locks up at once.
 #[test]
 fn a_dropped_statement_unlocks() {
@@ -659,7 +735,7 @@ fn a_dropped_statement_unlocks() {
 fn a_prepared_statement_follows_the_schema() {
     let db = temp_db("locking-reprepare");
     let (mut a, mut b) = (Hipp::open(&db), Pin::open(&db));
-    a.run("CREATE TABLE t(a); INSERT INTO t VALUES(1)");
+    assert_eq!(a.run("CREATE TABLE t(a); INSERT INTO t VALUES(1)"), "");
     block_on(async {
         let mut st = a.0.prepare("SELECT * FROM t").await.expect("prepare");
         b.run("ALTER TABLE t ADD COLUMN b DEFAULT 7;");

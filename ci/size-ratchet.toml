@@ -808,6 +808,8 @@ justify_over = 32768
 # ALL is not taken to be sorted (`sub_spec`). STATUS.md.
 # +2,888 B (v0.17, #67): tables whose collation is not defined can be
 # read (`Coll::refused` where the pin looks one up). STATUS.md.
+# +584 B (v0.17, #67): settings and BEGIN on a file locked since the
+# open, `Error::BusySnapshot`.
 ratchet = 1473936
 # (1.5 MiB since 2026-12-23, 1.25 MiB before: ADR 0004.)
 budget = 1572864

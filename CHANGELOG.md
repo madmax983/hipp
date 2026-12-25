@@ -377,7 +377,15 @@ Statements that were refused and now run:
   file.
 - `Connection::set_busy_timeout` and `Connection::set_busy_handler`.
   `PRAGMA busy_timeout` now waits. A lock held elsewhere fails with
-  `Error::DatabaseBusy`.
+  `Error::DatabaseBusy`. A write from an outdated WAL snapshot fails with
+  `Error::BusySnapshot` (`ResultCode::BUSY_SNAPSHOT`, 517), as waiting
+  cannot help it.
+- A connection opened while another has the file to itself can run
+  `PRAGMA busy_timeout`, the other settings that need no schema, and `BEGIN`.
+- The shell's `.timeout MS` waits for locks. It used to do nothing.
+- On Unix, a connection's locks go the moment it closes. They could outlive
+  it briefly while the program was starting another process, so the next
+  open or close saw the file as busy.
 - `ATTACH` of a file that is already attached, or of the main file, works.
 - `PRAGMA data_version` counts other connections' commits.
   `PRAGMA wal_checkpoint` reports busy, and without a schema name covers

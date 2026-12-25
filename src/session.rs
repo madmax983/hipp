@@ -2045,14 +2045,20 @@ impl<S: Storage> Connection<S> {
         };
         // What other connections did to the schema meanwhile.
         #[cfg(feature = "locking")]
-        if self.any_shared() {
-            kept!(crate::pager::share::boxed(self.look()).await)?;
-        }
-        if self.pager.schema_cookie() != self.catalog.cookie {
+        let blind = self.any_shared() && {
+            let blind = self.needs_no_look(sql.as_bytes());
+            if !blind {
+                kept!(crate::pager::share::boxed(self.look()).await)?;
+            }
+            blind
+        };
+        #[cfg(not(feature = "locking"))]
+        let blind = false;
+        if !blind && self.pager.schema_cookie() != self.catalog.cookie {
             kept!(self.rebuild_catalog().await)?;
         }
         #[cfg(feature = "functions")]
-        if self.env.notes.collations.changes() != 0 {
+        if !blind && self.env.notes.collations.changes() != 0 {
             kept!(self.refresh_collations().await)?;
         }
         // A new statement's rows take new handles (v0.16).
@@ -10336,7 +10342,16 @@ impl<'c, S: Storage> Statement<'c, S> {
         // cookie after DDL / transaction boundaries, so metadata
         // readers (tables(), indexes()) see the new state without
         // waiting for the next prepare (§5.5).
-        if ddl_or_txn && r.is_ok() && self.conn.pager.schema_cookie() != self.conn.catalog.cookie {
+        // (Not a file still to be read: locked since the open.)
+        #[cfg(feature = "locking")]
+        let read = self.conn.pager.loaded();
+        #[cfg(not(feature = "locking"))]
+        let read = true;
+        if ddl_or_txn
+            && r.is_ok()
+            && read
+            && self.conn.pager.schema_cookie() != self.conn.catalog.cookie
+        {
             // (After CREATE / DROP / ANALYZE the pin keeps the
             // statistics it holds; after ALTER, a rollback or VACUUM
             // it reads the whole schema, statistics included, again.

@@ -6,7 +6,7 @@ hipp = { git = "https://github.com/madmax983/hipp" }   # default features: std +
 hipp = { git = "https://github.com/madmax983/hipp", default-features = false, features = ["xl"] }
 ```
 
-**Budget:** 1.5 MiB of code on thumbv7em (ratchet 1,473,944 B). `no_std`.
+**Budget:** 1.5 MiB of code on thumbv7em (ratchet 1,474,528 B). `no_std`.
 It is the default profile.
 **Example:** [`examples/xl.rs`](../../examples/xl.rs).
 
@@ -778,9 +778,7 @@ a shorter message that names nothing (`ORDER BY term out of range`).
 
 With `locking`, `PRAGMA journal_mode` reads the file, so it answers the mode
 another connection has just set, where SQLite may answer the one it last saw.
-A read transaction that cannot become a write one because its snapshot is old
-fails with plain `DatabaseBusy` (`SQLITE_BUSY`, not the extended
-`SQLITE_BUSY_SNAPSHOT`). If another connection changes an *attached*
+If another connection changes an *attached*
 database's schema between `prepare` and the first `step`, the step fails with
 `Schema { kind: SchemaChanged }` and the statement must be prepared again.
 SQLite prepares it again by itself, as hipp does for main.
