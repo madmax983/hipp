@@ -118,67 +118,57 @@ fn is_id_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80
 }
 
-/// One past the last byte of the token starting at `off`.
+/// One past the last byte of the token starting at `off`, a name or a
+/// string.
 fn tok_end(sql: &[u8], off: usize) -> usize {
-    let n = sql.len();
-    let Some(&c) = sql.get(off) else {
-        return off;
-    };
-    let close = match c {
-        b'"' => b'"',
-        b'`' => b'`',
-        b'\'' => b'\'',
-        b'[' => b']',
-        _ => 0,
-    };
     let mut i = off;
-    if close == 0 {
-        while i < n && is_id_char(sql[i]) {
-            i += 1;
-        }
-        return i;
-    }
-    i += 1;
-    while i < n {
-        if sql[i] == close {
-            if close != b']' && i + 1 < n && sql[i + 1] == close {
-                i += 2;
-                continue;
-            }
-            return i + 1;
-        }
+    while sql.get(i).is_some_and(|b| is_id_char(*b)) {
         i += 1;
     }
-    n
+    if i > off {
+        return i;
+    }
+    crate::sql::lexer::quoted_end(sql, off)
 }
 
 /// `"name"` with every `"` doubled.
 pub(super) fn quoted(name: &[u8]) -> AVec<u8> {
+    quoted_with(name, b'"')
+}
+
+/// `name` in quotes `q`, each of its own doubled.
+fn quoted_with(name: &[u8], q: u8) -> AVec<u8> {
     let mut v = AVec::new();
-    v.push(b'"');
+    v.push(q);
     for &b in name {
         v.push(b);
-        if b == b'"' {
-            v.push(b'"');
+        if b == q {
+            v.push(q);
         }
     }
-    v.push(b'"');
+    v.push(q);
     v
 }
 
 /// The edit replacing the token at `at` with `new` (see the module
 /// docs for the bare / quoted choice).
 fn edit_for(sql: &[u8], at: usize, new: &[u8], force_quote: bool) -> Ed {
+    let mut e = edit_quoted(sql, at, new, b'"');
+    if !edits_quoted(sql, at, force_quote) {
+        e.text = copy_vec(new);
+    }
+    e
+}
+
+/// The edit replacing the token at `at` with `new` in quotes `q`: a
+/// name, or a string that was in double quotes, in single ones (the
+/// pin's `sqlite_rename_quotefix`).
+fn edit_quoted(sql: &[u8], at: usize, new: &[u8], q: u8) -> Ed {
     let end = tok_end(sql, at);
-    let text = if !edits_quoted(sql, at, force_quote) {
-        copy_vec(new)
-    } else {
-        let mut q = quoted(new);
-        if sql.get(end) == Some(&b'"') {
-            q.push(b' ');
-        }
-        q
-    };
+    let mut text = quoted_with(new, q);
+    if sql.get(end) == Some(&q) {
+        text.push(b' ');
+    }
     Ed { at, end, text }
 }
 
@@ -256,12 +246,21 @@ fn close_paren(toks: &[Token], i: usize) -> usize {
 /// offset and name, column token offset and name).
 type ColRef = (Option<Named>, usize, AVec<u8>);
 
+/// One in a table's or an index's text, and whether `rowid` is a
+/// column there (in a CHECK and an index's WHERE).
+type OwnRef = (bool, ColRef);
+
 /// A name token: its byte offset and its (unquoted) name.
 type Named = (usize, AVec<u8>);
 
 /// A view's trace: its FROM-name offsets, and per column reference
 /// (name offset, column index, qualifier offset).
-type ViewTrace = (AVec<usize>, AVec<(Option<usize>, usize, Option<usize>)>);
+/// Then the edits of its strings in double quotes.
+type ViewTrace = (
+    AVec<usize>,
+    AVec<(Option<usize>, usize, Option<usize>)>,
+    AVec<Ed>,
+);
 
 /// A schema row to rewrite: (row index, name, tbl_name, new text).
 type Change = (usize, AVec<u8>, AVec<u8>, Option<AVec<u8>>);
@@ -375,9 +374,8 @@ struct TableText {
     /// REFERENCES parent [(cols)]: parent's offset and name, then
     /// its columns.
     refs: AVec<(Named, AVec<Named>)>,
-    /// Column references in CHECK / generated expressions, with
-    /// the item they belong to.
-    exprs: AVec<(usize, ColRef)>,
+    /// Column references in CHECK / generated expressions.
+    exprs: AVec<OwnRef>,
 }
 
 /// The names of a `( name [COLLATE x] [ASC|DESC] [AUTOINCREMENT],
@@ -446,12 +444,13 @@ fn walk_table<E>(sql: &[u8], arena: &Arena, lim: Limits) -> Result<TableText, E>
                 continue;
             }
             let paren = is_tok(t, j + 1, Tok::LParen);
-            if paren && (is_kw(t, j, arena, b"CHECK") || is_kw(t, j, arena, b"AS")) {
+            let check = is_kw(t, j, arena, b"CHECK");
+            if paren && (check || is_kw(t, j, arena, b"AS")) {
                 let close = close_paren(t, j + 1);
                 let at = t.get(j + 2).map_or(0, |x| x.offset);
                 let end = t.get(close).map_or(sql.len(), |x| x.offset);
                 for r in expr_refs::<E>(sql, at, end, arena, lim)?.iter() {
-                    w.exprs.push((k, r.clone()));
+                    w.exprs.push((check, r.clone()));
                 }
                 j = close + 1;
                 continue;
@@ -514,9 +513,23 @@ fn walk_table<E>(sql: &[u8], arena: &Arena, lim: Limits) -> Result<TableText, E>
     Ok(w)
 }
 
+/// What `walk_index` finds in a CREATE INDEX text.
+struct IndexText {
+    /// The table's name.
+    table: Named,
+    /// The column references of the key items and of the WHERE.
+    refs: AVec<OwnRef>,
+    /// Where each key item that is one name (in parentheses or under a
+    /// COLLATE, too) is.
+    #[cfg(feature = "expr_index")]
+    lone: AVec<usize>,
+}
+
 /// A CREATE INDEX text, walked by tokens: the table name's offset
-/// and name, and the column references of its key items and WHERE.
-fn walk_index<E>(sql: &[u8], arena: &Arena, lim: Limits) -> Result<(Named, AVec<ColRef>), E> {
+/// and name, the column references of its key items and WHERE, and
+/// where each key item that is one name (in parentheses or under a
+/// COLLATE, too) is.
+fn walk_index<E>(sql: &[u8], arena: &Arena, lim: Limits) -> Result<IndexText, E> {
     let toks = crate::sql::parser::tokens::<E>(sql, arena)?;
     let t = toks.as_slice();
     let Some(on) = (0..t.len()).find(|&i| is_kw(t, i, arena, b"ON")) else {
@@ -527,6 +540,8 @@ fn walk_index<E>(sql: &[u8], arena: &Arena, lim: Limits) -> Result<(Named, AVec<
         tok_name(t, on + 1, arena).map(copy_vec).unwrap_or_default(),
     );
     let mut refs = AVec::new();
+    #[cfg(feature = "expr_index")]
+    let mut lone = AVec::new();
     let open = on + 2;
     if !is_tok(t, open, Tok::LParen) {
         return Err(Error::Unsupported);
@@ -546,8 +561,29 @@ fn walk_index<E>(sql: &[u8], arena: &Arena, lim: Limits) -> Result<(Named, AVec<
             if last > from {
                 let at = t[from].offset;
                 let end = t.get(last).map_or(sql.len(), |x| x.offset);
+                #[cfg_attr(not(feature = "expr_index"), allow(unused_mut))]
+                let mut name = from;
+                #[cfg(feature = "expr_index")]
+                while is_tok(t, name, Tok::LParen) {
+                    name += 1;
+                }
+                #[cfg_attr(not(feature = "expr_index"), allow(unused_mut))]
+                let mut k = name + 1;
+                #[cfg(feature = "expr_index")]
+                while k < last && (is_tok(t, k, Tok::RParen) || is_kw(t, k, arena, b"COLLATE")) {
+                    k += if is_tok(t, k, Tok::RParen) { 1 } else { 2 };
+                }
+                if k >= last {
+                    #[cfg(feature = "expr_index")]
+                    lone.push(t[name].offset);
+                    // A string there names a column.
+                    if let Some(Tok::Text(h)) = t.get(name).map(|x| x.tok) {
+                        let n = copy_vec(handle_bytes(arena, h));
+                        refs.push((false, (None, t[name].offset, n)));
+                    }
+                }
                 for r in expr_refs::<E>(sql, at, end, arena, lim)?.iter() {
-                    refs.push(r.clone());
+                    refs.push((false, r.clone()));
                 }
             }
             from = j + 1;
@@ -564,10 +600,15 @@ fn walk_index<E>(sql: &[u8], arena: &Arena, lim: Limits) -> Result<(Named, AVec<
             end -= 1;
         }
         for r in expr_refs::<E>(sql, at, end, arena, lim)?.iter() {
-            refs.push(r.clone());
+            refs.push((true, r.clone()));
         }
     }
-    Ok((table, refs))
+    Ok(IndexText {
+        table,
+        refs,
+        #[cfg(feature = "expr_index")]
+        lone,
+    })
 }
 
 /// A column reference as a message gives it.
@@ -577,9 +618,12 @@ fn ref_text(r: &ColRef) -> crate::error::Qn<'_> {
 }
 
 /// Whether a column reference of an expression in `table`'s own
-/// text (or its index) names column `col`.
-fn names_col(r: &ColRef, table: &[u8], col: &[u8]) -> bool {
-    r.0.as_ref().is_none_or(|(_, q)| eq_ci(q.as_slice(), table)) && eq_ci(r.2.as_slice(), col)
+/// text (or its index) names column `col`, or is `rowid` for it: `key`,
+/// `col` is the INTEGER PRIMARY KEY.
+fn names_col((rowid, r): &OwnRef, table: &[u8], col: &[u8], key: bool) -> bool {
+    let n = r.2.as_slice();
+    r.0.as_ref().is_none_or(|(_, q)| eq_ci(q.as_slice(), table))
+        && (eq_ci(n, col) || (key && *rowid && crate::query::is_rowid_name(n)))
 }
 
 impl<S: Storage> Connection<S> {
@@ -825,6 +869,7 @@ impl<S: Storage> Connection<S> {
             ..AlterTrace::default()
         }));
         self.alter_trace = Some(tr.clone());
+        arena.take_strings();
         let r = (|| -> Result<(), S::Error> {
             let expanded = self.expand_parsed_view(arena, name, select.clone())?;
             self.plan_uncoded(&expanded, arena, true)?;
@@ -906,7 +951,13 @@ impl<S: Storage> Connection<S> {
         for h in tr.hits.iter() {
             hits.push((h.name.and_then(at), h.col, h.qual.and_then(at)));
         }
-        Ok((from, hits))
+        let mut strings = AVec::new();
+        for h in arena.take_strings().iter() {
+            if let Some(o) = at(h.pos) {
+                strings.push(edit_quoted(sql, o, handle_bytes(arena, *h), b'\''));
+            }
+        }
+        Ok((from, hits, strings))
     }
 }
 
@@ -1111,9 +1162,34 @@ impl<S: Storage> Connection<S> {
                     #[cfg(not(feature = "error_text"))]
                     return Err(err(SchemaKind::UnknownTable));
                 }
+                // The strings in double quotes of its upserts, which
+                // `as_select` leaves out.
+                let mut refs = AVec::new();
+                if let Ast::Insert { upsert, .. } = &step {
+                    for u in upsert.iter().flat_map(|u| u.chain()) {
+                        upsert_refs(u, &mut refs);
+                    }
+                }
+                if !matches!(op, AlterOp::Rename { .. })
+                    && refs.iter().any(|r| r.0.is_none())
+                    && let Ok((cols, ..)) = self.trigger_columns_of(n, arena)
+                {
+                    for (_, n) in refs.iter().filter(|r| r.0.is_none()) {
+                        let name = handle_bytes(arena, *n);
+                        if let Some(o) = off(*n)
+                            && sql.get(o) == Some(&b'"')
+                            && !crate::query::is_rowid_name(name)
+                            && !cols.iter().any(|c| eq_ci(c.as_slice(), name))
+                        {
+                            eds.push(edit_quoted(sql, o, name, b'\''));
+                        }
+                    }
+                }
             }
             // Every reference the statement resolves to the table.
-            let mut bound = step.clone();
+            let Some(mut bound) = step.copy_run() else {
+                continue;
+            };
             crate::sql::trig::bind_trigger::<S::Error>(&mut bound, &bind, arena)?;
             let Some(sel) = as_select(&bound, arena) else {
                 continue;
@@ -1123,6 +1199,7 @@ impl<S: Storage> Connection<S> {
                 ..AlterTrace::default()
             }));
             self.alter_trace = Some(tr.clone());
+            arena.take_strings();
             let r = (|| -> Result<(), S::Error> {
                 let wrapped = Ast::Select(sel);
                 // A stored trigger's names are its database's
@@ -1145,6 +1222,13 @@ impl<S: Storage> Connection<S> {
                     .and_then(|x| x.offset.checked_sub(pre))
                     .and_then(|o| o.checked_add(a))
             };
+            if !matches!(op, AlterOp::Rename { .. }) {
+                for h in arena.take_strings().iter() {
+                    if let Some(o) = at(h.pos) {
+                        eds.push(edit_quoted(sql, o, handle_bytes(arena, *h), b'\''));
+                    }
+                }
+            }
             match op {
                 AlterOp::Rename { new } => {
                     for &p in tr.from.iter() {
@@ -1505,9 +1589,8 @@ pub(super) async fn write_rows<S: Storage>(
 /// its second pass reads the already-edited text against the old
 /// columns, and fails when that no longer plans ("error in view v: no
 /// such column: z"), unless every edited name is an unqualified
-/// `"new"`, which
-/// then reads as a string there (the double-quoted-string fallback
-/// hipp's planner does not have). Whether the second pass reads it.
+/// `"new"`, which then reads as a string there. Whether the second
+/// pass need not read it.
 fn reads_twice(sql: &[u8], hits: &[(Option<usize>, usize, Option<usize>)], op: &AlterOp) -> bool {
     match op {
         AlterOp::RenameCol { col, quoted, .. } => !hits.iter().any(|(n, c, q)| {
@@ -1536,11 +1619,13 @@ fn view_edits(
     sql: &[u8],
     from: &[usize],
     hits: &[(Option<usize>, usize, Option<usize>)],
+    strings: AVec<Ed>,
     op: &AlterOp,
 ) -> AVec<Ed> {
-    let mut eds = AVec::new();
+    let mut eds = strings;
     match op {
         AlterOp::Rename { new } => {
+            eds.clear();
             for &o in from.iter().chain(hits.iter().filter_map(|h| h.2.as_ref())) {
                 eds.push(edit_for(sql, o, new.as_slice(), true));
             }
@@ -1593,62 +1678,51 @@ impl<'c, S: Storage> Statement<'c, S> {
         op: &AlterOp,
         bare: bool,
     ) -> Result<Option<AVec<u8>>, S::Error> {
-        // (A virtual table's text, root page 0, names no other table.)
-        Ok(if eq_ci(row.ty.as_slice(), b"table") && row.root != 0 {
-            let own = eq_ci(row.name.as_slice(), tn);
-            Some(self.edit_table(sql, own, tn, op, bare, arena)?)
-        } else if eq_ci(row.ty.as_slice(), b"index") && eq_ci(row.tbl.as_slice(), tn) {
-            Some(edit_index::<S::Error>(
-                #[cfg(feature = "error_text")]
-                row.name.as_slice(),
-                sql,
-                tn,
-                op,
-                bare.then(|| row.name.as_slice()),
-                arena,
-                self.conn.lim(),
-            )?)
-        } else if cfg!(feature = "triggers") && eq_ci(row.ty.as_slice(), b"trigger") {
-            #[cfg(feature = "triggers")]
-            {
-                let (eds, second) = on_err!(self.conn.trace_trigger(arena, sql, tn, op, bare), e => {
-                    let n = Nm(row.name.as_slice());
+        Ok(
+            if let Some(new) = self.conn.edit_own(row, sql, tn, op, bare, arena)? {
+                Some(new)
+            } else if cfg!(feature = "triggers") && eq_ci(row.ty.as_slice(), b"trigger") {
+                #[cfg(feature = "triggers")]
+                {
+                    let (eds, second) = on_err!(self.conn.trace_trigger(arena, sql, tn, op, bare), e => {
+                        let n = Nm(row.name.as_slice());
+                        let notes = &self.conn.env.notes;
+                        notes.within(e, format_args!("error in trigger {n}: "));
+                    })?;
+                    if eds.is_empty() {
+                        None
+                    } else {
+                        let out = apply(sql, eds);
+                        if self.conn.is_temp {
+                            self.conn.read_twice(arena, out.as_slice(), second)?;
+                        }
+                        Some(out)
+                    }
+                }
+                #[cfg(not(feature = "triggers"))]
+                None
+            } else if !bare && eq_ci(row.ty.as_slice(), b"view") {
+                let vn = row.name.as_slice();
+                let (from, hits, strings) = on_err!(self.conn.trace_view(arena, vn, sql, tn), e => {
                     let notes = &self.conn.env.notes;
-                    notes.within(e, format_args!("error in trigger {n}: "));
+                    notes.within(e, format_args!("error in view {}: ", Nm(vn)));
                 })?;
+                let eds = view_edits(sql, from.as_slice(), hits.as_slice(), strings, op);
                 if eds.is_empty() {
                     None
                 } else {
                     let out = apply(sql, eds);
-                    if self.conn.is_temp {
-                        self.conn.read_twice(arena, out.as_slice(), second)?;
+                    let lenient = reads_twice(sql, hits.as_slice(), op);
+                    if self.conn.is_temp && !lenient {
+                        self.conn
+                            .plan_view_text(arena, row.name.as_slice(), out.as_slice())?;
                     }
                     Some(out)
                 }
-            }
-            #[cfg(not(feature = "triggers"))]
-            None
-        } else if !bare && eq_ci(row.ty.as_slice(), b"view") {
-            let vn = row.name.as_slice();
-            let (from, hits) = on_err!(self.conn.trace_view(arena, vn, sql, tn), e => {
-                let notes = &self.conn.env.notes;
-                notes.within(e, format_args!("error in view {}: ", Nm(vn)));
-            })?;
-            let eds = view_edits(sql, from.as_slice(), hits.as_slice(), op);
-            if eds.is_empty() {
-                None
             } else {
-                let out = apply(sql, eds);
-                let lenient = reads_twice(sql, hits.as_slice(), op);
-                if self.conn.is_temp && !lenient {
-                    self.conn
-                        .plan_view_text(arena, row.name.as_slice(), out.as_slice())?;
-                }
-                Some(out)
-            }
-        } else {
-            None
-        })
+                None
+            },
+        )
     }
 
     async fn exec_alter16(&mut self) -> Result<(), S::Error> {
@@ -1843,191 +1917,6 @@ impl<'c, S: Storage> Statement<'c, S> {
         Ok(())
     }
 
-    /// The table's text edited for `op` (`own`: the altered table's
-    /// own text), with the pin's checks.
-    fn edit_table(
-        &self,
-        sql: &[u8],
-        own: bool,
-        tn: &[u8],
-        op: &AlterOp,
-        bare: bool,
-        arena: &Arena,
-    ) -> Result<AVec<u8>, S::Error> {
-        let w = walk_table::<S::Error>(sql, arena, self.conn.lim())?;
-        let mut eds = AVec::new();
-        match op {
-            AlterOp::Rename { new } => {
-                if own {
-                    eds.push(edit_for(sql, w.name, new.as_slice(), true));
-                    for (_, (q, _, c)) in w.exprs.iter() {
-                        if let Some((o, qn)) = q
-                            && eq_ci(qn.as_slice(), tn)
-                        {
-                            if bare {
-                                return Err(stale_ref(
-                                    arena,
-                                    b"table ",
-                                    new.as_slice(),
-                                    qn.as_slice(),
-                                    c.as_slice(),
-                                ));
-                            }
-                            eds.push(edit_for(sql, *o, new.as_slice(), true));
-                        }
-                    }
-                }
-                let refs = !bare || self.conn.prag.foreign_keys;
-                for ((o, p), _) in w.refs.iter().filter(|_| refs) {
-                    if eq_ci(p.as_slice(), tn) {
-                        eds.push(edit_for(sql, *o, new.as_slice(), true));
-                    }
-                }
-            }
-            AlterOp::RenameCol {
-                col,
-                old,
-                new,
-                quoted,
-            } => {
-                let old = old.as_slice();
-                if own {
-                    if let Some((o, _, _)) = w.cols.as_slice().get(*col) {
-                        eds.push(edit_for(sql, *o, new.as_slice(), *quoted));
-                    }
-                    for (o, n) in w.keys.iter().chain(w.fk_local.iter()) {
-                        if eq_ci(n.as_slice(), old) {
-                            eds.push(edit_for(sql, *o, new.as_slice(), *quoted));
-                        }
-                    }
-                    for (_, r) in w.exprs.iter() {
-                        if names_col(r, tn, old) {
-                            eds.push(edit_for(sql, r.1, new.as_slice(), *quoted));
-                        }
-                    }
-                }
-                for ((_, p), cols) in w.refs.iter() {
-                    if eq_ci(p.as_slice(), tn) {
-                        for (o, n) in cols.iter() {
-                            if eq_ci(n.as_slice(), old) {
-                                eds.push(edit_for(sql, *o, new.as_slice(), *quoted));
-                            }
-                        }
-                    }
-                }
-            }
-            #[cfg(feature = "alter_constraints")]
-            AlterOp::Constraint(_) => {}
-            AlterOp::Drop { col, name } => {
-                if !own {
-                    return Ok(copy_vec(sql));
-                }
-                let name = name.as_slice();
-                let Some((_, _, pk_uniq)) = w.cols.as_slice().get(*col) else {
-                    return Err(err(SchemaKind::UnknownColumn));
-                };
-                if *pk_uniq || w.keys.iter().any(|(_, n)| eq_ci(n.as_slice(), name)) {
-                    #[cfg(feature = "error_text")]
-                    self.note_key_drop(arena, tn, *col, name, *pk_uniq);
-                    return Err(err(SchemaKind::CannotDropColumn));
-                }
-                // A column's definition goes up to the next column;
-                // the last column's from the comma before it up to
-                // the comma that opens the table constraints, or the
-                // `)` (the pin's `addColOffset`).
-                let k = w
-                    .col_items
-                    .as_slice()
-                    .get(*col)
-                    .copied()
-                    .unwrap_or(usize::MAX);
-                let last = *col + 1 == w.cols.len();
-                // The comma is a token: one inside a comment or a
-                // quoted name is not it, as on the pin.
-                let items = w.items.as_slice();
-                let commas = w.commas.as_slice();
-                let (at, end) = match (items.get(k), items.get(k + 1)) {
-                    (Some(&a), Some(&b)) if !last => (a, b),
-                    (Some(_), next) => match (commas.get(k), next.map(|_| commas.get(k + 1))) {
-                        (Some(&a), None) => (a, w.close),
-                        (Some(&a), Some(Some(&b))) => (a, b),
-                        _ => return Err(err(SchemaKind::UnknownColumn)),
-                    },
-                    _ => return Err(err(SchemaKind::UnknownColumn)),
-                };
-                let mut out = AVec::new();
-                out.extend_from_slice(&sql[..at]);
-                out.extend_from_slice(&sql[end.min(sql.len())..]);
-                // What remains must not use the column.
-                let nw = walk_table::<S::Error>(out.as_slice(), arena, self.conn.lim())?;
-                let uses = nw.exprs.iter().any(|(_, r)| names_col(r, tn, name))
-                    || nw.fk_local.iter().any(|(_, n)| eq_ci(n.as_slice(), name));
-                if uses {
-                    #[cfg(feature = "error_text")]
-                    {
-                        let t = Nm(tn);
-                        let hit = nw.exprs.iter().find(|(_, r)| names_col(r, tn, name));
-                        let _: Error<()> = match hit {
-                            Some((_, r)) => says!(
-                                arena,
-                                UnknownColumn,
-                                "error in table {t} after drop column: no such column: {}",
-                                ref_text(r)
-                            ),
-                            None => says!(
-                                arena,
-                                UnknownColumn,
-                                "error in table {t} after drop column: \
-                                 unknown column \"{}\" in foreign key definition",
-                                Nm(name)
-                            ),
-                        };
-                    }
-                    return Err(err(SchemaKind::UnknownColumn));
-                }
-                return Ok(out);
-            }
-        }
-        Ok(apply(sql, eds))
-    }
-
-    /// Note the message of dropping `name`, column `col` of `tn` and one
-    /// of its keys': `own` when its definition says so.
-    #[cfg(feature = "error_text")]
-    fn note_key_drop(&self, arena: &Arena, tn: &[u8], col: usize, name: &[u8], own: bool) {
-        let n = Nm(name);
-        let pk = self
-            .conn
-            .catalog
-            .find(&self.conn.catalog_arena, tn)
-            .is_some_and(|t| {
-                t.rowid_alias == Some(col)
-                    || t.auto_sets
-                        .iter()
-                        .any(|s| s.primary_key && s.columns.iter().any(|k| k.col == Some(col)))
-            });
-        let _: Error<()> = if pk {
-            says!(
-                arena,
-                CannotDropColumn,
-                "cannot drop PRIMARY KEY column: \"{n}\""
-            )
-        } else if own {
-            says!(
-                arena,
-                CannotDropColumn,
-                "cannot drop UNIQUE column: \"{n}\""
-            )
-        } else {
-            let t = Nm(tn);
-            says!(
-                arena,
-                CannotDropColumn,
-                "error in table {t} after drop column: no such column: {n}"
-            )
-        };
-    }
-
     /// Rewrite every row of the table rooted at `root` without
     /// stored column `col` (see the module docs).
     async fn drop_rewrite(
@@ -2080,6 +1969,256 @@ impl<'c, S: Storage> Statement<'c, S> {
             btree::btree_replace(&mut self.conn.pager, root, rowid, rec.as_slice()).await?;
         }
         Ok(())
+    }
+}
+
+impl<S: Storage> Connection<S> {
+    /// The text `sql` of `row`, a table or an index of this database,
+    /// edited for `op` on table `tn` (`None`: it is neither; a virtual
+    /// table's text, root page 0, names no other table).
+    fn edit_own(
+        &self,
+        row: &Row,
+        sql: &[u8],
+        tn: &[u8],
+        op: &AlterOp,
+        bare: bool,
+        arena: &Arena,
+    ) -> Result<Option<AVec<u8>>, S::Error> {
+        let ca = &self.catalog_arena;
+        // The strings in double quotes of an expression of the text
+        // (v0.17): RENAME COLUMN and DROP COLUMN write them in single
+        // quotes, in every table's and index's text.
+        let t = self.catalog.find(ca, row.tbl.as_slice());
+        let strings = |refs: &[OwnRef]| {
+            let mut eds = AVec::new();
+            let Some(t) = t.filter(|_| !matches!(op, AlterOp::Rename { .. })) else {
+                return eds;
+            };
+            for (rowid, (q, at, n)) in refs {
+                let n = n.as_slice();
+                if q.is_none()
+                    && sql.get(*at) == Some(&b'"')
+                    && !(*rowid && crate::query::is_rowid_name(n))
+                    && !t.columns.iter().any(|c| eq_ci(handle_bytes(ca, c.name), n))
+                {
+                    eds.push(edit_quoted(sql, *at, n, b'\''));
+                }
+            }
+            eds
+        };
+        // Whether the renamed column is the INTEGER PRIMARY KEY.
+        let key = matches!((op, t), (AlterOp::RenameCol { col, .. }, Some(t))
+            if t.rowid_alias == Some(*col));
+        let own = eq_ci(row.tbl.as_slice(), tn);
+        if eq_ci(row.ty.as_slice(), b"table") && row.root != 0 {
+            self.edit_table(sql, own, key, tn, op, &strings, bare, arena)
+                .map(Some)
+        } else if eq_ci(row.ty.as_slice(), b"index") {
+            edit_index::<S::Error>(
+                #[cfg(feature = "error_text")]
+                row.name.as_slice(),
+                sql,
+                own,
+                key,
+                tn,
+                op,
+                &strings,
+                bare.then(|| row.name.as_slice()),
+                arena,
+                self.lim(),
+            )
+            .map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// The table's text edited for `op` (`own`: the altered table's
+    /// own text), with the pin's checks.
+    #[allow(clippy::too_many_arguments)]
+    fn edit_table(
+        &self,
+        sql: &[u8],
+        own: bool,
+        key: bool,
+        tn: &[u8],
+        op: &AlterOp,
+        strings: &dyn Fn(&[OwnRef]) -> AVec<Ed>,
+        bare: bool,
+        arena: &Arena,
+    ) -> Result<AVec<u8>, S::Error> {
+        let w = walk_table::<S::Error>(sql, arena, self.lim())?;
+        let mut eds = strings(w.exprs.as_slice());
+        match op {
+            AlterOp::Rename { new } => {
+                if own {
+                    eds.push(edit_for(sql, w.name, new.as_slice(), true));
+                    for (_, (q, _, c)) in w.exprs.iter() {
+                        if let Some((o, qn)) = q
+                            && eq_ci(qn.as_slice(), tn)
+                        {
+                            if bare {
+                                return Err(stale_ref(
+                                    arena,
+                                    b"table ",
+                                    new.as_slice(),
+                                    qn.as_slice(),
+                                    c.as_slice(),
+                                ));
+                            }
+                            eds.push(edit_for(sql, *o, new.as_slice(), true));
+                        }
+                    }
+                }
+                let refs = !bare || self.prag.foreign_keys;
+                for ((o, p), _) in w.refs.iter().filter(|_| refs) {
+                    if eq_ci(p.as_slice(), tn) {
+                        eds.push(edit_for(sql, *o, new.as_slice(), true));
+                    }
+                }
+            }
+            AlterOp::RenameCol {
+                col,
+                old,
+                new,
+                quoted,
+            } => {
+                let old = old.as_slice();
+                if own {
+                    if let Some((o, _, _)) = w.cols.as_slice().get(*col) {
+                        eds.push(edit_for(sql, *o, new.as_slice(), *quoted));
+                    }
+                    for (o, n) in w.keys.iter().chain(w.fk_local.iter()) {
+                        if eq_ci(n.as_slice(), old) {
+                            eds.push(edit_for(sql, *o, new.as_slice(), *quoted));
+                        }
+                    }
+                    for r in w.exprs.iter() {
+                        if names_col(r, tn, old, key) {
+                            eds.push(edit_for(sql, r.1.1, new.as_slice(), *quoted));
+                        }
+                    }
+                }
+                for ((_, p), cols) in w.refs.iter() {
+                    if eq_ci(p.as_slice(), tn) {
+                        for (o, n) in cols.iter() {
+                            if eq_ci(n.as_slice(), old) {
+                                eds.push(edit_for(sql, *o, new.as_slice(), *quoted));
+                            }
+                        }
+                    }
+                }
+            }
+            #[cfg(feature = "alter_constraints")]
+            AlterOp::Constraint(_) => {}
+            AlterOp::Drop { col, name } => {
+                if !own {
+                    return Ok(apply(sql, eds));
+                }
+                let name = name.as_slice();
+                let Some((_, _, pk_uniq)) = w.cols.as_slice().get(*col) else {
+                    return Err(err(SchemaKind::UnknownColumn));
+                };
+                if *pk_uniq || w.keys.iter().any(|(_, n)| eq_ci(n.as_slice(), name)) {
+                    #[cfg(feature = "error_text")]
+                    self.note_key_drop(arena, tn, *col, name, *pk_uniq);
+                    return Err(err(SchemaKind::CannotDropColumn));
+                }
+                // A column's definition goes up to the next column;
+                // the last column's from the comma before it up to
+                // the comma that opens the table constraints, or the
+                // `)` (the pin's `addColOffset`).
+                let k = w
+                    .col_items
+                    .as_slice()
+                    .get(*col)
+                    .copied()
+                    .unwrap_or(usize::MAX);
+                let last = *col + 1 == w.cols.len();
+                // The comma is a token: one inside a comment or a
+                // quoted name is not it, as on the pin.
+                let items = w.items.as_slice();
+                let commas = w.commas.as_slice();
+                let (at, end) = match (items.get(k), items.get(k + 1)) {
+                    (Some(&a), Some(&b)) if !last => (a, b),
+                    (Some(_), next) => match (commas.get(k), next.map(|_| commas.get(k + 1))) {
+                        (Some(&a), None) => (a, w.close),
+                        (Some(&a), Some(Some(&b))) => (a, b),
+                        _ => return Err(err(SchemaKind::UnknownColumn)),
+                    },
+                    _ => return Err(err(SchemaKind::UnknownColumn)),
+                };
+                eds.push(Ed {
+                    at,
+                    end,
+                    text: AVec::new(),
+                });
+                let out = apply(sql, eds);
+                // What remains must not use the column.
+                let nw = walk_table::<S::Error>(out.as_slice(), arena, self.lim())?;
+                let uses = nw.exprs.iter().any(|r| names_col(r, tn, name, false))
+                    || nw.fk_local.iter().any(|(_, n)| eq_ci(n.as_slice(), name));
+                if uses {
+                    #[cfg(feature = "error_text")]
+                    {
+                        let t = Nm(tn);
+                        let hit = nw.exprs.iter().find(|r| names_col(r, tn, name, false));
+                        let _: Error<()> = match hit {
+                            Some((_, r)) => says!(
+                                arena,
+                                UnknownColumn,
+                                "error in table {t} after drop column: no such column: {}",
+                                ref_text(r)
+                            ),
+                            None => says!(
+                                arena,
+                                UnknownColumn,
+                                "error in table {t} after drop column: \
+                                 unknown column \"{}\" in foreign key definition",
+                                Nm(name)
+                            ),
+                        };
+                    }
+                    return Err(err(SchemaKind::UnknownColumn));
+                }
+                return Ok(out);
+            }
+        }
+        Ok(apply(sql, eds))
+    }
+
+    /// Note the message of dropping `name`, column `col` of `tn` and one
+    /// of its keys': `own` when its definition says so.
+    #[cfg(feature = "error_text")]
+    fn note_key_drop(&self, arena: &Arena, tn: &[u8], col: usize, name: &[u8], own: bool) {
+        let n = Nm(name);
+        let pk = self.catalog.find(&self.catalog_arena, tn).is_some_and(|t| {
+            t.rowid_alias == Some(col)
+                || t.auto_sets
+                    .iter()
+                    .any(|s| s.primary_key && s.columns.iter().any(|k| k.col == Some(col)))
+        });
+        let _: Error<()> = if pk {
+            says!(
+                arena,
+                CannotDropColumn,
+                "cannot drop PRIMARY KEY column: \"{n}\""
+            )
+        } else if own {
+            says!(
+                arena,
+                CannotDropColumn,
+                "cannot drop UNIQUE column: \"{n}\""
+            )
+        } else {
+            let t = Nm(tn);
+            says!(
+                arena,
+                CannotDropColumn,
+                "error in table {t} after drop column: no such column: {n}"
+            )
+        };
     }
 }
 
@@ -2153,21 +2292,56 @@ fn stale_ref<E>(arena: &Arena, what: &[u8], name: &[u8], table: &[u8], col: &[u8
 }
 
 /// An index's text edited for `op` on its table `tn`.
+///
+/// `key`: the renamed column is its INTEGER PRIMARY KEY.
+#[allow(clippy::too_many_arguments)]
 fn edit_index<E>(
     #[cfg(feature = "error_text")] iname: &[u8],
     sql: &[u8],
+    own: bool,
+    key: bool,
     tn: &[u8],
     op: &AlterOp,
+    strings: &dyn Fn(&[OwnRef]) -> AVec<Ed>,
     bare: Option<&[u8]>,
     arena: &Arena,
     lim: Limits,
 ) -> Result<AVec<u8>, E> {
-    let ((to, _), refs) = walk_index::<E>(sql, arena, lim)?;
-    let mut eds = AVec::new();
+    let w = walk_index::<E>(sql, arena, lim)?;
+    let ((to, _), refs) = (w.table, w.refs);
+    let mut eds = strings(refs.as_slice());
+    // A key item that is one string is then a column's name to the pin,
+    // and no column has it.
+    // (Without `expr_index` a key item can be nothing else.)
+    #[cfg(feature = "expr_index")]
+    let lost = eds.iter().find(|e| w.lone.iter().any(|i| *i == e.at));
+    #[cfg(not(feature = "expr_index"))]
+    let lost = eds.as_slice().first();
+    if let Some(_e) = lost {
+        #[cfg(feature = "error_text")]
+        if let Some((_, r)) = refs.iter().find(|(_, r)| r.1 == _e.at) {
+            let when = match op {
+                AlterOp::Drop { .. } => " after drop column",
+                _ if own => "",
+                _ => " after rename",
+            };
+            let _: Error<()> = says!(
+                arena,
+                UnknownColumn,
+                "error in index {}{when}: no such column: {}",
+                Nm(iname),
+                ref_text(r)
+            );
+        }
+        return Err(err(SchemaKind::UnknownColumn));
+    }
+    if !own {
+        return Ok(apply(sql, eds));
+    }
     match op {
         AlterOp::Rename { new } => {
             eds.push(edit_for(sql, to, new.as_slice(), true));
-            for (q, _, c) in refs.iter() {
+            for (_, (q, _, c)) in refs.iter() {
                 if let Some((o, qn)) = q
                     && eq_ci(qn.as_slice(), tn)
                 {
@@ -2188,25 +2362,26 @@ fn edit_index<E>(
             old, new, quoted, ..
         } => {
             for r in refs.iter() {
-                if names_col(r, tn, old.as_slice()) {
-                    eds.push(edit_for(sql, r.1, new.as_slice(), *quoted));
+                if names_col(r, tn, old.as_slice(), key) {
+                    eds.push(edit_for(sql, r.1.1, new.as_slice(), *quoted));
                 }
             }
         }
         #[cfg(feature = "alter_constraints")]
         AlterOp::Constraint(_) => {}
         AlterOp::Drop { name, .. } => {
-            if refs.iter().any(|r| names_col(r, tn, name.as_slice())) {
+            if let Some(_r) = refs
+                .iter()
+                .find(|r| names_col(r, tn, name.as_slice(), false))
+            {
                 #[cfg(feature = "error_text")]
-                if let Some(r) = refs.iter().find(|r| names_col(r, tn, name.as_slice())) {
-                    let _: Error<()> = says!(
-                        arena,
-                        UnknownColumn,
-                        "error in index {} after drop column: no such column: {}",
-                        Nm(iname),
-                        ref_text(r)
-                    );
-                }
+                let _: Error<()> = says!(
+                    arena,
+                    UnknownColumn,
+                    "error in index {} after drop column: no such column: {}",
+                    Nm(iname),
+                    ref_text(&_r.1)
+                );
                 return Err(err(SchemaKind::UnknownColumn));
             }
         }

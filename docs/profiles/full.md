@@ -131,6 +131,17 @@ real|1
 Integer overflow becomes REAL, NULL propagates, and comparisons apply
 SQLite's affinity and collation rules (BINARY, NOCASE, RTRIM).
 
+A double-quoted name that matches no column is text, as in SQLite's default
+build:
+
+```text
+sqlite> SELECT "no such column", typeof("no such column")
+no such column|text
+```
+
+So a misspelled `"name"` is no error. Write text with single quotes. Names in
+`[brackets]` or backquotes, and qualified ones (`t."name"`), never become text.
+
 ## Indexes
 
 ```sql
@@ -683,7 +694,9 @@ sqlite> SELECT sql FROM sqlite_schema WHERE name = 'site'
 CREATE TABLE "site" (dept INTEGER, town TEXT)
 ```
 
-The stored `CREATE TABLE` text is rewritten as SQLite rewrites it.
+The stored `CREATE TABLE` text is rewritten as SQLite rewrites it. RENAME
+COLUMN and DROP COLUMN also turn each double-quoted text in the schema into a
+single-quoted one.
 AUTOINCREMENT never reuses a rowid:
 
 ```text

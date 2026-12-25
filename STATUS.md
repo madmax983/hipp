@@ -60,6 +60,71 @@ rewritten `order_sat`), xl +3,592 B.
   automatic UNIQUE indexes, which the pin builds before that is known.
 - Costs of some OR loops, automatic indexes and joins of equal cost.
 
+### Parity: double-quoted text (2026-12-22)
+
+**Built** (`sql`, so full and up; ungated by a leaf because it is how the
+parser's names resolve). The AST keeps whether a column name was
+double-quoted (`Expr::Column.dquoted`), and `query::resolve_col_ref` gives a
+text for an unqualified one that no scope has. RENAME COLUMN and DROP COLUMN
+collect the texts a plan met (`Arena::note_string`) and quote them singly in
+every stored definition, main, attached and TEMP. Oversized hex DEFAULTs of
+ADD COLUMN are in `alter_constraints` (`rules::old_row_default`).
+
+**Pin facts.** In an index key and a generated column `"rowid"` is text, and
+in CHECK and a partial index's WHERE it is the rowid. An index key that is a
+lone text makes RENAME and DROP COLUMN fail, in parentheses or under COLLATE
+too. A lone single-quoted key (`'b'`) names a column. RENAME TO rewrites no
+text. A view is resolved alone first, so only a double-quoted name may reach
+the query around it. A derived table names a text column by the text, a view
+and CREATE TABLE AS by the text with its quotes.
+
+**Found on the way, fixed.** A subquery's `x COLLATE c` column had no name. A
+view inside a correlated subquery could read an outer column by a bare name.
+`"abs"(-1)` did not parse. `rowid` in a CHECK or a partial index was not
+renamed with its INTEGER PRIMARY KEY. A NULL for a NOT NULL ON CONFLICT
+REPLACE column that has no DEFAULT failed only after the later columns, so
+one with ON CONFLICT IGNORE skipped the row without an error; it is an ABORT
+at once, as in the pin (`schema::Column::not_null_action`). Messages: an
+oversized hex literal is quoted wherever it stands, and `UNIQUE("zz")` and
+`ON CONFLICT("zz")` have the pin's. The `should this be a string literal`
+hint is gone, since a build with SQLite's defaults never gives it.
+
+**Evidence.** `tests/double_quoted_v17.rs` and
+`tests/alter_constraints_v17.rs` against the live pin, rows and error
+messages (`tests/common/pair.rs`). Outside the
+repository, 8,000 random queries full of quoted names: 24 differ, each
+through a gap below, and 600 random ALTER scripts: none differ.
+
+**Size.** tiny +0, full +1,148 B, max +2,948 B, xl +3,208 B on main with the
+thirteen follow-up units, which left max 788 B. So the same commit takes
+back 1,280 B in full, 3,188 B in max and 4,884 B in xl, with no answer
+changed:
+
+- `Ast::copy_run` copies only the statements that hold expressions to run; a
+  derived `clone` brought the code that copies all the others.
+- The full-text query and the upsert's clauses are shared (`Rc`), not cloned.
+- FTS5's category table counts pairs of a capital and its small letter
+  (-890 B), and the case-folding runs are stored apart from their lengths. A
+  hash of the answers for every code point is a test (`fts5::tok`).
+- One list of keywords (the reserved ones in small letters) instead of two,
+  and each name once in `PRAGMA function_list`'s table.
+- `Clone` of `WindowDef` and `Tokenizer` written out, and `Subs::set` not
+  inlined: the library and the program each had a copy.
+
+**Honest gaps.** Most are older than this unit.
+- A name that SQLite never resolves because it folds the term away first
+  (`WHERE zz OR 2`, `x AND 0`) is an error here, and the reverse in an
+  unused ORDER BY of a joined subquery.
+- An aggregate over an outer column, in a subquery over a view in DELETE,
+  UPDATE or a trigger, is `Unsupported`.
+- ALTER fails over a view whose GROUP BY names an aggregate or a term out
+  of range; the pin does not look at it.
+- A subquery with a COLLATE column at its top is not flattened, which shows
+  in EXPLAIN QUERY PLAN and in a constant column over no rows.
+- When several unparsed DEFAULTs of one INSERT hold oversized hex
+  literals, the message quotes the first; the pin quotes the last.
+- CREATE TABLE AS names `"text" COLLATE c` differently.
+
 ### Merge: thirteen follow-up units in one (2026-12-25)
 
 PRs #130 and #132 to #143, each by its own merge commit. Their entries below
@@ -1367,8 +1432,6 @@ of its 1.25 MiB. The full and max growth is wrong answers fixed (ADR
   table when the scratch copy cannot plan it.
 - A column of an upsert's DO UPDATE is not followed into foreign key
   actions at prepare; it fails when it runs.
-- (*) DROP COLUMN fails where a TEMP text would read the dropped name in
-  double quotes: the pin takes it for a string (hipp has no such fallback).
 - (*) Older, and not only TEMP: a write whose own (not TEMP) trigger program
   writes a table with a mismatched foreign key fails when the program
   runs; the pin fails it at prepare, even when no row matches.
@@ -2544,9 +2607,8 @@ Honest gaps:
   the planner's own: a shape neither corpus covers may name a column
   differently, and a statement that does not parse names its columns
   `column1`, ... (it fails to prepare anyway).
-- A double-quoted string used as a value (`SELECT "hello"`) would be
-  named `"hello"` by the pin; hipp refuses that statement (no DQS), so
-  there is nothing to name.
+- (Closed 2026-12-22: a double-quoted string is a value, named
+  `"hello"`.)
 
 ### Parity: order_eqp — review fixes (2026-11-22)
 
@@ -13956,8 +14018,7 @@ temp schema): the second pass plans the already-edited view
 against the old columns and fails ("error in view v: no such
 column: z") whenever the view names the column — unless every
 edited name is a bare `"z"`, which the second pass reads as a
-string (DQS). hipp reproduces this rule (`plan_view_text`) without
-having the DQS fallback in general.
+string (DQS). hipp reproduces this rule (`plan_view_text`).
 
 **Review fixes** (each reproduced on the pin, each with a
 regression test):

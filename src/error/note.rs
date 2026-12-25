@@ -521,7 +521,7 @@ impl Notes {
             // (A quoted name is placed at its quote.)
             return n.2.map(
                 |o| match o.checked_sub(1).map(|p| i.sql.as_slice().get(p)) {
-                    Some(Some(b'"' | b'`' | b'[')) => o - 1,
+                    Some(Some(b'"' | b'`' | b'[' | b'\'')) => o - 1,
                     _ => o,
                 },
             );

@@ -153,6 +153,8 @@ pub struct IndexColumnDef {
     /// text, `COLLATE` included (`name` is then empty). A bare
     /// column name, a lone string (the pin's `sqlite3StringToId`)
     /// and either under a `COLLATE` are column items, `None` here.
+    /// A name in double quotes keeps both: it is an expression, a
+    /// string, when the table has no such column (v0.17).
     #[cfg(feature = "expr_index")]
     pub expr: Option<ABytes>,
 }
@@ -211,6 +213,11 @@ pub enum Expr {
         /// database (`main`, `temp`). `None` for one or two parts.
         #[cfg(feature = "sql")]
         schema: Option<ABytes>,
+        /// A lone name in double quotes (v0.17, `sql`): a string when no
+        /// column has the name, as on the pin (its
+        /// `SQLITE_DBCONFIG_DQS_DML` / `_DDL`, on by default).
+        #[cfg(feature = "sql")]
+        dquoted: bool,
     },
     Binary(BinOp, Box<Expr>, Box<Expr>),
     /// Unary minus.
@@ -264,8 +271,11 @@ pub enum Expr {
     /// comes from code generation, so a CREATE TABLE holding one
     /// in a DEFAULT / CHECK / generated column is accepted and
     /// only the statement that evaluates it fails.
+    ///
+    /// Then what the message quotes (`error_text`): the literal, and
+    /// whether a `-` before it belongs to it.
     #[cfg(feature = "query")]
-    HexTooBig(usize),
+    HexTooBig(usize, #[cfg(feature = "error_text")] (ABytes, bool)),
     /// `expr COLLATE name` (v0.16, `sql`): the operand with an
     /// explicit collating sequence, which wins every comparison
     /// it takes part in (the pin's `EP_Collate` rules).
@@ -344,11 +354,15 @@ impl Clone for Expr {
                 name,
                 #[cfg(feature = "sql")]
                 schema,
+                #[cfg(feature = "sql")]
+                dquoted,
             } => Self::Column {
                 table: table.clone(),
                 name: name.clone(),
                 #[cfg(feature = "sql")]
                 schema: schema.clone(),
+                #[cfg(feature = "sql")]
+                dquoted: *dquoted,
             },
             Self::Binary(a, b, c) => Self::Binary(a.clone(), b.clone(), c.clone()),
             Self::Neg(a) => Self::Neg(a.clone()),
@@ -386,8 +400,10 @@ impl Clone for Expr {
                 clause: clause.clone(),
             },
             Self::Cast(a, b) => Self::Cast(a.clone(), b.clone()),
-            #[cfg(feature = "query")]
+            #[cfg(all(feature = "query", not(feature = "error_text")))]
             Self::HexTooBig(a) => Self::HexTooBig(a.clone()),
+            #[cfg(feature = "error_text")]
+            Self::HexTooBig(a, b) => Self::HexTooBig(a.clone(), b.clone()),
             #[cfg(feature = "sql")]
             Self::Collate(a, b, c) => Self::Collate(a.clone(), b.clone(), c.clone()),
             #[cfg(feature = "params")]
@@ -564,7 +580,7 @@ pub enum Over {
 /// `sqlite3WindowChain`); an `OVER (base ...)`'s base is resolved
 /// by the planner against the select's `WINDOW` list.
 #[cfg(feature = "window")]
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct WindowDef {
     /// The base window named first inside the parentheses.
     pub base: Option<ABytes>,
@@ -574,6 +590,19 @@ pub struct WindowDef {
     /// implicit `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT
     /// ROW`, which a derived window may still override).
     pub frame: Option<Frame>,
+}
+
+/// Written out as `Expr`'s is.
+#[cfg(feature = "window")]
+impl Clone for WindowDef {
+    fn clone(&self) -> Self {
+        Self {
+            base: self.base,
+            partition: self.partition.clone(),
+            order_by: self.order_by.clone(),
+            frame: self.frame.clone(),
+        }
+    }
 }
 
 /// Inherit a window definition's base (v0.16, `window`; the pin's
@@ -1585,4 +1614,126 @@ pub enum Ast {
         name: ABytes,
         if_exists: bool,
     },
+}
+
+#[cfg(any(feature = "sql", feature = "params"))]
+impl Ast {
+    /// A copy of a statement that holds expressions to run, for a walk
+    /// that changes it (`None`: another statement). `clone` would do, but
+    /// it brings the code that copies every other statement (v0.17 size
+    /// pass).
+    pub fn copy_run(&self) -> Option<Ast> {
+        Some(match self {
+            Self::Select(s) => Self::Select(s.clone()),
+            Self::Insert {
+                table,
+                columns,
+                rows,
+                select,
+                conflict,
+                upsert,
+                returning,
+            } => Self::Insert {
+                table: *table,
+                columns: columns.clone(),
+                rows: rows.clone(),
+                select: select.clone(),
+                conflict: *conflict,
+                upsert: upsert.clone(),
+                returning: returning.clone(),
+            },
+            Self::Update {
+                table,
+                alias,
+                conflict,
+                assignments,
+                from,
+                filter,
+                returning,
+                #[cfg(feature = "sql")]
+                indexed,
+            } => Self::Update {
+                table: *table,
+                alias: *alias,
+                conflict: *conflict,
+                assignments: assignments.clone(),
+                from: from.clone(),
+                filter: filter.clone(),
+                returning: returning.clone(),
+                #[cfg(feature = "sql")]
+                indexed: *indexed,
+            },
+            Self::Delete {
+                table,
+                #[cfg(feature = "sql")]
+                alias,
+                filter,
+                returning,
+                #[cfg(feature = "sql")]
+                indexed,
+            } => Self::Delete {
+                table: *table,
+                #[cfg(feature = "sql")]
+                alias: *alias,
+                filter: filter.clone(),
+                returning: returning.clone(),
+                #[cfg(feature = "sql")]
+                indexed: *indexed,
+            },
+            #[cfg(feature = "sql")]
+            Self::With { with, body } => Self::With {
+                with: with.clone(),
+                body: Box::new(body.copy_run()?),
+            },
+            // (Its columns and constraints are the SELECT's: none here.)
+            #[cfg(feature = "sql")]
+            Self::CreateTable {
+                name,
+                if_not_exists,
+                as_select: Some(select),
+                ..
+            } => Self::CreateTable {
+                name: *name,
+                if_not_exists: *if_not_exists,
+                columns: AVec::new(),
+                pk_columns: AVec::new(),
+                constraint_sets: AVec::new(),
+                checks: AVec::new(),
+                strict: false,
+                #[cfg(feature = "without_rowid")]
+                without_rowid: false,
+                as_select: Some(select.clone()),
+                fkeys: AVec::new(),
+            },
+            #[cfg(feature = "sql")]
+            Self::Vacuum { schema, into } => Self::Vacuum {
+                schema: *schema,
+                into: into.clone(),
+            },
+            #[cfg(feature = "attach")]
+            Self::Attach { file, name, key } => Self::Attach {
+                file: file.clone(),
+                name: name.clone(),
+                key: key.clone(),
+            },
+            #[cfg(feature = "attach")]
+            Self::Detach { name } => Self::Detach { name: name.clone() },
+            // (A `?` among its arguments is text.)
+            #[cfg(feature = "vtab")]
+            Self::CreateVirtual {
+                name,
+                if_not_exists,
+                module,
+                args,
+                text,
+            } => Self::CreateVirtual {
+                name: *name,
+                if_not_exists: *if_not_exists,
+                module: *module,
+                args: args.clone(),
+                text: *text,
+            },
+            _ => return None,
+        })
+    }
 }

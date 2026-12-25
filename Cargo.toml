@@ -445,7 +445,8 @@ functions = ["sql"]
 # `ALTER [COLUMN] c SET NOT NULL` / `DROP NOT NULL`, `ADD [CONSTRAINT n]
 # CHECK (...)` and `DROP CONSTRAINT n`. Each checks the rows and edits
 # the stored CREATE TABLE text as the pin does (`session::alter::cons`).
-# Without it they are syntax errors.
+# Without it they are syntax errors. Also ADD COLUMN with a hex DEFAULT of
+# more than 64 bits, refused without it ("non-constant default").
 alter_constraints = ["sql"]
 # Virtual tables in the TEMP database and in attached ones (ADR 0004:
 # past `max`, in `xl`) -- `CREATE VIRTUAL TABLE temp.t` / `aux.t` of

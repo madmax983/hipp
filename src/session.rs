@@ -869,7 +869,7 @@ enum Plan {
         ipk_act: ConflictAction,
         /// The planned upsert clause (v0.7).
         #[cfg(feature = "sql")]
-        upsert: Option<UpsertPlan>,
+        upsert: Option<alloc::rc::Rc<UpsertPlan>>,
         /// `RETURNING` expressions resolved against the target
         /// table (v0.7); empty when the clause is absent.
         #[cfg(feature = "sql")]
@@ -1494,7 +1494,7 @@ type QueryCompoundParts = (
 /// `excluded`), so bare column names bind the original row —
 /// SQLite's rule — and `excluded.<col>` reaches the proposal.
 #[cfg(feature = "sql")]
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct UpsertPlan {
     /// Arbitration target as resolved column targets: `None`
     /// arbitrates any uniqueness conflict; `Some(cols)` only a
@@ -1518,7 +1518,7 @@ struct UpsertPlan {
     filter: Option<RExpr>,
     /// The next clause of a chained upsert (v0.17, #45), in
     /// statement order.
-    next: Option<Box<UpsertPlan>>,
+    next: Option<alloc::rc::Rc<UpsertPlan>>,
 }
 
 #[cfg(feature = "sql")]
@@ -2982,8 +2982,10 @@ impl<S: Storage> Connection<S> {
                 for cd in columns.iter() {
                     #[cfg(feature = "expr_index")]
                     {
-                        texts.push(cd.expr.map(|h| handle_bytes(arena, h)));
-                        if cd.expr.is_some() {
+                        let expr = cd.is_expr(&self.catalog_arena, t, arena);
+                        let text = cd.expr.filter(|_| expr);
+                        texts.push(text.map(|h| handle_bytes(arena, h)));
+                        if expr {
                             cols.push(IdxColPlan {
                                 col: None,
                                 desc: cd.desc,
@@ -3222,7 +3224,7 @@ impl<S: Storage> Connection<S> {
                 let mut clock = crate::rules::Clock::new(self.cfg.clock);
                 for (i, c) in t.columns.iter().enumerate() {
                     #[cfg(feature = "sql")]
-                    let nn_act = stmt.over(c.nn_conflict);
+                    let nn_act = c.not_null_action(stmt);
                     #[cfg(all(feature = "query", not(feature = "sql")))]
                     let nn_act = *conflict;
                     // v0.16: an expression DEFAULT the catalog
@@ -3449,12 +3451,12 @@ impl<S: Storage> Connection<S> {
                                 }
                             )?);
                         }
-                        let mut head: Option<Box<UpsertPlan>> = None;
+                        let mut head: Option<alloc::rc::Rc<UpsertPlan>> = None;
                         while let Some(mut p) = plans.pop() {
                             p.next = head;
-                            head = Some(Box::new(p));
+                            head = Some(alloc::rc::Rc::new(p));
                         }
-                        head.map(|b| *b)
+                        head
                     }
                     None => None,
                 };
@@ -3602,19 +3604,9 @@ impl<S: Storage> Connection<S> {
                 let new_default = match column.default_expr {
                     Some(h) if !column.generated => {
                         let dt = handle_bytes(arena, h);
-                        if crate::rules::alter_default_ok::<S::Error>(dt, arena, self.lim())? {
-                            crate::rules::eval_default::<S::Error>(
-                                dt,
-                                arena,
-                                self.lim(),
-                                &mut crate::rules::Clock::new(None),
-                                Some(&self.env),
-                            )?
-                            .0
-                        } else {
-                            refuse = true;
-                            OwnedValue::Null
-                        }
+                        let v = crate::rules::old_row_default::<S::Error>(dt, arena, self.lim())?;
+                        refuse |= v.is_none();
+                        v.unwrap_or(OwnedValue::Null)
                     }
                     _ => literal_owned(arena, column.default),
                 };
@@ -4212,13 +4204,18 @@ impl<S: Storage> Connection<S> {
             let item = items.get(i);
             // The pin's `sqlite3ColumnsFromExprList` over the
             // resolved list: an unaliased column reference (COLLATE
-            // skipped; parentheses are no node, unary `+` is) takes
+            // and likely() skipped; parentheses are no node, unary `+`
+            // is) takes
             // its table's own column name — `A` and `s.A` name the
             // column `a` —, a rowid reference `rowid` or the
             // rowid-alias column's name.
             let mut bare = item;
-            while let Some(RExpr::Collate(x, ..)) = bare {
-                bare = Some(&**x);
+            loop {
+                bare = match bare {
+                    Some(RExpr::Collate(x, ..)) => Some(&**x),
+                    Some(RExpr::Scalar(crate::query::ScalarFn::Likely, l)) => l.as_slice().first(),
+                    _ => break,
+                };
             }
             if !result_named.get(i).copied().unwrap_or(true) {
                 match bare {
@@ -4242,6 +4239,13 @@ impl<S: Storage> Connection<S> {
                             }
                             at = at.saturating_add(sp.ncols);
                         }
+                    }
+                    // A name in double quotes that was a string
+                    // (v0.17): the item as written.
+                    Some(RExpr::Literal(OwnedValue::Text(t)))
+                        if t.as_slice() == name.as_slice() =>
+                    {
+                        name = alter::quoted(t.as_slice());
                     }
                     _ => {}
                 }
@@ -5248,7 +5252,14 @@ impl<S: Storage> Connection<S> {
         } else {
             let mut cols = AVec::new();
             #[cfg(feature = "expr_index")]
-            let exprs = upsert.target_exprs.iter().any(|x| x.is_some());
+            let exprs = upsert.target_exprs.iter().any(|x| match x {
+                None => false,
+                // A name in double quotes that is a column's.
+                Some(Expr::Column {
+                    table: None, name, ..
+                }) => self.target_of(t, handle_bytes(arena, *name)).is_none(),
+                Some(_) => true,
+            });
             #[cfg(not(feature = "expr_index"))]
             let exprs = false;
             for n in upsert.target.iter() {
@@ -5625,7 +5636,7 @@ impl<S: Storage> Connection<S> {
         let mut clock = crate::rules::Clock::new(self.cfg.clock);
         for c in t.columns.iter() {
             #[cfg(feature = "sql")]
-            let nn_act = stmt.over(c.nn_conflict);
+            let nn_act = c.not_null_action(stmt);
             #[cfg(not(feature = "sql"))]
             let nn_act = conflict;
             // v0.16: an unfolded expression DEFAULT matters to an
@@ -6099,6 +6110,11 @@ impl<S: Storage> Connection<S> {
         if plain && select_is_simple(stmt) {
             match self.plan_legacy_select(stmt, arena) {
                 Ok(p) => return Ok(p),
+                // The general planner has every error, and a name in
+                // double quotes that is no column's is its string (v0.17).
+                #[cfg(feature = "sql")]
+                Err(_) => {}
+                #[cfg(not(feature = "sql"))]
                 Err(e) => {
                     if !matches!(e, Error::Unsupported) {
                         return Err(e);
@@ -6138,23 +6154,16 @@ impl<S: Storage> Connection<S> {
         }
         let t = match self.catalog.find(&self.catalog_arena, tname) {
             Some(t) => t.usable()?,
-            // v0.16: `sqlite_schema` and the table-valued pragma
-            // functions read through the general planner.
+            // `sqlite_schema`, a table-valued pragma function, a view or
+            // no source at all: the general planner's.
             #[cfg(feature = "sql")]
-            None if crate::schema::Catalog::is_schema_name(tname)
-                || tname.get(..7).is_some_and(|p| eq_ci(p, b"pragma_"))
-                || tname.get(..11).is_some_and(|p| eq_ci(p, b"sqlite_temp")) =>
-            {
-                return Err(Error::Unsupported);
-            }
+            None => return Err(Error::Unsupported),
+            #[cfg(not(feature = "sql"))]
             None => {
                 if self.catalog.find_view(&self.catalog_arena, tname).is_some() {
                     // Views are inert in v0.4 (SPEC §2).
                     return Err(Error::Unsupported);
                 }
-                #[cfg(feature = "sql")]
-                return Err(self.no_such_from(arena, &stmt.from.as_slice()[0]));
-                #[cfg(not(feature = "sql"))]
                 return Err(Error::Schema {
                     kind: SchemaKind::UnknownTable,
                 });
@@ -6192,7 +6201,7 @@ impl<S: Storage> Connection<S> {
             None => Access::FullScan,
             Some((colname, lit)) => {
                 let nb = handle_bytes(arena, colname);
-                match self.resolve_target(arena, t, nb, true)? {
+                match self.legacy_target(arena, t, nb)? {
                     Target::Rowid => literal_rowid(arena, lit),
                     Target::Col(i) if Some(i) == t.rowid_alias => literal_rowid(arena, lit),
                     // v0.16 (`expr_index`): the general planner
@@ -6233,7 +6242,7 @@ impl<S: Storage> Connection<S> {
                     return Err(Error::Unsupported);
                 };
                 let nb = handle_bytes(arena, *name);
-                match self.resolve_target(arena, t, nb, true)? {
+                match self.legacy_target(arena, t, nb)? {
                     Target::Col(i) => {
                         out.push(i);
                         aff.push(t.columns.as_slice()[i].affinity);
@@ -7686,6 +7695,13 @@ impl<S: Storage> Connection<S> {
         };
         #[cfg(not(feature = "sql"))]
         let dplan = self.plan_subquery(d, arena, derived_scope)?;
+        // The pin first plans a view by itself, for its columns: a name
+        // that only its reader has fails there (v0.17; a name in double
+        // quotes is a string there, and the reader's column here).
+        #[cfg(feature = "sql")]
+        if !dplan.uncorrelated && s.cte.as_ref().is_some_and(|c| c.view) {
+            self.plan_subquery(d, arena, &[])?;
+        }
         let w = dplan.width();
         let mut cols = AVec::new();
         let mut affs = AVec::new();
@@ -8354,6 +8370,34 @@ impl<S: Storage> Connection<S> {
         Some(Access::Index { root, desc, probe })
     }
 
+    /// What `name` is of table `t`.
+    #[cfg(feature = "sql")]
+    fn target_of(&self, t: &crate::schema::TableDef, name: &[u8]) -> Option<Target> {
+        for (i, c) in t.columns.iter().enumerate() {
+            if eq_ci(handle_bytes(&self.catalog_arena, c.name), name) {
+                return Some(Target::Col(i));
+            }
+        }
+        (t.has_rowid() && crate::query::is_rowid_name(name)).then_some(Target::Rowid)
+    }
+
+    /// `resolve_target` for `plan_legacy_select`, whose errors only
+    /// send the statement to the general planner (`sql`).
+    fn legacy_target(
+        &self,
+        arena: &Arena,
+        t: &crate::schema::TableDef,
+        name: &[u8],
+    ) -> Result<Target, S::Error> {
+        #[cfg(feature = "sql")]
+        {
+            let _ = arena;
+            self.target_of(t, name).ok_or(Error::Unsupported)
+        }
+        #[cfg(not(feature = "sql"))]
+        self.resolve_target(arena, t, name, true)
+    }
+
     fn resolve_target(
         &self,
         arena: &Arena,
@@ -8361,11 +8405,17 @@ impl<S: Storage> Connection<S> {
         name: &[u8],
         placed: bool,
     ) -> Result<Target, S::Error> {
+        #[cfg(feature = "sql")]
+        if let Some(x) = self.target_of(t, name) {
+            return Ok(x);
+        }
+        #[cfg(not(feature = "sql"))]
         for (i, c) in t.columns.iter().enumerate() {
             if eq_ci(handle_bytes(&self.catalog_arena, c.name), name) {
                 return Ok(Target::Col(i));
             }
         }
+        #[cfg(not(feature = "sql"))]
         if t.has_rowid()
             && (eq_ci(name, b"rowid") || eq_ci(name, b"oid") || eq_ci(name, b"_rowid_"))
         {
@@ -8373,16 +8423,6 @@ impl<S: Storage> Connection<S> {
         }
         // (The pin places a column it resolves as an expression, not
         // an UPDATE target or an INSERT column list: `placed`.)
-        #[cfg(feature = "error_text")]
-        if placed && arena.quoted_name(name) {
-            return Err(says!(
-                @at name;
-                arena,
-                UnknownColumn,
-                "no such column: \"{}\" - should this be a string literal in single-quotes?",
-                Nm(name)
-            ));
-        }
         #[cfg(feature = "sql")]
         if placed {
             return Err(crate::error::named_err!(
@@ -19048,6 +19088,16 @@ fn item_name(
     alias: &Option<crate::arena::ABytes>,
     text: &crate::arena::ABytes,
 ) -> AVec<u8> {
+    // (Under a COLLATE too, `sqlite3ColumnsFromExprList`, v0.17: `SELECT
+    // x FROM (SELECT x COLLATE nocase FROM t)` had no column x.)
+    #[cfg(feature = "sql")]
+    let e = {
+        let mut e = e;
+        while let Expr::Collate(x, ..) = e {
+            e = x;
+        }
+        e
+    };
     let h = match (alias, e) {
         (Some(a), _) => *a,
         (None, Expr::Column { name, .. }) => *name,

@@ -87,7 +87,6 @@ impl Subs {
     }
 
     /// Record whether column `i`'s value has it.
-    #[inline]
     pub fn set(&mut self, i: usize, on: bool) {
         #[cfg(feature = "json")]
         if self.has(i) != on {
@@ -2972,7 +2971,11 @@ fn resolve_node<E>(
     Ok(match expr {
         Expr::Literal(Literal::Bool(b)) => resolve_truth::<E>(*b, cur, enclosing)?,
         Expr::Literal(l) => RExpr::Literal(literal_value(arena, *l)),
-        Expr::HexTooBig(offset) => {
+        Expr::HexTooBig(offset, ..) => {
+            #[cfg(feature = "error_text")]
+            if let Expr::HexTooBig(_, (text, neg)) = expr {
+                note_big_hex(arena, *text, *neg);
+            }
             return Err(Error::Parse {
                 offset: *offset,
                 kind: crate::error::ParseKind::HexLiteralTooBig,
@@ -2988,6 +2991,7 @@ fn resolve_node<E>(
             table,
             name,
             schema,
+            dquoted,
         } => {
             let db = match schema {
                 None => 0,
@@ -3009,7 +3013,7 @@ fn resolve_node<E>(
                 }
                 _ => db,
             };
-            resolve_col_ref::<E>(*table, *name, arena, cur, enclosing, db)?
+            resolve_col_ref::<E>(*table, *name, arena, cur, enclosing, db, *dquoted)?
         }
         #[cfg(not(feature = "sql"))]
         Expr::Column { table, name } => resolve_col_ref::<E>(*table, *name, arena, cur, enclosing)?,
@@ -3033,13 +3037,14 @@ fn resolve_node<E>(
             let e = resolve_node::<E>(r, arena, cur, enclosing, &mut *planner)?;
             binary_or_truth(*op, l, e, r)
         }
-        Expr::Neg(e) => RExpr::Neg(Box::new(resolve_node::<E>(
-            e,
-            arena,
-            cur,
-            enclosing,
-            &mut *planner,
-        )?)),
+        Expr::Neg(e) => {
+            let r = resolve_node::<E>(e, arena, cur, enclosing, &mut *planner);
+            #[cfg(feature = "error_text")]
+            if let Expr::HexTooBig(_, (text, false)) = &**e {
+                note_big_hex(arena, *text, true);
+            }
+            RExpr::Neg(Box::new(r?))
+        }
         Expr::Pos(e) => RExpr::Pos(Box::new(resolve_node::<E>(
             e,
             arena,
@@ -3105,6 +3110,7 @@ fn resolve_col_ref<E>(
     cur: &ScopeGroup,
     enclosing: &[ScopeGroup],
     #[cfg(feature = "sql")] db: u8,
+    #[cfg(feature = "sql")] dquoted: bool,
 ) -> Result<RExpr, E> {
     let r = resolve_column::<E>(
         cur,
@@ -3114,6 +3120,21 @@ fn resolve_col_ref<E>(
         #[cfg(feature = "sql")]
         db,
     );
+    // A double-quoted name that is no column's is a string (v0.17).
+    #[cfg(feature = "sql")]
+    if dquoted
+        && matches!(
+            r,
+            Err(Error::Schema {
+                kind: SchemaKind::UnknownColumn
+            })
+        )
+    {
+        arena.note_string(name);
+        let mut v = AVec::new();
+        v.extend_from_slice(handle_bytes(arena, name));
+        return Ok(RExpr::Literal(OwnedValue::Text(v)));
+    }
     // The pin's message names the column as written (v0.17, #54).
     #[cfg(feature = "sql")]
     if let Err(Error::Schema {
@@ -3225,7 +3246,7 @@ fn note_col_ref<E>(
     name: crate::arena::ABytes,
     arena: &Arena,
 ) -> Option<Error<E>> {
-    use crate::error::{Key, Nm, says};
+    use crate::error::{Key, Nm};
     let col = handle_bytes(arena, name);
     let what = if k == SchemaKind::UnknownColumn {
         "no such column"
@@ -3247,15 +3268,28 @@ fn note_col_ref<E>(
         );
         return Some(e);
     }
-    (k == SchemaKind::UnknownColumn && arena.quoted(name)).then(|| {
-        says!(
-            @at col;
-            arena,
-            UnknownColumn,
-            "no such column: \"{}\" - should this be a string literal in single-quotes?",
-            Nm(col)
-        )
-    })
+    None
+}
+
+/// Note the pin's message for a hex literal of more than 64 bits, which
+/// quotes it as written but for its `_` separators.
+#[cfg(feature = "error_text")]
+#[inline(never)]
+fn note_big_hex(arena: &Arena, text: crate::arena::ABytes, neg: bool) {
+    let text = handle_bytes(arena, text);
+    let mut digits = AVec::new();
+    for b in text.iter().filter(|b| **b != b'_') {
+        digits.push(*b);
+    }
+    arena.say(
+        crate::error::Key::parse(crate::error::ParseKind::HexLiteralTooBig),
+        Some(text),
+        format_args!(
+            "hex literal too big: {}{}",
+            if neg { "-" } else { "" },
+            crate::error::Nm(digits.as_slice())
+        ),
+    );
 }
 
 /// The nodes `resolve_scoped` leaves out of its own frame.

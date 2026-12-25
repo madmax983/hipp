@@ -113,6 +113,10 @@ pub struct Arena {
     /// connection's.
     #[cfg(feature = "sql")]
     notes: Option<alloc::rc::Rc<crate::error::Notes>>,
+    /// The double-quoted names that name resolution read as strings
+    /// (v0.17), while ALTER TABLE wants their places.
+    #[cfg(feature = "sql")]
+    strings: Cell<Option<AVec<ABytes>>>,
 }
 
 const ALIGN: usize = 8;
@@ -162,7 +166,25 @@ impl Arena {
             scope,
             #[cfg(feature = "sql")]
             notes: None,
+            #[cfg(feature = "sql")]
+            strings: Cell::new(None),
         }
+    }
+
+    /// `name`, in double quotes, is a string.
+    #[cfg(feature = "sql")]
+    pub(crate) fn note_string(&self, name: ABytes) {
+        if let Some(mut l) = self.strings.take() {
+            l.push(name);
+            self.strings.set(Some(l));
+        }
+    }
+
+    /// The names `note_string` had since the last call. The first
+    /// call starts the log.
+    #[cfg(feature = "sql")]
+    pub(crate) fn take_strings(&self) -> AVec<ABytes> {
+        self.strings.replace(Some(AVec::new())).unwrap_or_default()
     }
 
     /// This arena, recording the names its errors carry in `notes`
@@ -273,12 +295,6 @@ impl Arena {
         at.is_some_and(|at| {
             at > 0 && self.slice_at((h.pos as usize).wrapping_sub(1), 1) == Some(b"\"")
         })
-    }
-
-    /// `quoted`, for a name's bytes.
-    #[cfg(feature = "error_text")]
-    pub(crate) fn quoted_name(&self, n: &[u8]) -> bool {
-        self.handle_of(n).is_some_and(|h| self.quoted(h))
     }
 
     /// Name `h` as the text being prepared spells it: with its quotes.

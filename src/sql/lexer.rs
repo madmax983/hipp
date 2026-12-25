@@ -223,6 +223,11 @@ pub fn token_end(sql: &[u8], t: &Token) -> usize {
         }
         _ => {}
     }
+    quoted_end(sql, i)
+}
+
+/// One past the closing quote of what the byte at `i` opens.
+pub fn quoted_end(sql: &[u8], mut i: usize) -> usize {
     let close = match sql.get(i) {
         Some(b'[') => b']',
         Some(&q) => q,

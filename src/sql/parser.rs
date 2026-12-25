@@ -418,7 +418,7 @@ fn mark_ctx(e: &mut Expr, h: usize) {
     todo.push(e);
     while let Some(x) = todo.pop() {
         match x {
-            Expr::Literal(_) | Expr::Column { .. } | Expr::HexTooBig(_) => {}
+            Expr::Literal(_) | Expr::Column { .. } | Expr::HexTooBig(..) => {}
             #[cfg(feature = "params")]
             Expr::Param(..) => {}
             #[cfg(any(feature = "triggers", feature = "foreign_keys", feature = "planner"))]
@@ -1842,9 +1842,7 @@ impl<'a> Parser<'a> {
             let e = p.item::<E>(held)?;
             Ok(match e {
                 Expr::Column {
-                    table: None,
-                    name,
-                    schema: None,
+                    table: None, name, ..
                 } => Expr::Literal(Literal::Text(name)),
                 e => e,
             })
@@ -2129,16 +2127,20 @@ impl<'a> Parser<'a> {
                 Expr::Collate(x, c, _) => (x.as_ref(), Some(*c)),
                 x => (x, None),
             };
-            let col = match inner {
+            // (A name in double quotes may be a string: it has both.)
+            let (col, both) = match inner {
                 Expr::Column {
-                    table: None, name, ..
-                } => Some(*name),
-                Expr::Literal(Literal::Text(h)) => Some(*h),
-                _ => None,
+                    table: None,
+                    name,
+                    dquoted,
+                    ..
+                } => (Some(*name), *dquoted),
+                Expr::Literal(Literal::Text(h)) => (Some(*h), false),
+                _ => (None, false),
             };
             let expr = match col {
-                Some(_) => None,
-                None => Some(self.rule_text(trim(self.span(at, end)))?),
+                Some(_) if !both => None,
+                _ => Some(self.rule_text(trim(self.span(at, end)))?),
             };
             let desc = if self.eat_kw(b"DESC") {
                 true
@@ -3148,11 +3150,15 @@ impl<'a> Parser<'a> {
                     x => (x, None),
                 };
                 match inner {
+                    // (In double quotes it may be a string: it has both.)
                     Expr::Column {
-                        table: None, name, ..
+                        table: None,
+                        name,
+                        dquoted,
+                        ..
                     } => {
                         target.push(name);
-                        target_exprs.push(None);
+                        target_exprs.push(dquoted.then_some(inner));
                     }
                     x => {
                         target.push(ABytes::EMPTY);
@@ -4397,7 +4403,14 @@ impl<'a> Parser<'a> {
             return Some(Expr::Literal(Literal::Integer(i64::MIN)));
         }
         if only(&|k| self.hex_min(k)) && toks.iter().any(|t| matches!(t.tok, Tok::Integer(_))) {
-            return Some(Expr::HexTooBig(self.cur().offset));
+            return Some(Expr::HexTooBig(
+                self.cur().offset,
+                #[cfg(feature = "error_text")]
+                (start..self.pos)
+                    .find(|k| self.hex_min(*k))
+                    .and_then(|k| self.arena.handle_or_copy(self.written(k)).ok())
+                    .map(|h| (h, true))?,
+            ));
         }
         None
     }
@@ -4431,10 +4444,16 @@ impl<'a> Parser<'a> {
         match self.cur().tok {
             Tok::HexTooBig => {
                 let off = self.cur().offset;
+                #[cfg(feature = "error_text")]
+                let text = self.arena.handle_or_copy(self.written(self.pos))?;
                 self.pos += 1;
                 self.need::<E>(1)?;
                 self.set_h::<E>(1, EK_CONST | EK_LIT)?;
-                Ok(Expr::HexTooBig(off))
+                Ok(Expr::HexTooBig(
+                    off,
+                    #[cfg(feature = "error_text")]
+                    (text, false),
+                ))
             }
             Tok::LParen => self.expr_paren::<E>(),
             #[cfg(feature = "params")]
@@ -4498,15 +4517,12 @@ impl<'a> Parser<'a> {
                 {
                     return Err(perr(t.offset, ParseKind::UnexpectedToken));
                 }
-                // Function call: ident followed by '('. (A quoted name
-                // calls a function too, never CAST or RAISE: taken with
-                // `functions`, for the size of the profiles without it.)
-                if (cfg!(feature = "functions") || !quoted)
-                    && matches!(
-                        self.toks.as_slice().get(self.pos + 1).map(|t| t.tok),
-                        Some(Tok::LParen)
-                    )
-                {
+                // Function call: ident followed by '('.
+                // (v0.17: a quoted name too, as the pin's `id LP`.)
+                if matches!(
+                    self.toks.as_slice().get(self.pos + 1).map(|t| t.tok),
+                    Some(Tok::LParen)
+                ) {
                     if !quoted && eq_ci(handle_bytes(self.arena, h), b"CAST") {
                         return self.expr_cast::<E>();
                     }
@@ -4562,6 +4578,7 @@ impl<'a> Parser<'a> {
                             table: Some(h2),
                             name: h3,
                             schema: Some(h),
+                            dquoted: false,
                         });
                     }
                     // `nm DOT nm`: the pin's DOT node over
@@ -4573,11 +4590,15 @@ impl<'a> Parser<'a> {
                         name: h2,
                         #[cfg(feature = "sql")]
                         schema: None,
+                        #[cfg(feature = "sql")]
+                        dquoted: false,
                     });
                 }
                 _ => return Err(perr(self.cur().offset, ParseKind::UnexpectedToken)),
             }
         }
+        #[cfg(feature = "sql")]
+        let at = self.toks.as_slice()[self.pos - 1].offset;
         self.need::<E>(1)?;
         self.set_h::<E>(1, 0)?;
         Ok(Expr::Column {
@@ -4585,6 +4606,8 @@ impl<'a> Parser<'a> {
             name: h,
             #[cfg(feature = "sql")]
             schema: None,
+            #[cfg(feature = "sql")]
+            dquoted: self.sql.get(at) == Some(&b'"'),
         })
     }
 
@@ -6773,6 +6796,11 @@ impl<'a> Parser<'a> {
             if hit("INDEXED") {
                 return !nm;
             }
+            #[cfg(feature = "sql")]
+            {
+                crate::rules::keyword(w).is_some_and(|k| k.bytes().all(|c| c.is_ascii_lowercase()))
+            }
+            #[cfg(not(feature = "sql"))]
             hit(
                 "ADD ALL ALTER AND AS AUTOINCREMENT BETWEEN CASE CHECK COLLATE COMMIT \
 CONSTRAINT CREATE DEFAULT DEFERRABLE DELETE DISTINCT DROP ELSE ESCAPE EXCEPT EXISTS FOREIGN \
@@ -6992,6 +7020,15 @@ UPDATE USING VALUES WHEN WHERE",
                 .iter()
                 .any(|d| eq_ci(handle_bytes(self.arena, d.name), n))
             {
+                // (In double quotes it is a string, an expression.)
+                #[cfg(feature = "error_text")]
+                if self.arena.quoted(c.name) {
+                    return Err(crate::error::says!(
+                        self.arena,
+                        UnknownColumn,
+                        "expressions prohibited in PRIMARY KEY and UNIQUE constraints"
+                    ));
+                }
                 return Err(crate::error::says!(
                     @at n;
                     self.arena,
@@ -8025,7 +8062,7 @@ impl<'a> Parser<'a> {
 #[cfg(feature = "window")]
 fn offset_is_constant(e: &Expr) -> bool {
     match e {
-        Expr::Literal(_) | Expr::HexTooBig(_) => true,
+        Expr::Literal(_) | Expr::HexTooBig(..) => true,
         // A bound parameter counts as a constant there.
         #[cfg(feature = "params")]
         Expr::Param(..) => true,

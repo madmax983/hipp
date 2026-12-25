@@ -33,7 +33,7 @@ pub struct AuxTab {
     /// (ORDER BY rank): for detail=column / none the sorted rows'
     /// phrases are found in the text and checked against the query
     /// again (`sqlite3Fts5ExprCheckPoslists`).
-    pub expr: Option<super::expr::Expr>,
+    pub expr: Option<alloc::rc::Rc<super::expr::Expr>>,
     pub sorted: bool,
 }
 

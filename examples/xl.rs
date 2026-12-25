@@ -713,6 +713,19 @@ async fn alter_constraints(db: &mut Db) {
         &["CREATE TABLE stock (item TEXT NOT NULL, n INT)"],
     )
     .await;
+    // Old rows read an oversized hex DEFAULT as its text.
+    exec(
+        db,
+        "ALTER TABLE stock ADD COLUMN big DEFAULT 0x10000000000000000",
+    )
+    .await;
+    check(
+        db,
+        "SELECT item, big FROM stock",
+        &["pen|0x10000000000000000", "ink|0x10000000000000000"],
+    )
+    .await;
+    fails(db, "INSERT INTO stock (item, n) VALUES ('map', 1)").await;
 }
 
 async fn fts5_options(db: &mut Db) {
