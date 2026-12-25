@@ -389,8 +389,7 @@ impl<S: Storage> Connection<S> {
         link: &Link,
     ) -> Result<(), MemError> {
         let mut reqs = AVec::new();
-        // (What came with its rows is not read there.)
-        for e in t.ext.borrow().iter().filter(|e| e.rows.is_none()) {
+        for e in t.ext.borrow().iter() {
             reqs.push(ExtReq::of(e));
         }
         for f in t.far.as_mut_slice().iter_mut() {

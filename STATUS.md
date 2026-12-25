@@ -32,6 +32,18 @@ below.
   the TEMP database is lent them (`lend_beside`), again after each
   program statement (`lend_again`), and `on_temp` answers its page
   requests. This closes the gap the merge below recorded.
+- *Virtual tables beside them* (`vtab_db`, #136). Fixed where the two met:
+  such a write that also read a virtual table of another database failed
+  with "no such table" when a trigger or a second function ran in between
+  (its rows are read again on main, `far_rows`; what each database's
+  running statement was lent is put aside, `Loan`); an UPDATE or DELETE
+  that reads a dbstat table of its own database asks main for it
+  (refused before); `changes()` and `total_changes()` after writes of
+  full-text tables by TEMP triggers.
+- *A damaged full-text index, in `max` and `xl`:* a commit of
+  two files or more flushed the full-text tables' pending terms after the
+  attached files' journals were done, so an attached FTS3/4 or FTS5 table
+  lost the index entries of that transaction. `commit_all` flushes first.
 - *EXPLAIN QUERY PLAN:* the written `main.` of an UPDATE's or DELETE's
   target (with `error_text`, which can find it), and the table a `count(*)`
   counts, looked up in its own database.
@@ -42,14 +54,20 @@ attached and a TEMP table whose triggers change the tables they read,
 against the live pin. Of 600 generated scripts (three databases, random
 indexes, WITHOUT ROWID tables, one to three TEMP triggers that write any
 of them) none gave other rows than the pin, where 36 of the first 300 did
-before; 13 plans differ, all the join planner's choice.
+before; 13 plans differ, all the join planner's choice. 136 more scripts
+write TEMP, attached and full-text tables that read virtual tables of the
+others, with and without triggers, and the pin checks the integrity of
+every file they leave.
 
-**Size.** tiny +0, full +0, max +24 B, xl +12,416 B.
+**Size.** tiny +0, full +0, max +136 B (652 B left; most of it
+the full-text flush of `commit_all`), xl +15,808 B.
 
 **Honest gaps.**
 - `max` (no `temp_triggers`) still refuses these functions in such writes,
   and shows `UPDATE main.t` as `t`.
-- `DELETE FROM t AS x` is a syntax error in hipp (the pin takes the alias).
+- `changes()` after a COMMIT that follows an UPDATE of a TEMP table with an
+  INSERT trigger, full-text terms pending in another database, is the
+  UPDATE's count; the pin says 1.
 
 ### Merge: thirteen follow-up units in one (2026-12-25)
 

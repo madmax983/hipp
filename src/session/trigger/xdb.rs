@@ -376,6 +376,11 @@ fn names_main_fn(sql: &[u8]) -> bool {
 /// there, which it may read or fire.
 fn reads_main_fn<T: Storage>(c: &Connection<T>, sql: &[u8]) -> bool {
     let ca = &c.catalog_arena;
+    // (A dbstat table of its own reads another database's file.)
+    #[cfg(feature = "vtab_db")]
+    if c.catalog.vtabs.iter().any(super::super::vtab_db::is_dbstat) {
+        return true;
+    }
     names_main_fn(sql)
         || c.catalog
             .views
@@ -385,6 +390,47 @@ fn reads_main_fn<T: Storage>(c: &Connection<T>, sql: &[u8]) -> bool {
             .triggers
             .iter()
             .any(|t| names_main_fn(handle_bytes(ca, t.sql)))
+}
+
+/// What `Connection::aside` put away.
+#[cfg(feature = "vtab")]
+struct Aside {
+    #[cfg(feature = "without_rowid")]
+    kept: (AVec<crate::wr::Handle>, AVec<usize>, usize),
+    #[cfg(feature = "pragma_tables")]
+    place: crate::error::Place,
+    ext: AVec<super::super::attach::ExtTab>,
+    /// What the other databases' running statements were lent.
+    temp: Option<Loan>,
+    att: AVec<Loan>,
+    txn: bool,
+}
+
+/// What a database's running statement was lent (`far::Lent`).
+#[cfg(feature = "vtab")]
+struct Loan {
+    ext: AVec<super::super::attach::ExtTab>,
+    #[cfg(feature = "attach_index")]
+    far: AVec<super::super::far::Far>,
+}
+
+#[cfg(feature = "vtab")]
+impl Loan {
+    fn take<T: Storage>(c: &mut Connection<T>) -> Self {
+        Self {
+            ext: core::mem::take(&mut *c.ext.borrow_mut()),
+            #[cfg(feature = "attach_index")]
+            far: core::mem::take(&mut c.far),
+        }
+    }
+
+    fn give<T: Storage>(self, c: &mut Connection<T>) {
+        *c.ext.borrow_mut() = self.ext;
+        #[cfg(feature = "attach_index")]
+        {
+            c.far = self.far;
+        }
+    }
 }
 
 /// What that statement left on main.
@@ -470,11 +516,46 @@ impl<S: Storage> Drop for TempOut<'_, S> {
 /// Run `run` on the TEMP database's connection, serving the program
 /// statements it posts (see the module docs) and the pages it asks for
 /// through `link`.
-pub(in crate::session) async fn on_temp<S: Storage, R>(
+pub(in crate::session) async fn on_temp<S: Storage, R: 'static>(
     main: &mut Connection<S>,
     link: Link,
     run: impl for<'x> FnOnce(&'x mut Connection<MemStorage>) -> Boxed<'x, R>,
 ) -> Result<(R, Option<Error<S::Error>>), S::Error> {
+    let out = Rc::new(core::cell::Cell::new(None));
+    let to = Rc::clone(&out);
+    let lost = beside(
+        main,
+        link,
+        Box::new(move |c| {
+            let f = run(c);
+            Box::pin(async move { to.set(Some(f.await)) })
+        }),
+    )
+    .await?;
+    let r = out.take().ok_or(Error::Unsupported)?;
+    Ok((r, lost))
+}
+
+/// What `on_temp` runs (one copy of `beside` serves every kind).
+type Run<'r> = Box<dyn for<'x> FnOnce(&'x mut Connection<MemStorage>) -> Boxed<'x, ()> + 'r>;
+
+/// How `beside` ends.
+type Beside<E> = Result<Option<Error<E>>, E>;
+
+/// `on_temp`: the storage error of main's behind the one it met.
+fn beside<'r, S: Storage>(
+    main: &'r mut Connection<S>,
+    link: Link,
+    run: Run<'r>,
+) -> Boxed<'r, Beside<S::Error>> {
+    Box::pin(beside_impl(main, link, run))
+}
+
+async fn beside_impl<S: Storage>(
+    main: &mut Connection<S>,
+    link: Link,
+    run: Run<'_>,
+) -> Beside<S::Error> {
     let open: Boxed<'_, Result<Connection<MemStorage>, MemError>> =
         Box::pin(Connection::open(MemStorage::new(), Config::tiny()));
     let mail = Rc::new(Mailbox(core::cell::RefCell::new(Mail {
@@ -504,7 +585,7 @@ pub(in crate::session) async fn on_temp<S: Storage, R>(
     let mut lost = None;
     let mut lost_page = None;
     let mut fut = run(t);
-    let r = loop {
+    loop {
         let mut want = None;
         let got = poll_fn(|cx| match fut.as_mut().poll(cx) {
             Poll::Ready(r) => Poll::Ready(Some(r)),
@@ -518,8 +599,8 @@ pub(in crate::session) async fn on_temp<S: Storage, R>(
             },
         })
         .await;
-        if let Some(r) = got {
-            break r;
+        if got.is_some() {
+            break;
         }
         if let Some(w) = want {
             let page: Boxed<'_, _> = Box::pin(main.lend_page(link, w));
@@ -560,10 +641,10 @@ pub(in crate::session) async fn on_temp<S: Storage, R>(
             Answer::Func(r, e) => Answer::Func(r.map_err(&mut mapped), e.map(&mut mapped)),
         };
         mail.0.borrow_mut().back = Some((*c, answer));
-    };
+    }
     drop(fut);
     drop(g);
-    Ok((r, lost_page.or(lost)))
+    Ok(lost_page.or(lost))
 }
 
 /// What a routed statement left (`R`), how it ended, and, for a
@@ -574,7 +655,7 @@ type Routed<R, E> = ((R, Result<(), E>), Option<bool>);
 /// Run a statement (`sql`) of the TEMP database by `run`, joined to
 /// the running one, or to a frame of its own when its triggers reach
 /// other databases. `link`: through which it reads what it was lent.
-pub(in crate::session) async fn temp_run<S: Storage, R>(
+pub(in crate::session) async fn temp_run<S: Storage, R: 'static>(
     main: &mut Connection<S>,
     sql: &[u8],
     link: Link,
@@ -941,7 +1022,7 @@ impl<S: Storage> Connection<S> {
 
     /// Whether some TEMP trigger on this database's `table` is one
     /// `f` accepts.
-    pub(super) fn foreign_any(
+    pub(in crate::session) fn foreign_any(
         &self,
         table: &[u8],
         f: &dyn Fn(&crate::schema::TriggerDef, &Arena) -> bool,
@@ -1208,6 +1289,8 @@ impl<S: Storage> Connection<S> {
     pub(in crate::session) fn xdb_end(&mut self, ok: bool) -> Boxed<'_, Result<(), S::Error>> {
         Box::pin(async move {
             let frames = core::mem::take(&mut self.trig.xdb);
+            #[cfg(feature = "vtab_db")]
+            let was = self.others_total();
             let mut r = Ok(());
             for j in frames.iter() {
                 let e = if j.db == XDB_TEMP {
@@ -1232,8 +1315,30 @@ impl<S: Storage> Connection<S> {
                     r = e;
                 }
             }
+            #[cfg(feature = "vtab_db")]
+            self.count_others(was);
             r
         })
+    }
+
+    /// The sum of the other databases' `total_changes()`.
+    #[cfg(feature = "vtab_db")]
+    fn others_total(&self) -> i64 {
+        let att = self.attached.iter().map(|a| &a.conn.env);
+        att.chain(self.temp.as_deref().map(|t| &t.env))
+            .fold(0, |n, e| n.wrapping_add(e.total_changes.get()))
+    }
+
+    /// Count what their commits wrote since `others_total` was `was`:
+    /// the pending terms of full-text tables, which go into shadow
+    /// tables.
+    #[cfg(feature = "vtab_db")]
+    fn count_others(&self, was: i64) {
+        let n = &self.env.total_changes;
+        n.set(
+            n.get()
+                .saturating_add(self.others_total().wrapping_sub(was)),
+        );
     }
 
     /// An autocommit statement's commit when it wrote attached
@@ -1369,8 +1474,21 @@ impl<S: Storage> Connection<S> {
         }
         let at = self.rotate_out();
         let g = RotOut(self, at);
-        let f: Boxed<'_, _> = Box::pin(g.0.ext_rows(db, name.as_slice()));
+        let f: Boxed<'_, _> = Box::pin(g.0.far_rows(db, name.as_slice()));
         f.await
+    }
+
+    /// `read_ext`, on main.
+    async fn far_rows(
+        &mut self,
+        db: u8,
+        name: &[u8],
+    ) -> Result<super::super::temp::Rows, S::Error> {
+        #[cfg(feature = "vtab_db")]
+        if self.vt_in(usize::from(db), name).0 {
+            return self.vt_rows(db, name).await;
+        }
+        self.ext_rows(db, name).await
     }
 
     /// Do what a statement of the TEMP database asks of this (the
@@ -1381,7 +1499,7 @@ impl<S: Storage> Connection<S> {
                 let (done, r) = self.run_hosted(step).await;
                 Answer::Step(done, r)
             }
-            Ask::Read(db, name) => Answer::Read(self.ext_rows(db, name.as_slice()).await),
+            Ask::Read(db, name) => Answer::Read(self.far_rows(db, name.as_slice()).await),
             #[cfg(feature = "vtab")]
             Ask::Func(f) => match self.main_fn(f).await {
                 Ok((rows, e)) => Answer::Func(Ok(rows), e),
@@ -1418,26 +1536,70 @@ impl<S: Storage> Connection<S> {
     /// `call_main`, on main: inside a statement that reads nothing.
     #[cfg(feature = "vtab")]
     async fn main_fn(&mut self, f: MainFn) -> FnRows<S> {
-        #[cfg(feature = "without_rowid")]
-        let kept = self.pager.wr.take_handles();
-        #[cfg(feature = "pragma_tables")]
-        let place = self.env.notes.place();
-        let ext = core::mem::take(&mut *self.ext.borrow_mut());
-        // (The firing statement's changes here are not to end.)
-        let txn = core::mem::replace(&mut self.explicit_txn, true);
+        let was = self.aside();
         let r = async {
             let prep: Prep<'_, '_, S> = Box::pin(self.prepare("SELECT 1"));
             prep.await?.main_fn_rows(&f).await
         }
         .await;
-        self.explicit_txn = txn;
-        self.att_txn_ended();
-        *self.ext.borrow_mut() = ext;
-        #[cfg(feature = "pragma_tables")]
-        self.env.notes.set_place(place);
-        #[cfg(feature = "without_rowid")]
-        self.pager.wr.put_handles(kept);
+        self.aside_end(was);
         r
+    }
+
+    /// The rows of virtual table `name` of database `db` (main's
+    /// numbering), read on main for another database's statement while
+    /// it runs (`read_ext`).
+    #[cfg(feature = "vtab_db")]
+    async fn vt_rows(&mut self, db: u8, name: &[u8]) -> Result<super::super::temp::Rows, S::Error> {
+        let was = self.aside();
+        let mut reqs = AVec::new();
+        reqs.push(self.vt_req(None, name, db));
+        let mut tabs = AVec::new();
+        let r = self.feed_tabs(reqs.as_slice(), true, &mut tabs).await;
+        self.aside_end(was);
+        r?;
+        let rows = tabs.into_iter().next().and_then(|t| t.rows);
+        rows.ok_or(Error::Unsupported)
+    }
+
+    /// Put away what a query run on main inside another statement would
+    /// disturb.
+    #[cfg(feature = "vtab")]
+    fn aside(&mut self) -> Aside {
+        // (The query may prepare statements on those databases.)
+        let mut att = AVec::new();
+        for a in self.attached.as_mut_slice() {
+            att.push(Loan::take(&mut a.conn));
+        }
+        Aside {
+            temp: self.temp.as_deref_mut().map(Loan::take),
+            att,
+            #[cfg(feature = "without_rowid")]
+            kept: self.pager.wr.take_handles(),
+            #[cfg(feature = "pragma_tables")]
+            place: self.env.notes.place(),
+            ext: core::mem::take(&mut *self.ext.borrow_mut()),
+            // (The firing statement's changes here are not to end.)
+            txn: core::mem::replace(&mut self.explicit_txn, true),
+        }
+    }
+
+    /// `aside`'s end.
+    #[cfg(feature = "vtab")]
+    fn aside_end(&mut self, was: Aside) {
+        self.explicit_txn = was.txn;
+        self.att_txn_ended();
+        *self.ext.borrow_mut() = was.ext;
+        if let (Some(c), Some(l)) = (self.temp.as_deref_mut(), was.temp) {
+            l.give(c);
+        }
+        for (a, l) in self.attached.as_mut_slice().iter_mut().zip(was.att) {
+            l.give(&mut a.conn);
+        }
+        #[cfg(feature = "pragma_tables")]
+        self.env.notes.set_place(was.place);
+        #[cfg(feature = "without_rowid")]
+        self.pager.wr.put_handles(was.kept);
     }
 
     /// Post what a statement of the TEMP database needs to main
@@ -1478,7 +1640,22 @@ impl<S: Storage> Connection<S> {
             env.changes.replace(step.changes),
             env.total_changes.replace(step.total),
         );
-        let r = self.run_text(step.text.as_slice()).await;
+        // The statement that fires this one may have opened a statement
+        // journal: what full-text tables held before it is flushed now,
+        // not what this statement gives them.
+        #[cfg(all(feature = "vtab_db", feature = "fts5"))]
+        let ready = {
+            let r = self.fts_spread(None).await;
+            self.env.last_rowid.set(step.last);
+            self.env.changes.set(step.changes);
+            r
+        };
+        #[cfg(not(all(feature = "vtab_db", feature = "fts5")))]
+        let ready = Ok(());
+        let r = match ready {
+            Ok(()) => self.run_text(step.text.as_slice()).await,
+            Err(e) => Err(e),
+        };
         let env = &self.env;
         env.pending.set(was.0);
         let (last, changes, total) = (
@@ -1922,7 +2099,14 @@ impl<S: Storage> Statement<'_, S> {
                 end = self.fk_end();
             }
             if end.is_ok() && !self.conn.explicit_txn {
+                // (What the commit writes into full-text shadow tables
+                // is not what the statement changed.)
+                let env = &self.conn.env;
+                let (last, changes) = (env.last_rowid.get(), env.changes.get());
                 end = auto_commit_all!(self.conn);
+                let env = &self.conn.env;
+                env.last_rowid.set(last);
+                env.changes.set(changes);
             }
         }
         if end.is_err() {

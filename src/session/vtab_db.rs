@@ -46,6 +46,12 @@ fn crosses(t: &VTab, own: &[u8]) -> bool {
     false
 }
 
+/// Whether `v` is a dbstat table.
+#[cfg(feature = "temp_triggers")]
+pub(super) fn is_dbstat(v: &crate::schema::VtabDef) -> bool {
+    v.tab.as_ref().is_ok_and(|t| t.module == Module::Dbstat)
+}
+
 /// Whether `c` has virtual table `name`: (it has, it `crosses`).
 fn has<T: Storage>(c: &Connection<T>, own: &[u8], name: &[u8]) -> (bool, bool) {
     match c.catalog.find_vtab(&c.catalog_arena, name) {
@@ -145,7 +151,16 @@ impl<S: Storage> Connection<S> {
         if !self.own_main() {
             // A table that reads another database is main's to read.
             let own = self.alias.as_ref().map_or(&b"temp"[..], |a| a.as_slice());
-            return if has(self, own, name).1 {
+            let (_, crosses) = has(self, own, name);
+            // (Main is asked for a dbstat's rows: `trigger::xdb::MainFn`.)
+            #[cfg(feature = "temp_triggers")]
+            let crosses = crosses
+                && !(self.reaches_main()
+                    && self
+                        .catalog
+                        .find_vtab(&self.catalog_arena, name)
+                        .is_some_and(is_dbstat));
+            return if crosses {
                 Err(Error::Unsupported)
             } else {
                 Ok(None)

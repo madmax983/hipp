@@ -2696,6 +2696,23 @@ impl<S: Storage> Connection<S> {
         for a in self.attached.iter() {
             a.conn.fk_commit_check()?;
         }
+        // What full-text tables hold goes into the same commit: after
+        // phase one their files would lose it.
+        #[cfg(feature = "fts5")]
+        {
+            self.fts_sync_all().await?;
+            #[cfg(feature = "vtab_db")]
+            let mut tally = super::vtab_db::Tally::new(&self.env);
+            for a in self.attached.as_mut_slice().iter_mut() {
+                #[cfg(feature = "vtab_db")]
+                tally.enter(&a.conn.env);
+                a.conn.fts_sync_all().await?;
+                #[cfg(feature = "vtab_db")]
+                tally.leave(&a.conn.env);
+            }
+            #[cfg(feature = "vtab_db")]
+            tally.apply(&self.env);
+        }
         // Every file is locked for the commit before any changes, so
         // that a reader in the way of one leaves all of them open.
         #[cfg(feature = "locking")]
@@ -3517,7 +3534,11 @@ impl<S: Storage> Statement<'_, S> {
         let conn = &mut *self.conn;
         let routed = conn.alias.is_some() || conn.is_temp;
         #[cfg(feature = "attach_index")]
-        let lent = conn.lent(db).is_some();
+        let lent = conn.lent(db).is_some_and(|c| {
+            // (Not a virtual table, which main reads.)
+            let ca = &c.catalog_arena;
+            c.catalog.find_readable(ca, name.as_slice()).is_some()
+        });
         #[cfg(not(feature = "attach_index"))]
         let lent = false;
         let rows = if !routed || lent {

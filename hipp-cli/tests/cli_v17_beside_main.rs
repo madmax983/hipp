@@ -485,3 +485,218 @@ EXPLAIN QUERY PLAN UPDATE u SET v=(SELECT count(*) FROM main.m);
         ],
     );
 }
+
+// Virtual tables of every database (`vtab_db`) in the same writes.
+
+const VT_SETUP: &str = r#"
+ATTACH 'aux.db' AS aux;
+CREATE TABLE m(id INTEGER PRIMARY KEY,a,b);
+INSERT INTO m VALUES(1,'x',1),(5,'y',2),(9,'z',3);
+CREATE INDEX mb ON m(b);
+CREATE TABLE aux.m2(a,b);
+CREATE INDEX aux.m2b ON m2(b);
+INSERT INTO aux.m2 VALUES('q',1),('w',2);
+DELETE FROM aux.m2 WHERE rowid=1;
+CREATE TEMP TABLE tt(a,b);
+CREATE INDEX temp.ttb ON tt(b);
+CREATE TABLE log(x);
+CREATE VIRTUAL TABLE aux.f USING fts5(x);
+INSERT INTO aux.f VALUES('one two'),('two three');
+CREATE VIRTUAL TABLE temp.tf USING fts5(x);
+INSERT INTO tf VALUES('one'),('two');
+CREATE VIRTUAL TABLE mf USING fts5(x);
+INSERT INTO mf VALUES('main one'),('main two');
+"#;
+
+/// dbstat tables that read another database than their own.
+const VT_MORE: &str = r#"
+CREATE VIRTUAL TABLE temp.d USING dbstat;
+CREATE VIRTUAL TABLE aux.ad USING dbstat;
+CREATE VIRTUAL TABLE aux.am USING dbstat(main);
+INSERT INTO tt VALUES(1,1),(2,2),(3,3);
+INSERT INTO aux.m2 VALUES('m',4),('tt',5);
+"#;
+
+/// TEMP triggers that the writes below fire, or not.
+const VT_TRIGGERS: &[&str] = &[
+    r#"CREATE TEMP TRIGGER g AFTER INSERT ON tt BEGIN INSERT INTO log VALUES(new.b); UPDATE main.m SET b=b+10 WHERE id=5; END;"#,
+    r#"CREATE TEMP TRIGGER g AFTER INSERT ON aux.m2 BEGIN INSERT INTO log VALUES(new.b); INSERT INTO main.m(a,b) SELECT 'k',new.b WHERE new.b<5; END;"#,
+    r#"CREATE TEMP TRIGGER g AFTER UPDATE ON tt BEGIN INSERT INTO aux.m2 VALUES(new.a,new.b); INSERT INTO mf VALUES('main '||new.b); END;"#,
+];
+
+const VT_WRITES: &[&str] = &[
+    r#"INSERT INTO tt SELECT a,b FROM m;
+SELECT rowid,* FROM tt;"#,
+    r#"INSERT INTO tt SELECT * FROM aux.m2;
+SELECT rowid,* FROM tt;"#,
+    r#"INSERT INTO aux.m2 SELECT a,b FROM m WHERE b IN (SELECT b FROM m);
+SELECT rowid,* FROM aux.m2;"#,
+    r#"INSERT INTO aux.m2 SELECT * FROM tt;
+SELECT rowid,* FROM aux.m2;"#,
+    r#"INSERT INTO tt VALUES(1,1),(2,2);
+UPDATE tt SET a=(SELECT x FROM aux.f WHERE rowid=tt.b);
+SELECT * FROM tt;"#,
+    r#"INSERT INTO tt VALUES(1,1),(2,2);
+UPDATE tt SET a=(SELECT count(*) FROM mf) RETURNING *;
+SELECT * FROM tt;"#,
+    r#"INSERT INTO tt VALUES(1,1),(2,2);
+UPDATE tt SET a=(SELECT x FROM mf WHERE rowid=tt.b), b=(SELECT count(*) FROM pragma_table_info('m'));
+SELECT * FROM tt;"#,
+    r#"INSERT INTO tt SELECT x,rowid FROM mf WHERE mf MATCH 'one';
+SELECT * FROM tt;"#,
+    r#"INSERT INTO tf SELECT name FROM pragma_table_info('m');
+SELECT * FROM tf;"#,
+    r#"INSERT INTO aux.f SELECT name FROM pragma_table_info('m');
+SELECT * FROM aux.f WHERE f MATCH 'id OR two';"#,
+    r#"INSERT INTO aux.m2 SELECT name,cid FROM pragma_table_info('m'),mf;
+SELECT rowid,* FROM aux.m2;"#,
+    r#"UPDATE aux.f SET x=(SELECT group_concat(name) FROM pragma_table_info('m')) WHERE rowid=1;
+SELECT * FROM aux.f;"#,
+    r#"DELETE FROM tf WHERE rowid IN (SELECT cid FROM pragma_table_info('m'));
+SELECT * FROM tf;"#,
+    r#"DELETE FROM aux.m2 AS z WHERE z.b IN (SELECT b FROM m);
+SELECT * FROM aux.m2;"#,
+    r#"CREATE TABLE aux.c2 AS SELECT * FROM m;
+SELECT rowid,* FROM aux.c2;
+CREATE TEMP TABLE c3 AS SELECT p.name,mf.x FROM pragma_table_info('m') p, mf;
+SELECT * FROM c3;"#,
+    r#"CREATE VIRTUAL TABLE temp.d USING dbstat;
+INSERT INTO tt SELECT name,pageno FROM d;
+SELECT count(*)>0 FROM tt;
+UPDATE tt SET b=(SELECT count(*)>1 FROM d);
+SELECT DISTINCT b FROM tt;"#,
+    r#"UPDATE m SET b=b+(SELECT count(*) FROM pragma_table_info('tt')) FROM aux.m2 WHERE m.b=m2.b;
+SELECT * FROM m;"#,
+    r#"INSERT INTO aux.m2(a,b) VALUES(1,5) RETURNING a,(SELECT count(*) FROM m),(SELECT count(*) FROM pragma_table_info('m'));"#,
+];
+
+const VT_MORE_WRITES: &[&str] = &[
+    r#"UPDATE aux.m2 SET b=(SELECT count(*) FROM ad WHERE name=m2.a);
+SELECT * FROM aux.m2;"#,
+    r#"UPDATE aux.m2 SET b=(SELECT count(*) FROM am WHERE name=m2.a);
+SELECT * FROM aux.m2;"#,
+    r#"DELETE FROM aux.m2 WHERE a IN (SELECT name FROM am);
+SELECT * FROM aux.m2;"#,
+    r#"DELETE FROM tt WHERE b IN (SELECT pageno FROM d WHERE name='m');
+SELECT * FROM tt;"#,
+    r#"WITH c AS (SELECT * FROM d) UPDATE tt SET a=(SELECT name FROM c WHERE pageno=tt.b);
+SELECT * FROM tt;"#,
+    r#"UPDATE tt SET a=(SELECT count(*) FROM d),b=(SELECT count(*) FROM m);
+SELECT * FROM tt;"#,
+    r#"UPDATE tt SET a=(SELECT count(*) FROM d),b=(SELECT count(*) FROM mf WHERE rowid<=tt.b);
+SELECT * FROM tt;"#,
+    r#"UPDATE aux.m2 SET a=(SELECT x FROM mf WHERE rowid=m2.rowid-1),b=(SELECT count(*) FROM pragma_table_info(m2.a));
+SELECT * FROM aux.m2;"#,
+    r#"UPDATE aux.m2 SET a=(SELECT x FROM tf WHERE rowid=m2.rowid-1),b=(SELECT count(*) FROM pragma_table_info(m2.a)) FROM m WHERE m.b=m2.b-3;
+SELECT * FROM aux.m2;"#,
+    r#"INSERT INTO tt(a,b) VALUES((SELECT count(*) FROM d),9) RETURNING *,(SELECT count(*) FROM mf);"#,
+    r#"INSERT INTO aux.f VALUES((SELECT x FROM mf LIMIT 1));
+SELECT rowid,* FROM aux.f WHERE f MATCH 'main';"#,
+    r#"INSERT INTO tf VALUES((SELECT x FROM mf LIMIT 1));
+SELECT rowid,* FROM tf WHERE tf MATCH 'main';"#,
+    r#"CREATE TEMP TRIGGER h AFTER UPDATE ON tt BEGIN INSERT INTO mf VALUES('n'||new.a); INSERT INTO tf VALUES('n'); INSERT INTO aux.f VALUES('n'); END;
+UPDATE tt SET a=(SELECT count(*)+0*tt.b FROM mf);
+SELECT * FROM tt;
+UPDATE tt SET a=(SELECT max(x)||tt.b FROM aux.f);
+SELECT * FROM tt;
+SELECT * FROM mf;"#,
+    r#"CREATE TEMP TRIGGER h AFTER UPDATE ON aux.m2 BEGIN INSERT INTO mf VALUES('n'||new.a); INSERT INTO tf VALUES('n'); INSERT INTO aux.f VALUES('n'); END;
+UPDATE aux.m2 SET a=(SELECT count(*)+0*m2.b FROM mf);
+SELECT * FROM aux.m2;
+UPDATE aux.m2 SET a=(SELECT max(x)||m2.b FROM tf);
+SELECT * FROM aux.m2;
+SELECT * FROM mf;"#,
+    r#"CREATE TEMP TRIGGER h AFTER INSERT ON main.m BEGIN INSERT INTO mf VALUES('n'||new.a); INSERT INTO tf VALUES('n'); INSERT INTO aux.f VALUES('n'); UPDATE tt SET b=(SELECT count(*) FROM mf); END;
+INSERT INTO m(a) VALUES(1),(2);
+SELECT changes(),total_changes(),last_insert_rowid();
+BEGIN;
+INSERT INTO m(a) VALUES(3);
+SELECT changes(),total_changes();
+SAVEPOINT z;
+INSERT INTO m(a) VALUES(3);
+ROLLBACK TO z;
+COMMIT;
+SELECT * FROM tt;"#,
+    r#"CREATE TEMP TRIGGER h AFTER INSERT ON main.m BEGIN INSERT INTO aux.f VALUES('n'); SELECT RAISE(ABORT,'x') WHERE new.a=3; END;
+INSERT INTO m(a) VALUES(1),(3);
+SELECT * FROM aux.f;
+INSERT INTO m(a) VALUES(1);"#,
+];
+
+/// Each of `writes` after `setup`, without a trigger and with each of
+/// `VT_TRIGGERS`; then what it left, and every counter.
+fn vt_writes(tag: &str, setup: &[&str], writes: &[&str]) {
+    let after = "SELECT 'log', * FROM log;
+        SELECT 'm', * FROM main.m;
+        SELECT total_changes(), last_insert_rowid();";
+    std::thread::scope(|s| {
+        for (k, w) in writes.iter().enumerate() {
+            s.spawn(move || {
+                for (j, t) in std::iter::once(&"").chain(VT_TRIGGERS).enumerate() {
+                    let mut script = setup.to_vec();
+                    script.extend([*t, *w, after]);
+                    same(&format!("{tag}{k}-{j}"), &script);
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn virtual_tables_in_writes_beside_main() {
+    vt_writes("vt", &[VT_SETUP], VT_WRITES);
+}
+
+#[test]
+fn dbstat_tables_in_writes_beside_main() {
+    vt_writes("vs", &[VT_SETUP, VT_MORE], VT_MORE_WRITES);
+    same(
+        "vs-late",
+        &[
+            VT_SETUP,
+            VT_MORE,
+            r#"BEGIN;
+INSERT INTO mf VALUES('late');
+UPDATE tt SET a=(SELECT count(*) FROM mf WHERE x='late');
+SELECT * FROM tt;
+INSERT INTO aux.f VALUES('u');
+UPDATE tt SET a=(SELECT count(*) FROM aux.f),b=(SELECT count(*) FROM pragma_table_info('m'));
+COMMIT;
+SELECT * FROM tt;"#,
+        ],
+    );
+}
+
+/// A commit that writes two files keeps what the full-text tables of
+/// both were given (`integrity_ok` reads the files with the pin; the
+/// attached file's index lost it).
+#[test]
+fn full_text_in_a_commit_of_two_files() {
+    let setup = "ATTACH 'aux.db' AS aux;
+        CREATE TABLE m(a);
+        CREATE VIRTUAL TABLE mf USING fts5(x);
+        CREATE VIRTUAL TABLE aux.f USING fts5(x);
+        CREATE VIRTUAL TABLE aux.f3 USING fts4(x);";
+    let read = "SELECT rowid FROM mf WHERE mf MATCH 'n2 OR z';
+        SELECT rowid FROM aux.f WHERE f MATCH 'n2 OR z';
+        SELECT rowid FROM aux.f3 WHERE f3 MATCH 'n2 OR z';
+        SELECT total_changes();";
+    let puts = "INSERT INTO m VALUES('z');
+        INSERT INTO mf VALUES('z');
+        INSERT INTO aux.f VALUES('z');
+        INSERT INTO aux.f3 VALUES('z');";
+    same("two-commit", &[setup, "BEGIN;", puts, "COMMIT;", read]);
+    same(
+        "two-release",
+        &[setup, "SAVEPOINT s;", puts, "RELEASE s;", read],
+    );
+    same(
+        "two-trigger",
+        &[
+            setup,
+            "CREATE TEMP TRIGGER h AFTER INSERT ON m BEGIN INSERT INTO aux.f VALUES('n'||new.a); INSERT INTO mf VALUES('n'||new.a); INSERT INTO aux.f3 VALUES('n'||new.a); END;",
+            "INSERT INTO m VALUES(1),(2);",
+            read,
+        ],
+    );
+}

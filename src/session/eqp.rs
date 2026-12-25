@@ -3148,6 +3148,16 @@ impl<S: Storage> Statement<'_, S> {
         } = &self.plan
         {
             let t = text(sql.as_slice());
+            #[cfg(feature = "temp_triggers")]
+            if self.conn.temp_main_fn(sql.as_slice()) {
+                let link = super::far::Link::default();
+                let fut: core::pin::Pin<Box<dyn core::future::Future<Output = _> + '_>> =
+                    Box::pin(super::trigger::xdb::on_temp(self.conn, link, |c| {
+                        Box::pin(async move { collect(c, t.as_slice()).await })
+                    }));
+                let (r, lost) = fut.await?;
+                return r.map_err(|e| lost.unwrap_or(temp::mem_err(e)));
+            }
             let c = self.conn.temp_conn().await?;
             return collect(c, t.as_slice()).await.map_err(temp::mem_err);
         }

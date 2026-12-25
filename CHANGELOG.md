@@ -11,6 +11,14 @@ All notable changes to hipp. Versions follow the milestones in
   function, `pragma_integrity_check` or `dbstat`, with any arguments, also
   through a view or in a trigger's program (it was refused). They answer
   from the connection's databases, as in SQLite.
+- **Fixed a damaged index** (`max`, `xl`): a transaction that wrote main and an
+  attached file lost the index entries it gave full-text tables of the
+  attached one, so MATCH missed those rows and SQLite called the index
+  malformed. To repair such a table: `INSERT INTO t(t) VALUES('rebuild')`.
+- `xl`: writes with TEMP triggers can read virtual tables of other
+  databases, an UPDATE or DELETE can read a `dbstat` table made in TEMP or
+  an attached database, and full-text writes by TEMP triggers count in
+  `changes()` and `total_changes()` as in SQLite.
 - **Fixed a wrong answer:** a TEMP view over a pragma function, read by a
   write of a TEMP table, gave the TEMP database's answer or no rows.
 - A write of an attached or TEMP table refuses a stored view that uses a
