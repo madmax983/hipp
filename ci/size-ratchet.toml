@@ -594,7 +594,8 @@ justify_over = 16384
 # Merged (13 follow-up PRs, #130 and #132 to #143): measured 1,047,788. The
 # units came to 1,055,220, past the budget. FTS5's Unicode tables, packed
 # (-3,928 B), and `Clone` written out (-3,504 B; see full) bring it back.
-ratchet = 1047788
+# +16 B (v0.17, a BETWEEN that rejects NULL rows by its bounds, `xplan`).
+ratchet = 1047804
 budget = 1048576
 statics_budget = 8192
 justify_over = 32768
@@ -894,7 +895,9 @@ justify_over = 32768
 # upsert and triggers (TEMP and cross-database ones included).
 # Merged (13 follow-up PRs, #130 and #132 to #143): measured 1,539,064,
 # +65,120 B on main, with full's and max's savings. Justified in STATUS.md.
-ratchet = 1539064
+# +1,352 B (v0.17, wrong answers fixed; STATUS.md): the constants of merged
+# subqueries in the terms pushed down (`flatten::merged_exprs`).
+ratchet = 1540416
 # (1.5 MiB since 2026-12-23, 1.25 MiB before: ADR 0004.)
 budget = 1572864
 statics_budget = 8192
