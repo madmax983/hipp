@@ -827,6 +827,21 @@ impl<S: Storage> Connection<S> {
             // (A UNION / INTERSECT / EXCEPT takes the terms only when
             // no arm's column has a collation other than BINARY: the
             // pin's restriction (8); v0.17 fix.)
+            #[cfg(feature = "functions")]
+            if ok && !union_all && (stmt.filter.is_some() || f.on.is_some()) {
+                // (It asks each arm's columns, the last arm first, up to
+                // one that is not BINARY; an undefined one fails.)
+                'arms: for (_, q) in arms.iter().rev() {
+                    for it in arm_row(q) {
+                        crate::query::lead_row::<S::Error>(core::slice::from_ref(it))?;
+                        if crate::query::expr_coll(it).unwrap_or_default()
+                            != crate::record::Coll::Binary
+                        {
+                            break 'arms;
+                        }
+                    }
+                }
+            }
             ok &= arms.iter().all(|(a, q)| {
                 (a.items.iter().all(|it| matches!(it, SelectItem::Expr(..))) || star_arm(a, q))
                     && (!windowed(q) || d.compound.is_empty() && !partition(q).is_empty())
@@ -1001,6 +1016,10 @@ impl<S: Storage> Connection<S> {
                 // the same test (a chain's rows are an honest gap).
                 let mut per: AVec<Option<Expr>> = AVec::new();
                 let mut cols: AVec<usize> = AVec::new();
+                // (An arm's column the term reads whose collation is not
+                // defined: `substExpr` looks it up.)
+                #[cfg(feature = "functions")]
+                let mut undefined = Ok(());
                 for (a, q) in arms.iter() {
                     if a.values.len() > 1 {
                         per.push(None);
@@ -1046,6 +1065,12 @@ impl<S: Storage> Connection<S> {
                         match it {
                             Some((c, ie)) => {
                                 cols.push(c);
+                                #[cfg(feature = "functions")]
+                                if undefined.is_ok() {
+                                    undefined = crate::query::lead_row::<S::Error>(
+                                        arm_row(q).get(c..=c).unwrap_or(&[]),
+                                    );
+                                }
                                 // The column's collating sequence is
                                 // the leftmost arm's (the pin's
                                 // `pCList`): an arm whose expression
@@ -1057,11 +1082,7 @@ impl<S: Storage> Connection<S> {
                                 // pushed under an `i+0` arm is no
                                 // index range).
                                 let coll = |q: &SubPlan| {
-                                    let items = match q.values.as_slice() {
-                                        [r] => r.as_slice(),
-                                        _ => q.items.as_slice(),
-                                    };
-                                    items.get(c).and_then(|e| match e {
+                                    arm_row(q).get(c).and_then(|e| match e {
                                         RExpr::Column(_, _, k) => Some(k.unwrap_or_default()),
                                         e => crate::query::expr_coll(e),
                                     })
@@ -1105,6 +1126,8 @@ impl<S: Storage> Connection<S> {
                 {
                     continue;
                 }
+                #[cfg(feature = "functions")]
+                undefined?;
                 for ((x, (a, q)), add) in per
                     .into_iter()
                     .zip(arms.iter())
@@ -1214,6 +1237,15 @@ impl<S: Storage> Connection<S> {
             *old = sp;
         }
         Ok(())
+    }
+}
+
+/// The result columns of one arm: its items, or its only VALUES row.
+#[cfg(feature = "planner")]
+fn arm_row(q: &SubPlan) -> &[RExpr] {
+    match q.values.as_slice() {
+        [r] => r.as_slice(),
+        _ => q.items.as_slice(),
     }
 }
 

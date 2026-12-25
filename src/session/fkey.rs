@@ -319,6 +319,19 @@ fn modified(cols: &[usize], assigned: &[bool], rowid_set: bool, alias: Option<us
         .any(|c| assigned.get(*c).copied().unwrap_or(false) || (rowid_set && Some(*c) == alias))
 }
 
+/// A parent key is looked up in its index, which a collation that is
+/// not defined does not order (v0.17, `functions`).
+#[inline(always)]
+fn key_colls<E>(index: Option<&(u32, AVec<KeyOrder>)>) -> Result<(), E> {
+    if cfg!(feature = "functions") && index.is_some_and(|(_, d)| d.iter().any(|o| o.coll.refused()))
+    {
+        return Err(Error::Schema {
+            kind: SchemaKind::UnknownCollation,
+        });
+    }
+    Ok(())
+}
+
 impl<S: Storage> Connection<S> {
     /// The nesting depth of programs (the trigger depth limit).
     fn program_depth(&self) -> usize {
@@ -435,7 +448,7 @@ impl<S: Storage> Connection<S> {
         let pk = p.auto_sets.iter().find(|s| s.primary_key);
         let pname_b = handle_bytes(ca, p.name);
         'idx: for ix in self.catalog.indexes_for(ca, pname_b) {
-            if !ix.unique || !ix.plain() || ix.columns.len() != n {
+            if !ix.unique || !(ix.plain() || ix.coll_missing()) || ix.columns.len() != n {
                 continue;
             }
             let mut cc = AVec::new();
@@ -604,6 +617,7 @@ impl<S: Storage> Connection<S> {
                 }
                 return Err(mismatch(&self.env, handle_bytes(ca, t.name), ptab));
             };
+            key_colls::<S::Error>(index.as_ref())?;
             out.child.push(Fk {
                 id: (t.root, fi),
                 deferred: f.deferred,
@@ -937,6 +951,7 @@ impl<S: Storage> Connection<S> {
                         let (index, ccols, pcols) = self
                             .fk_locate(t, p, f, &sc)
                             .ok_or_else(|| mismatch(&self.env, name.as_slice(), ptab))?;
+                        key_colls::<S::Error>(index.as_ref())?;
                         keys.push((
                             parent,
                             ccols,

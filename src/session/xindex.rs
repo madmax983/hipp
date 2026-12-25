@@ -1643,6 +1643,13 @@ impl<S: Storage> Connection<S> {
         if let Some(f) = filter {
             conjuncts(f, &mut wconj);
         }
+        #[cfg(feature = "functions")]
+        for f in filter
+            .into_iter()
+            .chain(sources.iter().filter_map(|s| s.on.as_ref()))
+        {
+            crate::query::commuted_colls::<S::Error>(f)?;
+        }
         for (i, sp) in sources.iter().enumerate() {
             if sp.hint == crate::query::Hint::Any {
                 continue;
@@ -2278,6 +2285,8 @@ impl<S: Storage> Connection<S> {
             None if wr || forced => &always,
             None => return Ok(None),
         };
+        #[cfg(feature = "functions")]
+        crate::query::commuted_colls::<S::Error>(f)?;
         let ca = &self.catalog_arena;
         let _ = ca;
         let s = Src {

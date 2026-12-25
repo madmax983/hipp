@@ -420,9 +420,21 @@ impl Notes {
             })
     }
 
+    /// Whether `name` is part of the text being prepared (after
+    /// `set_base`).
+    #[cfg(feature = "functions")]
+    pub(crate) fn in_text(&self, name: &[u8]) -> bool {
+        self.inner.try_borrow().is_ok_and(|i| {
+            let (start, len) = i.base;
+            (name.as_ptr() as usize).wrapping_sub(start) < len
+        })
+    }
+
     /// A call starts: forget the last one.
     #[inline]
     pub(crate) fn begin(&self) {
+        #[cfg(feature = "functions")]
+        self.collations.begin();
         if let Ok(mut i) = self.inner.try_borrow_mut()
             && (i.note.is_some() || i.last.is_some() || i.base.1 > 0)
         {
@@ -474,6 +486,17 @@ impl Notes {
             if s.try_reserve(m.len()).is_ok() {
                 s.push_str(core::str::from_utf8(m.as_slice()).unwrap_or(e.message()));
             }
+            return s;
+        }
+        #[cfg(feature = "functions")]
+        if let Error::Schema {
+            kind: SchemaKind::UnknownCollation,
+        } = e
+            && let Some(name) = self.collations.blamed()
+            && s.try_reserve(name.len() + 32).is_ok()
+        {
+            let name = core::str::from_utf8(name).unwrap_or("?");
+            let _ = write!(s, "{}: {name}", e.message());
             return s;
         }
         let sql = core::str::from_utf8(i.sql.as_slice()).unwrap_or("");

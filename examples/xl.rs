@@ -884,6 +884,10 @@ async fn functions(db: &mut Db) {
         &["v10", "v100"],
     )
     .await;
+    // Without it the table can still be read, but not compared by it.
+    db.remove_collation("by_number").expect("remove by_number");
+    check(db, "SELECT tag FROM release", &["v10", "v9", "v100"]).await;
+    fails(db, "SELECT tag FROM release ORDER BY tag").await;
 }
 
 async fn pragmas(db: &mut Db) {

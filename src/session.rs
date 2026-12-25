@@ -2961,6 +2961,12 @@ impl<S: Storage> Connection<S> {
                             .map(|c| c.coll)
                             .unwrap_or_default()
                     });
+                    #[cfg(feature = "functions")]
+                    if coll.refused() {
+                        return Err(Error::Schema {
+                            kind: SchemaKind::UnknownCollation,
+                        });
+                    }
                     cols.push(IdxColPlan {
                         col,
                         desc: cd.desc,
@@ -3203,7 +3209,12 @@ impl<S: Storage> Connection<S> {
                 }
                 #[cfg(feature = "indexes")]
                 #[allow(unused_mut)]
-                let mut indexes = self.write_index_plans(arena, tname)?;
+                let mut indexes = self.write_index_plans(
+                    arena,
+                    tname,
+                    #[cfg(feature = "functions")]
+                    None,
+                )?;
                 #[cfg(all(feature = "indexes", feature = "sql"))]
                 resolve_index_conflicts(&mut indexes, stmt);
                 // v0.8: an INSERT ... SELECT source is planned
@@ -4330,12 +4341,31 @@ impl<S: Storage> Connection<S> {
     /// (prepended) index list (v0.16 review fix: which REPLACE
     /// victim goes first shows in its DELETE triggers).
     #[cfg(feature = "indexes")]
-    fn write_index_plans(&self, arena: &Arena, tname: &[u8]) -> Result<AVec<IndexPlan>, S::Error> {
+    /// With `functions`, an index ordered by a collation that is not
+    /// defined is an error, but for an UPDATE that leaves its key alone
+    /// (`assigned`: the columns it sets, and whether the rowid).
+    fn write_index_plans(
+        &self,
+        arena: &Arena,
+        tname: &[u8],
+        #[cfg(feature = "functions")] assigned: Option<(AVec<bool>, bool)>,
+    ) -> Result<AVec<IndexPlan>, S::Error> {
         let _ = arena;
         let mut out: AVec<IndexPlan> = AVec::new();
         for ix in self.catalog.indexes_for(&self.catalog_arena, tname) {
+            #[cfg(feature = "functions")]
+            if ix.coll_missing()
+                && ix.ext.is_none()
+                && let Some((m, false)) = &assigned
+                && !ix
+                    .columns
+                    .iter()
+                    .any(|c| c.col.is_none_or(|c| m.as_slice().get(c) != Some(&false)))
+            {
+                continue;
+            }
             if ix.opaque {
-                return Err(Error::Unsupported);
+                return Err(ix.unusable());
             }
             #[cfg(feature = "expr_index")]
             let ext = match self.catalog.find(&self.catalog_arena, tname) {
@@ -5445,7 +5475,18 @@ impl<S: Storage> Connection<S> {
         }
         #[cfg(feature = "indexes")]
         #[allow(unused_mut)]
-        let mut indexes = self.write_index_plans(arena, tname)?;
+        let mut indexes = self.write_index_plans(
+            arena,
+            tname,
+            #[cfg(feature = "functions")]
+            (!t.has_generated()
+                && !self.table_replaces(
+                    tname,
+                    stmt,
+                    Some(assigned_names(&self.catalog_arena, sets.as_slice(), t).as_slice()),
+                ))
+            .then(|| assigned_columns(sets.as_slice(), t.columns.len(), t.rowid_alias)),
+        )?;
         #[cfg(all(feature = "indexes", feature = "sql"))]
         resolve_index_conflicts(&mut indexes, stmt);
         #[cfg(feature = "sql")]
@@ -5652,6 +5693,13 @@ impl<S: Storage> Connection<S> {
                     ));
                 };
                 if ix.opaque {
+                    // (The pin never reads such an index.)
+                    #[cfg(all(feature = "functions", feature = "expr_index"))]
+                    if ix.coll_missing() {
+                        return Err(Error::Schema {
+                            kind: SchemaKind::NoQuerySolution,
+                        });
+                    }
                     return Err(Error::Unsupported);
                 }
                 Hint::By(ix.root)
@@ -5769,7 +5817,12 @@ impl<S: Storage> Connection<S> {
             #[cfg(feature = "sql")]
             returning: returning_r,
             #[cfg(feature = "indexes")]
-            indexes: self.write_index_plans(arena, tname)?,
+            indexes: self.write_index_plans(
+                arena,
+                tname,
+                #[cfg(feature = "functions")]
+                None,
+            )?,
             rules: if t.has_generated() {
                 self.table_rules(arena, t)?
             } else {
@@ -6621,6 +6674,20 @@ impl<S: Storage> Connection<S> {
                 stmt.distinct,
             );
             crate::window::classify(items.as_mut_slice(), order_by.as_mut_slice());
+            // The pin reads the columns of a SELECT with a window call
+            // through a subquery, whose column types look their
+            // collations up (v0.17).
+            #[cfg(feature = "functions")]
+            {
+                let order = order_by.iter().map(|(e, _)| e);
+                if items.iter().any(crate::window::has_win)
+                    || order.clone().any(crate::window::has_win)
+                {
+                    for e in items.iter().chain(order) {
+                        crate::query::column_colls::<S::Error>(e)?;
+                    }
+                }
+            }
         }
         // A subquery inside an aggregate's arguments needs
         // per-group-row execution (v0.11, the `sql` feature);
@@ -9311,6 +9378,28 @@ fn assigned_columns(
         Target::Col(i) => Some(*i) == rowid_alias,
     });
     (cols, rowid)
+}
+
+/// The names of the columns an UPDATE assigns, as `table_replaces`
+/// reads them.
+#[cfg(all(feature = "indexes", feature = "functions"))]
+fn assigned_names(
+    ca: &Arena,
+    sets: &[(Target, RExpr)],
+    t: &crate::schema::TableDef,
+) -> AVec<AVec<u8>> {
+    let mut names = AVec::new();
+    for (target, _) in sets {
+        match target {
+            Target::Rowid => names.push(copy_vec(b"rowid")),
+            Target::Col(i) => {
+                if let Some(c) = t.columns.as_slice().get(*i) {
+                    names.push(copy_vec(handle_bytes(ca, c.name)));
+                }
+            }
+        }
+    }
+    names
 }
 
 /// A new rowid assigned by UPDATE SET or an upsert DO UPDATE

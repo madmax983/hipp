@@ -66,6 +66,35 @@ what).
 database's encoding, BINARY cannot be replaced, a table that lacks its
 collation cannot be read, and more names may be asked for than SQLite does.
 
+### Parity: tables whose collation is not defined (2026-12-24, issue #67)
+
+**Built** (in the `functions` leaf; ADR 0014, decision 3). A stored schema's
+unknown collation is `Coll::User` on a slot marked missing, no longer a table
+without columns (`TableDef::foreign_coll`, kept without `functions`).
+`Coll::refused` is asked wherever the pin looks a collation up, and the error
+names it (`Collations::blamed`). An index it orders is `opaque`.
+
+**Evidence.** The `missing` sections of `fixtures/collations/cases.txt`
+replay the pin's answers: reads, every kind of comparison, writes with and
+without an index on the column, keys, foreign keys, triggers, views, ALTER,
+PRAGMA, REINDEX, ANALYZE, VACUUM, TEMP and attached tables, and with the
+merged units: outer joins, terms pushed into a compound's arms, the INSERT
+... SELECT copy and TEMP triggers of other databases.
+
+**Size.** tiny +0, full +16 B, max +40 B (layout), xl +2,888 B.
+
+**Honest gaps.**
+- `DELETE FROM t` without WHERE is refused when an index needs the collation,
+  and for a WITHOUT ROWID table; the pin empties both without comparing.
+- A table with a generated column that compares by the collation is refused
+  as a whole; the pin fails only where that column is read.
+- Reading a WITHOUT ROWID table whose key needs it says "no such collation
+  sequence"; the pin mostly says "no query solution".
+- Rows where the pin refuses: a reader of `a UNION ALL b` that the pin
+  flattens although only a later arm's column has the collation, and an
+  `x IN (SELECT ..)` term it pushes into such an arm.
+- `PRAGMA collation_list` leaves out the names that only a schema uses.
+
 ### Merge: thirteen parity units in one (2026-12-24)
 
 PRs #109, #110, #113 to #118, #120, #121 and #123 to #125 changed the same
@@ -197,9 +226,7 @@ at all.
 **Size.** tiny +0, full +48 B, max +112 B (layout), xl +7,064 B.
 
 **Honest gaps.**
-- A table whose collation is not defined cannot be used at all, and its
-  error leaves out the name; the pin still scans it, and fails only where it
-  compares.
+- A table whose collation is not defined: the next unit up.
 - `PRAGMA collation_list` lists the application's collations first (the
   pin's order is its hash table's).
 - BINARY cannot be replaced.

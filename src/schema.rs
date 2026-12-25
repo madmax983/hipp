@@ -169,6 +169,20 @@ impl TableDef {
                 kind: crate::error::SchemaKind::UnknownCollation,
             });
         }
+        // A WITHOUT ROWID table is its key's index, whose every column
+        // the pin orders (v0.17, `functions`).
+        #[cfg(all(feature = "functions", feature = "without_rowid"))]
+        if self.without_rowid
+            && (self.columns.iter().any(|c| c.coll.refused())
+                || self
+                    .auto_sets
+                    .iter()
+                    .any(|s| s.primary_key && s.columns.iter().any(|c| c.coll.refused())))
+        {
+            return Err(Error::Schema {
+                kind: crate::error::SchemaKind::UnknownCollation,
+            });
+        }
         Ok(self)
     }
 
@@ -259,6 +273,27 @@ impl IndexDef {
             return false;
         }
         !self.opaque
+    }
+
+    /// A key column's collation is one the application has not defined
+    /// (v0.17, `functions`): the index is `opaque` for that alone.
+    #[cfg(any(feature = "query", feature = "indexes"))]
+    #[cfg_attr(not(feature = "functions"), allow(dead_code))]
+    pub(crate) fn coll_missing(&self) -> bool {
+        cfg!(feature = "functions") && self.columns.iter().any(|c| c.coll.unknown())
+    }
+
+    /// The error for a statement that needs this `opaque` index.
+    #[cfg(any(feature = "query", feature = "indexes"))]
+    #[cfg_attr(not(feature = "functions"), allow(dead_code))]
+    pub(crate) fn unusable<E>(&self) -> Error<E> {
+        #[cfg(feature = "functions")]
+        if self.columns.iter().any(|c| c.coll.refused()) {
+            return Error::Schema {
+                kind: crate::error::SchemaKind::UnknownCollation,
+            };
+        }
+        Error::Unsupported
     }
 
     /// A partial index (v0.16): its stored text has a WHERE.
@@ -1206,6 +1241,7 @@ fn catalog_from_rows<E>(
                         idx.opaque = true;
                     }
                 }
+                idx.opaque |= idx.coll_missing();
                 catalog.indexes.push(idx);
             }
             None => {
@@ -1231,6 +1267,10 @@ fn catalog_from_rows<E>(
                 };
                 let set = t.auto_sets.as_slice().get(pos).cloned();
                 let (unique, columns, opaque) = match &set {
+                    #[cfg(feature = "functions")]
+                    Some(s) if s.columns.iter().any(|c| c.coll.unknown()) => {
+                        (true, s.columns.clone(), true)
+                    }
                     Some(s) => (true, s.columns.clone(), false),
                     None => (true, AVec::new(), true),
                 };
