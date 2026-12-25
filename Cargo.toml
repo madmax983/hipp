@@ -648,5 +648,9 @@ name = "bolt_overflow"
 required-features = ["full"]
 
 [[example]]
+name = "bolt_search"
+required-features = ["fts5"]
+
+[[example]]
 name = "crash_writer"
 required-features = ["std"]
