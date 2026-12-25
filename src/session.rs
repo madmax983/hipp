@@ -2358,6 +2358,8 @@ impl<S: Storage> Connection<S> {
             ahead: core::cell::Cell::new(None),
             #[cfg(feature = "sql")]
             autoinc: None,
+            #[cfg(feature = "sql")]
+            kept: AVec::new(),
             #[cfg(feature = "triggers")]
             trig: None,
             #[cfg(feature = "foreign_keys")]
@@ -8632,6 +8634,10 @@ pub struct Statement<'c, S: Storage> {
     /// The running INSERT's AUTOINCREMENT state (v0.16, `sql`).
     #[cfg(feature = "sql")]
     autoinc: Option<Autoinc>,
+    /// The rowids the rows of a table copied from another database keep,
+    /// last first (v0.17; `session::xfer`).
+    #[cfg(feature = "sql")]
+    kept: AVec<i64>,
     /// The triggers this write may fire (v0.16, `triggers`), loaded
     /// when its execution starts; `None` when it fires none.
     #[cfg(feature = "triggers")]
@@ -9889,6 +9895,8 @@ impl<'c, S: Storage> Statement<'c, S> {
             ahead: core::cell::Cell::new(None),
             #[cfg(feature = "sql")]
             autoinc: None,
+            #[cfg(feature = "sql")]
+            kept: AVec::new(),
             #[cfg(feature = "triggers")]
             trig: None,
             #[cfg(feature = "foreign_keys")]
@@ -11847,10 +11855,23 @@ impl<'c, S: Storage> Statement<'c, S> {
         self.conn.env.pending.set(0);
         #[cfg(feature = "triggers")]
         self.load_triggers()?;
+        // A copy between tables of one shape makes no rows (`session::xfer`).
+        #[cfg(all(feature = "sql", feature = "indexes"))]
+        let copy = self.conn.copy_plan(&self.ast, &self.plan, &self.arena);
+        #[cfg(all(feature = "triggers", feature = "indexes"))]
+        let copy = copy.filter(|_| !self.insert_fires());
         #[cfg(feature = "foreign_keys")]
         {
             let multi = self.insert_multi();
-            self.fk_load(fkey::Event::Insert, multi)?;
+            let r = self.fk_load(fkey::Event::Insert, multi);
+            let free = self.conn.fk_free(&self.plan);
+            #[cfg(feature = "triggers")]
+            let free = free && !self.insert_fires();
+            if free || copy.as_ref().is_some_and(|x| !x.empty) {
+                self.fk = None;
+            } else {
+                r?;
+            }
         }
         #[cfg(feature = "sql")]
         self.autoinc_begin().await?;
@@ -11873,9 +11894,8 @@ impl<'c, S: Storage> Statement<'c, S> {
         let staged = false;
         #[cfg(feature = "sql")]
         {
-            // A copy between tables of one shape has no rows to make.
             #[cfg(feature = "indexes")]
-            let copied = self.transfer().await?;
+            let copied = self.transfer(copy).await?;
             #[cfg(not(feature = "indexes"))]
             let copied = false;
             let mut src = self.insert_rows(staged);
@@ -12122,7 +12142,10 @@ impl<'c, S: Storage> Statement<'c, S> {
                     })?)
                 }
                 #[cfg(feature = "sql")]
-                None => btree::new_rowid(pager, *root).await?,
+                None => match self.kept.pop() {
+                    Some(r) => r,
+                    None => btree::new_rowid(pager, *root).await?,
+                },
                 #[cfg(not(feature = "sql"))]
                 None => match btree::seek_max_rowid(pager, *root).await? {
                     Some(m) => m.checked_add(1).ok_or(Error::Schema {

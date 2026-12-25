@@ -72,7 +72,9 @@
 #[cfg(feature = "attach_index")]
 use super::far::FAR;
 use super::far::{Lent, Target};
-use super::temp::{Cte, Kind, apply_cuts, ast_names, is_cte, names_cte, tok_index};
+use super::temp::{
+    Cte, Kind, Rows, apply_cuts, ast_names, is_cte, names_cte, table_rows, tok_index,
+};
 use super::*;
 use crate::error::{Nm, Qn, says};
 use crate::record::{Affinity, Coll};
@@ -88,10 +90,6 @@ pub(super) type AttachHook<S> = Box<dyn FnMut(AttachTarget<'_>) -> Option<S>>;
 /// A boxed future (an attached database is a `Connection` too, so
 /// calls into it recurse at the type level).
 type Boxed<'x, T> = core::pin::Pin<Box<dyn core::future::Future<Output = T> + 'x>>;
-
-/// The rows of a table read from another database: values (defaults
-/// materialised, VIRTUAL columns computed, REAL forced) and rowids.
-pub(super) type Rows = AVec<(AVec<OwnedValue>, Option<i64>)>;
 
 /// One attached database.
 pub(super) struct Attached<S: Storage> {
@@ -123,6 +121,12 @@ pub(super) struct ExtTab {
     /// three-part name reaches it by that on the database it is
     /// handed to (v0.17).
     dbname: AVec<u8>,
+    /// Its rows go into the table written under their own rowids (v0.17,
+    /// `Statement::kept_att`).
+    pub(super) keep: bool,
+    /// No foreign key is checked for them (`xfer::Rowwise::Free`).
+    #[cfg(feature = "foreign_keys")]
+    pub(super) free: bool,
 }
 
 /// A table the main connection hands an attached database's
@@ -132,6 +136,10 @@ pub(super) struct ExtReq {
     schema: Option<AVec<u8>>,
     pub(super) name: AVec<u8>,
     pub(super) db: u8,
+    /// `ExtTab::keep`, `ExtTab::free`.
+    keep: bool,
+    #[cfg(feature = "foreign_keys")]
+    free: bool,
 }
 
 /// A statement that runs on attached database `db`, as `sql`.
@@ -143,6 +151,9 @@ pub(super) struct OnRoute {
     /// DETACH (`Attached::used`): `false` for the pragmas the pin
     /// answers without reading the file (`PRAGMA aux.page_size`, ...).
     lock: bool,
+    /// A whole table copied into another (v0.17; `session::xfer`).
+    #[cfg(feature = "indexes")]
+    whole: Option<super::xfer::Whole>,
 }
 
 /// Where `route_attach` sends a statement that involves an attached
@@ -230,6 +241,9 @@ pub(super) struct AttPlan {
     pub(super) ext: AVec<ExtReq>,
     /// `OnRoute::lock`.
     lock: bool,
+    /// A whole table copied into another (v0.17; `session::xfer`).
+    #[cfg(feature = "indexes")]
+    whole: Option<super::xfer::Whole>,
 }
 
 #[cfg(feature = "temp_triggers")]
@@ -435,6 +449,9 @@ fn table_meta<T: Storage>(c: &Connection<T>, name: &[u8]) -> Option<ExtTab> {
         has_rowid: t.has_rowid(),
         rows: None,
         dbname: AVec::new(),
+        keep: false,
+        #[cfg(feature = "foreign_keys")]
+        free: false,
     })
 }
 
@@ -478,50 +495,6 @@ fn placed<T: Storage>(
         None
     };
     Ok(Some((t.root, defaults, hint, gcols)))
-}
-
-/// Every row of table `name` of `c`, as a query reads them (rowid
-/// order; defaults materialised, VIRTUAL columns computed, REAL
-/// columns forced).
-async fn table_rows<T: Storage>(c: &mut Connection<T>, name: &[u8]) -> Result<Rows, T::Error> {
-    let arena =
-        Arena::new(Scope::Statement, c.cfg.stmt_init, c.cfg.stmt_max).with_functions(&c.env.notes);
-    let ca = &c.catalog_arena;
-    let Some(t) = c.catalog.find_readable(ca, name) else {
-        return Err(Error::Schema {
-            kind: SchemaKind::UnknownTable,
-        });
-    };
-    let t = t.usable::<T::Error>()?;
-    // A WITHOUT ROWID table comes in key order, under handles that
-    // are no rowids.
-    let (root, ncols, rowid_alias, has_rowid) =
-        (t.root, t.columns.len(), t.rowid_alias, t.has_rowid());
-    let mut affs = AVec::new();
-    let mut defaults = AVec::new();
-    for col in t.columns.iter() {
-        affs.push(col.affinity);
-        defaults.push(super::read_default(ca, col));
-    }
-    let gcols = if t.has_generated() {
-        c.table_rules(&arena, t)?.and_then(|r| r.gcols)
-    } else {
-        None
-    };
-    let mut rows = AVec::new();
-    let mut cursor = crate::btree::ScanCursor::new(root);
-    let mut buf = AVec::new();
-    while let Some(rowid) = cursor.next_row_into(&mut c.pager, &mut buf).await? {
-        let virt = gcols.as_ref().map(|g| g.virt.as_slice());
-        let mut rec =
-            crate::rules::decode_rec::<T::Error>(buf.as_slice(), ncols, defaults.as_slice(), virt)?;
-        if let Some(g) = &gcols {
-            g.fill::<T::Error>(rec.as_mut_slice(), rowid, true)?;
-        }
-        let rd = crate::rules::eval_row(rowid_alias, affs.as_slice(), rec.as_slice(), rowid);
-        rows.push((rd.vals, has_rowid.then_some(rowid)));
-    }
-    Ok(rows)
 }
 
 /// Run one statement on `c` to completion.
@@ -789,6 +762,8 @@ impl<S: Storage> Connection<S> {
                 sql,
                 ext,
                 lock: true,
+                #[cfg(feature = "indexes")]
+                whole: super::xfer::Whole::of(&ast, arena),
             }))))
         };
         match body {
@@ -832,6 +807,8 @@ impl<S: Storage> Connection<S> {
                             sql: cut(&[k]),
                             ext: AVec::new(),
                             lock,
+                            #[cfg(feature = "indexes")]
+                            whole: None,
                         }))))
                     }
                     None => {
@@ -1297,6 +1274,9 @@ impl<S: Storage> Connection<S> {
                     schema,
                     name: r.name.clone(),
                     db,
+                    keep: false,
+                    #[cfg(feature = "foreign_keys")]
+                    free: false,
                 });
             }
             // A three-part name of a database the statement reads no
@@ -1907,6 +1887,8 @@ impl<S: Storage> Connection<S> {
             sql: apply_cuts(src, &mut cuts),
             ext: AVec::new(),
             lock: true,
+            #[cfg(feature = "indexes")]
+            whole: None,
         }))))
     }
 
@@ -1932,6 +1914,11 @@ impl<S: Storage> Connection<S> {
             };
             m.schema = r.schema.clone();
             m.db = r.db;
+            m.keep = r.keep;
+            #[cfg(feature = "foreign_keys")]
+            {
+                m.free = r.free;
+            }
             m.dbname = copy_vec(match r.db {
                 0 => &b"main"[..],
                 1 => b"temp",
@@ -2611,12 +2598,36 @@ impl<S: Storage> Connection<S> {
 }
 
 impl<S: Storage> Connection<S> {
+    /// Mark the table `whole` copies, the only one database `db` is handed.
+    #[cfg(feature = "indexes")]
+    fn mark_whole(&self, whole: &Option<super::xfer::Whole>, db: usize, ext: &mut [ExtReq]) {
+        use super::xfer::Rowwise;
+        if let ([r], Some(w)) = (ext, whole) {
+            let how = self.kept_att(w, db, r.db, r.name.as_slice());
+            r.keep = how == Some(Rowwise::Keep);
+            #[cfg(feature = "foreign_keys")]
+            {
+                r.free = how == Some(Rowwise::Free);
+            }
+        }
+    }
+
     /// Prepare a statement routed to an attached database: prepared
     /// there now (its errors are prepare errors, as on the pin) and
     /// again when it runs.
     pub(super) async fn prepare_att(&mut self, r: OnRoute) -> Result<Plan, S::Error> {
-        let OnRoute { db, sql, ext, lock } = r;
+        let OnRoute {
+            db,
+            sql,
+            #[cfg_attr(not(feature = "indexes"), allow(unused_mut))]
+            mut ext,
+            lock,
+            #[cfg(feature = "indexes")]
+            whole,
+        } = r;
         self.sync_att();
+        #[cfg(feature = "indexes")]
+        self.mark_whole(&whole, db, ext.as_mut_slice());
         let Ok(text) = core::str::from_utf8(sql.as_slice()) else {
             return Err(Error::Unsupported);
         };
@@ -2661,6 +2672,8 @@ impl<S: Storage> Connection<S> {
                 width: width?,
                 ext,
                 lock,
+                #[cfg(feature = "indexes")]
+                whole,
             })));
         }
         let mut lent = self.lend_tabs(ext.as_slice(), false).await?;
@@ -2686,6 +2699,8 @@ impl<S: Storage> Connection<S> {
             width: width?,
             ext,
             lock,
+            #[cfg(feature = "indexes")]
+            whole,
         })))
     }
 }
@@ -2738,6 +2753,10 @@ pub(super) async fn run_routed<T: Storage>(
     c.env.changes.set(changes);
     // (A program or expression there reads the connection's count.)
     c.env.total_changes.set(total);
+    #[cfg(feature = "foreign_keys")]
+    {
+        c.fk.free = false;
+    }
     if let Some(l) = lent {
         l.install(c);
     }
@@ -2845,7 +2864,10 @@ impl<S: Storage> Statement<'_, S> {
             let Plan::Att(p) = &self.plan else {
                 return Err(Error::Unsupported);
             };
-            let (db, sql, ext, lock) = (p.db, p.sql.clone(), p.ext.clone(), p.lock);
+            #[cfg_attr(not(feature = "indexes"), allow(unused_mut))]
+            let (db, sql, mut ext, lock) = (p.db, p.sql.clone(), p.ext.clone(), p.lock);
+            #[cfg(feature = "indexes")]
+            self.conn.mark_whole(&p.whole, db, ext.as_mut_slice());
             #[cfg(feature = "attach_index")]
             if self.conn.explicit_txn {
                 let att = self.conn.attached.as_mut_slice();

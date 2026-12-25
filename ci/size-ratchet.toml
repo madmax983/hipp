@@ -278,6 +278,9 @@ justify_over = 4096
 # (`query::fix_constants`, and `query::Merge` for what the pin merges).
 # +376 B (v0.17): `x.*` tells a subquery or CTE from a table of its name
 # (a wrong answer).
+# +2,960 B (v0.17, ungated correctness): a whole-table copy between main
+# and TEMP keeps its rowids (`session::xfer` reads either side's catalog,
+# and rows handed over bring their rowids). STATUS.md.
 ratchet = 507072
 budget = 524288
 statics_budget = 8192
@@ -564,6 +567,9 @@ justify_over = 16384
 # answers), a scalar subquery's affinity in an index probe (a wrong
 # answer), UPDATE / DELETE targets sought by one, and EXPLAIN QUERY
 # PLAN's changes() and whole-table DELETE.
+# +5,400 B (v0.17, ungated correctness): full's +2,960 B, the same for
+# attached databases, and the foreign keys a whole-table copy does not
+# check. STATUS.md.
 ratchet = 1035164
 budget = 1048576
 statics_budget = 8192
@@ -848,6 +854,8 @@ justify_over = 32768
 # different collations merge.
 # +1,952 B (v0.17): `max`'s views and CTEs across databases and scalar
 # subquery probes.
+# +5,528 B (v0.17, ungated correctness): max's +5,400 B, and copies read
+# from a lent database. STATUS.md.
 ratchet = 1473936
 # (1.5 MiB since 2026-12-23, 1.25 MiB before: ADR 0004.)
 budget = 1572864

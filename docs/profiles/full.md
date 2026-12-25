@@ -650,7 +650,7 @@ byte. Only pages on the freelist may hold other old bytes, which nothing
 reads (a larger `Config::cache_pages` makes those match too).
 
 `INSERT INTO d SELECT * FROM s`, with both tables of the same shape, copies
-the rows as they are. If `d` was empty, has an index and has no INTEGER
+the rows as they are, also from or to a TEMP table. If `d` was empty, has an index and has no INTEGER
 PRIMARY KEY, its rows keep the rowids they had in `s`:
 
 ```text

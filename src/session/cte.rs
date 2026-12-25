@@ -1153,9 +1153,7 @@ impl Expander<'_> {
     /// sources go.
     #[cfg(feature = "planner")]
     fn arm_ok(&self, d: &SelectStmt) -> bool {
-        d.values.is_empty()
-            && !core_win(d)
-            && d.from.iter().all(|g| self.plain_src(g))
+        d.values.is_empty() && !core_win(d) && d.from.iter().all(|g| self.plain_src(g))
     }
 
     /// Whether FROM subquery `f` of a reader shaped `o` is a multi-row

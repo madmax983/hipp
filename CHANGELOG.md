@@ -48,6 +48,22 @@ All notable changes to hipp. Versions follow the milestones in
 - `SELECT x.*` tells a subquery or CTE from a table of the same name.
 - `VACUUM temp` and `VACUUM temp INTO 'file'` do nothing, as in SQLite
   (the second was refused).
+### Whole-table copies between databases
+
+- **Fixed, wrong rowids:** `INSERT INTO d SELECT * FROM s` keeps the rowids
+  of `s` when the two tables are in different databases (main, TEMP or
+  attached), as SQLite does. hipp numbered the rows from 1. It applies, as
+  within one database, when `d` is empty, has an index and has no INTEGER
+  PRIMARY KEY.
+- Such a copy into an attached file leaves that file byte for byte as SQLite
+  does (`xl`).
+- **Fixed:** an UPDATE or DELETE trigger on `d`, or another table's foreign
+  key that names `d`, no longer makes the copy renumber its rows.
+  `PRAGMA count_changes` does, as in SQLite.
+- **Fixed:** SQLite checks no foreign key in such a copy, and hipp now
+  agrees: a key that names `d` by columns without a unique index is an error
+  only if the copy needs `d` to be empty, and the copied rows do not settle
+  a deferred violation.
 
 ### hipp writes the same file as SQLite, byte for byte (ADR 0011)
 

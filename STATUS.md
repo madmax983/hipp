@@ -215,6 +215,44 @@ units: tiny +0, full +376 B (`x.*`), max +1,856 B, xl +1,952 B.
 - A pragma function read by a write of an attached or TEMP table is
   still refused.
 
+### Parity: whole-table copies between databases (2026-12-24)
+
+**Built** (ungated; `session::xfer`). `INSERT INTO d SELECT * FROM s` is
+SQLite's `xferOptimization` with `d` and `s` in different databases too:
+main, TEMP and attached, in every pairing. The rows keep the rowids of `s`
+where SQLite keeps them (an empty `d` with an index and no INTEGER PRIMARY
+KEY). hipp numbered them from 1, a silent wrong answer.
+
+- A statement that can read the source's pages (a write of main, or in `xl`
+  one lent the source, `attach_index`) copies records and index entries, so
+  the file is SQLite's byte for byte. Any other is handed the rows with
+  their rowids.
+- What rules a copy out is now SQLite's list: foreign keys of `d` itself
+  (with `foreign_keys` on), an INSERT trigger that fires, a WITH clause and
+  `PRAGMA count_changes`. An UPDATE or DELETE trigger on `d`, or a foreign
+  key that names `d`, does not.
+- A copy checks no foreign key. One that names `d` by columns with no unique
+  index is no error if `d` need not be empty, and a deferred violation is
+  not settled by the rows copied.
+
+**Evidence.** `tests/whole_copy_v17.rs` against the live pin, in `xl` and
+`max`: the 16 pairings of main, TEMP and two attached databases, tables of
+3,000 rows with and without rowids, the cases that go row by row, and eight
+foreign-key shapes in each kind of database. In `xl` every database file
+is compared byte for byte. `tests/file_layout_v17.rs` has three more WITHOUT
+ROWID shapes with an INTEGER PRIMARY KEY.
+
+**Size.** tiny 0 B, full +2,960 B, max +5,400 B, xl +5,528 B.
+
+**Honest gaps.**
+
+- In `max` a copy into an attached table, and in every profile one from main
+  into a TEMP table, is handed rows: its answers are SQLite's, but its index
+  pages are not packed. (For TEMP that shows in no file.)
+- `INSERT INTO temp.d SELECT * FROM main.s` with too many columns says
+  "number of values does not match number of columns", not the pin's "table
+  d has 2 columns but 3 values were supplied".
+
 ### Merge: thirteen parity units in one (2026-12-24)
 
 PRs #109, #110, #113 to #118, #120, #121 and #123 to #125 changed the same
@@ -421,9 +459,6 @@ of the audit's multi-page files differed, 10 in page count.
 - An auto-vacuum file: CREATE TABLE in a transaction that already changed
   the page its root displaces leaves the changed bytes in the new root's
   unused part, where the pin re-reads the page from disk.
-- `INSERT INTO aux.d SELECT * FROM main.s` (two databases) takes the
-  row-by-row path, so its index pages are not packed and its rowids are
-  numbered afresh.
 - tiny keeps the pin's cells on the pin's pages, not its bytes within them.
 - Not compared: WAL file frames, 65536-byte pages, FTS5 beyond small tables.
 

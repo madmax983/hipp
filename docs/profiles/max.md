@@ -417,7 +417,21 @@ BEGIN;
 DELETE FROM archive.old_sales WHERE region = 'east';
 UPDATE sales SET amount = 0 WHERE region = 'east';
 COMMIT;
-DETACH archive;
+```
+
+`INSERT INTO d SELECT * FROM s` with no more to it copies a whole table,
+between two databases too, and the rows keep their rowids (see
+[full](full.md)):
+
+```text
+sqlite> CREATE TABLE stock (item UNIQUE, n)
+sqlite> INSERT INTO stock VALUES ('nut', 5), ('bolt', 7), ('cog', 9)
+sqlite> DELETE FROM stock WHERE item = 'nut'
+sqlite> CREATE TABLE archive.stock (item UNIQUE, n)
+sqlite> INSERT INTO archive.stock SELECT * FROM main.stock
+sqlite> SELECT rowid, item FROM archive.stock ORDER BY rowid
+2|bolt
+3|cog
 ```
 
 The attached file is a database of its own:
