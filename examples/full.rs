@@ -280,6 +280,12 @@ async fn queries(db: &mut Db) {
         &["1", "2"],
     )
     .await;
+    check(
+        db,
+        "SELECT x, count(*) FROM (SELECT 1 AS x UNION SELECT 5 UNION ALL SELECT 1) GROUP BY x",
+        &["1|2", "5|1"],
+    )
+    .await;
 
     check(
         db,

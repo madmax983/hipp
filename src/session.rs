@@ -19548,9 +19548,10 @@ fn sub_delivers(
 /// The order a FROM subquery's rows come in, as its result columns
 /// (v0.17, `sql`; the pin's `pSubq->pSelect->pOrderBy` with each
 /// term's `iOrderByCol`, `None` for a term that is no result column):
-/// its written ORDER BY, or the merge key a compound other than UNION
-/// ALL sorts by (`multiSelectOrderBy`: its terms, then every other
-/// column ascending). Empty for none.
+/// its written ORDER BY, or the merge key a compound sorts by
+/// (`multiSelectOrderBy`: its terms, then, when its last operator is
+/// not UNION ALL, every other column ascending: `A UNION B UNION ALL
+/// C` appends C's rows to a sorted `A UNION B`). Empty for none.
 #[cfg(feature = "sql")]
 pub(crate) fn sub_spec(d: &crate::query::SubPlan) -> AVec<(Option<usize>, crate::sql::SortOrder)> {
     use crate::query::same_expr;
@@ -19592,8 +19593,9 @@ pub(crate) fn sub_spec(d: &crate::query::SubPlan) -> AVec<(Option<usize>, crate:
             spec.push((Some(*c), *o));
         }
         if d.compound
-            .iter()
-            .any(|(op, _)| *op != crate::sql::CompoundOp::UnionAll)
+            .as_slice()
+            .last()
+            .is_some_and(|(op, _)| *op != crate::sql::CompoundOp::UnionAll)
         {
             for j in 0..d.width() {
                 if !d.comp_order.iter().any(|(c, _)| *c == j) {

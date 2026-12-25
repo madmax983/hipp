@@ -1040,6 +1040,30 @@ join 735 / 700 / 31 ms. `FileStorage` now uses `pread` / `pwrite` on Unix.
 - Shared-cache mode, `sqlite3_unlock_notify` and `sqlite3_snapshot_*` are
   not provided.
 
+### Parity: the order of `A UNION B UNION ALL C` in FROM (2026-12-22)
+
+**Built** (ungated, ADR 0001: silent wrong answers). A compound's rows
+follow its last operator, and two places asked about any operator:
+
+- `sub_spec` (what a FROM subquery delivers) took the merge key for the
+  order of the whole compound, so a reader's GROUP BY / ORDER BY skipped its
+  sort. The pin's `multiSelectOrderBy` adds the columns only when the last
+  operator is not UNION ALL.
+- The omitted FROM-subquery ORDER BY (`cte.rs`, `select_body`) dropped that
+  of every core. The cores a trailing UNION ALL adds run after the merge,
+  with no ORDER BY of their own, and keep it.
+
+**Evidence.** `compound_merge_v17::a_trailing_union_all_is_not_sorted`, also
+run against the live pin. Random readers over compounds ending in UNION ALL,
+against the 3.54.1 shell: 25,368 of 160,800 differed on main (9,823 in
+their row sets), 591 of 159,600 after (76).
+Size: full +40 B, max +8 B, xl -8 B, tiny unchanged.
+
+**Honest gaps.** Nearly all of the rest are joins with a compound, where the
+pin nests the loops the other way and equal keys come in another order (#60).
+Outside joins 23 of 109,400 differ: ties, and the direction of a GROUP BY's
+groups when the WHERE clause fixes a column of the subquery's own ORDER BY.
+
 ### Parity: TEMP triggers on main tables (2026-12-14, issue #57, first part)
 
 **Built** (new `xl` leaf `temp_triggers` = `triggers` + `attach`; ADR
