@@ -31,6 +31,7 @@ xl is [max](max.md) plus the leaves that do not fit max's 1 MiB
 | `error_text` | SQLite's full error messages and error offsets, for every error (max names only missing and duplicate objects and failed constraints) |
 | `functions` | SQL functions the application defines: scalar, aggregate and window ones, in place of a built-in one if it likes, the REGEXP operator, and collating sequences |
 | `locking` | several connections on one database file at once, in one process or many, SQLite's included: its file locks, its shared `-shm` wal-index, busy timeout and handler |
+| `alter_constraints` | `ALTER TABLE` adding and dropping NOT NULL and CHECK constraints |
 
 **The planner changes speed, never results.** Without it (in full and max)
 joins run in FROM order, each table read by its own best access path. OR
@@ -773,6 +774,38 @@ Error: error in view pairs after drop column: no such column: a (1 SQLITE_ERROR)
 
 Without the feature the same errors have the same kind and result code, and
 a shorter message that names nothing (`ORDER BY term out of range`).
+
+## Adding and dropping constraints (`alter_constraints`)
+
+`ALTER TABLE` adds or drops a NOT NULL or CHECK constraint of an existing
+table:
+
+```sql
+CREATE TABLE stock (item TEXT, n INT);
+INSERT INTO stock VALUES ('pen', 3), ('ink', 0);
+ALTER TABLE stock ALTER COLUMN item SET NOT NULL;
+ALTER TABLE stock ADD CONSTRAINT has_n CHECK (n >= 0);
+```
+
+```text
+sqlite> INSERT INTO stock VALUES ('map', -1)
+Error: CHECK constraint failed: has_n (275 SQLITE_CONSTRAINT_CHECK)
+sqlite> ALTER TABLE stock ADD CHECK (n > 0)
+Error: constraint failed (19 SQLITE_CONSTRAINT)
+sqlite> ALTER TABLE stock DROP CONSTRAINT has_n
+sqlite> SELECT sql FROM sqlite_schema WHERE name = 'stock'
+CREATE TABLE stock (item TEXT NOT NULL, n INT)
+```
+
+- `ALTER [COLUMN] c SET NOT NULL` and `ALTER [COLUMN] c DROP NOT NULL`
+  work on one column.
+- `ADD [CONSTRAINT name] CHECK (...)` adds a table constraint. A row that
+  breaks a new constraint makes the statement fail.
+- `DROP CONSTRAINT name` drops a CHECK, NOT NULL or foreign key
+  constraint. A PRIMARY KEY or UNIQUE constraint may not be dropped.
+
+Only the stored `CREATE TABLE` text changes, as in SQLite, so no row is
+rewritten. Without `alter_constraints` (in max) these are syntax errors.
 
 ## Known differences
 

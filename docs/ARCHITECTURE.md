@@ -61,6 +61,7 @@ and writes pages through the caller's `Storage`.
 | `session/xfer` | `INSERT INTO d SELECT * FROM s` between tables of one shape, as a copy of records | `sql` |
 | `session/alter`, `session/temp` | ALTER TABLE, the TEMP database | `sql` |
 | `session/trigger`, `session/fkey` | trigger programs, foreign-key actions and checks | `triggers`, `foreign_keys` |
+| `session/alter/cons` | ALTER TABLE adding and dropping constraints | `alter_constraints` |
 | `session/trigger/xdb`, `session/alter/texts` | TEMP triggers that reach across databases, and ALTER TABLE's edits of the TEMP schema | `temp_triggers` |
 | `session/xindex` | the access planner for expression / partial indexes | `expr_index` |
 | `session/join`, `session/flatten` | the join planner (path solver, automatic indexes, Bloom filters, stat1), the subquery flattener, push-down | `planner` |

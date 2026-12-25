@@ -121,6 +121,38 @@ in every seat, then hipp mixes) and `an_outdated_snapshot_is_told_apart`;
 **Gap:** `PRAGMA page_size` on such a file is busy; the pin answers its
 default.
 
+### Parity: ALTER TABLE constraints, comments after types (2026-12-22)
+
+**Built.** Leaf `alter_constraints` (`xl`; ADR 0004: it does not fit what
+`max` has left): `ALTER [COLUMN] c SET NOT NULL [ON CONFLICT x]`, `ALTER
+[COLUMN] c DROP NOT NULL`, `ADD [CONSTRAINT n] CHECK (...) [ON CONFLICT x]`
+and `DROP CONSTRAINT n` (`session/alter/cons.rs`). As in the pin's alter.c,
+a new constraint is checked by a query over the rows, the stored CREATE
+TABLE text is edited by tokens, and the schema is read again.
+
+**Fixed, in every profile.** The text of a column's type ran up to the
+next token, so it held a comment that follows. `id INTEGER /* key */
+PRIMARY KEY` was then no rowid alias: hipp read a NULL key from a file the
+pin wrote, and gave its own table an index the pin does not expect. `BLOB
+/* CHAR */` had TEXT affinity. A type and a DEFAULT now end with their last
+token (`lexer::token_end`). **A file in which an older hipp created such a
+table** holds that extra index, and the pin calls it malformed ("orphan
+index"). hipp now refuses it too (`CorruptRecord`) rather than read the
+rowid for the key. To keep the data, dump it with the older build and load
+the dump.
+
+**Pin facts.** A constraint's text goes on to the next word that may start
+one. The `NOT` of a foreign key's `NOT DEFERRABLE` is such a word, so DROP
+CONSTRAINT of that key fails, and DROP NOT NULL on its column removes `NOT
+DEFERRABLE`. DROP CONSTRAINT refuses PRIMARY KEY and UNIQUE only.
+
+**Evidence.** `tests/alter_constraints_v17.rs` against the live pin: written
+cases and 200 generated tables with odd constraint lists and comments.
+Outside the repository, 1,000 of 1,000 random scripts match.
+`examples/xl.rs` checks the documented output.
+
+**Size.** tiny +140 B, full +280 B, max +344 B (the fix), xl +10,960 B.
+
 ### Merge: thirteen parity units in one (2026-12-24)
 
 PRs #109, #110, #113 to #118, #120, #121 and #123 to #125 changed the same

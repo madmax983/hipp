@@ -409,6 +409,22 @@ Statements that were refused and now run:
   12.8% fewer instructions at 500 to 2,000 rows and makes 59% fewer
   allocations. File bytes are unchanged.
 
+### ALTER TABLE adds and drops NOT NULL and CHECK constraints
+
+- New leaf feature `alter_constraints` (in `xl`, the default profile):
+  `ALTER [COLUMN] c SET NOT NULL`, `ALTER [COLUMN] c DROP NOT NULL`,
+  `ADD [CONSTRAINT n] CHECK (...)` and `DROP CONSTRAINT n`, as in SQLite
+  3.54. They were syntax errors, and still are without the feature. New
+  `SchemaKind`s: `ConstraintFailed`, `UnknownConstraint`,
+  `DuplicateConstraint`, `CannotDropConstraint`.
+- Fix, in every profile: a comment after a column's type is no longer part
+  of the type. The key of `CREATE TABLE t(id INTEGER /* key */ PRIMARY
+  KEY)` was not taken for the rowid, so it read as NULL, also in files that
+  SQLite wrote. Such a comment could also change a column's affinity
+  (`BLOB /* CHAR */`), and showed in `PRAGMA table_info`. If an older hipp
+  created such a table, SQLite calls the file malformed, and hipp now
+  refuses it too: dump it with the older version and load the dump.
+
 ### Joins: a constant-false ON before a RIGHT / FULL JOIN keeps its rows
 
 - `SELECT * FROM a JOIN b ON 0 RIGHT JOIN c ON 1` returned no rows; it now

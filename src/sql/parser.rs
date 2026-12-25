@@ -19,6 +19,8 @@ use crate::record::Coll;
 
 #[cfg(feature = "sql")]
 use super::ast::CompoundOp;
+#[cfg(feature = "alter_constraints")]
+use super::ast::ConstraintOp;
 #[cfg(feature = "sql")]
 use super::ast::IndexHint;
 #[cfg(feature = "query")]
@@ -625,6 +627,8 @@ pub fn parse_params_lexed<E>(
         #[cfg(not(feature = "sql"))]
         Ast::CreateTable { .. } => true,
         Ast::AlterAddColumn { .. } | Ast::CreateView { .. } => true,
+        #[cfg(feature = "alter_constraints")]
+        Ast::AlterConstraint { .. } => true,
         // "parameters prohibited in index expressions / partial
         // index WHERE clauses" (v0.16, `expr_index`).
         #[cfg(feature = "indexes")]
@@ -674,6 +678,8 @@ impl Parser<'_> {
                     "index expressions"
                 }
             }
+            #[cfg(feature = "alter_constraints")]
+            Ast::AlterConstraint { .. } => "CHECK constraints",
             Ast::CreateTable { .. } | Ast::AlterAddColumn { .. } => {
                 // The clause: the keyword before the parentheses at
                 // the definitions' level around the parameter.
@@ -4724,8 +4730,9 @@ impl<'a> Parser<'a> {
             }
             self.pos += 1;
         }
-        let end = self.cur().offset;
-        let ty = self.arena.alloc_copy_handle(trim(self.span(start, end)))?;
+        let last = self.toks.as_slice()[self.pos.saturating_sub(1)];
+        let end = lexer::token_end(self.sql, &last);
+        let ty = self.arena.alloc_copy_handle(self.span(start, end))?;
         self.expect::<E>(Tok::RParen)?;
         // `typename [LP signed [COMMA signed] RP]` peaks above
         // `CAST LP expr AS`.
@@ -6361,6 +6368,10 @@ impl<'a> Parser<'a> {
                 quoted,
             });
         }
+        #[cfg(feature = "alter_constraints")]
+        if let Some(op) = self.alter_constraint::<E>()? {
+            return Ok(Ast::AlterConstraint { table, op });
+        }
         #[cfg(feature = "sql")]
         if self.eat_kw(b"DROP") {
             let _ = self.eat_kw(b"COLUMN");
@@ -6421,6 +6432,85 @@ impl<'a> Parser<'a> {
             text,
             checks,
         })
+    }
+
+    /// The rest of an ALTER TABLE that adds or drops a constraint
+    /// (`None`: it does something else, and nothing is consumed).
+    #[cfg(feature = "alter_constraints")]
+    fn alter_constraint<E>(&mut self) -> Result<Option<ConstraintOp>, E> {
+        let i = self.pos;
+        if self.eat_kw(b"ALTER") {
+            let _ = self.eat_kw(b"COLUMN");
+            let (column, _) = self.nm_tok::<E>()?;
+            if self.eat_kw(b"DROP") {
+                self.expect_kw::<E>(b"NOT")?;
+                self.expect_kw::<E>(b"NULL")?;
+                return Ok(Some(ConstraintOp::DropNotNull { column }));
+            }
+            self.expect_kw::<E>(b"SET")?;
+            let from = self.pos;
+            self.expect_kw::<E>(b"NOT")?;
+            self.expect_kw::<E>(b"NULL")?;
+            let text = self.constraint_text::<E>(from)?;
+            return Ok(Some(ConstraintOp::SetNotNull { column, text }));
+        }
+        // (CONSTRAINT and CHECK are reserved: no column's name.)
+        let named = self.is_kw(i + 1, b"CONSTRAINT");
+        if self.is_kw(i, b"DROP") && named {
+            self.pos = i + 2;
+            let (name, _) = self.nm_tok::<E>()?;
+            return Ok(Some(ConstraintOp::Drop { name }));
+        }
+        if !self.is_kw(i, b"ADD") || !(named || self.is_kw(i + 1, b"CHECK")) {
+            return Ok(None);
+        }
+        self.pos = i + 1;
+        let name = if named {
+            self.pos += 1;
+            Some(self.nm_tok::<E>()?.0)
+        } else {
+            None
+        };
+        self.expect_kw::<E>(b"CHECK")?;
+        let (close, expr) = self.paren_text::<E>(self.pos, self.limit)?;
+        self.pos = close + 1;
+        let text = self.constraint_text::<E>(i + 1)?;
+        Ok(Some(ConstraintOp::AddCheck { name, expr, text }))
+    }
+
+    /// The text of a constraint that ALTER TABLE adds, from token
+    /// `from`; an `ON CONFLICT` clause may follow at the cursor. The pin
+    /// keeps everything up to the statement's end but the blanks and
+    /// `--` comments there (`alterRtrimConstraint`).
+    #[cfg(feature = "alter_constraints")]
+    fn constraint_text<E>(&mut self, from: usize) -> Result<ABytes, E> {
+        self.pos = self.onconf::<E>(self.pos, self.limit, false)?.0;
+        let toks = self.toks.as_slice();
+        let at = |i: usize| toks.get(i).map_or(self.sql.len(), |t| t.offset);
+        let last = toks
+            .get(self.pos.saturating_sub(1))
+            .map_or(0, |t| lexer::token_end(self.sql, t));
+        let tail = self.span(last, at(self.pos));
+        let (mut end, mut i) = (0, 0);
+        while let Some(&b) = tail.get(i) {
+            let rest = tail.get(i..).unwrap_or_default();
+            if rest.starts_with(b"/*") {
+                let n = rest.get(2..).unwrap_or_default();
+                i += n
+                    .windows(2)
+                    .position(|w| w == b"*/")
+                    .map_or(rest.len(), |p| p + 4);
+                end = i;
+            } else if rest.starts_with(b"--") {
+                i += rest.iter().position(|b| *b == b'\n').unwrap_or(rest.len());
+            } else if b.is_ascii_whitespace() || b == 0x0b {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        let text = self.span(at(from), last + end);
+        Ok(self.arena.alloc_copy_handle(text)?)
     }
 
     // ---------- CREATE / DROP VIEW ----------
@@ -7227,7 +7317,10 @@ UPDATE USING VALUES WHEN WHERE",
                         (i + 1, next)
                     };
                     let start = self.toks.as_slice().get(a).map_or(0, |t| t.offset);
-                    let end = self.item_end_offset(b);
+                    let end = match self.toks.as_slice().get(b.saturating_sub(1)) {
+                        Some(t) if !paren => lexer::token_end(self.sql, t),
+                        _ => self.item_end_offset(b),
+                    };
                     let text = trim(self.sql.get(start..end).unwrap_or_default());
                     dflt_text = Some(self.arena.alloc_copy_handle(text)?);
                 }
@@ -7434,8 +7527,8 @@ UPDATE USING VALUES WHEN WHERE",
         let pk = pk_count == 1;
         let decl = if decl_end_tok > from + 1 {
             let start_off = self.toks.as_slice()[from + 1].offset;
-            let end_off = self.item_end_offset(decl_end_tok);
-            let text = trim(self.span(start_off, end_off));
+            let last = self.toks.as_slice()[decl_end_tok - 1];
+            let text = self.span(start_off, lexer::token_end(self.sql, &last));
             self.arena.alloc_copy_handle(text)?
         } else {
             ABytes::EMPTY
@@ -7529,6 +7622,7 @@ fn is_ctime_kw(b: &[u8]) -> bool {
     eq_ci(b, b"CURRENT_TIME") || eq_ci(b, b"CURRENT_DATE") || eq_ci(b, b"CURRENT_TIMESTAMP")
 }
 
+#[cfg(feature = "query")]
 fn trim(b: &[u8]) -> &[u8] {
     let mut s = 0;
     let mut e = b.len();

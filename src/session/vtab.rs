@@ -1159,6 +1159,8 @@ impl<S: Storage> Connection<S> {
             Ast::AlterRename { table, .. }
             | Ast::AlterRenameColumn { table, .. }
             | Ast::AlterDropColumn { table, .. } => Some((*table, 3)),
+            #[cfg(feature = "alter_constraints")]
+            Ast::AlterConstraint { table, .. } => Some((*table, 3)),
             _ => None,
         };
         let Some((h, what)) = target else {

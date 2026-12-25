@@ -2781,6 +2781,8 @@ impl<S: Storage> Connection<S> {
             Ast::AlterRename { .. }
             | Ast::AlterRenameColumn { .. }
             | Ast::AlterDropColumn { .. } => self.plan_alter16(arena, ast),
+            #[cfg(feature = "alter_constraints")]
+            Ast::AlterConstraint { table, op } => self.plan_constraint(arena, *table, op),
             #[cfg(feature = "sql")]
             Ast::Empty => Ok(Plan::Maint(maint::Maint::Nothing)),
             #[cfg(feature = "sql")]

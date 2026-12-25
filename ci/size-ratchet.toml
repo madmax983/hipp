@@ -36,7 +36,10 @@
 # -16 B (v0.17, rest of #54): codegen shift; `error_text`'s texts
 # compile out.
 # Merged (13 parity PRs, #109 to #125): measured 77,324.
-ratchet = 77324
+# +140 B (v0.17): a comment after a column's type is no part of it
+# (`lexer::token_end`): `INTEGER /* c */ PRIMARY KEY` was no rowid
+# alias, so SQLite's files read back a NULL key (ADR 0001: ungated).
+ratchet = 77464
 # Hard gate (SPEC §4.1): 128 KiB.
 budget = 131072
 # Engine statics (.data + .bss, minus the demo's caller-supplied heap).
@@ -266,6 +269,10 @@ justify_over = 4096
 # +40 B (v0.17, ungated correctness): a FROM subquery ending in UNION
 # ALL is not taken to be sorted (`sub_spec`). STATUS.md.
 # +16 B (v0.17, #67, collations not defined): layout.
+# +280 B (v0.17): a comment after a column's type is no part of it
+# (`lexer::token_end`): `INTEGER /* c */ PRIMARY KEY` was no rowid
+# alias, so SQLite's files read back a NULL key (ADR 0001: ungated).
+# An automatic index of such a key is refused.
 ratchet = 507072
 budget = 524288
 statics_budget = 8192
@@ -541,6 +548,9 @@ justify_over = 16384
 # +8 B (v0.17, ungated correctness): a FROM subquery ending in UNION
 # ALL is not taken to be sorted (`sub_spec`). STATUS.md.
 # +40 B (v0.17, #67, collations not defined): layout.
+# +344 B (v0.17): a comment after a column's type is no part of it
+# (`lexer::token_end`): `INTEGER /* c */ PRIMARY KEY` was no rowid
+# alias, so SQLite's files read back a NULL key (ADR 0001: ungated).
 ratchet = 1035164
 budget = 1048576
 statics_budget = 8192
@@ -810,6 +820,9 @@ justify_over = 32768
 # read (`Coll::refused` where the pin looks one up). STATUS.md.
 # +584 B (v0.17, #67): settings and BEGIN on a file locked since the
 # open, `Error::BusySnapshot`.
+# +10,960 B (v0.17): the `alter_constraints` leaf (ALTER TABLE adding
+# and dropping NOT NULL / CHECK constraints, `session::alter::cons`,
+# with SQLite's messages) and the comment after a column's type (see tiny).
 ratchet = 1473936
 # (1.5 MiB since 2026-12-23, 1.25 MiB before: ADR 0004.)
 budget = 1572864

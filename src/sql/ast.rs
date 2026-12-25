@@ -1093,6 +1093,26 @@ pub enum UpsertAction {
     },
 }
 
+/// What an `Ast::AlterConstraint` does. `text` is a new constraint as
+/// written, without the blanks and `--` comments after it.
+#[cfg(feature = "alter_constraints")]
+#[derive(Debug, Clone, Copy)]
+pub enum ConstraintOp {
+    /// `ALTER [COLUMN] <c> SET NOT NULL [ON CONFLICT ...]`.
+    SetNotNull { column: ABytes, text: ABytes },
+    /// `ALTER [COLUMN] <c> DROP NOT NULL`.
+    DropNotNull { column: ABytes },
+    /// `ADD [CONSTRAINT <name>] CHECK (<expr>) [ON CONFLICT ...]`;
+    /// `expr` is the expression's text.
+    AddCheck {
+        name: Option<ABytes>,
+        expr: ABytes,
+        text: ABytes,
+    },
+    /// `DROP CONSTRAINT <name>`.
+    Drop { name: ABytes },
+}
+
 #[derive(Debug, Clone)]
 pub enum Ast {
     CreateTable {
@@ -1260,6 +1280,13 @@ pub enum Ast {
     AlterDropColumn {
         table: ABytes,
         column: ABytes,
+    },
+    /// `ALTER TABLE <t>` adding or dropping a NOT NULL or CHECK
+    /// constraint (v0.17, `alter_constraints`).
+    #[cfg(feature = "alter_constraints")]
+    AlterConstraint {
+        table: ABytes,
+        op: ConstraintOp,
     },
     /// `CREATE VIEW` (v0.4): stored SQL, inert — the SELECT is
     /// parsed and validated at plan time but never executed;
