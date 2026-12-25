@@ -15,6 +15,51 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### Parity: index choices of one table and WITHOUT ROWID tables (2026-12-25)
+
+**Built (`planner`: xl, unless said).**
+- A WITHOUT ROWID table's secondary index is searched, ordered and called
+  covering through the PRIMARY KEY columns it ends with (`IdxModel::suffix`,
+  `wr::probe_for`, `IndexCursor::suffix`).
+- `xplan::order_sat` is `wherePathSatisfiesOrderBy` for one loop, rewritten
+  from the pin's: NULLs, UNIQUE keys, IN-held columns and columns past
+  the key each have its rule.
+- A lone table's WHERE goes through constant propagation and equivalences
+  (`join::LoneWhere`): `a = 1 AND b = a` probes `b`. UPDATE and DELETE
+  take the equivalences only, as `sqlite3Select` alone propagates.
+- `isDistinctRedundant` (`xplan::redundant`), the one-row shortcut under
+  `IS`, `whereLoopIsNoBetter`'s narrower index, the second solver pass's
+  full-scan rule, and terms on a fixed column (`join::kinds`) in the cost
+  of table lookups.
+- An UPDATE or DELETE of a WITHOUT ROWID table is COVERING by an index
+  that holds every column, or by a one-row lookup.
+- EXPLAIN QUERY PLAN shows a WHERE term's subquery after the last RIGHT
+  JOIN's loop (`whereExprIsReady`).
+- Ungated: indexes are listed as in `pTab->pIndex`, newest first and
+  REPLACE ones last (`Catalog::index_list`), for `PRAGMA index_list` too.
+
+**Evidence.** `hipp-cli/tests/cli_v17_planner_gaps.rs` (rows and plans
+byte-for-byte the pin's) and `examples/xl.rs`. A random comparison outside
+the repository, 6,000 queries, UPDATEs and DELETEs on tables with random
+WITHOUT ROWID keys and indexes: no difference in the set of rows, 3 in the
+order of unordered rows, 28 in the plan (about 6% before). The earlier
+random joins and subqueries (14,400 queries) have no row difference and as
+many plan differences as before, or fewer.
+
+**Size.** tiny +0 B, full +96 B (`index_list`), max -480 B (the
+rewritten `order_sat`), xl +3,584 B.
+
+**Honest gaps** (plans only).
+- A column equal to one an IN subquery tests is not tested early in a join
+  (`a = b AND b IN (SELECT ...)`: the pin tests `a` in the outer loop).
+- A subquery tested again for a RIGHT JOIN's unmatched rows can be listed
+  twice, or as REUSE, differently.
+- A DISTINCT made redundant only through a join's equal columns still
+  builds its b-tree.
+- A key column of a WITHOUT ROWID table counts as NOT NULL for its
+  automatic UNIQUE indexes, which the pin builds before that is known.
+- Costs of some OR loops, automatic indexes and joins of equal cost.
+
 ### Merge: thirteen follow-up units in one (2026-12-25)
 
 PRs #130 and #132 to #143, each by its own merge commit. Their entries below
@@ -1124,8 +1169,8 @@ take another of several matching rows' values, as before.
 **Size.** tiny, full and max +0 B, xl +9,944 B.
 
 **Honest gaps** (plans and tied rows' order only).
-- A WITHOUT ROWID table's secondary index is not probed on the PRIMARY
-  KEY columns it ends with, nor a rowid range after an index's equalities.
+- A rowid range after an index's equalities is not probed. (PRIMARY KEY
+  columns of a WITHOUT ROWID index: closed by the next unit.)
 - Join orders of equal cost can differ.
 - The unmatched rows' path does not use transitive equalities.
 - A Bloom filter on some rowid lookups, and `AUTOMATIC PARTIAL` against
@@ -8989,8 +9034,8 @@ planner is its largest single component, and the leaf sits in `xl`,
   KEY column (closed in v0.17: probed matching with `multi_index`'s
   single-table insertion); a WITHOUT ROWID PRIMARY KEY's BETWEEN
   printing only its lower bound (a v0.16 single-table class; closed
-  in v0.17: both bounds print — a secondary index's PRIMARY KEY
-  suffix range is still not probed); transitive equivalences
+  in v0.17: both bounds print, and a secondary index's PRIMARY KEY
+  suffix is probed); transitive equivalences
   through a LEFT JOIN the WHERE made inner. Rows differ in order in
   0.75% of queries (the same plans), never in content.
 - Not modelled: the MULTI-INDEX OR of b-tree tables, skip-scans
@@ -9320,7 +9365,7 @@ insertion, the EXPLAIN trees; 175,716 B left). Ratchets `[max]`
   seen: a branch's sub-plan that would itself be a MULTI-INDEX OR
   (hipp plans branches with b-tree loops only); a WITHOUT ROWID
   secondary index probed on its PRIMARY KEY suffix (`(c3=? AND c0>?
-  AND c0<?)`: hipp stops at the key columns); `REUSE LIST SUBQUERY n`
+  AND c0<?)`: closed in v0.17); `REUSE LIST SUBQUERY n`
   and the order of two IN subqueries' lines; equivalence-class terms
   moving a subquery to an earlier loop; the pin's vector range on a
   key (`(a,b)>(?,?)`; hipp scans, same rows).

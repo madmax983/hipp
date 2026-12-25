@@ -139,7 +139,7 @@ pub struct JQuery<'x> {
     pub conj: &'x [&'x RExpr],
     /// `xplan::JMask`.
     pub written: &'x [&'x RExpr],
-    pub same: &'x [bool],
+    pub same: &'x [u8],
     /// Per term: its truth probability (`xplan::conj_truth`).
     pub truth: &'x [i32],
     /// Per term: the sources it reads; whether it reads nothing else
@@ -161,6 +161,8 @@ pub struct JQuery<'x> {
     /// `path_order` checks the last loop alone, its IN columns held
     /// constant (`WHERE_ORDERBY_LIMIT`).
     pub inner: bool,
+    /// `xplan::Query::mm`.
+    pub mm: bool,
     pub distinct: bool,
     pub ncols_out: usize,
     pub limit: Option<i32>,
@@ -247,7 +249,7 @@ fn self_cull(js: &JSrc<'_>, jq: &JQuery<'_>, i: usize, jl: &JLoop) -> bool {
         if jq.cmask.get(ci).copied() != Some(me) || used(ci) {
             return false;
         }
-        let same = jq.same.get(ci).copied().unwrap_or(false);
+        let same = jq.same.get(ci) == Some(&1);
         let cmp = !same
             && match strip(c) {
                 RExpr::Binary(BinOp::Eq | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, l, r) => {
@@ -499,8 +501,6 @@ pub(crate) fn all_loops(srcs: &[JSrc<'_>], jq: &JQuery<'_>, pre: &[u64]) -> AVec
             me,
             pre: mpre,
             pconj: pconj.as_slice(),
-            written: jq.written,
-            same: jq.same,
         };
         let mut needed: AVec<bool> = AVec::new();
         for u in js.used.iter() {
@@ -522,6 +522,8 @@ pub(crate) fn all_loops(srcs: &[JSrc<'_>], jq: &JQuery<'_>, pre: &[u64]) -> AVec
             dset: &[],
             jm: Some(&jm),
             start: 0,
+            mm: jq.mm,
+            was: (jq.written, jq.same),
         };
         // The rowid "index" first on a rowid table, then the indexes
         // in the pin's list order (`iSortIdx` counts from 1).
@@ -872,7 +874,7 @@ fn path_order(
             let mask = |ti: usize| js.tmask.as_slice().get(ti).copied().unwrap_or(0);
             let found = |all: bool| {
                 js.ts.iter().enumerate().find(|(ti, t)| {
-                    let held = jq.inner
+                    let held = (jq.inner || jq.mm)
                         && matches!(t.op, TOp::In(_) | TOp::InSub(_))
                         && lterms(jl).iter().any(|u| u == ti);
                     (held || matches!(t.op, TOp::Eq | TOp::Is))
@@ -962,6 +964,17 @@ fn path_order(
                                 cols.push((OCol::Col(*c), *o));
                             }
                         }
+                        // (The clustered index's columns past the key,
+                        // in table order, BINARY.)
+                        for c in (0..js.s.ncols).filter(|_| m.covers_all) {
+                            if !m
+                                .keys
+                                .iter()
+                                .any(|k| matches!(k, IdxKey::Col(x) if *x == c))
+                            {
+                                cols.push((OCol::Col(c), KeyOrder::default()));
+                            }
+                        }
                     } else {
                         cols.push((OCol::Rowid, KeyOrder::default()));
                     }
@@ -981,7 +994,7 @@ fn path_order(
                             .and_then(|t| js.ts.as_slice().get(*t));
                     match t.map(|t| (&t.op, t.isnull)) {
                         Some((TOp::Eq, false)) => continue,
-                        Some((TOp::In(_) | TOp::InSub(_), _)) if jq.inner => continue,
+                        Some((TOp::In(_) | TOp::InSub(_), _)) if jq.inner || jq.mm => continue,
                         Some((TOp::Is, _)) | Some((TOp::Eq, true)) => {
                             distinct = false;
                             continue;
@@ -1251,6 +1264,8 @@ fn solve(
         jm: None,
         #[cfg(feature = "planner")]
         start: 0,
+        mm: jq.mm,
+        was: (jq.written, jq.same),
     };
     for i_loop in 0..nloop {
         let mut to: AVec<Path> = AVec::new();

@@ -394,6 +394,20 @@ Statements that were refused and now run:
   WITHOUT ROWID tables, and the order of equal rows under ORDER BY ...
   DESC. In `xl` (`planner`).
 
+### Single tables use more of their indexes
+
+- A search on a WITHOUT ROWID table's secondary index continues through
+  the PRIMARY KEY columns the index ends with.
+- `a = 1 AND b = a` searches an index on `b`, in SELECT, UPDATE and
+  DELETE. Before, the table was read whole.
+- A DISTINCT over rows a UNIQUE key already tells apart builds no
+  temporary b-tree. A UNIQUE key matched by `IS` counts as one row.
+- EXPLAIN QUERY PLAN says COVERING for an UPDATE or DELETE on a WITHOUT
+  ROWID table where SQLite does, and shows a WHERE subquery after a RIGHT
+  JOIN's loop. In `xl` (`planner`).
+- `PRAGMA index_list` and the planner list a table's `ON CONFLICT
+  REPLACE` indexes last, as SQLite does. In `full`, `max` and `xl`.
+
 ### Fixed: files SQLite called malformed
 
 - A WITHOUT ROWID table with a single INTEGER PRIMARY KEY column and

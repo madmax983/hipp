@@ -453,8 +453,23 @@ impl WrState {
         Ok((full, ix.orders.clone()))
     }
 
-    /// A seek probe over `key ..., rowid` as the tree's probe.
-    pub fn probe_for(&self, view: WrView, probe: &[KeyPart]) -> (AVec<KeyPart>, AVec<KeyOrder>) {
+    /// Whether an order of `n` columns runs past the own key columns of
+    /// secondary index `view` (v0.17, `planner`).
+    #[cfg(feature = "planner")]
+    pub fn past_key(&self, view: WrView, n: usize) -> bool {
+        matches!(view, WrView::Sec(i)
+            if self.indexes.as_slice().get(i).is_some_and(|ix| n > ix.nkey))
+    }
+
+    /// A seek probe over `key ..., rowid` as the tree's probe. `n`: the
+    /// columns of the caller's order (more than the key's: the probe
+    /// holds PRIMARY KEY columns too).
+    pub fn probe_for(
+        &self,
+        view: WrView,
+        probe: &[KeyPart],
+        n: usize,
+    ) -> (AVec<KeyPart>, AVec<KeyOrder>) {
         let (nkey, orders) = match view {
             WrView::Pk(t) => match self.tables.as_slice().get(t) {
                 Some(tb) => (tb.npk, tb.orders.clone()),
@@ -466,6 +481,14 @@ impl WrState {
             },
             _ => (0, AVec::new()),
         };
+        #[cfg(feature = "planner")]
+        let nkey = if self.past_key(view, n) {
+            n.min(orders.len())
+        } else {
+            nkey
+        };
+        #[cfg(not(feature = "planner"))]
+        let _ = n;
         let mut out = AVec::new();
         for p in probe.iter().take(nkey) {
             out.push(p.clone());
@@ -712,7 +735,7 @@ pub async fn prefix_handles<S: Storage>(
     for v in prefix {
         probe.push(KeyPart::Val(v.clone()));
     }
-    let (probe, orders) = pager.wr.probe_for(view, probe.as_slice());
+    let (probe, orders) = pager.wr.probe_for(view, probe.as_slice(), 0);
     let mut probe = probe;
     while probe.len() < orders.len() {
         probe.push(KeyPart::Min);

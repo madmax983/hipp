@@ -1449,15 +1449,17 @@ impl<'a> Walk<'a> {
         {
             let mut parts: AVec<&RExpr> = AVec::new();
             crate::xplan::conjuncts(f, &mut parts);
+            // (Not before the last RIGHT JOIN: `whereExprIsReady`.)
+            let right = c.sources.iter().rposition(|s| s.kind.pads_left());
             for p in parts.iter() {
-                let mut at = 0usize;
+                let mut at = right.unwrap_or(0);
                 for (j, sj) in c.sources.iter().enumerate() {
                     let band = crate::query::RefRange {
                         w: (sj.eqp.base, sj.eqp.base + sj.ncols),
                         s: (sj.eqp.src_end.saturating_sub(1), sj.eqp.src_end),
                     };
                     if crate::query::expr_refs_range(p, &band) {
-                        at = j;
+                        at = at.max(j);
                     }
                 }
                 wterms.push((p, at));
@@ -2267,7 +2269,10 @@ impl<'a> Walk<'a> {
             keys.push(copy_vec(b"rowid"));
         } else if let Some(pk) = self.pk_of(t) {
             for k in pk.columns.iter() {
-                if !ix.columns.iter().any(|x| x.col == k.col)
+                if !ix
+                    .columns
+                    .iter()
+                    .any(|x| x.col == k.col && x.coll == k.coll)
                     && let Some(c) = k.col
                 {
                     keys.push(col(c));
@@ -2757,7 +2762,7 @@ pub(super) fn describe<S: Storage>(
             #[cfg(feature = "expr_index")]
             let access = access.as_deref().map(|a| {
                 let mut a = a.clone();
-                a.eqp.1 &= !a.one_pass;
+                a.eqp.1 &= !a.one_pass || table(*root).is_some_and(|t| !t.has_rowid());
                 a
             });
             let alias = match ast {

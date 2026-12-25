@@ -77,7 +77,7 @@ impl<'a> Side<'a> {
         Some(Side {
             ca,
             t,
-            indexes: c.table_indexes(handle_bytes(ca, t.name)),
+            indexes: c.catalog.index_list(ca, handle_bytes(ca, t.name)),
         })
     }
 }
