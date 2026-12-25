@@ -583,7 +583,25 @@ pub fn terms(
         let tp = truth.get(ci).copied().unwrap_or(1);
         add_terms(ci, c, tp, s, avail, &mut out);
     }
+    #[cfg(feature = "planner")]
+    written(out.as_mut_slice(), conj.len());
     out
+}
+
+/// Sort the terms of `nc` conjuncts into the pin's WHERE clause order:
+/// as written, then the virtual ones (commuted copies, BETWEEN halves,
+/// `x > NULL`), which `sqlite3WhereExprAnalyze` appends analysing the
+/// terms last to first; the loops are built, and tie, in that order.
+#[cfg(feature = "planner")]
+pub(crate) fn written(ts: &mut [Term], nc: usize) {
+    let key = |t: &Term| {
+        if t.virt {
+            nc + nc.saturating_sub(t.parent.saturating_add(1))
+        } else {
+            t.parent
+        }
+    };
+    crate::arena::sort_by(ts, &mut |a, b| key(a).cmp(&key(b)));
 }
 
 fn add_terms(
@@ -1263,17 +1281,36 @@ impl IdxModel {
         };
         kids.iter().any(|k| self.reads_uncovered(k, s))
     }
+
+    /// Entry column `k`: a key column, or (`planner`) one of the
+    /// PRIMARY KEY columns after a WITHOUT ROWID table's index key.
+    pub(crate) fn key(&self, k: usize) -> Option<&IdxKey> {
+        let key = self.keys.as_slice().get(k);
+        #[cfg(feature = "planner")]
+        let key = key.or_else(|| {
+            let j = k.checked_sub(self.keys.len())?;
+            self.suffix.as_slice().get(j).map(|(x, _)| x)
+        });
+        key
+    }
+
+    /// Entry column `k`'s order (see `key`).
+    fn key_order(&self, k: usize) -> Option<&KeyOrder> {
+        let o = self.desc.as_slice().get(k);
+        #[cfg(feature = "planner")]
+        let o = o.or_else(|| {
+            let j = k.checked_sub(self.keys.len())?;
+            self.suffix.as_slice().get(j).map(|(_, o)| o)
+        });
+        o
+    }
+
     pub(crate) fn key_matches(&self, k: usize, s: &Src, t: &Term) -> bool {
         // `x IS NULL` finds NULL keys under any collation (the pin
         // checks no collation for WO_ISNULL).
-        let coll_ok = t.isnull
-            || self
-                .desc
-                .as_slice()
-                .get(k)
-                .is_some_and(|o| o.coll == t.coll);
+        let coll_ok = t.isnull || self.key_order(k).is_some_and(|o| o.coll == t.coll);
         coll_ok
-            && match self.keys.as_slice().get(k) {
+            && match self.key(k) {
                 Some(IdxKey::Col(c)) => s.is_col(&t.key, *c),
                 Some(IdxKey::Rowid) => s.is_rowid(&t.key),
                 Some(IdxKey::Expr(e)) => same_expr(&t.key, e),
@@ -1300,6 +1337,19 @@ impl IdxModel {
                             .filter(|_| self.suffix_covers)
                             .map(|(k, _)| k),
                     )
+                    .any(|k| matches!(k, IdxKey::Col(x) if *x == c))
+            })
+    }
+
+    /// Whether a CREATE INDEX of a WITHOUT ROWID table holds every one
+    /// of its `n` columns (the pin's `isCovering`): only then does an
+    /// UPDATE or DELETE count it as covering.
+    pub(crate) fn whole(&self, n: usize) -> bool {
+        self.suffix_covers
+            && (0..n).all(|c| {
+                self.keys
+                    .iter()
+                    .chain(self.suffix.iter().map(|(k, _)| k))
                     .any(|k| matches!(k, IdxKey::Col(x) if *x == c))
             })
     }
@@ -1516,6 +1566,15 @@ pub struct Query<'x> {
     /// many times more.
     #[cfg(feature = "planner")]
     pub start: i32,
+    /// `order` is a min() / max() argument (the pin's
+    /// `WHERE_ORDERBY_MIN` / `MAX`): the IN terms the loop uses hold
+    /// their columns constant.
+    #[cfg(feature = "planner")]
+    pub mm: bool,
+    /// Per `conj` entry: the term before constant propagation, and its
+    /// `join::kinds`. Empty: `conj` as it is.
+    #[cfg(feature = "planner")]
+    pub was: (&'x [&'x RExpr], &'x [u8]),
 }
 
 /// `Query::jm` (v0.17, `planner`).
@@ -1534,11 +1593,6 @@ pub struct JMask<'x> {
     /// source's LEFT JOIN ON terms, and only this source's own ON
     /// terms when it is a LEFT JOIN's right side.
     pub pconj: &'x [&'x RExpr],
-    /// Per `Query::conj` entry: the term before constant propagation,
-    /// and whether it compares two columns of one table (no usable
-    /// operator to the pin). Empty: `conj` as it is.
-    pub written: &'x [&'x RExpr],
-    pub same: &'x [bool],
 }
 
 /// The table being planned.
@@ -1746,19 +1800,6 @@ pub(crate) fn is_in(ts: &[Term], t: usize) -> bool {
         .is_some_and(|t| matches!(t.op, TOp::In(_) | TOp::InSub(_)))
 }
 
-/// One column the loop delivers in order: the key, its direction.
-enum Ord<'x> {
-    Key(&'x IdxKey, KeyOrder),
-    Rowid,
-    /// A WITHOUT ROWID table's column its clustered index holds
-    /// after the key (v0.17 review fix: the pin's `wherePathSatisfiesOrderBy`
-    /// walks them too, in table order, under their own collations).
-    Col(usize),
-    /// Past a WITHOUT ROWID index's full key (v0.16): the rows are
-    /// unique, every later term is tie-free.
-    End,
-}
-
 /// How many leading ORDER BY terms a loop delivers, and whether
 /// backwards (the pin's `wherePathSatisfiesOrderBy`, simplified:
 /// equality-constrained columns and WHERE `col = value` terms are
@@ -1775,6 +1816,8 @@ pub(crate) fn order_sat(
     if n == 0 {
         return (0, false, None);
     }
+    #[cfg(feature = "planner")]
+    let in_eq = in_eq || q.mm;
     // A MULTI-INDEX OR loop delivers no order (the pin's
     // `wherePathSatisfiesOrderBy` meets no index; v0.17).
     #[cfg(feature = "planner")]
@@ -1792,94 +1835,32 @@ pub(crate) fn order_sat(
                 // many rows (NULLs repeat); the pin's WHERE_ONEROW needs
                 // `=` there.
                 Some(m) => {
+                    // (No NULL key repeats when each is NOT NULL: the
+                    // pin's `uniqNotNull`.)
+                    let not_null = cfg!(feature = "planner")
+                        && m.keys.iter().all(|k| {
+                            matches!(k, IdxKey::Col(c)
+                                if tab.notnull.get(*c).copied().unwrap_or(false)
+                                    && s.rowid_alias != Some(*c))
+                        });
                     m.unique
                         && l.eq.len() >= m.keys.len()
-                        && l.eq.iter().all(|t| {
-                            ts.get(*t)
-                                .is_some_and(|t| matches!(t.op, TOp::Eq) && !t.isnull)
-                        })
+                        && (not_null
+                            || l.eq.iter().all(|t| {
+                                ts.get(*t)
+                                    .is_some_and(|t| matches!(t.op, TOp::Eq) && !t.isnull)
+                            }))
                 }
             }
     };
     let ix = l.ix.and_then(|i| tab.indexes.get(i));
-    // Once the rows are distinct (the pin's `isOrderDistinct`: the
-    // rowid, a UNIQUE index's NOT NULL key, a WITHOUT ROWID table's
-    // whole key), every later term that reads the table or is
-    // constant is delivered too, never computed (v0.17 fix: `ORDER
-    // BY rowid, abs(-9223372036854775808)` answers); any other term
-    // (`random()`, a subquery) leaves the whole ORDER BY to the
-    // sorter, though the loop is costed as delivering it (the pin's
-    // -1: `UNSAT`). (A loop finding one row is the pin's
-    // `whereShortCut`, which delivers any ORDER BY.)
-    let tail = |from: usize| {
-        if q.order
-            .iter()
-            .skip(from)
-            .all(|(e, _)| s.reads(e) || crate::query::factorable(e))
-        {
-            n
-        } else {
-            UNSAT
-        }
-    };
     if one(ix) {
         return (n, false, None);
     }
     if ix.is_some_and(unordered) {
         return (0, false, None);
     }
-    // The delivered columns: the key columns (a single-value
-    // equality column is constant; an IN column is walked in key
-    // order), then the rowid.
-    let mut cols: AVec<(Ord<'_>, bool)> = AVec::new();
-    match ix {
-        None => {
-            // A rowid IN list is probed in sorted order (v0.16 fix,
-            // as the pin's: `rowid IN (...) ORDER BY rowid` sorts
-            // nothing).
-            if l.eq.iter().all(|t| is_in(ts, *t)) {
-                cols.push((Ord::Rowid, false));
-            }
-        }
-        Some(m) => {
-            for (k, key) in m.keys.iter().enumerate() {
-                // (A skip-scan's columns, its equality ones too, are
-                // walked in key order: the pin's `nSkip` rule.)
-                let constant = skip_of(l) == 0
-                    && l.eq
-                        .as_slice()
-                        .get(k)
-                        .is_some_and(|t| in_eq || !is_in(ts, *t));
-                cols.push((
-                    Ord::Key(key, m.desc.as_slice().get(k).copied().unwrap_or_default()),
-                    constant,
-                ));
-            }
-            if tab.wr {
-                for (key, o) in m.suffix.iter() {
-                    cols.push((Ord::Key(key, *o), false));
-                }
-                // (The clustered index's other columns: not for a
-                // GROUP BY, whose distinct rule hipp does not model.)
-                if m.covers_all && !q.group {
-                    for c in 0..s.ncols {
-                        if !m
-                            .keys
-                            .iter()
-                            .any(|k| matches!(k, IdxKey::Col(x) if *x == c))
-                        {
-                            cols.push((Ord::Col(c), false));
-                        }
-                    }
-                }
-                cols.push((Ord::End, false));
-            } else {
-                cols.push((Ord::Rowid, false));
-            }
-        }
-    }
-    // Constant keys: the loop's equality columns, and any WHERE
-    // `key = value` term with a static value.
+    // The terms a WHERE `column = value` holds constant.
     // (A column's `=` / `IS` term holds it constant only under the
     // ORDER BY term's collation: the pin's `wherePathSatisfiesOrderBy`
     // compares them; v0.17 review fix: `a = 'y' COLLATE NOCASE ORDER BY
@@ -1888,7 +1869,11 @@ pub(crate) fn order_sat(
     // fix, `upper(x) = 1.0 ORDER BY upper(x)` sorts there.)
     let constant = |e: &RExpr, o: &SortOrder| {
         matches!(e, RExpr::Column(..) | RExpr::Rowid(_))
-            && ts.iter().any(|t| {
+            && ts.iter().enumerate().any(|(ti, t)| {
+                // (Held for its loop: an IN term.)
+                if in_eq && is_in(ts, ti) && l.eq.iter().any(|x| *x == ti) {
+                    return same_expr(&t.key, e);
+                }
                 matches!(t.op, TOp::Eq | TOp::Is)
                     && !t.lateral
                     && same_expr(&t.key, e)
@@ -1901,177 +1886,152 @@ pub(crate) fn order_sat(
                             )))
             })
     };
-    // A GROUP BY or DISTINCT takes its terms in any order: each key
-    // column the loop delivers may satisfy any term not yet
-    // satisfied (the pin's `wherePathSatisfiesOrderBy` without
-    // `bOnce`; v0.16 fix: `GROUP BY a, b` over an index on (b, a)
-    // was sorted, the groups in another order than the pin's).
-    if q.group {
-        let mut done: AVec<bool> = AVec::new();
-        for (e, o) in q.order.iter() {
-            done.push(constant(strip(e), o));
-        }
-        for (c, k) in cols.iter() {
-            if *k {
-                continue;
-            }
-            let hit = |e: &RExpr, o: &SortOrder| match c {
-                Ord::End | Ord::Col(_) => false,
-                Ord::Rowid => s.is_rowid(e),
-                Ord::Key(k, ko) => {
-                    ko.coll == o.coll
-                        && match k {
-                            IdxKey::Col(x) => s.is_col(e, *x),
-                            IdxKey::Rowid => s.is_rowid(e),
-                            IdxKey::Expr(x) => same_expr(e, x),
-                        }
-                }
-            };
-            if matches!(c, Ord::End) {
-                return (n, false, None);
-            }
-            let Some(i) = q.order.iter().enumerate().position(|(i, (e, o))| {
-                !done.as_slice().get(i).copied().unwrap_or(true) && hit(strip(e), o)
-            }) else {
-                break;
-            };
-            if let Some(d) = done.as_mut_slice().get_mut(i) {
-                *d = true;
-            }
-            // Past the rowid every later term is tie-free.
-            if matches!(c, Ord::Rowid) {
-                return (n, false, None);
-            }
-        }
-        let sat = done.iter().take_while(|d| **d).count();
-        return (sat, false, None);
+    let mut done: AVec<bool> = AVec::new();
+    for (e, o) in q.order.iter() {
+        done.push(constant(strip(e), o));
     }
-    let mut next = 0usize;
-    let mut rev: Option<bool> = None;
-    let mut sat = 0usize;
-    let mut bignull = None;
-    // A UNIQUE index whose key columns past the equality ones are
-    // NOT NULL (and no `IS` equality; an IN one counts as `=`, v0.17
-    // review fix): its whole key makes the rows distinct. The pin also
-    // requires each later column it walks NOT NULL (`lost`).
-    let mut lost = false;
-    let uniq = ix.is_some_and(|m| {
-        m.unique
-            && skip_of(l) == 0
-            && m.keys.iter().enumerate().all(|(k, key)| match key {
-                IdxKey::Col(c) if k >= l.eq.len() => {
-                    tab.notnull.get(*c).copied().unwrap_or(false) || s.rowid_alias == Some(*c)
+    // The ordered columns: an index's keys, then the rowid or a
+    // WITHOUT ROWID table's other columns; or the rowid alone.
+    let nkey = ix.map_or(0, |m| m.keys.len());
+    let mut cols: AVec<(Option<&IdxKey>, KeyOrder)> = AVec::new();
+    let mut rest: AVec<IdxKey> = AVec::new();
+    if let Some(m) = ix {
+        for (k, key) in m.keys.iter().enumerate() {
+            let o = m.desc.as_slice().get(k).copied().unwrap_or_default();
+            cols.push((Some(key), o));
+        }
+        for (key, o) in m.suffix.iter() {
+            cols.push((Some(key), *o));
+        }
+        // (The clustered index's columns past the key, in table order,
+        // BINARY.)
+        if tab.wr && m.covers_all {
+            for c in 0..s.ncols {
+                if !m
+                    .keys
+                    .iter()
+                    .any(|k| matches!(k, IdxKey::Col(x) if *x == c))
+                {
+                    rest.push(IdxKey::Col(c));
                 }
-                IdxKey::Expr(_) => false,
-                _ => true,
-            })
-            && l.eq.iter().all(|t| {
-                ts.get(*t).is_some_and(|t| {
-                    matches!(t.op, TOp::Eq | TOp::In(_) | TOp::InSub(_)) && !t.isnull
-                })
-            })
-    });
-    for (i, (e, o)) in q.order.iter().enumerate() {
-        let e0 = strip(e);
-        if constant(e0, o) {
-            sat += 1;
+            }
+        }
+        for key in rest.iter() {
+            cols.push((Some(key), KeyOrder::default()));
+        }
+    }
+    if !tab.wr {
+        cols.push((None, KeyOrder::default()));
+    }
+    // `distinct`: no two rows agree on the terms delivered so far (the
+    // pin's `isOrderDistinct`: a UNIQUE index of NOT NULL columns, no
+    // `IS` among its equalities; or the rowid).
+    let skip = skip_of(l) != 0;
+    let mut distinct = !skip && ix.is_none_or(|m| m.unique);
+    let mut by_rowid = false;
+    let mut rev: Option<bool> = None;
+    let mut bignull = None;
+    for (j, (key, ko)) in cols.iter().enumerate() {
+        // (A skip-scan's columns, its equality ones too, are walked in
+        // key order: the pin's `nSkip` rule.)
+        let eq = l.eq.as_slice().get(j).filter(|_| !skip);
+        if let Some(t) = eq
+            && (in_eq || !is_in(ts, *t))
+        {
+            if ts.get(*t).is_some_and(|t| matches!(t.op, TOp::Is)) {
+                distinct = false;
+            }
             continue;
         }
-        // NULLs must come where the index puts them — except on the
-        // first column after the equality ones, which the pin's
-        // WHERE_BIGNULL_SORT loop reads in two passes (v0.16 review
-        // fix: hipp sorted instead, ties in another order).
-        let big = !q.group && o.nulls_first == o.desc;
-        while cols.as_slice().get(next).is_some_and(|(_, k)| *k) {
-            next += 1;
-        }
-        let Some((c, _)) = cols.as_slice().get(next) else {
-            break;
+        let rowid = match key {
+            None | Some(IdxKey::Rowid) => true,
+            Some(IdxKey::Col(c)) => s.rowid_alias == Some(*c),
+            Some(IdxKey::Expr(_)) => false,
         };
-        // Past a UNIQUE index's key (its rowid column next) the rows
-        // are distinct; past a WITHOUT ROWID index's whole key too
-        // when its other columns are NOT NULL (the pin walks them,
-        // and a nullable one clears `isOrderDistinct`). Otherwise
-        // later plain columns are a tie-free suffix.
-        if matches!(c, Ord::Rowid) && uniq && !s.is_rowid(e0) {
-            sat = tail(i);
-            break;
-        }
-        // A WITHOUT ROWID index's column past its key: the pin checks
-        // it NOT NULL before it matches a term, and once the terms stop
-        // matching there the rows are distinct (where.c: `if( j==0 ||
-        // j<nKeyCol ) isOrderDistinct=0` only before the key's end;
-        // v0.17 review fix).
-        let past = ix.is_some_and(|m| tab.wr && next >= m.keys.len());
-        if past {
-            let x = match c {
-                Ord::Col(x) | Ord::Key(IdxKey::Col(x), _) => Some(*x),
-                _ => None,
-            };
-            if x.is_some_and(|x| !tab.notnull.get(x).copied().unwrap_or(false)) {
-                lost = true;
+        // (An IN column counts as `=`, v0.17 review fix.)
+        if match key {
+            Some(IdxKey::Col(c)) if !rowid && eq.is_none() => {
+                !tab.notnull.get(*c).copied().unwrap_or(false)
             }
+            Some(IdxKey::Expr(_)) => true,
+            _ => false,
+        } {
+            distinct = false;
         }
-        if matches!(c, Ord::End) {
-            if uniq && !lost {
-                sat = tail(i);
-            } else if q
-                .order
-                .iter()
-                .skip(i)
-                .all(|(e, _)| matches!(strip(e), RExpr::Column(..)) && s.reads(e))
-            {
-                sat = n;
+        // The first term not yet delivered; any of them for a GROUP BY
+        // or DISTINCT, which takes its terms in any order (the pin's
+        // `bOnce`; v0.16 fix: `GROUP BY a, b` over an index on (b, a)
+        // was sorted, the groups in another order than the pin's).
+        let hit = |(e, o): &(RExpr, SortOrder)| {
+            let e = strip(e);
+            match key {
+                _ if rowid => s.is_rowid(e),
+                Some(IdxKey::Col(c)) => ko.coll == o.coll && s.is_col(e, *c),
+                Some(IdxKey::Expr(x)) => ko.coll == o.coll && same_expr(e, x),
+                _ => false,
             }
-            break;
-        }
-        let (hit, kdesc) = match c {
-            Ord::End => (false, false),
-            Ord::Rowid => (s.is_rowid(e0), false),
-            // (A term under its column's own collation: no COLLATE.)
-            Ord::Col(x) => (s.is_col(e, *x), false),
-            Ord::Key(k, ko) => (
-                ko.coll == o.coll
-                    && match k {
-                        IdxKey::Col(x) => s.is_col(e0, *x),
-                        IdxKey::Rowid => s.is_rowid(e0),
-                        IdxKey::Expr(x) => same_expr(e0, x),
-                    },
-                ko.desc,
-            ),
         };
-        if !hit {
-            if past && uniq && !lost {
-                sat = tail(i);
+        let i = q
+            .order
+            .iter()
+            .zip(done.iter())
+            .enumerate()
+            .filter(|(_, (_, d))| !**d)
+            .take(if q.group { n } else { 1 })
+            .find(|(_, (t, _))| hit(t))
+            .map(|(i, _)| i);
+        let ok = i.and_then(|i| q.order.get(i)).is_some_and(|(_, o)| {
+            // (A DISTINCT still needs one direction: only the pin's
+            // WHERE_GROUPBY skips the test.)
+            if q.group_by {
+                return true;
+            }
+            let r = o.desc != ko.desc;
+            if *rev.get_or_insert(r) != r {
+                return false;
+            }
+            // NULLs must come where the index puts them — except on the
+            // first column after the equality ones, which the pin's
+            // WHERE_BIGNULL_SORT loop reads in two passes (v0.16 review
+            // fix: hipp sorted instead, ties in another order).
+            if o.nulls_first == o.desc {
+                if j != l.eq.len() {
+                    return false;
+                }
+                bignull = Some(o.nulls_first);
+            }
+            true
+        });
+        if !ok {
+            if j == 0 || j < nkey {
+                distinct = false;
             }
             break;
         }
-        let r = if q.group { false } else { o.desc != kdesc };
-        match rev {
-            None => rev = Some(r),
-            Some(p) if p != r => break,
-            _ => {}
-        }
-        if big {
-            if next != l.eq.len() {
-                break;
-            }
-            bignull = Some(o.nulls_first);
-        }
-        sat += 1;
-        let was_rowid = matches!(c, Ord::Rowid);
-        next += 1;
-        // Past the rowid the rows are distinct.
-        if was_rowid {
-            sat = tail(i + 1);
-            break;
+        by_rowid |= rowid;
+        if let Some(d) = i.and_then(|i| done.as_mut_slice().get_mut(i)) {
+            *d = true;
         }
     }
-    (
-        if sat == UNSAT { sat } else { sat.min(n) },
-        rev.unwrap_or(false),
-        bignull,
-    )
+    // Once the rows are distinct, every other term that reads the table
+    // or is constant is delivered too, never computed (v0.17 fix: `ORDER
+    // BY rowid, abs(-9223372036854775808)` answers); any other term
+    // (`random()`, a subquery) leaves the whole ORDER BY to the sorter,
+    // though the loop is costed as delivering it (the pin's -1:
+    // `UNSAT`). (A loop finding one row is the pin's `whereShortCut`,
+    // which delivers any ORDER BY.)
+    let rest = q.order.iter().zip(done.iter()).filter(|(_, d)| !**d);
+    let sat = if !(distinct || by_rowid) {
+        done.iter().take_while(|d| **d).count()
+    } else if rest
+        .map(|((e, _), _)| e)
+        .all(|e| s.reads(e) || crate::query::factorable(e))
+    {
+        n
+    } else {
+        UNSAT
+    };
+    (sat, !q.group && rev.unwrap_or(false), bignull)
 }
 
 /// `order_sat`'s count for an ORDER BY the loop is costed as
@@ -2087,6 +2047,12 @@ pub(crate) fn delivered(k: usize) -> usize {
 
 /// The pin's `whereLoopOutputAdjust` for one loop.
 fn adjust(q: &Query<'_>, s: &Src, ts: &[Term], used: &[usize], n_row: i32, out: i32) -> i32 {
+    // (A lone source without an order to deliver: its row count does
+    // not matter, so the pin leaves it.)
+    #[cfg(feature = "planner")]
+    if q.jm.is_none() && q.order.is_empty() {
+        return out;
+    }
     let mut out = out;
     let mut reduce = 0;
     // In a join (v0.17, `planner`): only the terms the loop's
@@ -2257,6 +2223,56 @@ pub(crate) fn short_cut(
     None
 }
 
+/// The pin's `isDistinctRedundant` past the rowid: whether the result
+/// columns `items` of a lone source are distinct already, by a UNIQUE
+/// non-partial index each of whose columns a WHERE `=` fixes, or is
+/// NOT NULL and among them (a WITHOUT ROWID table's key too).
+#[cfg(feature = "planner")]
+pub(crate) fn redundant(
+    items: &[RExpr],
+    s: &Src,
+    indexes: &[IdxModel],
+    notnull: &[bool],
+    ts: &[Term],
+) -> bool {
+    indexes.iter().any(|m| {
+        m.unique
+            && m.pred.is_none()
+            && m.keys.iter().enumerate().all(|(k, key)| {
+                let coll = m.desc.as_slice().get(k).map(|o| o.coll);
+                ts.iter()
+                    .any(|t| matches!(t.op, TOp::Eq) && !t.isnull && m.key_matches(k, s, t))
+                    || matches!(key, IdxKey::Col(c)
+                    if notnull.get(*c).copied().unwrap_or(false)
+                        && items.iter().any(|e| {
+                            s.is_col(strip(e), *c)
+                                && Some(expr_coll(e).unwrap_or_default()) == coll
+                        }))
+            })
+    })
+}
+
+/// The access path of `short_cut`'s loop: index `ix` (the rowid when
+/// `None`) by the terms `picked`.
+#[cfg(feature = "planner")]
+pub(crate) fn choose_one(
+    q: &Query<'_>,
+    s: &Src,
+    tab: &Table<'_>,
+    ix: Option<usize>,
+    picked: &[Term],
+) -> Option<IdxAccess> {
+    let one = Table {
+        width: tab.width,
+        indexes: ix.and_then(|i| tab.indexes.get(i..=i)).unwrap_or_default(),
+        wr: tab.wr,
+        hint: tab.hint,
+        notnull: tab.notnull,
+        rows: tab.rows,
+    };
+    choose(q, s, &one, picked)
+}
+
 /// The pin's `aiRowLogEst` of index `m` in a table of `rows`
 /// (LogEst): `sqlite_stat1`'s (v0.17, `planner`), else
 /// `sqlite3DefaultRowEst` — the table (less half for a partial
@@ -2271,7 +2287,10 @@ pub(crate) fn row_est(m: &IdxModel, rows: i32) -> AVec<i32> {
         for k in 0..=nk {
             a.push(e.as_slice().get(k).copied().unwrap_or(0));
         }
-        a.push(0);
+        // (The rowid, or a WITHOUT ROWID index's PRIMARY KEY columns.)
+        for _ in 0..m.suffix.len().max(1) {
+            a.push(0);
+        }
         return a;
     }
     a.push(if m.pred.is_some() { rows - 10 } else { rows });
@@ -2286,6 +2305,10 @@ pub(crate) fn row_est(m: &IdxModel, rows: i32) -> AVec<i32> {
     }
     // The rowid after the key columns: one row each.
     a.push(0);
+    #[cfg(feature = "planner")]
+    for _ in 1..m.suffix.len() {
+        a.push(0);
+    }
     a
 }
 
@@ -2381,7 +2404,8 @@ pub(crate) fn candidates(q: &Query<'_>, s: &Src, tab: &Table<'_>, ts: &[Term]) -
         // `UPDATE t SET d = 1 WHERE a > 5` takes the PRIMARY KEY over
         // an index on `a` alone), its full scans as covering the
         // WHERE's columns.
-        let covering_lookup = covering && (q.cover_scan || !tab.wr || m.covers_all);
+        let covering_lookup =
+            covering && (q.cover_scan || !tab.wr || m.covers_all || m.whole(s.ncols));
         add_index(
             q,
             s,
@@ -2423,13 +2447,22 @@ pub fn where_out(q: &Query<'_>, s: &Src, tab: &Table<'_>, ts: &[Term]) -> i32 {
 /// `best_access`'s choice: the index in `loops` of the loop the pin's
 /// path solver keeps for a lone source.
 fn pick(q: &Query<'_>, tab: &Table<'_>, loops: &[Loop]) -> usize {
+    // The pin's `whereLoopIsNoBetter`: between loops of equal cost, one
+    // through an index with narrower rows wins, else the earlier.
+    let width = |i: usize| {
+        let ix = loops.get(i).and_then(|l| l.ix);
+        ix.and_then(|i| tab.indexes.get(i)).map(|m| m.width)
+    };
+    let narrower =
+        |i: usize, best: usize| matches!((width(i), width(best)), (Some(a), Some(b)) if a < b);
     // Pass 1: the cheapest loop; its rows estimate the sort.
     let mut best = 0usize;
     let mut bk: Option<(i32, i32)> = None;
     for (i, l) in loops.iter().enumerate() {
-        if bk.is_none_or(|b| (l.run, l.out) < b) {
+        let k = (l.run, l.out);
+        if bk.is_none_or(|b| k < b || k == b && narrower(i, best)) {
             best = i;
-            bk = Some((l.run, l.out));
+            bk = Some(k);
         }
     }
     if !q.order.is_empty() {
@@ -2448,18 +2481,18 @@ fn pick(q: &Query<'_>, tab: &Table<'_>, loops: &[Loop]) -> usize {
                 log_est_add(run, sort_cost(q, n_row, n_ob, l.sorted)) + 3
             }
         };
-        // The pin's `wherePathSolver` order: (cost, rows, unsorted
-        // cost), then — probed, among loops that deliver the order —
-        // the index with fewer key columns; the earlier candidate
-        // keeps a tie.
-        let width = |l: &Loop| match l.ix.and_then(|i| tab.indexes.get(i)) {
-            Some(m) if l.sorted >= n_ob => m.keys.len(),
-            _ => 0,
-        };
-        let mut bk2: Option<(i32, i32, i32, usize)> = None;
+        // The pin's `wherePathSolver` order: (cost, rows, unsorted cost).
+        let mut bk2: Option<(i32, i32, i32)> = None;
+        // (Its interstage heuristic: a table the first pass reads
+        // through an equality is not swapped for one of its full scans
+        // to deliver the order.)
+        let probed = cfg!(feature = "planner") && loops.get(best).is_some_and(|l| !l.eq.is_empty());
         for (i, l) in loops.iter().enumerate() {
-            let k = (cost(l), l.out, l.run, width(l));
-            if bk2.is_none_or(|b| k < b) {
+            if probed && l.eq.is_empty() && l.lo.is_none() && l.hi.is_none() {
+                continue;
+            }
+            let k = (cost(l), l.out, l.run);
+            if bk2.is_none_or(|b| k < b || k == b && narrower(i, best)) {
                 best = i;
                 bk2 = Some(k);
             }
@@ -2513,7 +2546,7 @@ pub(crate) fn best_access(
     // in any column order, e.g. `GROUP BY c, id` over the rowid —
     // still says so: the groups are emitted as they come, as the
     // pin's; v0.17 review fix.)
-    let groups = q.group_by && l.sorted >= q.order.len();
+    let groups = q.group_by && delivered(l.sorted) >= q.order.len();
     // The pin's `WHERE_SORTBYGROUP` check (v0.17 review fix): the
     // GROUP BY loop delivers the ORDER BY it repeats when read in
     // the ORDER BY's directions; `sorted` 0 says it does not.
@@ -2567,8 +2600,12 @@ pub(crate) fn best_access(
             jm: None,
             #[cfg(feature = "planner")]
             start: 0,
+            #[cfg(feature = "planner")]
+            mm: false,
+            #[cfg(feature = "planner")]
+            was: q.was,
         };
-        a.eqp.3 = order_sat(&d, s, tab, ts, &l, false).0 >= q.dset.len();
+        a.eqp.3 = delivered(order_sat(&d, s, tab, ts, &l, false).0) >= q.dset.len();
     }
     // The NULL-keyed rows' column: the first after the equality ones
     // (never the rowid, which is not NULL).
@@ -2622,8 +2659,13 @@ pub fn natural_sat(q: &Query<'_>, s: &Src, tab: &Table<'_>, ts: &[Term]) -> (usi
         jm: None,
         #[cfg(feature = "planner")]
         start: 0,
+        #[cfg(feature = "planner")]
+        mm: false,
+        #[cfg(feature = "planner")]
+        was: q.was,
     };
-    let dis = !q.dset.is_empty() && order_sat(&d, s, tab, ts, &l, false).0 >= q.dset.len();
+    let dis =
+        !q.dset.is_empty() && delivered(order_sat(&d, s, tab, ts, &l, false).0) >= q.dset.len();
     (if rev { 0 } else { delivered(sat) }, dis)
 }
 
@@ -2725,14 +2767,17 @@ fn add_index(
     #[cfg(feature = "planner")]
     let from = loops.len();
     let ncol = match ix.and_then(|i| tab.indexes.get(i)) {
+        #[cfg(feature = "planner")]
+        Some(m) if tab.wr => m.keys.len() + m.suffix.len(),
         Some(m) => m.keys.len() + 1,
         None => 1,
     };
     let matches = |k: usize, t: &Term| -> bool {
-        if t.isnull
-            && let Some(Some(IdxKey::Col(c))) = ix
-                .and_then(|i| tab.indexes.get(i))
-                .map(|m| m.keys.as_slice().get(k))
+        // (`IS NULL`, and in the planner `IS NOT NULL`, constrain no
+        // NOT NULL column.)
+        if (t.isnull || cfg!(feature = "planner") && t.vnull)
+            && let Some(Some(IdxKey::Col(c))) =
+                ix.and_then(|i| tab.indexes.get(i)).map(|m| m.key(k))
             && tab.notnull.get(*c).copied().unwrap_or(false)
         {
             return false;
@@ -2742,7 +2787,7 @@ fn add_index(
             // term to it.)
             None => k == 0 && !t.isnull && s.is_rowid(&t.key),
             Some(m) => {
-                if k == m.keys.len() {
+                if k == m.keys.len() && !tab.wr {
                     !t.isnull && s.is_rowid(&t.key)
                 } else {
                     m.key_matches(k, s, t)
@@ -2820,7 +2865,7 @@ fn add_index(
                 // term replaces the index's estimate.
                 let col_key = match ix.and_then(|i| tab.indexes.get(i)) {
                     Some(m) => matches!(
-                        m.keys.as_slice().get(k),
+                        m.key(k),
                         Some(IdxKey::Col(c)) if s.rowid_alias != Some(*c)
                     ),
                     None => false,
@@ -3034,21 +3079,25 @@ fn lookup_cut(q: &Query<'_>, s: &Src, m: &IdxModel, wr: bool) -> i32 {
         })
     };
     let col = |e: &RExpr| matches!(strip(e), RExpr::Column(..) | RExpr::Rowid(_));
+    let fixed = |e: &RExpr| matches!(strip(e), RExpr::AffLiteral(..));
     let mut cut = 0;
     let mut virt = 0;
-    let (written, same) =
-        q.jm.filter(|j| !j.written.is_empty())
-            .map_or((q.conj, &[][..]), |j| (j.written, j.same));
+    let (written, same) = if q.was.0.is_empty() {
+        (q.conj, &[][..])
+    } else {
+        q.was
+    };
     for (ci, c) in written.iter().enumerate() {
         if !covered(c) {
             return cut;
         }
-        let same = same.get(ci).copied().unwrap_or(false);
+        let kind = same.get(ci).copied().unwrap_or(0);
+        let same = kind == 1;
         let c = strip(c);
         match c {
             RExpr::Binary(BinOp::Eq | BinOp::Is, l, r) if !same && (col(l) || col(r)) => {
                 cut -= 20;
-                if col(l) && col(r) {
+                if (col(l) || fixed(l)) && col(r) && kind != 2 {
                     virt -= 20;
                 }
             }
@@ -3058,7 +3107,7 @@ fn lookup_cut(q: &Query<'_>, s: &Src, m: &IdxModel, wr: bool) -> i32 {
                 r,
             ) => {
                 cut -= 1;
-                if col(l) && col(r) {
+                if (col(l) || fixed(l)) && col(r) && kind != 2 {
                     virt -= 1;
                 }
             }
@@ -3098,6 +3147,22 @@ pub(crate) fn lower(s: &Src, tab: &Table<'_>, ts: &[Term], l: &Loop, reverse: bo
     let (root, desc, nkeys) = match l.ix.and_then(|i| tab.indexes.get(i)) {
         Some(m) => (m.root, m.desc.clone(), m.keys.len()),
         None => (0, AVec::new(), 0),
+    };
+    // A probe or bound on the PRIMARY KEY columns after the key: the walk
+    // compares them too (`IndexCursor::suffix`).
+    #[cfg(feature = "planner")]
+    let desc = {
+        let mut desc = desc;
+        let used = l.eq.len() + usize::from(l.lo.is_some() || l.hi.is_some());
+        if tab.wr
+            && used > nkeys
+            && let Some(m) = l.ix.and_then(|i| tab.indexes.get(i))
+        {
+            for (_, o) in m.suffix.iter() {
+                desc.push(*o);
+            }
+        }
+        desc
     };
     let mut lateral = false;
     let mut eq = AVec::new();

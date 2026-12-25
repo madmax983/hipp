@@ -1401,6 +1401,11 @@ pub struct IndexCursor {
     /// `key ... handle` entries, as an index of a rowid table does.
     #[cfg(feature = "without_rowid")]
     view: crate::wr::WrView,
+    /// The caller's key order runs past the index's own key columns
+    /// (v0.17, `planner`): entries keep the PRIMARY KEY columns after
+    /// them, `key ..., primary key columns ..., handle`.
+    #[cfg(all(feature = "without_rowid", feature = "planner"))]
+    suffix: bool,
 }
 
 #[cfg(feature = "indexes")]
@@ -1416,6 +1421,8 @@ impl IndexCursor {
             root,
             #[cfg(feature = "without_rowid")]
             view: crate::wr::WrView::Unknown,
+            #[cfg(all(feature = "without_rowid", feature = "planner"))]
+            suffix: false,
         }
     }
 
@@ -1446,10 +1453,14 @@ impl IndexCursor {
         {
             let view = pager.wr.view_of(root);
             if let crate::wr::WrView::Pk(_) | crate::wr::WrView::Sec(_) = view {
-                let (p2, orders) = pager.wr.probe_for(view, probe);
+                let (p2, orders) = pager.wr.probe_for(view, probe, desc.len());
                 let (mut cur, _) =
                     Self::seek_found(pager, root, orders.as_slice(), p2.as_slice()).await?;
                 cur.view = view;
+                #[cfg(all(feature = "without_rowid", feature = "planner"))]
+                {
+                    cur.suffix = pager.wr.past_key(view, desc.len());
+                }
                 return Ok(cur);
             }
         }
@@ -1553,6 +1564,13 @@ impl IndexCursor {
     ) -> Result<Option<IndexEntry>, S::Error> {
         #[cfg(feature = "without_rowid")]
         if let crate::wr::WrView::Pk(_) | crate::wr::WrView::Sec(_) = self.view {
+            #[cfg(all(feature = "without_rowid", feature = "planner"))]
+            if self.suffix {
+                let mut values = e.values.clone();
+                let h = pager.wr.translate::<S::Error>(self.view, e)?.rowid()?;
+                values.push(OwnedValue::Integer(h));
+                return Ok(Some(IndexEntry { values }));
+            }
             return Ok(Some(pager.wr.translate::<S::Error>(self.view, e)?));
         }
         let _ = pager;

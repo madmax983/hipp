@@ -118,6 +118,32 @@ sqlite> EXPLAIN QUERY PLAN SELECT o.id, c.name FROM orders o RIGHT JOIN customer
 A FROM subquery or view left of the join, or after it, is merged as below;
 one that is the right side is materialized.
 
+## Index choices on one table
+
+A WITHOUT ROWID table's secondary index ends with the PRIMARY KEY columns,
+and a search goes on through them. `tag` has `PRIMARY KEY (product, label)`
+and an index on `weight` alone:
+
+```text
+sqlite> EXPLAIN QUERY PLAN SELECT label FROM tag WHERE weight = 3 AND product > 40
+`--SEARCH tag USING COVERING INDEX tag_weight (weight=? AND product>?)
+sqlite> SELECT count(*) FROM tag WHERE weight = 3 AND product > 40
+12
+```
+
+A column that equals a searched one is searched too, in UPDATE and DELETE
+as well. `orders` has no index on `product`:
+
+```text
+sqlite> EXPLAIN QUERY PLAN SELECT id FROM orders WHERE product = 7 AND customer = product
+`--SEARCH orders USING INDEX orders_customer (customer=?)
+sqlite> SELECT count(*) FROM orders WHERE product = 7 AND customer = product
+10
+```
+
+A DISTINCT over rows that a UNIQUE key already tells apart needs no
+temporary b-tree.
+
 ## Automatic indexes and Bloom filters
 
 `CROSS JOIN` pins `product` first. With no index on `orders.product`, the

@@ -572,6 +572,25 @@ impl Catalog {
             .iter()
             .filter(move |i| eq_ci(handle_bytes(arena, i.table), table))
     }
+
+    /// `indexes_for` in the pin's `pIndex` list order: newest first,
+    /// the `ON CONFLICT REPLACE` ones after every other (v0.17 fix).
+    #[cfg(feature = "sql")]
+    pub fn index_list<'x>(&'x self, arena: &'x Arena, table: &'x [u8]) -> AVec<&'x IndexDef> {
+        let mut out: AVec<&IndexDef> = AVec::new();
+        for replace in [false, true] {
+            let from = out.len();
+            for ix in self.indexes_for(arena, table) {
+                if (ix.conflict == Some(crate::sql::ConflictAction::Replace)) == replace {
+                    out.push(ix);
+                }
+            }
+            if let Some(added) = out.as_mut_slice().get_mut(from..) {
+                added.reverse();
+            }
+        }
+        out
+    }
 }
 
 /// Copy bytes from one arena (or any source) into the catalog arena.
