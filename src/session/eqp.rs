@@ -1275,10 +1275,12 @@ impl<'a> Walk<'a> {
         if sp.vt.is_some() {
             return None;
         }
-        self.cat
-            .tables
-            .iter()
-            .find(|t| t.root == sp.root && sp.root > 1)
+        // (Another database's table: that one's name.)
+        #[cfg(feature = "attach")]
+        let cat = self.cat_of(sp).0;
+        #[cfg(not(feature = "attach"))]
+        let cat = self.cat;
+        cat.tables.iter().find(|t| t.root == sp.root && sp.root > 1)
     }
 
     /// The aggregates' temp B-trees of core `c` (`agg_sorters`), in
@@ -1449,15 +1451,17 @@ impl<'a> Walk<'a> {
         {
             let mut parts: AVec<&RExpr> = AVec::new();
             crate::xplan::conjuncts(f, &mut parts);
+            // (Not before the last RIGHT JOIN: `whereExprIsReady`.)
+            let right = c.sources.iter().rposition(|s| s.kind.pads_left());
             for p in parts.iter() {
-                let mut at = 0usize;
+                let mut at = right.unwrap_or(0);
                 for (j, sj) in c.sources.iter().enumerate() {
                     let band = crate::query::RefRange {
                         w: (sj.eqp.base, sj.eqp.base + sj.ncols),
                         s: (sj.eqp.src_end.saturating_sub(1), sj.eqp.src_end),
                     };
                     if crate::query::expr_refs_range(p, &band) {
-                        at = j;
+                        at = at.max(j);
                     }
                 }
                 wterms.push((p, at));
@@ -1498,7 +1502,11 @@ impl<'a> Walk<'a> {
                     .get(shown.len().saturating_add(5)..)
                     .unwrap_or(&[]);
                 let mut l = copy_vec(b"SCAN ");
-                l.extend_from_slice(handle_bytes(self.ca, t.name));
+                #[cfg(feature = "attach")]
+                let ca = self.cat_of(sp).1;
+                #[cfg(not(feature = "attach"))]
+                let ca = self.ca;
+                l.extend_from_slice(handle_bytes(ca, t.name));
                 l.extend_from_slice(tail);
                 l.push(COUNT_MARK);
                 line = l;
@@ -2267,7 +2275,10 @@ impl<'a> Walk<'a> {
             keys.push(copy_vec(b"rowid"));
         } else if let Some(pk) = self.pk_of(t) {
             for k in pk.columns.iter() {
-                if !ix.columns.iter().any(|x| x.col == k.col)
+                if !ix
+                    .columns
+                    .iter()
+                    .any(|x| x.col == k.col && x.coll == k.coll)
                     && let Some(c) = k.col
                 {
                     keys.push(col(c));
@@ -2488,6 +2499,32 @@ impl<'a> Walk<'a> {
     }
 }
 
+impl<S: Storage> Connection<S> {
+    /// How a write's loops show its target, table `name`, which it
+    /// names by `h`: with main's qualifier where it is written (the name
+    /// of another database's table gets its own back in `requalify`).
+    pub(super) fn shown_target(
+        &self,
+        arena: &Arena,
+        h: Option<crate::arena::ABytes>,
+        name: &[u8],
+    ) -> AVec<u8> {
+        let mut out = AVec::new();
+        #[cfg(all(feature = "error_text", feature = "attach"))]
+        if self.alias.is_none()
+            && !self.is_temp
+            && let Some(q) = h.and_then(|h| arena.qualifier(h))
+        {
+            out.extend_from_slice(q);
+            out.push(b'.');
+        }
+        #[cfg(not(all(feature = "error_text", feature = "attach")))]
+        let _ = (arena, h);
+        out.extend_from_slice(name);
+        out
+    }
+}
+
 /// A source with only a name, for an UPDATE's or DELETE's target.
 #[cfg(feature = "expr_index")]
 fn placeholder(name: &[u8]) -> SubSource {
@@ -2593,7 +2630,13 @@ pub(super) fn describe<S: Storage>(
     let target = |root: u32, alias: Option<crate::arena::ABytes>| -> AVec<u8> {
         match (alias, table(root)) {
             (Some(a), _) => copy_vec(handle_bytes(arena, a)),
-            (None, Some(t)) => copy_vec(handle_bytes(ca, t.name)),
+            (None, Some(t)) => {
+                let h = match ast {
+                    Ast::Update { table, .. } | Ast::Delete { table, .. } => Some(*table),
+                    _ => None,
+                };
+                conn.shown_target(arena, h, handle_bytes(ca, t.name))
+            }
             (None, None) => AVec::new(),
         }
     };
@@ -2757,7 +2800,7 @@ pub(super) fn describe<S: Storage>(
             #[cfg(feature = "expr_index")]
             let access = access.as_deref().map(|a| {
                 let mut a = a.clone();
-                a.eqp.1 &= !a.one_pass;
+                a.eqp.1 &= !a.one_pass || table(*root).is_some_and(|t| !t.has_rowid());
                 a
             });
             let alias = match ast {
@@ -3110,6 +3153,16 @@ impl<S: Storage> Statement<'_, S> {
         } = &self.plan
         {
             let t = text(sql.as_slice());
+            #[cfg(feature = "temp_triggers")]
+            if self.conn.temp_main_fn(sql.as_slice()) {
+                let link = super::far::Link::default();
+                let fut: core::pin::Pin<Box<dyn core::future::Future<Output = _> + '_>> =
+                    Box::pin(super::trigger::xdb::on_temp(self.conn, link, |c| {
+                        Box::pin(async move { collect(c, t.as_slice()).await })
+                    }));
+                let (r, lost) = fut.await?;
+                return r.map_err(|e| lost.unwrap_or(temp::mem_err(e)));
+            }
             let c = self.conn.temp_conn().await?;
             return collect(c, t.as_slice()).await.map_err(temp::mem_err);
         }
@@ -3126,6 +3179,17 @@ impl<S: Storage> Statement<'_, S> {
                     Box<dyn core::future::Future<Output = Result<EqpRows, S::Error>> + '_>,
                 > = Box::pin(collect_lent(&mut *g.0, &mut lent, t.as_slice()));
                 return fut.await;
+            }
+            #[cfg(feature = "temp_triggers")]
+            if db == super::attach::TEMP_DB && self.conn.temp_main_fn(p.sql.as_slice()) {
+                let mut lent = self.conn.lend_beside(p.ext.as_slice(), false).await?;
+                let link = lent.link();
+                let fut: core::pin::Pin<Box<dyn core::future::Future<Output = _> + '_>> =
+                    Box::pin(super::trigger::xdb::on_temp(self.conn, link, |c| {
+                        Box::pin(async move { collect_lent(c, &mut lent, t.as_slice()).await })
+                    }));
+                let (r, lost) = fut.await?;
+                return r.map_err(|e| lost.unwrap_or(temp::mem_err(e)));
             }
             let mut lent = self.conn.lend_tabs(p.ext.as_slice(), false).await?;
             let Some((target, mut host)) = self.conn.apart(db, &lent) else {
@@ -3171,8 +3235,10 @@ impl<S: Storage> Statement<'_, S> {
             for e in conn.ext.borrow().iter() {
                 walk.exts
                     .push(u8::try_from(walk.dbs.len()).unwrap_or(u8::MAX));
-                walk.dbs
-                    .push(conn.lent(e.db).map(|c| (&c.catalog, &c.catalog_arena)));
+                walk.dbs.push(conn.reach(e.db).map(|o| match o {
+                    super::xindex::Own::Db(c) => (&c.catalog, &c.catalog_arena),
+                    super::xindex::Own::Temp(c) => (&c.catalog, &c.catalog_arena),
+                }));
             }
         }
         let (plan, ast, arena) = (&self.plan, &self.ast, &self.arena);

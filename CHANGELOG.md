@@ -5,6 +5,31 @@ All notable changes to hipp. Versions follow the milestones in
 
 ## Unreleased (0.17)
 
+### Pragma functions and TEMP triggers in cross-database writes
+
+- `xl`: a write of an attached or TEMP table may read a `pragma_*`
+  function, `pragma_integrity_check` or `dbstat`, with any arguments, also
+  through a view or in a trigger's program (it was refused). They answer
+  from the connection's databases, as in SQLite.
+- **Fixed a damaged index** (`max`, `xl`): a transaction that wrote main and an
+  attached file lost the index entries it gave full-text tables of the
+  attached one, so MATCH missed those rows and SQLite called the index
+  malformed. To repair such a table: `INSERT INTO t(t) VALUES('rebuild')`.
+- `xl`: writes with TEMP triggers can read virtual tables of other
+  databases, an UPDATE or DELETE can read a `dbstat` table made in TEMP or
+  an attached database, and full-text writes by TEMP triggers count in
+  `changes()` and `total_changes()` as in SQLite.
+- **Fixed a wrong answer:** a TEMP view over a pragma function, read by a
+  write of a TEMP table, gave the TEMP database's answer or no rows.
+- A write of an attached or TEMP table refuses a stored view that uses a
+  function or virtual table the schema is not trusted with
+  (`PRAGMA trusted_schema`), as a query of the view does.
+- `xl`: a write whose TEMP triggers reach another database reads the other
+  databases' tables by their indexes, so its unordered rows come in
+  SQLite's order. It read each table whole again after each trigger run.
+- `EXPLAIN QUERY PLAN` shows `UPDATE main.t` as `main.t`, and names the
+  right table in a `count(*)` of another database's.
+
 ### Shared files from C (issue #67, ADR 0013)
 
 - `hipp-capi`: connections share a file with each other and with other
@@ -18,6 +43,7 @@ All notable changes to hipp. Versions follow the milestones in
 
 - `hipp-capi`: `sqlite3_create_collation()`, `_v2()` and `16()`, and
   `sqlite3_collation_needed()` and `16()` work. BINARY cannot be replaced.
+
 ### Index lookups with a scalar subquery
 
 - **Fixed a wrong answer** (`max`, `xl`): `WHERE a = (SELECT i FROM m ...)`
@@ -394,6 +420,20 @@ Statements that were refused and now run:
   WITHOUT ROWID tables, and the order of equal rows under ORDER BY ...
   DESC. In `xl` (`planner`).
 
+### Single tables use more of their indexes
+
+- A search on a WITHOUT ROWID table's secondary index continues through
+  the PRIMARY KEY columns the index ends with.
+- `a = 1 AND b = a` searches an index on `b`, in SELECT, UPDATE and
+  DELETE. Before, the table was read whole.
+- A DISTINCT over rows a UNIQUE key already tells apart builds no
+  temporary b-tree. A UNIQUE key matched by `IS` counts as one row.
+- EXPLAIN QUERY PLAN says COVERING for an UPDATE or DELETE on a WITHOUT
+  ROWID table where SQLite does, and shows a WHERE subquery after a RIGHT
+  JOIN's loop. In `xl` (`planner`).
+- `PRAGMA index_list` and the planner list a table's `ON CONFLICT
+  REPLACE` indexes last, as SQLite does. In `full`, `max` and `xl`.
+
 ### Fixed: files SQLite called malformed
 
 - A WITHOUT ROWID table with a single INTEGER PRIMARY KEY column and
@@ -583,6 +623,26 @@ Statements that were refused and now run:
   leaves split every few rows, `examples/bolt_overflow` (new) runs 6.4% to
   12.8% fewer instructions at 500 to 2,000 rows and makes 59% fewer
   allocations. File bytes are unchanged.
+
+### Double-quoted text
+
+- A double-quoted name that matches no column is text, as in SQLite's
+  default build (`WHERE city = "Oslo"`), in queries, DML, CHECK, DEFAULT,
+  generated columns, indexes, views and triggers (every profile with
+  `sql`: full and up). It was an "unknown column" error. **A misspelled
+  `"name"` is therefore no error any more.** `[name]`, `` `name` `` and
+  `t."name"` still are.
+- `ALTER TABLE` RENAME COLUMN and DROP COLUMN rewrite such texts with
+  single quotes throughout the schema, as SQLite does.
+- A function's name may be quoted: `"abs"(-1)`.
+- `ADD COLUMN c DEFAULT 0x10000000000000000` (a hex literal of more than
+  64 bits) works with `alter_constraints`; existing rows read its text.
+- Fix: a subquery's column written `x COLLATE nocase` keeps its name `x`.
+- Fix: a view whose text names an unknown column is refused inside a
+  correlated subquery too, where it could read the outer query's column.
+- **Fix, a row lost without an error:** with `a NOT NULL ON CONFLICT
+  REPLACE` (no DEFAULT) before `b NOT NULL ON CONFLICT IGNORE`, a row with
+  NULL in both was skipped. It is now an error naming `a`, as in SQLite.
 
 ### ALTER TABLE adds and drops NOT NULL and CHECK constraints
 

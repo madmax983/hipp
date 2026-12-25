@@ -15,6 +15,179 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### Merge: the last three parity units in one (2026-12-25)
+
+PRs #145 (index choices of one table, WITHOUT ROWID), #146 (double-quoted
+text) and #148 (writes that need main while they run), merged together. Only
+this file and `ci/size-ratchet.toml` conflicted. The sizes in the three units
+below are each on main alone; together they measure tiny 77,464 B, full
+510,724 B (13,564 left), max 1,047,156 B (1,420 left) and xl 1,555,732 B
+(17,132 left).
+
+### Parity: index choices of one table and WITHOUT ROWID tables (2026-12-25)
+
+**Built (`planner`: xl, unless said).**
+- A WITHOUT ROWID table's secondary index is searched, ordered and called
+  covering through the PRIMARY KEY columns it ends with (`IdxModel::suffix`,
+  `wr::probe_for`, `IndexCursor::suffix`).
+- `xplan::order_sat` is `wherePathSatisfiesOrderBy` for one loop, rewritten
+  from the pin's: NULLs, UNIQUE keys, IN-held columns and columns past
+  the key each have its rule.
+- A lone table's WHERE goes through constant propagation and equivalences
+  (`join::LoneWhere`): `a = 1 AND b = a` probes `b`. UPDATE and DELETE
+  take the equivalences only, as `sqlite3Select` alone propagates.
+- `isDistinctRedundant` (`xplan::redundant`), the one-row shortcut under
+  `IS`, `whereLoopIsNoBetter`'s narrower index, the second solver pass's
+  full-scan rule, and terms on a fixed column (`join::kinds`) in the cost
+  of table lookups.
+- An UPDATE or DELETE of a WITHOUT ROWID table is COVERING by an index
+  that holds every column, or by a one-row lookup.
+- EXPLAIN QUERY PLAN shows a WHERE term's subquery after the last RIGHT
+  JOIN's loop (`whereExprIsReady`).
+- Ungated: indexes are listed as in `pTab->pIndex`, newest first and
+  REPLACE ones last (`Catalog::index_list`), for `PRAGMA index_list` too.
+
+**Evidence.** `hipp-cli/tests/cli_v17_planner_gaps.rs` (rows and plans
+byte-for-byte the pin's) and `examples/xl.rs`. A random comparison outside
+the repository, 6,000 queries, UPDATEs and DELETEs on tables with random
+WITHOUT ROWID keys and indexes: no difference in the set of rows, 3 in the
+order of unordered rows, 28 in the plan (about 6% before). The earlier
+random joins and subqueries (14,400 queries) have no row difference and as
+many plan differences as before, or fewer.
+
+**Size.** tiny +0 B, full +96 B (`index_list`), max -472 B (the
+rewritten `order_sat`), xl +3,592 B.
+
+**Honest gaps** (plans only).
+- A column equal to one an IN subquery tests is not tested early in a join
+  (`a = b AND b IN (SELECT ...)`: the pin tests `a` in the outer loop).
+- A subquery tested again for a RIGHT JOIN's unmatched rows can be listed
+  twice, or as REUSE, differently.
+- A DISTINCT made redundant only through a join's equal columns still
+  builds its b-tree.
+- A key column of a WITHOUT ROWID table counts as NOT NULL for its
+  automatic UNIQUE indexes, which the pin builds before that is known.
+- Costs of some OR loops, automatic indexes and joins of equal cost.
+
+### Parity: double-quoted text (2026-12-22)
+
+**Built** (`sql`, so full and up; ungated by a leaf because it is how the
+parser's names resolve). The AST keeps whether a column name was
+double-quoted (`Expr::Column.dquoted`), and `query::resolve_col_ref` gives a
+text for an unqualified one that no scope has. RENAME COLUMN and DROP COLUMN
+collect the texts a plan met (`Arena::note_string`) and quote them singly in
+every stored definition, main, attached and TEMP. Oversized hex DEFAULTs of
+ADD COLUMN are in `alter_constraints` (`rules::old_row_default`).
+
+**Pin facts.** In an index key and a generated column `"rowid"` is text, and
+in CHECK and a partial index's WHERE it is the rowid. An index key that is a
+lone text makes RENAME and DROP COLUMN fail, in parentheses or under COLLATE
+too. A lone single-quoted key (`'b'`) names a column. RENAME TO rewrites no
+text. A view is resolved alone first, so only a double-quoted name may reach
+the query around it. A derived table names a text column by the text, a view
+and CREATE TABLE AS by the text with its quotes.
+
+**Found on the way, fixed.** A subquery's `x COLLATE c` column had no name. A
+view inside a correlated subquery could read an outer column by a bare name.
+`"abs"(-1)` did not parse. `rowid` in a CHECK or a partial index was not
+renamed with its INTEGER PRIMARY KEY. A NULL for a NOT NULL ON CONFLICT
+REPLACE column that has no DEFAULT failed only after the later columns, so
+one with ON CONFLICT IGNORE skipped the row without an error; it is an ABORT
+at once, as in the pin (`schema::Column::not_null_action`). Messages: an
+oversized hex literal is quoted wherever it stands, and `UNIQUE("zz")` and
+`ON CONFLICT("zz")` have the pin's. The `should this be a string literal`
+hint is gone, since a build with SQLite's defaults never gives it.
+
+**Evidence.** `tests/double_quoted_v17.rs` and
+`tests/alter_constraints_v17.rs` against the live pin, rows and error
+messages (`tests/common/pair.rs`). Outside the
+repository, 8,000 random queries full of quoted names: 24 differ, each
+through a gap below, and 600 random ALTER scripts: none differ.
+
+**Size.** tiny +0, full +1,148 B, max +2,948 B, xl +3,208 B on main with the
+thirteen follow-up units, which left max 788 B. So the same commit takes
+back 1,280 B in full, 3,188 B in max and 4,884 B in xl, with no answer
+changed:
+
+- `Ast::copy_run` copies only the statements that hold expressions to run; a
+  derived `clone` brought the code that copies all the others.
+- The full-text query and the upsert's clauses are shared (`Rc`), not cloned.
+- FTS5's category table counts pairs of a capital and its small letter
+  (-890 B), and the case-folding runs are stored apart from their lengths. A
+  hash of the answers for every code point is a test (`fts5::tok`).
+- One list of keywords (the reserved ones in small letters) instead of two,
+  and each name once in `PRAGMA function_list`'s table.
+- `Clone` of `WindowDef` and `Tokenizer` written out, and `Subs::set` not
+  inlined: the library and the program each had a copy.
+
+**Honest gaps.** Most are older than this unit.
+- A name that SQLite never resolves because it folds the term away first
+  (`WHERE zz OR 2`, `x AND 0`) is an error here, and the reverse in an
+  unused ORDER BY of a joined subquery.
+- An aggregate over an outer column, in a subquery over a view in DELETE,
+  UPDATE or a trigger, is `Unsupported`.
+- ALTER fails over a view whose GROUP BY names an aggregate or a term out
+  of range; the pin does not look at it.
+- A subquery with a COLLATE column at its top is not flattened, which shows
+  in EXPLAIN QUERY PLAN and in a constant column over no rows.
+- When several unparsed DEFAULTs of one INSERT hold oversized hex
+  literals, the message quotes the first; the pin quotes the last.
+- CREATE TABLE AS names `"text" COLLATE c` differently.
+
+### Parity: writes that need main while they run (2026-12-24, #99)
+
+**Built** (leaf `temp_triggers`; the indexes with `attach_index`).
+- *Table-valued functions main answers* (`pragma_*`, `dbstat`): a write of
+  an attached or TEMP table that names one, or whose database has a view or
+  trigger that does, runs as one with TEMP triggers across databases
+  does (`trigger::xdb`: in main's place, or beside main), and asks main
+  for the function's rows at each filter (`MainFn`, `call_main`), so its
+  arguments may be the row's own columns. It was refused, or, through a
+  TEMP view, answered by the TEMP database: a silent wrong answer.
+- *A stored view written into such a write* (`expand_views`) is first
+  expanded where it is, which applies `trusted_schema` (`trust_view`).
+- *Indexes under TEMP triggers:* a statement in main's place plans and
+  reads the other databases in their own connections (`far::reach`). One on
+  the TEMP database is lent them (`lend_beside`), again after each
+  program statement (`lend_again`), and `on_temp` answers its page
+  requests. This closes the gap the merge below recorded.
+- *Virtual tables beside them* (`vtab_db`, #136). Fixed where the two met:
+  such a write that also read a virtual table of another database failed
+  with "no such table" when a trigger or a second function ran in between
+  (its rows are read again on main, `far_rows`; what each database's
+  running statement was lent is put aside, `Loan`); an UPDATE or DELETE
+  that reads a dbstat table of its own database asks main for it
+  (refused before); `changes()` and `total_changes()` after writes of
+  full-text tables by TEMP triggers.
+- *A damaged full-text index, in `max` and `xl`:* a commit of
+  two files or more flushed the full-text tables' pending terms after the
+  attached files' journals were done, so an attached FTS3/4 or FTS5 table
+  lost the index entries of that transaction. `commit_all` flushes first.
+- *EXPLAIN QUERY PLAN:* the written `main.` of an UPDATE's or DELETE's
+  target (with `error_text`, which can find it), and the table a `count(*)`
+  counts, looked up in its own database.
+
+**Evidence.** `hipp-cli/tests/cli_v17_beside_main.rs`: 47 scripts of
+functions in writes, views, triggers and transactions, and writes of an
+attached and a TEMP table whose triggers change the tables they read,
+against the live pin. Of 600 generated scripts (three databases, random
+indexes, WITHOUT ROWID tables, one to three TEMP triggers that write any
+of them) none gave other rows than the pin, where 36 of the first 300 did
+before; 13 plans differ, all the join planner's choice. 136 more scripts
+write TEMP, attached and full-text tables that read virtual tables of the
+others, with and without triggers, and the pin checks the integrity of
+every file they leave.
+
+**Size.** tiny +0, full +0, max +136 B (636 B left; most of it
+the full-text flush of `commit_all`), xl +15,808 B.
+
+**Honest gaps.**
+- `max` (no `temp_triggers`) still refuses these functions in such writes,
+  and shows `UPDATE main.t` as `t`.
+- `changes()` after a COMMIT that follows an UPDATE of a TEMP table with an
+  INSERT trigger, full-text terms pending in another database, is the
+  UPDATE's count; the pin says 1.
+
 ### Merge: thirteen follow-up units in one (2026-12-25)
 
 PRs #130 and #132 to #143, each by its own merge commit. Their entries below
@@ -248,8 +421,8 @@ script run by hipp and the live 3.54.1 pin with the output compared;
 units: tiny +0, full +376 B (`x.*`), max +1,856 B, xl +1,952 B.
 
 **Honest gaps.**
-- A pragma function read by a write of an attached or TEMP table is
-  still refused.
+- (closed, 2026-12-24) A pragma function read by a write of an attached
+  or TEMP table is still refused.
 
 ### Parity: whole-table copies between databases (2026-12-24)
 
@@ -436,7 +609,7 @@ Justification for xl: eight new leaves, each justified in its own entry:
 `pragma_tables`, `pragma_settings`, `attach_index`, `json_constraints` and
 `nested_from`, plus subquery flattening and TEMP triggers on every database.
 
-**Honest gap.** A write whose TEMP triggers reach another database reads
+**Honest gap** (closed, 2026-12-24). A write whose TEMP triggers reach another database reads
 main's tables without their indexes, so without an ORDER BY its rows may be
 taken in another order than the pin's.
 
@@ -1124,8 +1297,8 @@ take another of several matching rows' values, as before.
 **Size.** tiny, full and max +0 B, xl +9,944 B.
 
 **Honest gaps** (plans and tied rows' order only).
-- A WITHOUT ROWID table's secondary index is not probed on the PRIMARY
-  KEY columns it ends with, nor a rowid range after an index's equalities.
+- A rowid range after an index's equalities is not probed. (PRIMARY KEY
+  columns of a WITHOUT ROWID index: closed by the next unit.)
 - Join orders of equal cost can differ.
 - The unmatched rows' path does not use transitive equalities.
 - A Bloom filter on some rowid lookups, and `AUTOMATIC PARTIAL` against
@@ -1322,8 +1495,6 @@ of its 1.25 MiB. The full and max growth is wrong answers fixed (ADR
   table when the scratch copy cannot plan it.
 - A column of an upsert's DO UPDATE is not followed into foreign key
   actions at prepare; it fails when it runs.
-- (*) DROP COLUMN fails where a TEMP text would read the dropped name in
-  double quotes: the pin takes it for a string (hipp has no such fallback).
 - (*) Older, and not only TEMP: a write whose own (not TEMP) trigger program
   writes a table with a mismatched foreign key fails when the program
   runs; the pin fails it at prepare, even when no row matches.
@@ -2499,9 +2670,8 @@ Honest gaps:
   the planner's own: a shape neither corpus covers may name a column
   differently, and a statement that does not parse names its columns
   `column1`, ... (it fails to prepare anyway).
-- A double-quoted string used as a value (`SELECT "hello"`) would be
-  named `"hello"` by the pin; hipp refuses that statement (no DQS), so
-  there is nothing to name.
+- (Closed 2026-12-22: a double-quoted string is a value, named
+  `"hello"`.)
 
 ### Parity: order_eqp — review fixes (2026-11-22)
 
@@ -2769,7 +2939,7 @@ measured figures with justifications in `ci/size-ratchet.toml`; the
 owner must approve the raises before they are pushed.
 
 **Honest gaps.**
-- An attached or TEMP write reading a pragma function or dbstat that
+- (closed in xl, 2026-12-24) An attached or TEMP write reading a pragma function or dbstat that
   another database answers is refused (the pin answers; the function's
   rows cannot be handed over as an external source).
 - A TEMP view the temp database cannot plan (over main's tables or a
@@ -3192,7 +3362,7 @@ are pushed.
 - (closed, 2026-12-22) `CREATE TABLE aux.x AS SELECT ... FROM <a main
   view>` and other non-INSERT / UPDATE / DELETE writes reading another
   database's view are refused as before.
-- A pragma table read by a statement that runs on an attached or the
+- (closed in xl, 2026-12-24) A pragma table read by a statement that runs on an attached or the
   TEMP database (an attached / TEMP write reading one) is refused
   (`Unsupported`): the check reads every database from main.
 - The other pragma tables' hidden `arg` / `schema` columns (v0.16).
@@ -9014,8 +9184,8 @@ planner is its largest single component, and the leaf sits in `xl`,
   KEY column (closed in v0.17: probed matching with `multi_index`'s
   single-table insertion); a WITHOUT ROWID PRIMARY KEY's BETWEEN
   printing only its lower bound (a v0.16 single-table class; closed
-  in v0.17: both bounds print — a secondary index's PRIMARY KEY
-  suffix range is still not probed); transitive equivalences
+  in v0.17: both bounds print, and a secondary index's PRIMARY KEY
+  suffix is probed); transitive equivalences
   through a LEFT JOIN the WHERE made inner. Rows differ in order in
   0.75% of queries (the same plans), never in content.
 - Not modelled: the MULTI-INDEX OR of b-tree tables, skip-scans
@@ -9345,7 +9515,7 @@ insertion, the EXPLAIN trees; 175,716 B left). Ratchets `[max]`
   seen: a branch's sub-plan that would itself be a MULTI-INDEX OR
   (hipp plans branches with b-tree loops only); a WITHOUT ROWID
   secondary index probed on its PRIMARY KEY suffix (`(c3=? AND c0>?
-  AND c0<?)`: hipp stops at the key columns); `REUSE LIST SUBQUERY n`
+  AND c0<?)`: closed in v0.17); `REUSE LIST SUBQUERY n`
   and the order of two IN subqueries' lines; equivalence-class terms
   moving a subquery to an earlier loop; the pin's vector range on a
   key (`(a,b)>(?,?)`; hipp scans, same rows).
@@ -13911,8 +14081,7 @@ temp schema): the second pass plans the already-edited view
 against the old columns and fails ("error in view v: no such
 column: z") whenever the view names the column — unless every
 edited name is a bare `"z"`, which the second pass reads as a
-string (DQS). hipp reproduces this rule (`plan_view_text`) without
-having the DQS fallback in general.
+string (DQS). hipp reproduces this rule (`plan_view_text`).
 
 **Review fixes** (each reproduced on the pin, each with a
 regression test):

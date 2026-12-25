@@ -47,6 +47,7 @@ impl<S: Storage> Connection<S> {
             table,
             name,
             schema: None,
+            dquoted: false,
         };
         // The target's key: its rowid, or its PRIMARY KEY's columns.
         let mut key: AVec<ABytes> = AVec::new();

@@ -1907,25 +1907,6 @@ impl<S: Storage> Connection<S> {
         }
     }
 
-    /// The indexes of table `t` in the pin's `pIndex` list order
-    /// (newest first, those of an ON CONFLICT REPLACE constraint last).
-    pub(super) fn table_indexes<'x>(&'x self, t: &'x [u8]) -> AVec<&'x crate::schema::IndexDef> {
-        let ca = &self.catalog_arena;
-        let mut v: AVec<&crate::schema::IndexDef> = AVec::new();
-        for i in self.catalog.indexes_for(ca, t) {
-            v.push(i);
-        }
-        let mut out = AVec::new();
-        for last in [false, true] {
-            for i in v.iter().rev() {
-                if (i.conflict == Some(crate::sql::ConflictAction::Replace)) == last {
-                    out.push(*i);
-                }
-            }
-        }
-        out
-    }
-
     fn index_list_rows(&self, name: &[u8]) -> Result<Rows, S::Error> {
         let ca = &self.catalog_arena;
         let mut rows = AVec::new();
@@ -1944,7 +1925,7 @@ impl<S: Storage> Connection<S> {
                 k += 1;
             }
         }
-        for (seq, ix) in self.table_indexes(tname).iter().enumerate() {
+        for (seq, ix) in self.catalog.index_list(ca, tname).iter().enumerate() {
             let origin: &[u8] = match ix.origin {
                 crate::schema::IndexOrigin::Explicit => b"c",
                 crate::schema::IndexOrigin::Auto => {
@@ -3317,7 +3298,12 @@ impl<S: Storage> Statement<'_, S> {
                     continue;
                 }
                 let mut ixs = AVec::new();
-                for ix in self.conn.table_indexes(name).iter() {
+                for ix in self
+                    .conn
+                    .catalog
+                    .index_list(&self.conn.catalog_arena, name)
+                    .iter()
+                {
                     // A WITHOUT ROWID table's key is the table's own
                     // tree (v0.16), checked as the table.
                     #[cfg(feature = "without_rowid")]
@@ -3586,7 +3572,7 @@ impl<S: Storage> Statement<'_, S> {
             r.coded::<S::Error>(None)?;
         }
         // Plans and names both in the pin's `pIndex` order (newest
-        // first: `write_index_plans` and `table_indexes` each reverse
+        // first: `write_index_plans` and `index_list` each reverse
         // the catalog's), zipped position by position below (v0.17
         // review fix: a second reverse here paired each plan with
         // another index's name).
@@ -3604,7 +3590,12 @@ impl<S: Storage> Statement<'_, S> {
         #[cfg(feature = "indexes")]
         let inames: AVec<AVec<u8>> = {
             let mut n = AVec::new();
-            for ix in self.conn.table_indexes(tname).iter() {
+            for ix in self
+                .conn
+                .catalog
+                .index_list(&self.conn.catalog_arena, tname)
+                .iter()
+            {
                 n.push(copy_vec(handle_bytes(ca, ix.name)));
             }
             n

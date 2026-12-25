@@ -65,6 +65,7 @@ fn main() {
         setup(&mut db).await;
         join_order(&mut db).await;
         right_join(&mut db).await;
+        one_table(&mut db).await;
         automatic_index(&mut db).await;
         values_join(&mut db).await;
         subquery_join(&mut db).await;
@@ -188,6 +189,48 @@ async fn right_join(db: &mut Db) {
             "SEARCH o USING INDEX orders_day (day=?)",
             "SEARCH c USING INTEGER PRIMARY KEY (rowid=?)",
         ],
+    )
+    .await;
+}
+
+async fn one_table(db: &mut Db) {
+    section("Index choices on one table");
+    // A WITHOUT ROWID table's index ends with the PRIMARY KEY columns:
+    // the search goes on through them.
+    exec_all(
+        db,
+        &[
+            "CREATE TABLE tag (label TEXT, product INTEGER, weight INTEGER,
+                PRIMARY KEY (product, label)) WITHOUT ROWID",
+            "CREATE INDEX tag_weight ON tag(weight)",
+            "INSERT INTO tag
+                SELECT 'l' || (value % 7), 1 + value % 50, value % 5 FROM generate_series(1, 300)",
+        ],
+    )
+    .await;
+    plan(
+        db,
+        "SELECT label FROM tag WHERE weight = 3 AND product > 40",
+        &["SEARCH tag USING COVERING INDEX tag_weight (weight=? AND product>?)"],
+    )
+    .await;
+    check(
+        db,
+        "SELECT count(*) FROM tag WHERE weight = 3 AND product > 40",
+        &["12"],
+    )
+    .await;
+    // customer equals product, and product is 7: customer's index serves.
+    plan(
+        db,
+        "SELECT id FROM orders WHERE product = 7 AND customer = product",
+        &["SEARCH orders USING INDEX orders_customer (customer=?)"],
+    )
+    .await;
+    check(
+        db,
+        "SELECT count(*) FROM orders WHERE product = 7 AND customer = product",
+        &["10"],
     )
     .await;
 }
@@ -670,6 +713,19 @@ async fn alter_constraints(db: &mut Db) {
         &["CREATE TABLE stock (item TEXT NOT NULL, n INT)"],
     )
     .await;
+    // Old rows read an oversized hex DEFAULT as its text.
+    exec(
+        db,
+        "ALTER TABLE stock ADD COLUMN big DEFAULT 0x10000000000000000",
+    )
+    .await;
+    check(
+        db,
+        "SELECT item, big FROM stock",
+        &["pen|0x10000000000000000", "ink|0x10000000000000000"],
+    )
+    .await;
+    fails(db, "INSERT INTO stock (item, n) VALUES ('map', 1)").await;
 }
 
 async fn fts5_options(db: &mut Db) {
@@ -1110,6 +1166,18 @@ async fn pragmas(db: &mut Db) {
         &["book|writer"],
     )
     .await;
+    // A write of another database reads them from main.
+    exec_all(
+        db,
+        &[
+            "CREATE TEMP TABLE width (tab TEXT, n INT)",
+            "INSERT INTO width (tab) VALUES ('writer'), ('book')",
+            "UPDATE width SET n = (SELECT count(*) FROM pragma_table_info(width.tab))",
+        ],
+    )
+    .await;
+    check(db, "SELECT * FROM width", &["writer|2", "book|3"]).await;
+    exec(db, "DROP TABLE width").await;
     section("Settings pragmas (feature `pragma_settings`)");
     exec(
         db,

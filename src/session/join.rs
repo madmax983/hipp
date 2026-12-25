@@ -450,8 +450,11 @@ fn left_kept(was: &RExpr, now: &RExpr) -> Option<RExpr> {
     };
     let mut e = now.clone();
     match (was, &mut e) {
+        // (`x = x` probes nothing.)
+        (RExpr::Binary(_, a, r), _) if crate::query::same_expr(a, r) => None,
         (RExpr::Binary(_, a, _), RExpr::Binary(_, b, _))
         | (RExpr::InList(a, ..), RExpr::InList(b, ..))
+        | (RExpr::InSub(a, ..), RExpr::InSub(b, ..))
         | (RExpr::IsNull(a, _), RExpr::IsNull(b, _))
             if kept(a, b) =>
         {
@@ -459,6 +462,120 @@ fn left_kept(was: &RExpr, now: &RExpr) -> Option<RExpr> {
             Some(e)
         }
         _ => None,
+    }
+}
+
+/// What the pin's `exprAnalyze` makes of each term `was` (`now` after
+/// constant propagation): 1 when it compares two columns of one table
+/// (no usable operator); 2 when a constant replaced its right operand
+/// (`EP_FixedCol`: no commuted copy); otherwise 0.
+fn kinds(was: &[&RExpr], now: &[&RExpr], mask: &dyn Fn(&RExpr) -> u64) -> AVec<u8> {
+    use crate::xplan::strip;
+    let lit = |e: &RExpr| matches!(strip(e), RExpr::AffLiteral(..));
+    let col = |e: &RExpr| matches!(strip(e), RExpr::Column(..) | RExpr::Rowid(_));
+    let mut out: AVec<u8> = AVec::new();
+    for (e, now) in was.iter().zip(now.iter()) {
+        out.push(match (strip(e), strip(now)) {
+            (_, RExpr::Binary(_, _, r)) if lit(r) => 2,
+            (_, RExpr::Binary(_, l, _)) if lit(l) => 0,
+            (RExpr::Binary(_, l, r), _) => u8::from(col(l) && col(r) && mask(l) & mask(r) != 0),
+            _ => 0,
+        });
+    }
+    out
+}
+
+/// The WHERE clause of a lone table, as the planner sees it.
+pub(super) struct LoneWhere {
+    /// Its terms after constant propagation, simplified.
+    pub conj: AVec<RExpr>,
+    /// The terms as written, and their `kinds`.
+    pub written: AVec<RExpr>,
+    pub kinds: AVec<u8>,
+    lefts: AVec<(usize, RExpr)>,
+    fixed: AVec<usize>,
+}
+
+impl LoneWhere {
+    /// WHERE clause `f` of table `s`; `prop` for a SELECT, whose
+    /// constants the pin propagates.
+    pub(super) fn new(f: Option<&RExpr>, s: &Src, prop: bool) -> LoneWhere {
+        let mut was: AVec<&RExpr> = AVec::new();
+        let mut nofix: AVec<bool> = AVec::new();
+        if let Some(f) = f {
+            let mut meta: AVec<(i32, bool)> = AVec::new();
+            crate::xplan::conjuncts_as(f, &mut was, false);
+            crate::xplan::conjuncts_meta(f, &mut meta);
+            for m in meta.iter() {
+                nofix.push(m.1);
+            }
+        }
+        let excl: AVec<bool> = was.iter().map(|_| !prop).collect();
+        let srcs = [*s];
+        let (mut conj, fixed) = propagate(was.as_slice(), excl.as_slice(), nofix.as_slice(), &srcs);
+        let mut lefts: AVec<(usize, RExpr)> = AVec::new();
+        for (ci, (was, now)) in was.iter().zip(conj.as_mut_slice().iter_mut()).enumerate() {
+            if let Some(e) = left_kept(was, now) {
+                lefts.push((ci, e));
+            }
+            *now = crate::xplan::and_or_simplified(now).clone();
+        }
+        let now: AVec<&RExpr> = conj.iter().collect();
+        let kinds = kinds(was.as_slice(), now.as_slice(), &|_| 1);
+        LoneWhere {
+            conj,
+            kinds,
+            written: was.iter().map(|e| (*e).clone()).collect(),
+            lefts,
+            fixed,
+        }
+    }
+
+    /// The terms of `conj` (`self.conj`, its never-NULL tests folded),
+    /// those on a fixed left operand, and those a column gets from the
+    /// ones a `x = y` term makes it equal to (the pin's `whereScan`).
+    pub(super) fn terms(
+        &self,
+        conj: &[&RExpr],
+        truth: &[i32],
+        s: &Src,
+        avail: &dyn Fn(&RExpr) -> Option<bool>,
+    ) -> AVec<Term> {
+        let srcs = [*s];
+        let mut ts = crate::xplan::terms(conj, truth, s, avail);
+        for (ci, e) in self.lefts.iter() {
+            let tp = [truth.get(*ci).copied().unwrap_or(1)];
+            for mut t in crate::xplan::terms(&[e], &tp, s, avail) {
+                if !t.virt {
+                    t.parent = *ci;
+                    ts.push(t);
+                }
+            }
+        }
+        let written: AVec<&RExpr> = self.written.iter().collect();
+        let fixed = self.fixed.as_slice();
+        let eq = equivalences(written.as_slice(), &[], false, &srcs, (0, 0), fixed);
+        let mut more: AVec<Term> = AVec::new();
+        for x in (s.base..s.base + s.ncols).chain([ROWID_NODE.saturating_add(s.src)]) {
+            let Some(key) = equiv_key(eq.as_slice(), x) else {
+                continue;
+            };
+            for y in chain(eq.as_slice(), x, fixed).iter().skip(1) {
+                for t in ts.iter() {
+                    // (Not the equivalence back to `x`.)
+                    let back = matches!(written.as_slice().get(t.parent),
+                        Some(RExpr::Binary(crate::sql::BinOp::Eq | crate::sql::BinOp::Is, l, r))
+                            if [l, r].iter().any(|e| node(e, &srcs) == Some(x)));
+                    if node(&t.key, &srcs) == Some(*y) && !back {
+                        let mut d = t.clone();
+                        d.key = key.clone();
+                        more.push(d);
+                    }
+                }
+            }
+        }
+        ts.extend_from_slice(more.as_slice());
+        ts
     }
 }
 
@@ -531,7 +648,8 @@ fn rewrite(
         | RExpr::Not(a)
         | RExpr::IsNull(a, _)
         | RExpr::Cast(a, _)
-        | RExpr::Collate(a, ..) => kids.push(a),
+        | RExpr::Collate(a, ..)
+        | RExpr::InSub(a, ..) => kids.push(a),
         RExpr::InList(x, l, ..) => {
             kids.push(x);
             for i in l.as_mut_slice() {
@@ -848,6 +966,8 @@ fn lone_access(
         dset: &[],
         jm: None,
         start: 0,
+        mm: false,
+        was: (&[], &[]),
     };
     let tab = Table {
         width,
@@ -855,15 +975,7 @@ fn lone_access(
         ..js.tab
     };
     let mut a = match crate::xplan::short_cut(&js.s, &tab, ts.as_slice()) {
-        Some((ix, picked)) => {
-            let one = Table {
-                indexes: ix
-                    .and_then(|i| models.as_slice().get(i..=i))
-                    .unwrap_or_default(),
-                ..tab
-            };
-            crate::xplan::choose(&q, &js.s, &one, picked.as_slice())
-        }
+        Some((ix, picked)) => crate::xplan::choose_one(&q, &js.s, &tab, ix, picked.as_slice()),
         None => {
             let ors = crate::xmulti::or_infos(
                 conj,
@@ -891,7 +1003,11 @@ fn lone_access(
     {
         #[cfg(feature = "explain")]
         {
-            a.eqp.1 = !js.tab.wr && m.covers(needed.as_slice());
+            a.eqp.1 = if js.tab.wr {
+                m.whole(js.s.ncols)
+            } else {
+                m.covers(needed.as_slice())
+            };
         }
         if !js.tab.wr && m.covers_plain(needed.as_slice()) {
             a.cover = Some(cover_map(m));
@@ -1678,10 +1794,6 @@ impl<S: Storage> Connection<S> {
         for e in conj.iter() {
             before.push((*e).clone());
         }
-        let mut written: AVec<&RExpr> = AVec::new();
-        for e in before.iter() {
-            written.push(e);
-        }
         // Then each term is simplified (`sqlite3ExprSimplifiedAndOr`;
         // an outer join's ON terms keep their literals).
         for (e, x) in prop.as_mut_slice().iter_mut().zip(outer_on.iter()) {
@@ -1689,7 +1801,7 @@ impl<S: Storage> Connection<S> {
                 *e = crate::xplan::and_or_simplified(e).clone();
             }
         }
-        for e in prop.as_mut_slice().iter_mut() {
+        for (ci, e) in prop.as_mut_slice().iter_mut().enumerate() {
             let RExpr::IsNull(x, not) = e else { continue };
             let never =
                 match &**x {
@@ -1718,7 +1830,14 @@ impl<S: Storage> Connection<S> {
                 };
             if never {
                 *e = RExpr::Literal(OwnedValue::Integer(i64::from(*not)));
+                if let Some(b) = before.as_mut_slice().get_mut(ci) {
+                    *b = e.clone();
+                }
             }
+        }
+        let mut written: AVec<&RExpr> = AVec::new();
+        for e in before.iter() {
+            written.push(e);
         }
         let mut conj: AVec<&RExpr> = AVec::new();
         for e in prop.iter() {
@@ -1746,20 +1865,9 @@ impl<S: Storage> Connection<S> {
             cmask.push(src_mask(c, bands.as_slice()) | own);
             pure.push(!expr_refs_range(c, &enclosing) && !crate::query::has_sub(c) && !nondet(c));
         }
-        // The terms that compare two columns of one table.
-        let mut same: AVec<bool> = AVec::new();
-        for e in written.iter() {
-            let col =
-                |e: &RExpr| matches!(crate::xplan::strip(e), RExpr::Column(..) | RExpr::Rowid(_));
-            same.push(match crate::xplan::strip(e) {
-                RExpr::Binary(_, l, r) => {
-                    col(l)
-                        && col(r)
-                        && src_mask(l, bands.as_slice()) & src_mask(r, bands.as_slice()) != 0
-                }
-                _ => false,
-            });
-        }
+        let same = kinds(written.as_slice(), conj.as_slice(), &|e| {
+            src_mask(e, bands.as_slice())
+        });
         // The order the join may deliver.
         let mut order: AVec<(RExpr, crate::sql::SortOrder)> = AVec::new();
         let mut group = false;
@@ -2021,22 +2129,7 @@ impl<S: Storage> Connection<S> {
                     ts.push(t.clone());
                 }
             }
-            // In the pin's WHERE clause term order: the terms as
-            // written, then the virtual ones (commuted copies, BETWEEN
-            // halves, `x>NULL`), which `sqlite3WhereExprAnalyze`
-            // appends analysing the terms last to first; the loops are
-            // built, and tie, in that order.
-            {
-                let nc = conj.len();
-                let key = |t: &Term| {
-                    if t.virt {
-                        nc + nc.saturating_sub(t.parent.saturating_add(1))
-                    } else {
-                        t.parent
-                    }
-                };
-                crate::arena::sort_by(ts.as_mut_slice(), &mut |a, b| key(a).cmp(&key(b)));
-            }
+            crate::xplan::written(ts.as_mut_slice(), conj.len());
             let mut tmask: AVec<u64> = AVec::new();
             for t in ts.iter() {
                 tmask.push(term_mask(t, bands.as_slice()));
@@ -2257,6 +2350,7 @@ impl<S: Storage> Connection<S> {
             obgrp,
             distinct_by,
             inner: false,
+            mm,
             distinct,
             ncols_out: items.len(),
             limit: lim,
@@ -2427,6 +2521,8 @@ impl<S: Storage> Connection<S> {
                     jm: None,
                     #[cfg(feature = "planner")]
                     start: 0,
+                    mm: false,
+                    was: (&[], &[]),
                 };
                 let o = crate::xmulti::or_access(&q, &js.s, &js.tab, info, &avail, &w_ok);
                 let lateral = o.subs.iter().any(|b| {
@@ -2536,7 +2632,7 @@ impl<S: Storage> Connection<S> {
                 match jl.l.ix.and_then(|x| js.tab.indexes.get(x)) {
                     None => keys.push(BKey::Rowid),
                     Some(m) => {
-                        for k in m.keys.iter().take(jl.l.eq.len()) {
+                        for k in (0..jl.l.eq.len()).filter_map(|k| m.key(k)) {
                             keys.push(match k {
                                 IdxKey::Col(c) if js.s.rowid_alias == Some(*c) => BKey::Rowid,
                                 IdxKey::Col(c) => BKey::Col(*c),

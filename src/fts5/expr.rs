@@ -77,7 +77,7 @@ pub enum Node {
 }
 
 /// A parsed query.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Expr {
     pub root: Node,
     pub phrases: AVec<Phrase>,

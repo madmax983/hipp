@@ -67,6 +67,25 @@ pub struct Column {
     pub nn_conflict: Option<crate::sql::ConflictAction>,
 }
 
+#[cfg(feature = "sql")]
+impl Column {
+    /// What a NULL here does when the column is NOT NULL and the
+    /// statement's action is `stmt`: a REPLACE without a DEFAULT to put
+    /// in its place is an ABORT.
+    pub(crate) fn not_null_action(
+        &self,
+        stmt: crate::sql::ConflictAction,
+    ) -> crate::sql::ConflictAction {
+        use crate::sql::ConflictAction;
+        match stmt.over(self.nn_conflict) {
+            ConflictAction::Replace if self.default.is_none() && self.default_expr.is_none() => {
+                ConflictAction::Abort
+            }
+            a => a,
+        }
+    }
+}
+
 /// One column of an index key (v0.3). `col == None` is the rowid
 /// (also the canonical form for the table's rowid-alias column).
 #[derive(Debug, Clone, Copy)]
@@ -572,6 +591,25 @@ impl Catalog {
             .iter()
             .filter(move |i| eq_ci(handle_bytes(arena, i.table), table))
     }
+
+    /// `indexes_for` in the pin's `pIndex` list order: newest first,
+    /// the `ON CONFLICT REPLACE` ones after every other (v0.17 fix).
+    #[cfg(feature = "sql")]
+    pub fn index_list<'x>(&'x self, arena: &'x Arena, table: &'x [u8]) -> AVec<&'x IndexDef> {
+        let mut out: AVec<&IndexDef> = AVec::new();
+        for replace in [false, true] {
+            let from = out.len();
+            for ix in self.indexes_for(arena, table) {
+                if (ix.conflict == Some(crate::sql::ConflictAction::Replace)) == replace {
+                    out.push(ix);
+                }
+            }
+            if let Some(added) = out.as_mut_slice().get_mut(from..) {
+                added.reverse();
+            }
+        }
+        out
+    }
 }
 
 /// Copy bytes from one arena (or any source) into the catalog arena.
@@ -643,6 +681,22 @@ fn resolve_index_column(
         return Ok(None);
     }
     Err(())
+}
+
+#[cfg(feature = "expr_index")]
+impl crate::sql::ast::IndexColumnDef {
+    /// Whether the key item is its expression on table `t`, not a
+    /// column: `arena` holds the item, `ca` the table. (`"rowid"` is
+    /// no column here: a string.)
+    pub(crate) fn is_expr(&self, ca: &Arena, t: &TableDef, arena: &Arena) -> bool {
+        self.expr.is_some()
+            && (self.name.len == 0 || {
+                let name = handle_bytes(arena, self.name);
+                !t.columns
+                    .iter()
+                    .any(|c| eq_ci(handle_bytes(ca, c.name), name))
+            })
+    }
 }
 
 /// The collating sequence of index key column `col` (v0.16):
@@ -1025,7 +1079,16 @@ fn catalog_from_rows<E>(
                             default_json = _sub;
                         }
                     }
-                    Err(_) => default_expr = Some(intern(catalog_arena, text)?),
+                    // (What an old row reads is a value even when the
+                    // INSERT's fails.)
+                    Err(_) => {
+                        default_expr = Some(intern(catalog_arena, text)?);
+                        #[cfg(feature = "alter_constraints")]
+                        if let Ok(Some(v)) = crate::rules::old_row_default::<E>(text, &scratch, lim)
+                        {
+                            default = Some(owned_literal(catalog_arena, &v)?);
+                        }
+                    }
                 }
             }
             // A WITHOUT ROWID table's key columns are NOT NULL
@@ -1219,7 +1282,9 @@ fn catalog_from_rows<E>(
                         };
                         for cd in columns.iter() {
                             #[cfg(feature = "expr_index")]
-                            if let Some(h) = cd.expr {
+                            if let Some(h) = cd.expr
+                                && cd.is_expr(catalog_arena, &t, &scratch)
+                            {
                                 ext.exprs
                                     .push(Some(intern(catalog_arena, handle_bytes(&scratch, h))?));
                                 idx.columns.push(IndexColumn {

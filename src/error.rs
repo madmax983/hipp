@@ -17,6 +17,8 @@ mod note;
 pub(crate) use note::Key;
 #[cfg(feature = "sql")]
 pub(crate) use note::Notes;
+#[cfg(all(feature = "pragma_tables", feature = "temp_triggers"))]
+pub(crate) use note::Place;
 
 /// Which arena scope ran out (SPEC §7.5.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

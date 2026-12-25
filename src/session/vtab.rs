@@ -398,6 +398,22 @@ impl<S: Storage> Connection<S> {
         Ok(())
     }
 
+    /// Whether a statement here reads the table-valued functions that
+    /// answer from main: main itself, and another database while its
+    /// statement can reach main.
+    #[cfg(any(feature = "pragma_tables", not(feature = "vtab_db")))]
+    fn has_main_fns(&self) -> bool {
+        #[cfg(feature = "temp_triggers")]
+        if self.reaches_main() {
+            return true;
+        }
+        #[cfg(feature = "attach")]
+        if self.alias.is_some() {
+            return false;
+        }
+        !self.is_temp
+    }
+
     /// The virtual table `name` names (a table of the file, or an
     /// eponymous module no table or view shadows): its declared
     /// table and, for a table of the file, its name.
@@ -427,11 +443,10 @@ impl<S: Storage> Connection<S> {
         {
             return None;
         }
-        // (A statement run on another database's connection answers a
-        // pragma function there, `pragma_source`.)
+        // (A statement run on another database's connection that cannot
+        // reach main answers a pragma function there, `pragma_source`.)
         #[cfg(feature = "pragma_tables")]
-        if self.alias.is_none()
-            && !self.is_temp
+        if self.has_main_fns()
             && let Some(t) = super::pragma::tvf_tab(name)
         {
             return Some(Ok((t, false)));
@@ -459,11 +474,18 @@ impl<S: Storage> Connection<S> {
     ) -> Result<Option<usize>, S::Error> {
         let n = handle_bytes(arena, s.table);
         // Without `vtab_db` the temp database has no virtual tables of
-        // its own; it computes `generate_series` (v0.17 review fix: a
-        // TEMP write reading one failed), and main answers `dbstat`
-        // (`temp::eponymous`).
+        // its own; it computes `generate_series` (v0.17 review fix: a TEMP write
+        // reading one failed), and main answers `dbstat`
+        // (`temp::eponymous`), or pragma functions, when it can
+        // (`trigger::xdb::MainFn`).
         #[cfg(not(feature = "vtab_db"))]
-        if self.is_temp && !eq_ci(n, b"generate_series") {
+        let main_fn = || {
+            self.has_main_fns()
+                && self.catalog.taken(&self.catalog_arena, n).is_none()
+                && (super::temp::eponymous(n) || super::temp::ic_fn(n) || super::temp::prag_fn(n))
+        };
+        #[cfg(not(feature = "vtab_db"))]
+        if self.is_temp && !eq_ci(n, b"generate_series") && !main_fn() {
             return Ok(None);
         }
         // (A pragma function's qualifier is ignored, as on the pin.)
@@ -2152,6 +2174,10 @@ impl<S: Storage> Statement<'_, S> {
                 }
             }
             let r = match vt.tab.module {
+                #[cfg(feature = "temp_triggers")]
+                Module::Pragma { .. } if self.asks_main(vt) => {
+                    self.ask_main(vt, argv.clone(), None).await
+                }
                 #[cfg(feature = "attach")]
                 Module::Pragma { quick } => self.integrity_tvf(argv.as_slice(), quick).await,
                 #[cfg(feature = "vtab_db")]
@@ -2259,6 +2285,13 @@ impl<S: Storage> Statement<'_, S> {
             }
             #[cfg(feature = "attach")]
             Module::Pragma { quick } => {
+                #[cfg(feature = "temp_triggers")]
+                let (rows, e) = if self.asks_main(vt) {
+                    self.ask_main(vt, argv, need).await?
+                } else {
+                    self.integrity_tvf(argv.as_slice(), quick).await?
+                };
+                #[cfg(not(feature = "temp_triggers"))]
                 let (rows, e) = self.integrity_tvf(argv.as_slice(), quick).await?;
                 VtCur::Rows(rows, 0, self.defer(e))
             }
@@ -2320,6 +2353,50 @@ impl<S: Storage> Statement<'_, S> {
         Ok(true)
     }
 
+    /// Whether main computes the rows of `vt`, a table-valued function
+    /// that reads every database, for this statement of another one
+    /// (`trigger::xdb::MainFn`).
+    #[cfg(feature = "temp_triggers")]
+    fn asks_main(&self, vt: &VtSrc) -> bool {
+        self.conn.reaches_main()
+            && match vt.tab.module {
+                Module::Dbstat | Module::Pragma { .. } => true,
+                #[cfg(feature = "pragma_tables")]
+                Module::PragFn => true,
+                _ => false,
+            }
+    }
+
+    #[cfg(feature = "temp_triggers")]
+    async fn ask_main(
+        &mut self,
+        vt: &VtSrc,
+        argv: AVec<OwnedValue>,
+        need: Option<usize>,
+    ) -> Result<(VRows, Option<Error<S::Error>>), S::Error> {
+        let vt = vt.clone();
+        self.conn
+            .call_main(super::trigger::xdb::MainFn { vt, argv, need })
+            .await
+    }
+
+    /// The rows of `f`, whose statement runs on another database, and
+    /// an error met after them (on main).
+    #[cfg(feature = "temp_triggers")]
+    pub(super) async fn main_fn_rows(
+        &mut self,
+        f: &super::trigger::xdb::MainFn,
+    ) -> Result<(VRows, Option<Error<S::Error>>), S::Error> {
+        let argv = f.argv.as_slice();
+        match f.vt.tab.module {
+            Module::Pragma { quick } => self.integrity_tvf(argv, quick).await,
+            Module::Dbstat => Ok((self.dbstat_source(&f.vt, argv, f.need).await?, None)),
+            #[cfg(feature = "pragma_tables")]
+            Module::PragFn => Ok((self.pragma_tvf(&f.vt.tab, argv, f.need).await?, None)),
+            _ => Err(Error::Unsupported),
+        }
+    }
+
     /// `vtab_rows` once the arguments are evaluated.
     pub(super) async fn vtab_rows_of(
         &mut self,
@@ -2329,6 +2406,11 @@ impl<S: Storage> Statement<'_, S> {
         need: Option<usize>,
     ) -> Result<VRows, S::Error> {
         let _ = row;
+        #[cfg(feature = "temp_triggers")]
+        if self.asks_main(vt) {
+            let (rows, e) = self.ask_main(vt, argv, need).await?;
+            return whole(rows, e, need);
+        }
         #[cfg(feature = "vtab_db")]
         if vt.away() {
             let (rows, e) = self.vt_away(vt, argv.as_slice(), need).await?;

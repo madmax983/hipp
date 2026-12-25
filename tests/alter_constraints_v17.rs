@@ -9,119 +9,12 @@
 #![cfg(all(feature = "sql", feature = "std"))]
 
 mod common;
+#[path = "common/pair.rs"]
+mod pair;
 
 use hipp::storage::block_on;
-use hipp::{Config, Connection, FileStorage, Step, Value};
-use std::io::Write;
-use std::path::Path;
-
-/// A statement's rows, and whether it failed.
-type Answer = (Vec<String>, bool);
-
-async fn answer(db: &mut Connection<FileStorage>, sql: &str) -> Answer {
-    let mut rows = Vec::new();
-    let Ok(mut q) = db.prepare(sql).await else {
-        return (rows, true);
-    };
-    loop {
-        match q.step().await {
-            Ok(Step::Row) => {
-                let cells: Vec<String> = (0..q.column_count())
-                    .map(|i| match q.column_value(i) {
-                        Some(Value::Integer(v)) => v.to_string(),
-                        Some(Value::Real(v)) => format!("{v:?}"),
-                        Some(Value::Text(b) | Value::Blob(b)) => {
-                            String::from_utf8_lossy(b).into_owned()
-                        }
-                        Some(Value::Null) | None => String::new(),
-                    })
-                    .collect();
-                rows.push(cells.join("|"));
-            }
-            Ok(Step::Done) => return (rows, false),
-            Err(_) => return (rows, true),
-        }
-    }
-}
-
-fn hipp_run(db: &Path, stmts: &[String]) -> Vec<Answer> {
-    block_on(async {
-        let fs = FileStorage::open(db).expect("fs open");
-        let mut c = Connection::open(fs, Config::default()).await.expect("open");
-        let mut out = Vec::new();
-        for s in stmts {
-            out.push(answer(&mut c, s).await);
-        }
-        c.close().await.expect("close");
-        out
-    })
-}
-
-fn oracle_run(db: &Path, stmts: &[String]) -> Vec<Answer> {
-    let mut child = std::process::Command::new(common::oracle())
-        .arg(db)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .expect("oracle runs");
-    let mut input = String::new();
-    // The line each statement starts at.
-    let mut starts = Vec::new();
-    for (i, s) in stmts.iter().enumerate() {
-        input.push_str(&format!("SELECT '#~{i}';\n"));
-        starts.push(input.matches('\n').count() + 1);
-        input.push_str(&format!("{s};\n"));
-    }
-    let mut stdin = child.stdin.take().expect("stdin");
-    stdin.write_all(input.as_bytes()).expect("write");
-    drop(stdin);
-    let out = child.wait_with_output().expect("oracle finishes");
-    let mut answers: Vec<Answer> = vec![(Vec::new(), false); stmts.len()];
-    let mut text: Vec<String> = vec![String::new(); stmts.len()];
-    let mut cur = 0;
-    for l in String::from_utf8_lossy(&out.stdout).split_inclusive('\n') {
-        match l.trim_end().strip_prefix("#~").and_then(|n| n.parse().ok()) {
-            Some(n) => cur = n,
-            None => text[cur].push_str(l),
-        }
-    }
-    for (a, t) in answers.iter_mut().zip(text) {
-        a.0 = t.lines().map(str::to_string).collect();
-    }
-    for l in String::from_utf8_lossy(&out.stderr).lines() {
-        if let Some(n) = l
-            .split_once("near line ")
-            .and_then(|(_, r)| r.split(':').next())
-            .and_then(|n| n.trim().parse::<usize>().ok())
-        {
-            let i = starts.partition_point(|s| *s <= n);
-            answers[i - 1].1 = true;
-        }
-    }
-    answers
-}
-
-/// Both engines' answers to `stmts` must agree; returns them.
-fn same(tag: &str, stmts: &[String]) -> Vec<Answer> {
-    let h = hipp_run(&common::temp_db(&format!("v17ac-{tag}-h")), stmts);
-    let o = oracle_run(&common::temp_db(&format!("v17ac-{tag}-o")), stmts);
-    for (i, (h, o)) in h.iter().zip(&o).enumerate() {
-        // (A stored text may hold line breaks.)
-        let h = (h.0.join("\n"), h.1);
-        let o = (o.0.join("\n"), o.1);
-        assert_eq!(h, o, "{tag}: {}\nscript:\n{}", stmts[i], stmts.join(";\n"));
-    }
-    h
-}
-
-fn lines(script: &str) -> Vec<String> {
-    script
-        .lines()
-        .map(|l| l.trim().replace("\\n", "\n"))
-        .filter(|l| !l.is_empty())
-        .collect()
-}
+use hipp::{Config, Connection, FileStorage, Step};
+use pair::{hipp_run, lines, same};
 
 /// A column's type and DEFAULT end with their last token: a comment
 /// after it is no part of them. (`INTEGER /* c */ PRIMARY KEY` was no
@@ -155,7 +48,7 @@ fn a_commented_key_of_an_oracle_file() {
         "CREATE TABLE t(id INTEGER /* key */ PRIMARY KEY, v); INSERT INTO t VALUES(7,'x');",
     );
     let r = hipp_run(&p, &lines("SELECT id, v FROM t"));
-    assert_eq!(r, [(vec!["7|x".to_string()], false)]);
+    assert_eq!(r, [(vec!["7|x".to_string()], None)]);
 }
 
 /// A table whose key is the rowid has no index for it: a file with one
@@ -182,9 +75,69 @@ fn an_index_of_a_rowid_key_is_refused() {
     assert!(matches!(r, Err(hipp::Error::CorruptRecord)), "{r:?}");
 }
 
+/// A NOT NULL's REPLACE is an ABORT where the column has no DEFAULT, at
+/// once: a later column's IGNORE does not skip the row. With `DEFAULT
+/// NULL` it is one after every column had its turn.
+#[test]
+fn not_null_replace_without_default() {
+    same(
+        "nn-replace",
+        &lines(
+            "CREATE TABLE a(a NOT NULL ON CONFLICT REPLACE, b NOT NULL ON CONFLICT IGNORE)
+             INSERT INTO a VALUES(NULL, NULL)
+             INSERT INTO a VALUES(1, 1)
+             UPDATE a SET a=NULL, b=NULL
+             CREATE TABLE b(a NOT NULL ON CONFLICT REPLACE DEFAULT NULL, b NOT NULL ON CONFLICT IGNORE)
+             INSERT INTO b VALUES(NULL, NULL)
+             CREATE TABLE c(a DEFAULT NULL NOT NULL, b NOT NULL, c NOT NULL DEFAULT 7)
+             INSERT OR REPLACE INTO c VALUES(NULL, NULL, NULL)
+             INSERT OR REPLACE INTO c VALUES(1, 1, NULL)
+             UPDATE OR REPLACE c SET a=NULL, b=NULL
+             SELECT * FROM a
+             SELECT * FROM b
+             SELECT * FROM c",
+        ),
+    );
+}
+
 #[cfg(feature = "alter_constraints")]
 mod constraints {
     use super::*;
+
+    /// ADD COLUMN takes a hex literal of more than 64 bits, which no
+    /// expression may use: old rows read its text.
+    #[test]
+    fn oversized_hex_defaults() {
+        let s = lines(
+            "CREATE TABLE t(a)
+             INSERT INTO t VALUES(1)
+             ALTER TABLE t ADD COLUMN b DEFAULT 0x10000000000000000
+             ALTER TABLE t ADD COLUMN c INT DEFAULT 0x1_0000_0000_0000_0000
+             ALTER TABLE t ADD COLUMN d DEFAULT -0x8000000000000000
+             ALTER TABLE t ADD COLUMN e TEXT DEFAULT (- -0x8000000000000000)
+             ALTER TABLE t ADD COLUMN f DEFAULT -0x10000000000000000
+             ALTER TABLE t ADD COLUMN g DEFAULT (CAST(0x10000000000000000 AS INT))
+             ALTER TABLE t ADD COLUMN h NOT NULL DEFAULT 0X10000000000000000
+             ALTER TABLE t ADD COLUMN i DEFAULT (1+0x10000000000000000)
+             SELECT a, b, c, d||'', e, f, g, h, typeof(b), typeof(c), typeof(d), typeof(e), typeof(f), typeof(g) FROM t
+             SELECT a FROM t WHERE b='0x10000000000000000'
+             INSERT INTO t(a,b,c,d,e,f,g,h) VALUES(2,1,1,1,1,1,1,1)
+             INSERT INTO t(a,c,d,e,f,g,h,i) VALUES(2,1,1,1,1,1,1,1)
+             INSERT INTO t(a,b,d,e,f,g,h,i) VALUES(2,1,1,1,1,1,1,1)
+             INSERT INTO t(a,b,c,e,f,g,h,i) VALUES(2,1,1,1,1,1,1,1)
+             INSERT INTO t(a,b,c,d,f,g,h,i) VALUES(2,1,1,1,1,1,1,1)
+             INSERT INTO t(a,b,c,d,e,g,h,i) VALUES(2,1,1,1,1,1,1,1)
+             UPDATE t SET a=3
+             SELECT a, b, c, d||'', e, f, g, h FROM t
+             PRAGMA table_info(t)
+             PRAGMA integrity_check
+             CREATE TABLE u(a, b DEFAULT 0x10000000000000000)
+             INSERT INTO u(a) VALUES(1)
+             INSERT INTO u VALUES(1,2)
+             SELECT * FROM u",
+        );
+        same("hex", &s);
+    }
 
     #[test]
     fn not_null() {
@@ -413,7 +366,7 @@ mod constraints {
             let s = random_script(&mut rng);
             for (a, sql) in same(&format!("g{k}"), &s).iter().zip(&s) {
                 if sql.starts_with("ALTER") {
-                    if a.1 { failed += 1 } else { ok += 1 }
+                    if a.1.is_some() { failed += 1 } else { ok += 1 }
                 }
             }
         }

@@ -6,7 +6,7 @@ hipp = { git = "https://github.com/madmax983/hipp" }   # default features: std +
 hipp = { git = "https://github.com/madmax983/hipp", default-features = false, features = ["xl"] }
 ```
 
-**Budget:** 1.5 MiB of code on thumbv7em (ratchet 1,539,064 B). `no_std`.
+**Budget:** 1.5 MiB of code on thumbv7em (ratchet 1,555,732 B). `no_std`.
 It is the default profile.
 **Example:** [`examples/xl.rs`](../../examples/xl.rs).
 
@@ -117,6 +117,32 @@ sqlite> EXPLAIN QUERY PLAN SELECT o.id, c.name FROM orders o RIGHT JOIN customer
 
 A FROM subquery or view left of the join, or after it, is merged as below;
 one that is the right side is materialized.
+
+## Index choices on one table
+
+A WITHOUT ROWID table's secondary index ends with the PRIMARY KEY columns,
+and a search goes on through them. `tag` has `PRIMARY KEY (product, label)`
+and an index on `weight` alone:
+
+```text
+sqlite> EXPLAIN QUERY PLAN SELECT label FROM tag WHERE weight = 3 AND product > 40
+`--SEARCH tag USING COVERING INDEX tag_weight (weight=? AND product>?)
+sqlite> SELECT count(*) FROM tag WHERE weight = 3 AND product > 40
+12
+```
+
+A column that equals a searched one is searched too, in UPDATE and DELETE
+as well. `orders` has no index on `product`:
+
+```text
+sqlite> EXPLAIN QUERY PLAN SELECT id FROM orders WHERE product = 7 AND customer = product
+`--SEARCH orders USING INDEX orders_customer (customer=?)
+sqlite> SELECT count(*) FROM orders WHERE product = 7 AND customer = product
+10
+```
+
+A DISTINCT over rows that a UNIQUE key already tells apart needs no
+temporary b-tree.
 
 ## Automatic indexes and Bloom filters
 
@@ -649,8 +675,24 @@ sqlite> SELECT "table", parent FROM pragma_foreign_key_check
 book|writer
 ```
 
+A write of an attached or TEMP table may read them too, and `dbstat` (leaf
+`temp_triggers`). They answer for the whole connection, not for the
+database written:
+
+```sql
+CREATE TEMP TABLE width (tab TEXT, n INT);
+INSERT INTO width (tab) VALUES ('writer'), ('book');
+UPDATE width SET n = (SELECT count(*) FROM pragma_table_info(width.tab));
+```
+
+```text
+sqlite> SELECT * FROM width
+writer|2
+book|3
+```
+
 Without `pragma_tables` (in max) a pragma function takes constant arguments
-only.
+only, and such a write refuses one that another database answers.
 
 ## Settings pragmas (`pragma_settings`)
 
@@ -917,6 +959,17 @@ CREATE TABLE stock (item TEXT NOT NULL, n INT)
 Only the stored `CREATE TABLE` text changes, as in SQLite, so no row is
 rewritten. Without `alter_constraints` (in max) these are syntax errors.
 
+The feature also lets `ADD COLUMN` take a hex DEFAULT of more than 64 bits.
+SQLite can't compute such a number, so existing rows read its text, and an
+INSERT that needs the default fails:
+
+```text
+sqlite> ALTER TABLE stock ADD COLUMN big DEFAULT 0x10000000000000000
+sqlite> SELECT item, big FROM stock
+pen|0x10000000000000000
+ink|0x10000000000000000
+```
+
 ## Known differences
 
 With `locking`, `PRAGMA journal_mode` reads the file, so it answers the mode
@@ -932,9 +985,7 @@ min() / max(), may be computed twice for a row. Only a function that counts
 its calls can tell.
 
 A few messages still differ: see "Parity: the rest of the error messages" in
-[`STATUS.md`](../../STATUS.md). hipp has no double-quoted strings, so an
-unknown `"name"` is an error with SQLite's hint (`should this be a string
-literal in single-quotes?`), where SQLite's default build reads a string.
+[`STATUS.md`](../../STATUS.md).
 
 xl's plans follow SQLite 3.54.1's planner. Remaining differences are listed
 in [`STATUS.md`](../../STATUS.md) under each unit's "Still open".

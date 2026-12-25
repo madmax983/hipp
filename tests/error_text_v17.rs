@@ -158,33 +158,35 @@ fn a_routed_statement_keeps_its_offsets() {
         "DELETE FROM x.t WHERE zz=1",
         "SELECT * FROM temp.w WHERE zz=1",
         "CREATE INDEX x.i ON t(zz)",
-        "SELECT a FROM x.t WHERE \"zz\"=1",
+        "SELECT a FROM x.t WHERE t.\"zz\"=1",
     ] {
         assert!(block_on(run(&mut db, sql)).is_err(), "{sql}");
-        let quote = usize::from(sql.contains('"'));
-        let at = sql.find("zz").map(|i| i - quote);
+        let at = sql.find("t.\"zz").or_else(|| sql.find("zz"));
         assert_eq!(db.error_offset(), at, "{sql}: {}", db.error_message());
     }
 }
 
-/// hipp has no double-quoted strings, so an unknown `"zz"` reads as it
-/// does on a pin with `SQLITE_DQS=0`: with the hint, at the quote.
+/// An unknown `"zz"` is a string (SQLite's default, `SQLITE_DQS=3`)
+/// but where only a column can be.
 #[test]
-fn an_unknown_quoted_name_gets_the_hint() {
-    for sql in [
-        "SELECT \"zz\" FROM t",
-        "INSERT INTO t VALUES(\"zz\")",
-        "DELETE FROM t WHERE \"zz\"=1",
-        "SELECT a FROM t ORDER BY \"zz\"",
+fn an_unknown_quoted_name_is_an_error_where_a_column_must_be() {
+    for (sql, message, at) in [
+        ("UPDATE t SET \"zz\"=1", "no such column: zz", None),
+        ("SELECT t.\"zz\" FROM t", "no such column: t.zz", Some(7)),
+        (
+            "INSERT INTO t VALUES(1) ON CONFLICT(\"zz\") DO NOTHING",
+            "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint",
+            None,
+        ),
+        (
+            "CREATE TABLE u(a, UNIQUE(\"zz\"))",
+            "expressions prohibited in PRIMARY KEY and UNIQUE constraints",
+            None,
+        ),
     ] {
         assert_eq!(
-            failure(&["CREATE TABLE t(a)", sql]),
-            Some((
-                1,
-                "no such column: \"zz\" - should this be a string literal in single-quotes?"
-                    .to_string(),
-                sql.find('"'),
-            )),
+            failure(&["CREATE TABLE t(a UNIQUE)", sql]),
+            Some((1, message.to_string(), at)),
             "{sql}"
         );
     }

@@ -439,8 +439,10 @@ fn foreign_subset(x: &Loop, x_io: bool, y: &Loop, y_io: bool) -> bool {
     !(x_io && !y_io)
 }
 
-fn covers(m: Option<&IdxModel>, q: &Query<'_>) -> bool {
+fn covers(m: Option<&IdxModel>, q: &Query<'_>, s: &Src, tab: &Table<'_>) -> bool {
     match (m, q.needed) {
+        // (An UPDATE or DELETE of a WITHOUT ROWID table.)
+        (Some(m), _) if tab.wr && !q.cover_scan => m.covers_all || m.whole(s.ncols),
         (Some(m), Some(n)) => m.covers(n),
         (Some(m), None) => m.covers_all,
         (None, _) => false,
@@ -475,8 +477,6 @@ pub(crate) fn or_costs(
             me: j.me,
             pre: j.pre,
             pconj: conj.as_slice(),
-            written: &[],
-            same: &[],
         });
         let qb = Query {
             conj: conj.as_slice(),
@@ -495,6 +495,8 @@ pub(crate) fn or_costs(
             jm: jm.as_ref(),
             #[cfg(feature = "planner")]
             start: q.start,
+            mm: false,
+            was: (&[], &[]),
         };
         let mut cur: AVec<(u64, i32, i32)> = AVec::new();
         for l in candidates(&qb, s, tab, b.ts.as_slice()).iter() {
@@ -503,7 +505,7 @@ pub(crate) fn or_costs(
             }
             let mut t = l.clone();
             if let Some(m) = t.ix.and_then(|x| tab.indexes.get(x)) {
-                let io = covers(Some(m), &qb);
+                let io = covers(Some(m), &qb, s, tab);
                 for p in main.iter() {
                     if p.src != src || p.auto || p.vt || p.l.ix.is_none() || p.l.or.is_some() {
                         continue;
@@ -590,7 +592,7 @@ fn insert_all(
             auto: false,
             width: m.map(|m| m.width),
             sort_idx: sort_class(q, s, tab, l.ix),
-            idx_only: covers(m, q),
+            idx_only: covers(m, q, s, tab),
             vt: false,
             scan: false,
         };
@@ -761,6 +763,8 @@ fn sub_plan(
         jm: None,
         #[cfg(feature = "planner")]
         start: 0,
+        mm: q.mm,
+        was: (&[], &[]),
     };
     let loops = candidates(&qs, s, tab, ts.as_slice());
     let list = insert_all(&qs, s, tab, ts.as_slice(), loops.as_slice(), false);

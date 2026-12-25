@@ -18,14 +18,15 @@ use alloc::boxed::Box;
 
 use super::ast::{Ast, Expr, Literal, SelectItem, SelectStmt, UpsertAction};
 use crate::arena::{ABytes, AVec, Arena};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::record::OwnedValue;
 
 /// The bound tree of `src` (see the module docs). `values[i]` is
 /// parameter `i + 1`'s value; a missing entry is NULL. Bound text
 /// and blob bytes are copied into `arena`.
 pub fn bind_ast<E>(src: &Ast, values: &[OwnedValue], arena: &Arena) -> Result<Ast, E> {
-    let mut ast = src.clone();
+    // (The parser takes a parameter in no other statement.)
+    let mut ast = src.copy_run().ok_or(Error::Unsupported)?;
     let b = Binder { values, arena };
     b.ast::<E>(&mut ast)?;
     Ok(ast)
@@ -173,7 +174,7 @@ impl Binder<'_> {
             }
             Expr::Literal(_) | Expr::Column { .. } => {}
             #[cfg(feature = "query")]
-            Expr::HexTooBig(_) => {}
+            Expr::HexTooBig(..) => {}
             #[cfg(any(feature = "triggers", feature = "foreign_keys", feature = "planner"))]
             Expr::TrigValue(..) => {}
             #[cfg(feature = "triggers")]
@@ -452,7 +453,7 @@ fn constant(e: &Expr) -> bool {
         Expr::ScalarSubquery(_) | Expr::ExistsSubquery(_) | Expr::InSubquery(..) => false,
         Expr::Literal(_) | Expr::Column { .. } | Expr::Param(..) => true,
         #[cfg(feature = "query")]
-        Expr::HexTooBig(_) => true,
+        Expr::HexTooBig(..) => true,
         #[cfg(any(feature = "triggers", feature = "foreign_keys", feature = "planner"))]
         Expr::TrigValue(..) => true,
         #[cfg(feature = "triggers")]

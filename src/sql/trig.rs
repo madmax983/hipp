@@ -110,7 +110,9 @@ pub fn trigger_refs<E>(ast: &Ast, arena: &Arena) -> Result<AVec<(ABytes, ABytes)
         new: None,
         old: None,
     };
-    let mut copy = ast.clone();
+    let Some(mut copy) = ast.copy_run() else {
+        return Ok(AVec::new());
+    };
     let mut w = Walker {
         b: &b,
         arena,
@@ -318,7 +320,7 @@ impl Walker<'_> {
                     *e = v;
                 }
             }
-            Expr::Literal(_) | Expr::Column { .. } | Expr::HexTooBig(_) | Expr::TrigValue(..) => {}
+            Expr::Literal(_) | Expr::Column { .. } | Expr::HexTooBig(..) | Expr::TrigValue(..) => {}
             #[cfg(feature = "params")]
             Expr::Param(..) => {}
             Expr::Raise(_, m, _) => {

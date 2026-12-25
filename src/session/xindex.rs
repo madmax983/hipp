@@ -329,6 +329,7 @@ impl<S: Storage> Connection<S> {
                         table: None,
                         name: *n,
                         schema: None,
+                        dquoted: false,
                     },
                     arena,
                     &cur,
@@ -345,11 +346,8 @@ impl<S: Storage> Connection<S> {
             return Ok(None);
         }
         let ca = &self.catalog_arena;
-        let mut ixs: AVec<&crate::schema::IndexDef> = AVec::new();
-        for ix in self.catalog.indexes_for(ca, tname) {
-            ixs.push(ix);
-        }
-        for ix in ixs.iter().rev() {
+        let ixs = self.catalog.index_list(ca, tname);
+        for ix in ixs.iter() {
             if !ix.unique || ix.opaque || ix.columns.len() != items.len() {
                 continue;
             }
@@ -1490,12 +1488,9 @@ impl<S: Storage> Connection<S> {
         }
         let wt: u32 = szs.iter().sum::<u32>() + u32::from(t.rowid_alias.is_none());
         let width = log_est(u64::from(wt) * 4);
-        let mut ixs: AVec<&crate::schema::IndexDef> = AVec::new();
-        for ix in self.catalog.indexes_for(ca, handle_bytes(ca, t.name)) {
-            ixs.push(ix);
-        }
+        let ixs = self.catalog.index_list(ca, handle_bytes(ca, t.name));
         let mut out = AVec::new();
-        for ix in ixs.iter().rev() {
+        for ix in ixs.iter() {
             if ix.opaque {
                 continue;
             }
@@ -1732,6 +1727,8 @@ impl<S: Storage> Connection<S> {
         let mut naturals: AVec<(usize, (usize, bool))> = AVec::new();
         #[cfg(all(feature = "planner", feature = "explain"))]
         let mut marks: AVec<(usize, u8)> = AVec::new();
+        #[cfg(all(feature = "planner", feature = "explain"))]
+        let mut no_dup = false;
         for i in 0..n {
             let Some(sp) = sources.get(i) else { break };
             // (A table of another database is planned with its own
@@ -1780,7 +1777,22 @@ impl<S: Storage> Connection<S> {
             let mut conj: AVec<&RExpr> = AVec::new();
             #[cfg_attr(not(feature = "planner"), allow(unused_mut))]
             let mut truth: AVec<i32> = AVec::new();
+            // (A lone table's, after the pin's constant propagation.)
+            #[cfg(feature = "planner")]
+            let lone = (n == 1 && sp.on.is_none())
+                .then(|| super::join::LoneWhere::new(info.filter, &s, true));
+            #[cfg(feature = "planner")]
+            if let Some(l) = &lone {
+                for e in l.conj.iter() {
+                    conj.push(e);
+                }
+            }
             if i == 0 || !sp.kind.pads_right() {
+                #[cfg(feature = "planner")]
+                if lone.is_none() {
+                    conj.extend_from_slice(wconj);
+                }
+                #[cfg(not(feature = "planner"))]
                 conj.extend_from_slice(wconj);
                 #[cfg(feature = "planner")]
                 if let Some(f) = info.filter {
@@ -1817,12 +1829,60 @@ impl<S: Storage> Connection<S> {
                 Some(expr_refs_range(e, &earlier))
             };
             // (A lone source's never-NULL columns: `never_null_terms`.)
+            let notnull = o.not_null_cols(t);
             if n == 1 {
-                never_null_terms(&mut conj, o.not_null_cols(t).as_slice(), base, &null_truth);
+                never_null_terms(&mut conj, notnull.as_slice(), base, &null_truth);
             }
+            #[cfg(feature = "planner")]
+            let mut written: AVec<&RExpr> = lone.iter().flat_map(|l| l.written.iter()).collect();
+            #[cfg(feature = "planner")]
+            if lone.is_some() {
+                never_null_terms(&mut written, notnull.as_slice(), base, &null_truth);
+                // (The pin folds them before it propagates constants.)
+                for (c, w) in conj.as_mut_slice().iter_mut().zip(written.iter()) {
+                    if matches!(w, RExpr::Literal(_)) {
+                        *c = *w;
+                    }
+                }
+            }
+            #[cfg(feature = "planner")]
+            let was = lone.as_ref().map_or((&[][..], &[][..]), |l| {
+                (written.as_slice(), l.kinds.as_slice())
+            });
+            #[cfg(feature = "planner")]
+            let ts = match &lone {
+                Some(l) => l.terms(conj.as_slice(), truth.as_slice(), &s, &avail),
+                None => terms(conj.as_slice(), truth.as_slice(), &s, &avail),
+            };
+            #[cfg(not(feature = "planner"))]
             let ts = terms(conj.as_slice(), truth.as_slice(), &s, &avail);
             // The ORDER BY (or GROUP BY / DISTINCT) the loop may
             // deliver: a lone source only.
+            #[cfg_attr(not(feature = "planner"), allow(unused_mut))]
+            let (width, mut models) = o.table_models(arena, t, &s);
+            // A DISTINCT whose rows are distinct already (the pin's
+            // `isDistinctRedundant`): no order to deliver.
+            let redundant = n == 1
+                && info.distinct
+                && !info.has_agg
+                && (info.items.iter().any(|e| s.is_rowid(e)) || {
+                    #[cfg(feature = "planner")]
+                    let r = info.group_by.is_empty()
+                        && crate::xplan::redundant(
+                            info.items,
+                            &s,
+                            models.as_slice(),
+                            notnull.as_slice(),
+                            ts.as_slice(),
+                        );
+                    #[cfg(not(feature = "planner"))]
+                    let r = false;
+                    r
+                });
+            #[cfg(all(feature = "planner", feature = "explain"))]
+            {
+                no_dup = redundant;
+            }
             let mut order: AVec<(RExpr, crate::sql::SortOrder)> = AVec::new();
             let mut group = false;
             let mut group_by = false;
@@ -1850,12 +1910,7 @@ impl<S: Storage> Connection<S> {
                     }
                 } else if !info.has_agg && !info.order_by.is_empty() {
                     order.extend_from_slice(info.order_by);
-                } else if !info.has_agg
-                    && info.distinct
-                    // A DISTINCT over the rowid is redundant (the pin's
-                    // `isDistinctRedundant`): no order to deliver.
-                    && !info.items.iter().any(|e| s.is_rowid(e))
-                {
+                } else if !info.has_agg && info.distinct && !redundant {
                     group = true;
                     for e in info.items.iter() {
                         order.push((
@@ -1944,12 +1999,13 @@ impl<S: Storage> Connection<S> {
                 jm: None,
                 #[cfg(feature = "planner")]
                 start: if n == 1 { self.qloop.get().start() } else { 0 },
+                #[cfg(feature = "planner")]
+                mm: mm.is_some(),
+                #[cfg(feature = "planner")]
+                was,
             };
-            #[cfg_attr(not(feature = "planner"), allow(unused_mut))]
-            let (width, mut models) = o.table_models(arena, t, &s);
             #[cfg(feature = "planner")]
             mark_xcover(models.as_mut_slice(), &s, info, sources);
-            let notnull = o.not_null_cols(t);
             // The pin's `whereShortCut` (#44): a lone source's rowid or
             // UNIQUE index bound by `=` is taken without a cost search,
             // and its index counts as covering only by its columns.
@@ -2015,16 +2071,7 @@ impl<S: Storage> Connection<S> {
                     .collect();
                 let mut a = match &sc {
                     Some((ix, picked)) => {
-                        let one = ix.and_then(|i| tab.indexes.get(i..=i)).unwrap_or_default();
-                        let st = Table {
-                            width: tab.width,
-                            indexes: one,
-                            wr: tab.wr,
-                            hint: tab.hint,
-                            notnull: tab.notnull,
-                            rows: tab.rows,
-                        };
-                        crate::xplan::choose(&q, &s, &st, picked.as_slice())
+                        crate::xplan::choose_one(&q, &s, &tab, *ix, picked.as_slice())
                     }
                     None => crate::xmulti::choose(
                         &q,
@@ -2054,7 +2101,7 @@ impl<S: Storage> Connection<S> {
                         p.is_in
                             && match m {
                                 None => s.is_rowid(arg),
-                                Some(m) => match m.keys.as_slice().get(k) {
+                                Some(m) => match m.key(k) {
                                     Some(crate::xplan::IdxKey::Col(c)) => s.is_col(arg, *c),
                                     Some(crate::xplan::IdxKey::Expr(x)) => {
                                         crate::query::same_expr(x, arg)
@@ -2161,6 +2208,10 @@ impl<S: Storage> Connection<S> {
                 sp.eqp.natural = *n;
                 sp.eqp.nat_distinct = *d;
             }
+        }
+        #[cfg(all(feature = "planner", feature = "explain"))]
+        if no_dup && let Some(sp) = sources.first_mut() {
+            sp.eqp.nat_distinct = true;
         }
         #[cfg(all(feature = "planner", feature = "explain"))]
         for (i, m) in marks.iter() {
@@ -2298,7 +2349,9 @@ impl<S: Storage> Connection<S> {
         hint: crate::query::Hint,
     ) -> Result<Option<Box<crate::xplan::IdxAccess>>, S::Error> {
         use crate::query::{RefRange, expr_refs_range};
-        use crate::xplan::{IdxKey, Query, Src, Table, conjuncts, terms};
+        #[cfg(not(feature = "planner"))]
+        use crate::xplan::terms;
+        use crate::xplan::{IdxKey, Query, Src, Table, conjuncts};
         // A WITHOUT ROWID table is read through its cheapest index
         // even with no usable term (v0.16): the pin's one-pass loop
         // then walks that index.
@@ -2359,6 +2412,22 @@ impl<S: Storage> Connection<S> {
             Some(false)
         };
         self.hint_solvable(arena, t, hint, &s, conj.as_slice())?;
+        #[cfg(feature = "planner")]
+        let lone = super::join::LoneWhere::new(Some(f), &s, false);
+        #[cfg(feature = "planner")]
+        let mut written: AVec<&RExpr> = lone.written.iter().collect();
+        #[cfg(feature = "planner")]
+        never_null_terms(
+            &mut written,
+            self.not_null_cols(t).as_slice(),
+            0,
+            &null_truth,
+        );
+        #[cfg(feature = "planner")]
+        let was = (written.as_slice(), lone.kinds.as_slice());
+        #[cfg(feature = "planner")]
+        let ts = lone.terms(conj.as_slice(), truth.as_slice(), &s, &avail);
+        #[cfg(not(feature = "planner"))]
         let ts = terms(conj.as_slice(), truth.as_slice(), &s, &avail);
         // The MULTI-INDEX OR loops (v0.17, `planner`).
         #[cfg(feature = "planner")]
@@ -2463,6 +2532,10 @@ impl<S: Storage> Connection<S> {
             jm: None,
             #[cfg(feature = "planner")]
             start: 0,
+            #[cfg(feature = "planner")]
+            mm: false,
+            #[cfg(feature = "planner")]
+            was,
         };
         #[cfg(not(feature = "planner"))]
         let (width, models) = self.table_models(arena, t, &s);
@@ -2476,6 +2549,8 @@ impl<S: Storage> Connection<S> {
             #[cfg(feature = "planner")]
             rows: self.table_rows(t),
         };
+        #[cfg(feature = "planner")]
+        let sc = crate::xplan::short_cut(&s, &tab, ts.as_slice());
         #[cfg(not(feature = "planner"))]
         let chosen = crate::xplan::choose(&q, &s, &tab, ts.as_slice());
         #[cfg(feature = "planner")]
@@ -2493,7 +2568,21 @@ impl<S: Storage> Connection<S> {
                 })
                 .cloned()
                 .collect();
-            crate::xmulti::choose(&q, &s, &tab, ts.as_slice(), ors.as_slice(), false, &avail)
+            // (The pin's `whereShortCut` comes first here too.)
+            match &sc {
+                Some((ix, picked)) => {
+                    crate::xplan::choose_one(&q, &s, &tab, *ix, picked.as_slice())
+                }
+                None => crate::xmulti::choose(
+                    &q,
+                    &s,
+                    &tab,
+                    ts.as_slice(),
+                    ors.as_slice(),
+                    false,
+                    &avail,
+                ),
+            }
         };
         #[cfg(feature = "pragma_settings")]
         let chosen = if flip {
@@ -2539,8 +2628,7 @@ impl<S: Storage> Connection<S> {
         }
         // EXPLAIN QUERY PLAN's COVERING (v0.16, `explain`): the pin's
         // loop reads only the WHERE's columns (its colUsed) when it
-        // collects the rowids first — not for a WITHOUT ROWID table,
-        // a one-row lookup (`WHERE_ONEROW`: every key of a UNIQUE
+        // collects the rowids first — not for a one-row lookup (`WHERE_ONEROW`: every key of a UNIQUE
         // index by `=`, one key or all NOT NULL) or a one-pass UPDATE
         // (v0.16 review fix: COVERING was printed whenever hipp's
         // own UPDATE took two passes, e.g. when the SET changed the
@@ -2560,10 +2648,21 @@ impl<S: Storage> Connection<S> {
             let one_pass = update
                 .as_ref()
                 .is_some_and(|u| one_pass_with(u, self.fk_required(arena, t, Some(u))));
-            acc.eqp.1 = !wr
-                && !onerow
-                && !one_pass
-                && m.is_some_and(|m| !m.covers_all && m.covers(needed.as_slice()));
+            acc.eqp.1 = if wr {
+                // (Only a CREATE INDEX of every column, the pin's
+                // `isCovering`, or a `whereShortCut` lookup, which
+                // tests the columns alone; kept in one pass too.)
+                #[cfg(feature = "planner")]
+                let short = sc.is_some();
+                #[cfg(not(feature = "planner"))]
+                let short = false;
+                m.is_some_and(|m| {
+                    !m.covers_all
+                        && (m.whole(t.columns.len()) || short && m.covers(needed.as_slice()))
+                })
+            } else {
+                !onerow && !one_pass && m.is_some_and(|m| m.covers(needed.as_slice()))
+            };
         }
         Ok(Some(Box::new(acc)))
     }
@@ -2721,8 +2820,8 @@ pub(super) fn in_index_pick<'c>(
             None::<&crate::schema::IndexDef>
         }
     };
-    let ixs: AVec<&crate::schema::IndexDef> = cat.indexes_for(ca, name).collect();
-    for ix in ixs.iter().rev() {
+    let ixs = cat.index_list(ca, name);
+    for ix in ixs.iter() {
         if ix.partial() {
             continue;
         }

@@ -266,6 +266,7 @@ fn rowid_expr<E>(arena: &Arena) -> Result<Expr, E> {
         table: None,
         name: arena.alloc_copy_handle(b"rowid")?,
         schema: None,
+        dquoted: false,
     })
 }
 

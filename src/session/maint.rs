@@ -1013,7 +1013,12 @@ impl<S: Storage> Statement<'_, S> {
             #[cfg(feature = "indexes")]
             {
                 let mut list: AVec<u32> = AVec::new();
-                for ix in self.conn.table_indexes(r.name.as_slice()).iter() {
+                for ix in self
+                    .conn
+                    .catalog
+                    .index_list(&self.conn.catalog_arena, r.name.as_slice())
+                    .iter()
+                {
                     list.push(ix.root);
                 }
                 for ir in list.iter() {
@@ -1110,7 +1115,12 @@ impl<S: Storage> Statement<'_, S> {
             let super::pragma::Obj::Table(t) = o else {
                 continue;
             };
-            for ix in self.conn.table_indexes(handle_bytes(ca, t.name)).iter() {
+            for ix in self
+                .conn
+                .catalog
+                .index_list(ca, handle_bytes(ca, t.name))
+                .iter()
+            {
                 let hit = match target {
                     Reindex::All => true,
                     Reindex::Coll(c) => ix.columns.iter().any(|k| k.col.is_some() && k.coll == *c),
