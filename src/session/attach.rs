@@ -89,7 +89,7 @@ pub(super) type AttachHook<S> = Box<dyn FnMut(AttachTarget<'_>) -> Option<S>>;
 
 /// A boxed future (an attached database is a `Connection` too, so
 /// calls into it recurse at the type level).
-type Boxed<'x, T> = core::pin::Pin<Box<dyn core::future::Future<Output = T> + 'x>>;
+pub(super) type Boxed<'x, T> = core::pin::Pin<Box<dyn core::future::Future<Output = T> + 'x>>;
 
 /// One attached database.
 pub(super) struct Attached<S: Storage> {
@@ -140,6 +140,59 @@ pub(super) struct ExtReq {
     keep: bool,
     #[cfg(feature = "foreign_keys")]
     free: bool,
+    /// The query main computes it with (`vtab_db`: a virtual table's
+    /// rows, or a fed INSERT's); empty for a table read as it is.
+    #[cfg(feature = "vtab_db")]
+    pub(super) sql: AVec<u8>,
+}
+
+#[cfg(feature = "vtab_db")]
+impl ExtReq {
+    /// Whether main computes its rows (`Connection::feed_tabs`).
+    pub(super) fn is_fed(&self) -> bool {
+        !self.sql.is_empty()
+    }
+
+    /// The source `name` of database `db` whose rows are `sql`'s.
+    pub(super) fn fed(schema: Option<AVec<u8>>, name: AVec<u8>, db: u8, sql: AVec<u8>) -> Self {
+        ExtReq {
+            schema,
+            name,
+            db,
+            keep: false,
+            #[cfg(feature = "foreign_keys")]
+            free: false,
+            sql,
+        }
+    }
+}
+
+#[cfg(feature = "vtab_db")]
+impl ExtTab {
+    /// `r`'s source (`Connection::feed_tabs`), of database `dbname`.
+    pub(super) fn fed(
+        r: &ExtReq,
+        dbname: AVec<u8>,
+        cols: AVec<(AVec<u8>, Affinity)>,
+        decls: AVec<AVec<u8>>,
+        rows: Option<Rows>,
+    ) -> Self {
+        ExtTab {
+            schema: r.schema.clone(),
+            name: r.name.clone(),
+            db: r.db,
+            decls,
+            colls: cols.iter().map(|_| Coll::Binary).collect(),
+            cols,
+            rowid_alias: None,
+            has_rowid: true,
+            rows,
+            dbname,
+            keep: false,
+            #[cfg(feature = "foreign_keys")]
+            free: false,
+        }
+    }
 }
 
 /// A statement that runs on attached database `db`, as `sql`.
@@ -271,6 +324,26 @@ pub(super) enum Loc {
     Att(usize),
     /// In no database: it binds where the statement runs.
     Nowhere,
+}
+
+/// `loc` in main's numbering (`SourcePlan` / `ExtTab::db`: 0 main, 1
+/// temp, 2 + i attached database i; main for `Nowhere`).
+#[cfg(feature = "vtab_db")]
+fn db_index(loc: Loc) -> usize {
+    match loc {
+        Loc::Main | Loc::Nowhere => 0,
+        Loc::Temp => 1,
+        Loc::Att(i) => i + 2,
+    }
+}
+
+#[cfg(feature = "vtab_db")]
+impl<S: Storage> Connection<S> {
+    /// The database (main's numbering) `schema`.`name` is in, main for
+    /// one found nowhere; `None` for an unknown `schema`.
+    pub(super) fn db_of(&self, schema: Option<&[u8]>, name: &[u8]) -> Option<usize> {
+        self.locate(schema, name, false).ok().map(db_index)
+    }
 }
 
 /// One table / view / index name of a statement.
@@ -580,6 +653,7 @@ impl<S: Storage> Connection<S> {
     pub(super) fn schema_label(&self) -> &[u8] {
         match &self.alias {
             Some(a) => a.as_slice(),
+            None if self.is_temp => b"temp",
             None => b"main",
         }
     }
@@ -1101,6 +1175,37 @@ impl<S: Storage> Connection<S> {
         {
             self.note_view_cols(r.name.as_slice(), arena)?;
         }
+        // Main reads a virtual table that reads another database, and
+        // feeds an INSERT its rows (`session::vtab_db`).
+        #[cfg(feature = "vtab_db")]
+        let crosses =
+            |r: &Ref| self.vt_in(db_index(r.loc), r.name.as_slice()).1 && target_tok != r.tok;
+        #[cfg(feature = "vtab_db")]
+        if let Some(target) = refs.iter().find(|r| r.tok == target_tok && r.tok.is_some())
+            && matches!(target.loc, Loc::Temp | Loc::Att(_))
+        {
+            let vt = |r: &Ref| self.vt_in(db_index(r.loc), r.name.as_slice()).0;
+            let away = |l: Loc| l != target.loc && l != Loc::Nowhere;
+            let own = vt(target) && target.loc == Loc::Temp;
+            if refs
+                .iter()
+                .any(|r| r.tok != target_tok && (crosses(r) || (away(r.loc) && (own || vt(r)))))
+                || (own && fns.iter().any(|l| away(*l)))
+            {
+                let cut = target
+                    .schema_tok
+                    .and_then(|k| Some((t.get(k)?.offset, t.get(k + 2)?.offset)));
+                if let Some((sql, feed)) = self.feed_route(&ast, src, t, cut, arena)? {
+                    let mut ext = AVec::new();
+                    ext.push(feed);
+                    let db = match target.loc {
+                        Loc::Att(i) => i,
+                        _ => TEMP_DB,
+                    };
+                    return on(db, sql, ext);
+                }
+            }
+        }
         let any_att = refs.iter().any(|r| matches!(r.loc, Loc::Att(_)))
             || matches!(created_loc, Some(Loc::Att(_)))
             || three.iter().any(|x| matches!(x.1, Loc::Att(_)));
@@ -1195,7 +1300,13 @@ impl<S: Storage> Connection<S> {
             (None, None, Ast::Select(_)) => {
                 let mut dbs = refs
                     .iter()
-                    .map(|r| r.loc)
+                    .map(|r| {
+                        #[cfg(feature = "vtab_db")]
+                        if crosses(r) {
+                            return Loc::Main;
+                        }
+                        r.loc
+                    })
                     .chain(three.iter().map(|x| x.1))
                     .chain(fns.iter().copied())
                     .filter(|l| *l != Loc::Nowhere);
@@ -1270,6 +1381,11 @@ impl<S: Storage> Connection<S> {
                     cuts.push((at, at, q));
                     schema = Some(copy_vec(label));
                 }
+                #[cfg(feature = "vtab_db")]
+                if self.vt_in(usize::from(db), r.name.as_slice()).0 {
+                    ext.push(self.vt_req(schema, r.name.as_slice(), db));
+                    continue;
+                }
                 ext.push(ExtReq {
                     schema,
                     name: r.name.clone(),
@@ -1277,6 +1393,8 @@ impl<S: Storage> Connection<S> {
                     keep: false,
                     #[cfg(feature = "foreign_keys")]
                     free: false,
+                    #[cfg(feature = "vtab_db")]
+                    sql: AVec::new(),
                 });
             }
             // A three-part name of a database the statement reads no
@@ -1330,6 +1448,10 @@ impl<S: Storage> Connection<S> {
                 Ok(Some(AttRoute::Main))
             }
             Loc::Temp => {
+                #[cfg(feature = "vtab")]
+                if matches!(body, Ast::CreateVirtual { .. }) {
+                    return Ok(None);
+                }
                 if matches!(body, Ast::CreateView { .. }) {
                     return Ok(None);
                 }
@@ -1371,6 +1493,8 @@ impl<S: Storage> Connection<S> {
                 if temp_kw {
                     return Err(super::temp::unqualified(arena));
                 }
+                #[cfg(feature = "vtab_db")]
+                self.vt_check(body, arena)?;
                 match body {
                     Ast::CreateView { name, .. } => {
                         // Its names bind to its own database; a
@@ -1897,6 +2021,10 @@ impl<S: Storage> Connection<S> {
     pub(super) fn ext_tabs(&self, reqs: &[ExtReq]) -> Result<AVec<ExtTab>, S::Error> {
         let mut out = AVec::new();
         for r in reqs {
+            #[cfg(feature = "vtab_db")]
+            if r.is_fed() {
+                continue;
+            }
             let n = r.name.as_slice();
             let meta = match r.db {
                 0 => table_meta(self, n),
@@ -2233,6 +2361,10 @@ impl<S: Storage> Connection<S> {
             c.prag.foreign_keys = p.foreign_keys;
             c.prag.recursive_triggers = p.recursive_triggers;
             c.prag.ignore_checks = p.ignore_checks;
+            #[cfg(feature = "vtab_db")]
+            {
+                c.prag.writable_schema = p.writable_schema;
+            }
             c.prag.busy_timeout = p.busy_timeout;
             #[cfg(feature = "locking")]
             {
@@ -2251,10 +2383,18 @@ impl<S: Storage> Connection<S> {
     /// attached database too; once no transaction is open, none of
     /// them counts as used.
     pub(super) async fn mirror_att(&mut self, sql: &[u8]) {
+        #[cfg(all(feature = "vtab_db", feature = "fts5"))]
+        let mut tally = super::vtab_db::Tally::new(&self.env);
         for a in self.attached.as_mut_slice().iter_mut() {
+            #[cfg(all(feature = "vtab_db", feature = "fts5"))]
+            tally.enter(&a.conn.env);
             let r: Boxed<'_, Result<(), S::Error>> = Box::pin(run_on(&mut a.conn, sql));
             let _ = r.await;
+            #[cfg(all(feature = "vtab_db", feature = "fts5"))]
+            tally.leave(&a.conn.env);
         }
+        #[cfg(all(feature = "vtab_db", feature = "fts5"))]
+        tally.apply(&self.env);
         self.att_txn_ended();
     }
 
@@ -2658,7 +2798,7 @@ impl<S: Storage> Connection<S> {
         }
         #[cfg(feature = "temp_triggers")]
         if self.att_crosses(db, sql.as_slice()).0 {
-            let mut lent = self.lend_names(ext.as_slice())?;
+            let mut lent = self.lend_names(ext.as_slice(), false).await?;
             let g = super::trigger::xdb::RotIn::new(self, db);
             let c = &mut *g.0;
             let width = nested!(c, {
@@ -2929,6 +3069,8 @@ impl<S: Storage> Statement<'_, S> {
             env.last_rowid.set(ran.last);
             env.changes.set(ran.changes);
             env.total_changes.set(total.saturating_add(ran.added));
+            #[cfg(all(feature = "vtab_db", feature = "fts5"))]
+            self.conn.fts_spread(Some(last)).await?;
             // A failure that ended the attached database's transaction
             // (OR ROLLBACK, an I/O-class error) ends every database's.
             if r.is_err() && ran.ended && self.conn.explicit_txn {

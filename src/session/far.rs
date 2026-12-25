@@ -263,15 +263,38 @@ impl<S: Storage> Host<'_, S> {
 /// A boxed future (the databases are `Connection`s too).
 type Boxed<'x, T> = core::pin::Pin<Box<dyn Future<Output = T> + 'x>>;
 
+impl<S: Storage> Connection<S> {
+    /// The tables `reqs` as sources, those main computes
+    /// (`vtab_db`) with their rows when `rows`.
+    #[cfg_attr(
+        not(feature = "vtab_db"),
+        allow(clippy::unused_async, unused_mut, unused_variables)
+    )]
+    async fn all_tabs(&mut self, reqs: &[ExtReq], rows: bool) -> Result<AVec<ExtTab>, S::Error> {
+        let mut tabs = self.ext_tabs(reqs)?;
+        #[cfg(feature = "vtab_db")]
+        if reqs.iter().any(ExtReq::is_fed) {
+            Box::pin(self.feed_tabs(reqs, rows, &mut tabs)).await?;
+        }
+        Ok(tabs)
+    }
+}
+
 #[cfg(feature = "temp_triggers")]
 impl<S: Storage> Connection<S> {
     /// What a routed statement whose triggers reach other databases
     /// gets: the names of the tables `reqs`, whose rows it reads whole
     /// when it scans them (`read_ext`), since its triggers' programs
     /// may write them meanwhile.
-    pub(super) fn lend_names(&self, reqs: &[ExtReq]) -> Result<Lent, S::Error> {
+    /// A virtual table's rows (`vtab_db`) are read here, with `rows`.
+    #[cfg_attr(not(feature = "vtab_db"), allow(clippy::unused_async))]
+    pub(super) async fn lend_names(
+        &mut self,
+        reqs: &[ExtReq],
+        rows: bool,
+    ) -> Result<Lent, S::Error> {
         Ok(Lent {
-            tabs: self.ext_tabs(reqs)?,
+            tabs: self.all_tabs(reqs, rows).await?,
             #[cfg(feature = "attach_index")]
             far: AVec::new(),
             #[cfg(feature = "attach_index")]
@@ -289,9 +312,9 @@ impl<S: Storage> Connection<S> {
         reqs: &[ExtReq],
         rows: bool,
     ) -> Result<Lent, S::Error> {
-        let mut tabs = self.ext_tabs(reqs)?;
+        let mut tabs = self.all_tabs(reqs, rows).await?;
         if rows {
-            for t in tabs.as_mut_slice().iter_mut() {
+            for t in tabs.as_mut_slice().iter_mut().filter(|t| t.rows.is_none()) {
                 t.rows = Some(self.ext_rows(t.db, t.name.as_slice()).await?);
             }
         }
@@ -316,12 +339,16 @@ impl<S: Storage> Connection<S> {
     pub(super) async fn lend_tabs(
         &mut self,
         reqs: &[ExtReq],
-        _rows: bool,
+        rows: bool,
     ) -> Result<Lent, S::Error> {
-        let tabs = self.ext_tabs(reqs)?;
+        let tabs = self.all_tabs(reqs, rows).await?;
         let link = Rc::new(FarLink::default());
         let mut far: AVec<Far> = AVec::new();
         for r in reqs {
+            #[cfg(feature = "vtab_db")]
+            if r.is_fed() {
+                continue;
+            }
             if far.iter().any(|f| f.db == r.db) {
                 continue;
             }

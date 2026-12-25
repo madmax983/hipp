@@ -21,6 +21,7 @@ xl is [max](max.md) plus the leaves that do not fit max's 1 MiB
 |---|---|
 | `planner` | SQLite's query planner past single-table access paths: cost-based join order (`wherePathSolver`), automatic indexes and Bloom filters, `sqlite_stat1` estimates, MULTI-INDEX OR, the min() / max() lookup, skip-scans, the IN operator's statistics rules, the subquery flattener, WHERE push-down, unused-column removal, EXISTS-to-join |
 | `fts5_delete` | FTS5 deletes on `contentless_delete=1` tables (tombstone pages) and `secure-delete` |
+| `fts5_options` | FTS5's `locale`, `tokendata` and `contentless_unindexed` table options, `fts5_locale()`, `fts5_get_locale()`, `fts5_insttoken()` |
 | `fts4` | FTS3 and FTS4 full-text search, with SQLite's shadow tables, plus the `fts4aux` and `fts3tokenize` modules |
 | `temp_triggers` | TEMP triggers on tables and views of any database: bodies that write main, TEMP and attached tables, undone together, committed through one super-journal; `ALTER TABLE` rewrites TEMP triggers and views |
 | `attach_index` | index and rowid access into other databases from a write of an attached or TEMP table |
@@ -32,6 +33,8 @@ xl is [max](max.md) plus the leaves that do not fit max's 1 MiB
 | `functions` | SQL functions the application defines: scalar, aggregate and window ones, in place of a built-in one if it likes, the REGEXP operator, and collating sequences |
 | `locking` | several connections on one database file at once, in one process or many, SQLite's included: its file locks, its shared `-shm` wal-index, busy timeout and handler |
 | `alter_constraints` | `ALTER TABLE` adding and dropping NOT NULL and CHECK constraints |
+| `vtab_db` | virtual tables (R*Tree, FTS, dbstat, vocabularies) in the TEMP database and in attached ones |
+| `vtab_alter` | renaming a virtual table that views or triggers name |
 
 **The planner changes speed, never results.** Without it (in full and max)
 joins run in FROM order, each table read by its own best access path. OR
@@ -364,6 +367,72 @@ ok
 
 Without `fts5_delete`, those writes are refused.
 
+## FTS5 options (`fts5_options`)
+
+With `locale=1`, a value may carry the locale its tokenizer is to use
+(SQLite's own tokenizers ignore it, but it is stored and read back). A
+contentless table with `contentless_unindexed=1` keeps the values of its
+UNINDEXED columns:
+
+```sql
+CREATE VIRTUAL TABLE pages USING fts5(title, locale=1);
+INSERT INTO pages VALUES (fts5_locale('en_US', 'hello world')), ('bonjour');
+CREATE VIRTUAL TABLE feed USING fts5(body, url UNINDEXED, content='', contentless_unindexed=1);
+INSERT INTO feed (rowid, body, url) VALUES (1, 'new release', 'https://example.org/1');
+```
+
+```text
+sqlite> SELECT title, fts5_get_locale(pages, 0) FROM pages WHERE pages MATCH 'hello'
+hello world|en_US
+sqlite> SELECT url, body IS NULL FROM feed WHERE feed MATCH 'release'
+https://example.org/1|1
+```
+
+`tokendata=1` and `fts5_insttoken()` are accepted too, for files and
+queries that use them. Without `fts5_options`, such a table's options are
+refused.
+
+## Renaming virtual tables (`vtab_alter`)
+
+`ALTER TABLE ... RENAME TO` on an R*Tree or FTS table rewrites the views,
+triggers and foreign keys that name it, as for an ordinary table:
+
+```sql
+CREATE VIEW titles AS SELECT title FROM pages;
+ALTER TABLE pages RENAME TO articles;
+```
+
+```text
+sqlite> SELECT sql FROM sqlite_schema WHERE name = 'titles'
+CREATE VIEW titles AS SELECT title FROM "articles"
+```
+
+Without `vtab_alter` (in max), the rename is refused while the schema has
+any view or trigger. TEMP views and triggers are rewritten too.
+
+## Virtual tables in TEMP and attached databases (`vtab_db`)
+
+Every module works in every database, and one statement may join them:
+
+```sql
+ATTACH DATABASE ':memory:' AS shelf;
+CREATE VIRTUAL TABLE shelf.memos USING fts5(body);
+INSERT INTO shelf.memos VALUES ('buy milk'), ('call mum');
+CREATE VIRTUAL TABLE temp.spots USING rtree(id, x0, x1);
+INSERT INTO temp.spots VALUES (1, 0, 5), (2, 6, 9);
+```
+
+```text
+sqlite> SELECT body FROM shelf.memos WHERE memos MATCH 'milk'
+buy milk
+sqlite> SELECT m.body FROM spots s JOIN shelf.memos m ON m.rowid = s.id WHERE s.x1 >= 6
+call mum
+```
+
+A TEMP `fts5vocab` or `fts4aux` table can name a table of another database
+(`fts5vocab(shelf, memos, row)`). Without `vtab_db`, `CREATE VIRTUAL TABLE`
+outside main is refused.
+
 ## FTS3 and FTS4 full-text search (`fts4`)
 
 The older full-text modules, for files that already use them (new tables
@@ -411,9 +480,7 @@ text|5|9
 
 The shadow tables are byte-compatible with SQLite's, so either engine can
 write the same file in turn. Not built: the `icu` tokenizer (the pinned
-SQLite lacks it too), custom tokenizers registered from C, and FTS tables
-in TEMP or attached databases (`Error::Unsupported`, as for every virtual
-table). Without `fts4`, a file holding such a table opens, and statements
+SQLite lacks it too) and custom tokenizers registered from C. Without `fts4`, a file holding such a table opens, and statements
 that touch the table are refused ("no such module").
 
 ## TEMP triggers across databases (`temp_triggers`)

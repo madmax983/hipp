@@ -67,6 +67,9 @@ identically.
 | `trusted_schema`, `count_changes`, `reverse_unordered_selects` and the other settings pragmas | `pragma_settings` | | | | ✓ |
 | Application-defined SQL functions (scalar, aggregate, window), the REGEXP operator, collations | `functions` | | | | ✓ |
 | FTS5 contentless-delete tombstones, secure-delete | `fts5_delete` | | | | ✓ |
+| FTS5 `locale`, `tokendata`, `contentless_unindexed` | `fts5_options` | | | | ✓ |
+| Virtual tables in TEMP and attached databases | `vtab_db` | | | | ✓ |
+| Renaming a virtual table that views or triggers name | `vtab_alter` | | | | ✓ |
 | FTS3 / FTS4 full-text search, `fts4aux`, `fts3tokenize` | `fts4` | | | | ✓ |
 | TEMP triggers across databases | `temp_triggers` | | | | ✓ |
 | `ALTER TABLE` adding and dropping NOT NULL and CHECK constraints | `alter_constraints` | | | | ✓ |

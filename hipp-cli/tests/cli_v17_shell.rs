@@ -1696,3 +1696,17 @@ fn command_line_options_match_pin() {
     );
     same_stdin("optsbail", &["-bail", ":memory:"], ".bogus\nselect 1;\n");
 }
+
+/// Each run seeds its own random functions, as the pin's shell does.
+#[test]
+fn random_differs_between_runs() {
+    let ask = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_hipp"))
+            .args([":memory:", "SELECT random(), hex(randomblob(16));"])
+            .output()
+            .expect("hipp runs");
+        assert!(out.status.success());
+        out.stdout
+    };
+    assert_ne!(ask(), ask());
+}

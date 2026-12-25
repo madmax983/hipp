@@ -253,6 +253,60 @@ ROWID shapes with an INTEGER PRIMARY KEY.
   "number of values does not match number of columns", not the pin's "table
   d has 2 columns but 3 values were supplied".
 
+### Parity: virtual tables in every database, FTS5 options, renames (2026-12-22)
+
+**Built.** Three `xl` leaves (ADR 0004 / 0006):
+- `vtab_db` (`session/vtab_db`): CREATE VIRTUAL TABLE in TEMP and attached
+  databases. The table lives in its own database's connection. A main
+  statement plans it as any virtual-table source (`VtSrc::db`), and
+  `vt_away` runs its filter there (MATCH handles and auxiliary functions
+  included); a write that reads one gets its rows fed (`feed_tabs`).
+  xSavepoint reaches every database's tables: `fts_spread` flushes the
+  pending terms of the others when one statement opens a statement journal,
+  and `Tally` carries the counters over. A schema reload forgets the FTS
+  connection state of every database (`fts_spread_reset`).
+- `fts5_options`: `locale=1` (the `l<n>` content columns, the locale value
+  with its per-connection header), `tokendata=1` (the ORDER BY rowid DESC
+  rule), `contentless_unindexed=1`, and the functions.
+- `vtab_alter`: RENAME of a virtual table edits views, triggers and foreign
+  keys through `alter::edit_row`, shared with ordinary tables, and TEMP
+  views and triggers through `alter::texts`. Its scratch connection now
+  declares virtual tables (`Texts::connect`): any ALTER TABLE failed with "no
+  such table" while a TEMP text read one.
+
+Ungated: R*Tree RETURNING and UPDATE ... FROM; xIntegrity of R*Tree and fts5
+in `PRAGMA integrity_check`; fts5's shadow writes in `total_changes()`
+(`Env::nested`) and the last rowid they leave; RETURNING subqueries over the
+written virtual table (`plan_subs_reading` took its empty derived plan for a
+subquery) with the statement's own pending terms (`ft_returning`); a write
+refused while a shadow table has an index; a rename beside a `USING dbstat`
+table; `nPendingRow` kept over a ROLLBACK of a transaction that did not write
+the table. hipp-cli seeds `Config::nonce_seed` from the system.
+
+**Evidence.** `tests/vtab_v17.rs` vs the live 3.54.1 pin: about 200 scripts
+in `tests/fixtures/vtab_v17/` (rows, errors, EXPLAIN QUERY PLAN details,
+shadow-table bytes), and 60 generated fts5 scripts over main, TEMP and an
+attached database comparing the three counters after every statement and the
+shadow tables at the end. While building it the generator ran 9,000 seeds
+clean. `examples/xl.rs` checks the documented output.
+
+**Size.** tiny +0, full -16 B, max +3,464 B (9,956 B left), xl +22,172 B
+(76,748 B left). In
+max the integrity checks are most of it: a damaged R*Tree or fts5 index was
+reported as `ok`, a wrong answer, so they are not gated (ADR 0001).
+
+**Honest gaps.**
+- CREATE INDEX on a shadow table is refused; the pin allows it, but these
+  writes would not maintain the index.
+- A damaged fts5 index is reported as "malformed inverted index" where the
+  pin names the blob it could not read, and the pin reads some damaged
+  detail=none doclists (its secure-delete can write one) that hipp refuses.
+- After a rolled-back fts5 setting, a 'rebuild' writes the config cookie the
+  pin still caches; hipp writes the file's.
+- An fts5 'delete' of values that were never indexed fails as corrupt in
+  both. Inside a transaction the pin keeps what it had subtracted by then.
+- Library builds draw `fts5_locale()`'s header from `Config::nonce_seed`.
+
 ### Merge: thirteen parity units in one (2026-12-24)
 
 PRs #109, #110, #113 to #118, #120, #121 and #123 to #125 changed the same
@@ -548,10 +602,6 @@ with the application's functions among them.
 - On an fts3 (not fts4) table, `merge=` / `automerge=` creating `%_stat`
   inside a savepoint that is then rolled back makes the pin's COMMIT fail
   ("SQL logic error"); hipp commits.
-- `CREATE TEMP TABLE` in a transaction flushes pending terms in the pin,
-  not in hipp: the segments differ, the answers do not.
-- FTS tables in TEMP or attached databases are `Unsupported`, as every
-  virtual table is.
 - `fts3_tokenizer()` answers as the pin does by default (one argument:
   NULL or "unknown tokenizer"; two: "fts3tokenize disabled"). There is no
   API to register a tokenizer.
