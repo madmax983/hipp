@@ -48,6 +48,9 @@ pub struct Column {
     /// every reader sees the pin's value.
     #[cfg(feature = "query")]
     pub default_expr: Option<ABytes>,
+    /// The value folded into `default` has the JSON subtype.
+    #[cfg(feature = "json")]
+    pub default_json: bool,
     /// A generated column's expression text (v0.16).
     #[cfg(feature = "query")]
     pub gen_expr: Option<ABytes>,
@@ -816,6 +819,8 @@ fn catalog_from_rows<E>(
                 default: None,
                 not_null: false,
                 default_expr: None,
+                #[cfg(feature = "json")]
+                default_json: false,
                 gen_expr: None,
                 stored: false,
                 coll: Coll::Binary,
@@ -1001,6 +1006,8 @@ fn catalog_from_rows<E>(
             // it evaluates it then — and errors, as the pin does).
             #[cfg(feature = "query")]
             let mut default_expr = None;
+            #[cfg(feature = "json")]
+            let mut default_json = false;
             #[cfg(feature = "query")]
             if let Some(h) = c.default_expr {
                 let text = handle_bytes(&scratch, h);
@@ -1011,7 +1018,13 @@ fn catalog_from_rows<E>(
                     &mut crate::rules::Clock::new(None),
                     None,
                 ) {
-                    Ok(v) => default = Some(owned_literal(catalog_arena, &v)?),
+                    Ok((v, _sub)) => {
+                        default = Some(owned_literal(catalog_arena, &v)?);
+                        #[cfg(feature = "json")]
+                        {
+                            default_json = _sub;
+                        }
+                    }
                     Err(_) => default_expr = Some(intern(catalog_arena, text)?),
                 }
             }
@@ -1030,6 +1043,8 @@ fn catalog_from_rows<E>(
                 not_null: c.not_null || in_pk,
                 #[cfg(feature = "query")]
                 default_expr,
+                #[cfg(feature = "json")]
+                default_json,
                 #[cfg(feature = "query")]
                 gen_expr: match c.gen_expr {
                     Some(h) => Some(intern(catalog_arena, handle_bytes(&scratch, h))?),

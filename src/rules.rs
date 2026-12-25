@@ -39,7 +39,7 @@ use alloc::boxed::Box;
 use crate::arena::{AVec, Arena};
 use crate::error::{Error, Nm, Result, SchemaKind, says};
 use crate::query::{
-    Ctx, RExpr, RefRange, RowData, ScopeGroup, SourceDesc, SubPlan, eval, expr_refs_range, has_agg,
+    Ctx, RExpr, RefRange, RowData, ScopeGroup, SourceDesc, SubPlan, Subs, expr_refs_range, has_agg,
     resolve_scoped,
 };
 use crate::record::{Affinity, OwnedValue, Value, apply_affinity, encode_record};
@@ -136,12 +136,25 @@ impl GenCols {
     /// them (a write), or only the VIRTUAL ones (a read — STORED
     /// values come from the record).
     pub fn fill<E>(&self, rec: &mut [OwnedValue], rowid: i64, virtual_only: bool) -> Result<(), E> {
+        self.fill_subs(rec, rowid, virtual_only, &mut Subs::default())
+    }
+
+    /// `fill` for a row whose values `subs` have the JSON subtype, to
+    /// which it adds the columns it computes with one.
+    pub fn fill_subs<E>(
+        &self,
+        rec: &mut [OwnedValue],
+        rowid: i64,
+        virtual_only: bool,
+        subs: &mut Subs,
+    ) -> Result<(), E> {
         for (ci, e) in self.order.iter() {
             let ci = *ci;
             if virtual_only && !self.virt.as_slice().get(ci).copied().unwrap_or(false) {
                 continue;
             }
-            let rd = eval_row(self.rowid_alias, self.affs.as_slice(), rec, rowid);
+            let mut rd = eval_row(self.rowid_alias, self.affs.as_slice(), rec, rowid);
+            rd.subs = subs.clone();
             let ctx = Ctx::of(&rd);
             #[cfg(feature = "sql")]
             let ctx = ctx.case_like(self.case_like);
@@ -150,7 +163,14 @@ impl GenCols {
                 Some(n) => ctx.with_calls(crate::query::Calls::of(n)),
                 None => ctx,
             };
-            let v = eval::<E>(e, &ctx)?;
+            #[cfg(feature = "json")]
+            let v = {
+                let (v, sub) = crate::query::eval_sub::<E>(e, &ctx)?;
+                subs.set(ci, sub);
+                v
+            };
+            #[cfg(not(feature = "json"))]
+            let v = crate::query::eval::<E>(e, &ctx)?;
             let aff = self
                 .affs
                 .as_slice()
@@ -288,6 +308,7 @@ impl TableRules {
     pub fn resolve<E>(
         &self,
         row: &mut [OwnedValue],
+        subs: &mut Subs,
         rowid: i64,
         not_null: &[bool],
         defaults: &[OwnedValue],
@@ -317,7 +338,7 @@ impl TableRules {
             return Ok(false);
         }
         if let Some(g) = gcols {
-            let r = g.fill::<E>(row, rowid, false);
+            let r = g.fill_subs::<E>(row, rowid, false, subs);
             #[cfg(all(feature = "error_text", feature = "datetime"))]
             if let Err(e) = &r {
                 note_impure(e, env, g.order.iter().map(|(_, e)| e), "a generated column");
@@ -357,7 +378,8 @@ impl TableRules {
                 Some((m, r)) => (self.changed_cols(m, r), r),
                 None => (AVec::new(), true),
             };
-            let rd = eval_row(rowid_alias, affs, row, rowid);
+            let mut rd = eval_row(rowid_alias, affs, row, rowid);
+            rd.subs = subs.clone();
             // (The index finds the CHECK's label under `sql`.)
             #[cfg_attr(not(feature = "sql"), allow(clippy::unused_enumerate_index))]
             for (_ci, c) in self.checks.iter().enumerate() {
@@ -483,7 +505,11 @@ pub fn eval_row(
     }
     let mut rowids = AVec::new();
     rowids.push(Some(rowid));
-    RowData { vals, rowids }
+    RowData {
+        vals,
+        rowids,
+        subs: Subs::default(),
+    }
 }
 
 /// `eval_row`'s values built in place from an owned record (the
@@ -1163,6 +1189,13 @@ pub fn alter_default_ok<E>(text: &[u8], arena: &Arena, lim: Limits) -> Result<bo
     Ok(ok(&parse_rule::<E>(text, arena, lim)?))
 }
 
+/// Whether a value has the JSON subtype.
+#[cfg(feature = "json")]
+pub type IsJson = bool;
+/// Whether a value has the JSON subtype (none does without `json`).
+#[cfg(not(feature = "json"))]
+pub type IsJson = ();
+
 /// Evaluate an expression DEFAULT for one statement (v0.16): the
 /// expression resolves against the clock pseudo-columns only; the
 /// clock is read (once) only when the expression names one, and
@@ -1174,13 +1207,15 @@ pub fn alter_default_ok<E>(text: &[u8], arena: &Arena, lim: Limits) -> Result<bo
 /// reads (`random()`, `last_insert_rowid()`, ...); without one
 /// such a default does not evaluate (`Unsupported`) — which is
 /// how the catalog keeps it unfolded, for evaluation per row.
+///
+/// The value, and whether it has the JSON subtype.
 pub fn eval_default<E>(
     text: &[u8],
     arena: &Arena,
     lim: Limits,
     clock: &mut Clock,
     env: Option<&crate::query::Env>,
-) -> Result<OwnedValue, E> {
+) -> Result<(OwnedValue, IsJson), E> {
     let (r, row) = prepare_default::<E>(text, arena, lim, clock)?;
     eval_prepared_default::<E>(&r, &row, env)
 }
@@ -1249,16 +1284,21 @@ pub fn prepare_default<E>(
 /// or once per row for a default that reads connection state
 /// (`random()`, `last_insert_rowid()`, ... — the pin computes a
 /// DEFAULT for each row it inserts).
+///
+/// The value, and whether it has the JSON subtype.
 pub fn eval_prepared_default<E>(
     r: &RExpr,
     row: &RowData,
     env: Option<&crate::query::Env>,
-) -> Result<OwnedValue, E> {
+) -> Result<(OwnedValue, IsJson), E> {
     let ctx = match env {
         Some(env) => Ctx::of(row).with(env),
         None => Ctx::of(row),
     };
-    eval::<E>(r, &ctx)
+    #[cfg(feature = "json")]
+    return crate::query::eval_sub::<E>(r, &ctx);
+    #[cfg(not(feature = "json"))]
+    crate::query::eval::<E>(r, &ctx).map(|v| (v, ()))
 }
 
 /// One statement's view of the wall clock (v0.16): the

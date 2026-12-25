@@ -710,10 +710,8 @@ after. `examples/max.rs` and `examples/xl.rs` check the documented output.
 left under its hard budget.
 
 **Honest gaps.**
-- A virtual generated column whose expression returns JSON (`b AS
-  (json(a))`) keeps its subtype on the pin when read (`json_array(b)` is
-  `[[1]]`), as does a value being inserted, in a CHECK constraint; hipp
-  gives `["[1]"]`.
+- A generated column that returns JSON, and a value being inserted: built
+  2026-12-24 (next unit).
 - Lost where the pin keeps it: EXCEPT / INTERSECT whose left side is not
   always JSON (`max(value)`), an ordered compound scalar subquery whose
   arms have no FROM, and GROUP BY on the rowid of a table inside a
@@ -727,6 +725,50 @@ left under its hard budget.
   index loses the subtype.
 - Found, not fixed here: `GROUP BY` over `A UNION B UNION ALL C` in FROM
   splits equal groups.
+
+### Parity: JSON in generated columns and writes (2026-12-24)
+
+**Built.** The gaps left by the unit above; ungated wrong answers.
+- *Generated columns.* A VIRTUAL column is computed by its reader on the
+  pin, so one that returns JSON keeps the subtype. `Op::Gen` pairs the
+  column with its expression as a template (`jsub::gen_cols`, `place`);
+  the core planner places it after `drop_subtypes`, except where the
+  chosen index holds the column (`Connection::index_has`).
+- *Writes.* The pin inserts from registers, which keep the subtype.
+  `query::Subs` (a column set; nothing without `json`) goes with the row
+  being written (`RowData::subs`, `RowRef::subs`): a lone VALUES row, SET
+  values without FROM, defaults, generated columns. CHECK, STORED columns,
+  RETURNING, `excluded.x`, NEW and OLD read it, in main, TEMP,
+  cross-database and INSTEAD OF triggers.
+- *Indexes* on an expression or WHERE over such a column are keyed with it
+  (`IdxExt::keyed`), as in the pin's files.
+- *GROUP BY.* Only a whole result, HAVING or ORDER BY expression reads the
+  sorter's copy of an equal term; the pin computes one inside another
+  expression again, from the stored columns.
+
+**Evidence.** `tests/json_parity_v17.rs` has 358 more scripts against the
+live pin, on xl and on max. The generator of the unit above still finds
+about 6 to 13 differences in 14,300 queries, all of the kinds below.
+`examples/max.rs` checks the documented output.
+
+**Size.** tiny +0, full +32 B, max +6,816 B (6,604 B left under its hard
+budget), xl +8,216 B (90,704 B left); all under `justify_over`.
+
+**Honest gaps.**
+- *Kept on purpose:* with an index on `json_array(a)`, the pin files
+  `INSERT INTO t VALUES (json('[1]'))` under `[[1]]`, while the stored row
+  gives `["[1]"]`; its own `integrity_check` then says "row 1 missing from
+  index". hipp files the row under what a later read computes.
+- A query that uses an index on `json(a)` reads a generated column `AS
+  (json(a))` from it on the pin, without the subtype; hipp keeps it.
+- EXCEPT / INTERSECT whose left side is not always JSON, or is followed by
+  UNION / UNION ALL, and ordered compound scalar subqueries, lose the
+  subtype; `X UNION X' UNION ALL ...` with equal rows that differ only in it
+  keeps it.
+- Where hipp does not flatten what the pin does, the subtype follows
+  hipp's plan: a subquery with `json_each` in it under a GROUP BY, a LEFT
+  JOIN of a two-source subquery that a WHERE term makes an inner join, a
+  subquery around a LIMIT around a join.
 
 ### Parity: small SQL gaps (2026-12-22, the audit's group 3)
 

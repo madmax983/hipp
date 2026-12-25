@@ -131,31 +131,35 @@ impl Order {
 #[derive(Debug)]
 pub(in crate::session) struct Nested {
     tg: Rc<Target>,
-    new: Option<(AVec<OwnedValue>, i64)>,
-    old: Option<(AVec<OwnedValue>, i64)>,
+    new: Option<Kept>,
+    old: Option<Kept>,
 }
 
+/// `RowRef`, owned.
+type Kept = (AVec<OwnedValue>, i64, crate::query::Subs);
+
 impl Nested {
-    pub(super) fn new(tg: &Rc<Target>, old: Row<'_>, new: Row<'_>) -> Rc<Nested> {
-        let own = |r: Row<'_>| {
-            r.map(|(v, id)| {
+    pub(super) fn new(tg: &Rc<Target>, bind: &crate::sql::trig::Binding<'_>) -> Rc<Nested> {
+        let own = |r: Option<crate::sql::trig::RowRef<'_>>| {
+            r.map(|r| {
                 let mut o = AVec::new();
-                o.extend_from_slice(v);
-                (o, id)
+                o.extend_from_slice(r.vals);
+                (o, r.rowid, r.subs.clone())
             })
         };
         Rc::new(Nested {
             tg: Rc::clone(tg),
-            new: own(new),
-            old: own(old),
+            new: own(bind.new),
+            old: own(bind.old),
         })
     }
 
     fn binding(&self) -> crate::sql::trig::Binding<'_> {
-        fn row(r: &Option<(AVec<OwnedValue>, i64)>) -> Option<crate::sql::trig::RowRef<'_>> {
-            r.as_ref().map(|(v, id)| crate::sql::trig::RowRef {
+        fn row(r: &Option<Kept>) -> Option<crate::sql::trig::RowRef<'_>> {
+            r.as_ref().map(|(v, id, subs)| crate::sql::trig::RowRef {
                 vals: v.as_slice(),
                 rowid: *id,
+                subs,
             })
         }
         crate::sql::trig::Binding {
@@ -1541,12 +1545,23 @@ impl<S: Storage> Connection<S> {
         for _ in tg.names.iter() {
             nulls.push(OwnedValue::Null);
         }
-        let row = (nulls.as_slice(), 0i64);
+        let subs = crate::query::Subs::default();
+        let row = crate::sql::trig::RowRef {
+            vals: nulls.as_slice(),
+            rowid: 0,
+            subs: &subs,
+        };
         for t in trigs.iter() {
             let nested = Nested::new(
                 &tg,
-                (t.event != TrigEvent::Insert).then_some(row),
-                (t.event != TrigEvent::Delete).then_some(row),
+                &crate::sql::trig::Binding {
+                    names: &[],
+                    colls: &[],
+                    alias: None,
+                    view: false,
+                    new: (t.event != TrigEvent::Delete).then_some(row),
+                    old: (t.event != TrigEvent::Insert).then_some(row),
+                },
             );
             for (when, a, b) in spans(t.when, t.steps.as_slice()).iter() {
                 let text = step_text(t.sql.as_slice(), *when, *a, *b);
