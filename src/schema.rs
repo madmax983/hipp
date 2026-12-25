@@ -48,6 +48,9 @@ pub struct Column {
     /// every reader sees the pin's value.
     #[cfg(feature = "query")]
     pub default_expr: Option<ABytes>,
+    /// The value folded into `default` has the JSON subtype.
+    #[cfg(feature = "json")]
+    pub default_json: bool,
     /// A generated column's expression text (v0.16).
     #[cfg(feature = "query")]
     pub gen_expr: Option<ABytes>,
@@ -169,6 +172,20 @@ impl TableDef {
                 kind: crate::error::SchemaKind::UnknownCollation,
             });
         }
+        // A WITHOUT ROWID table is its key's index, whose every column
+        // the pin orders (v0.17, `functions`).
+        #[cfg(all(feature = "functions", feature = "without_rowid"))]
+        if self.without_rowid
+            && (self.columns.iter().any(|c| c.coll.refused())
+                || self
+                    .auto_sets
+                    .iter()
+                    .any(|s| s.primary_key && s.columns.iter().any(|c| c.coll.refused())))
+        {
+            return Err(Error::Schema {
+                kind: crate::error::SchemaKind::UnknownCollation,
+            });
+        }
         Ok(self)
     }
 
@@ -259,6 +276,27 @@ impl IndexDef {
             return false;
         }
         !self.opaque
+    }
+
+    /// A key column's collation is one the application has not defined
+    /// (v0.17, `functions`): the index is `opaque` for that alone.
+    #[cfg(any(feature = "query", feature = "indexes"))]
+    #[cfg_attr(not(feature = "functions"), allow(dead_code))]
+    pub(crate) fn coll_missing(&self) -> bool {
+        cfg!(feature = "functions") && self.columns.iter().any(|c| c.coll.unknown())
+    }
+
+    /// The error for a statement that needs this `opaque` index.
+    #[cfg(any(feature = "query", feature = "indexes"))]
+    #[cfg_attr(not(feature = "functions"), allow(dead_code))]
+    pub(crate) fn unusable<E>(&self) -> Error<E> {
+        #[cfg(feature = "functions")]
+        if self.columns.iter().any(|c| c.coll.refused()) {
+            return Error::Schema {
+                kind: crate::error::SchemaKind::UnknownCollation,
+            };
+        }
+        Error::Unsupported
     }
 
     /// A partial index (v0.16): its stored text has a WHERE.
@@ -781,6 +819,8 @@ fn catalog_from_rows<E>(
                 default: None,
                 not_null: false,
                 default_expr: None,
+                #[cfg(feature = "json")]
+                default_json: false,
                 gen_expr: None,
                 stored: false,
                 coll: Coll::Binary,
@@ -966,6 +1006,8 @@ fn catalog_from_rows<E>(
             // it evaluates it then — and errors, as the pin does).
             #[cfg(feature = "query")]
             let mut default_expr = None;
+            #[cfg(feature = "json")]
+            let mut default_json = false;
             #[cfg(feature = "query")]
             if let Some(h) = c.default_expr {
                 let text = handle_bytes(&scratch, h);
@@ -976,7 +1018,13 @@ fn catalog_from_rows<E>(
                     &mut crate::rules::Clock::new(None),
                     None,
                 ) {
-                    Ok(v) => default = Some(owned_literal(catalog_arena, &v)?),
+                    Ok((v, _sub)) => {
+                        default = Some(owned_literal(catalog_arena, &v)?);
+                        #[cfg(feature = "json")]
+                        {
+                            default_json = _sub;
+                        }
+                    }
                     Err(_) => default_expr = Some(intern(catalog_arena, text)?),
                 }
             }
@@ -995,6 +1043,8 @@ fn catalog_from_rows<E>(
                 not_null: c.not_null || in_pk,
                 #[cfg(feature = "query")]
                 default_expr,
+                #[cfg(feature = "json")]
+                default_json,
                 #[cfg(feature = "query")]
                 gen_expr: match c.gen_expr {
                     Some(h) => Some(intern(catalog_arena, handle_bytes(&scratch, h))?),
@@ -1206,6 +1256,7 @@ fn catalog_from_rows<E>(
                         idx.opaque = true;
                     }
                 }
+                idx.opaque |= idx.coll_missing();
                 catalog.indexes.push(idx);
             }
             None => {
@@ -1231,7 +1282,16 @@ fn catalog_from_rows<E>(
                 };
                 let set = t.auto_sets.as_slice().get(pos).cloned();
                 let (unique, columns, opaque) = match &set {
+                    #[cfg(feature = "functions")]
+                    Some(s) if s.columns.iter().any(|c| c.coll.unknown()) => {
+                        (true, s.columns.clone(), true)
+                    }
                     Some(s) => (true, s.columns.clone(), false),
+                    // The pin's "orphan index". Before v0.17 hipp wrote
+                    // such files: a comment after the key's type hid
+                    // that the key is the rowid, whose value the
+                    // column's is not there.
+                    None if t.rowid_alias.is_some() => return Err(Error::CorruptRecord),
                     None => (true, AVec::new(), true),
                 };
                 catalog.indexes.push(IndexDef {
@@ -1432,7 +1492,7 @@ fn derive_view_columns(
         match item {
             #[cfg(feature = "nested_from")]
             crate::sql::SelectItem::Nested => return AVec::new(),
-            crate::sql::SelectItem::Star => {
+            crate::sql::SelectItem::Star(_) => {
                 #[cfg(feature = "query")]
                 let mut joined_it = joined.iter();
                 for (_, cols) in sources.iter() {

@@ -43,7 +43,8 @@ pub struct AuxRow {
     pub tab: Rc<AuxTab>,
     /// Per phrase: the positions the row exposes, if any.
     pub phrases: AVec<Option<AVec<i64>>>,
-    /// The column values (content).
+    /// The column values (content), then, for a `locale=1` table, each
+    /// one's locale.
     pub texts: AVec<OwnedValue>,
     /// Column sizes from `%_docsize` (`None`: count by tokenizing).
     pub sizes: Option<AVec<i64>>,
@@ -87,9 +88,23 @@ pub enum AuxFn {
     Bm25,
     Highlight,
     Snippet,
+    /// `fts5_get_locale(t, col)`.
+    #[cfg(feature = "fts5_options")]
+    GetLocale,
 }
 
 impl AuxFn {
+    #[cfg(feature = "error_text")]
+    pub const fn name(self) -> &'static [u8] {
+        match self {
+            Self::Bm25 => b"bm25",
+            Self::Highlight => b"highlight",
+            Self::Snippet => b"snippet",
+            #[cfg(feature = "fts5_options")]
+            Self::GetLocale => b"fts5_get_locale",
+        }
+    }
+
     pub fn lookup(name: &[u8]) -> Option<AuxFn> {
         if name.eq_ignore_ascii_case(b"bm25") {
             Some(AuxFn::Bm25)
@@ -98,6 +113,10 @@ impl AuxFn {
         } else if name.eq_ignore_ascii_case(b"snippet") {
             Some(AuxFn::Snippet)
         } else {
+            #[cfg(feature = "fts5_options")]
+            if name.eq_ignore_ascii_case(b"fts5_get_locale") {
+                return Some(AuxFn::GetLocale);
+            }
             None
         }
     }
@@ -702,6 +721,26 @@ pub fn call(f: AuxFn, row: &AuxRow, args: &[OwnedValue]) -> Result<OwnedValue, A
                 return Err(AuxErr::Corrupt);
             }
             Ok(real_or_null(bm25(row, w.as_slice())))
+        }
+        #[cfg(feature = "fts5_options")]
+        AuxFn::GetLocale => {
+            let c = match args {
+                [c] => super::config::int_value(c).ok_or(AuxErr::Args)?,
+                _ => return Err(AuxErr::Args),
+            };
+            let c = usize::try_from(c).ok().filter(|c| *c < row.ncol());
+            let c = c.ok_or(AuxErr::Range)?;
+            let cfg = &row.tab.cfg;
+            if !cfg.locale || cfg.unindexed(c) || row.tab.contentless {
+                return Ok(OwnedValue::Null);
+            }
+            if row.missing {
+                return Err(AuxErr::Corrupt);
+            }
+            let loc = row.texts.as_slice().get(row.ncol() + c);
+            Ok(loc
+                .and_then(text_of)
+                .map_or(OwnedValue::Null, OwnedValue::Text))
         }
         _ if row.missing => Err(AuxErr::Corrupt),
         AuxFn::Snippet if row.nosize => Err(AuxErr::Corrupt),

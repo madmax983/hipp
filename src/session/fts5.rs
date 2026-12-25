@@ -69,7 +69,7 @@ pub(super) struct FtState {
 }
 
 impl FtState {
-    fn new(name: AVec<u8>, detail: Detail, sp: usize, epoch: u64) -> FtState {
+    pub(super) fn new(name: AVec<u8>, detail: Detail, sp: usize, epoch: u64) -> FtState {
         FtState {
             name,
             hash: Hash::new(detail),
@@ -149,6 +149,19 @@ pub(super) enum FtKind {
         select: Box<crate::query::SubPlan>,
         sets: Option<AVec<Target>>,
     },
+}
+
+/// What becomes of an `fts5_locale()` value in a table without
+/// `locale=1`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Loc {
+    /// A write: "fts5_locale() requires locale=1".
+    Write,
+    /// A read of external content: it stays a blob.
+    Read,
+    /// 'rebuild' and 'integrity-check' of external content: its text
+    /// counts.
+    Index,
 }
 
 /// Where an INSERT value or UPDATE assignment goes.
@@ -317,7 +330,7 @@ impl<S: Storage> Connection<S> {
         name: &[u8],
         tab: VTab,
     ) -> Result<Plan, S::Error> {
-        use crate::query::{ScopeGroup, has_agg, resolve_scoped};
+        use crate::query::{ScopeGroup, resolve_plain};
         let ncol = tab.visible();
         #[cfg(feature = "fts4")]
         let three = tab.fts3.is_some();
@@ -381,10 +394,7 @@ impl<S: Storage> Connection<S> {
                     }
                     let mut out = AVec::new();
                     for e in row.iter() {
-                        let r = resolve_scoped::<S::Error>(e, arena, &cur, &[], &mut planner)?;
-                        if has_agg(&r) {
-                            return Err(agg_unsupported(arena, e, &[], false));
-                        }
+                        let r = resolve_plain::<S::Error>(e, arena, &cur, &[], &mut planner)?;
                         out.push(r);
                     }
                     rr.push(out);
@@ -408,17 +418,7 @@ impl<S: Storage> Connection<S> {
                 };
                 let multi = rr.len() > 1 || sel.is_some();
                 if !returning.is_empty() {
-                    let mut cols = AVec::new();
-                    for c in tab.cols.iter() {
-                        cols.push((c.name.clone(), c.affinity()));
-                    }
-                    let mut src = crate::query::SourceDesc::new(copy_vec(name), cols, None, true);
-                    src.vt_visible = ncol;
-                    let mut srcs = AVec::new();
-                    srcs.push(src);
-                    let mut offs = AVec::new();
-                    offs.push(0);
-                    ret = self.plan_returning_in(arena, srcs, offs, returning)?;
+                    ret = self.plan_vtab_returning(arena, name, &tab, returning)?;
                 }
                 (
                     *conflict,
@@ -459,7 +459,7 @@ impl<S: Storage> Connection<S> {
                     extra.push(e.clone());
                 }
                 let multi = !from.is_empty() || !rowid_eq(arena, filter.as_ref(), three);
-                let sel = self.ft_change_select(
+                let sel = self.vt_change_select(
                     arena,
                     ast,
                     *alias,
@@ -477,7 +477,10 @@ impl<S: Storage> Connection<S> {
                 )
             }
             Ast::Delete {
-                filter, returning, ..
+                alias,
+                filter,
+                returning,
+                ..
             } => {
                 if !returning.is_empty() {
                     return Err(Error::Unsupported);
@@ -485,7 +488,8 @@ impl<S: Storage> Connection<S> {
                 let mut extra = AVec::new();
                 extra.push(rowid_expr(arena)?);
                 let multi = !rowid_eq(arena, filter.as_ref(), three);
-                let mut sel = self.ft_change_select(arena, ast, None, filter.clone(), extra, 1)?;
+                let mut sel =
+                    self.vt_change_select(arena, ast, *alias, filter.clone(), extra, 1)?;
                 // A DELETE reads only the rowid (the pin's xUpdate gets
                 // no old values).
                 if let Some(v) = sel
@@ -520,46 +524,6 @@ impl<S: Storage> Connection<S> {
             multi,
             returning: ret,
         })))))
-    }
-
-    /// (`own`: how many of `extra` are the table's own columns.)
-    fn ft_change_select(
-        &self,
-        arena: &Arena,
-        ast: &Ast,
-        alias: Option<crate::arena::ABytes>,
-        filter: Option<Expr>,
-        extra: AVec<Expr>,
-        own: usize,
-    ) -> Result<crate::query::SubPlan, S::Error> {
-        let (Ast::Update { table, .. } | Ast::Delete { table, .. }) = ast else {
-            return Err(Error::Unsupported);
-        };
-        let mut sel = crate::sql::parser::star_select(*table, alias, filter, extra, arena);
-        // UPDATE ... FROM (v0.16 review fix: refused): the table's own
-        // columns (`t.*`) and rowid, the FROM sources joined first (the
-        // pin's plan probes the table per joined row, so rows are
-        // written in the join's order).
-        if let Ast::Update { from, .. } = ast
-            && !from.is_empty()
-        {
-            let q = alias.unwrap_or(*table);
-            if let Some(it) = sel.items.as_mut_slice().first_mut() {
-                *it = SelectItem::TableStar(q);
-            }
-            for it in sel.items.as_mut_slice().iter_mut().skip(1).take(own) {
-                if let SelectItem::Expr(Expr::Column { table: t, .. }, ..) = it {
-                    *t = Some(q);
-                }
-            }
-            let mut srcs = from.clone();
-            for mut f in core::mem::take(&mut sel.from).into_iter() {
-                f.kind = crate::sql::JoinKind::Inner;
-                srcs.push(f);
-            }
-            sel.from = srcs;
-        }
-        self.plan_subquery(&sel, arena, &[])
     }
 
     /// The shadow tables of fts5 table `name`.
@@ -655,7 +619,9 @@ impl<S: Storage> Connection<S> {
         Ok(())
     }
 
-    /// Replace (or insert) row `k` of the rowid table at `root`.
+    /// Replace (or insert) row `k` of the rowid table at `root`. As
+    /// every write to a shadow table, a change of an internal statement
+    /// of the pin's (`Env::nested`).
     pub(super) async fn ft_put(
         &mut self,
         root: u32,
@@ -664,15 +630,25 @@ impl<S: Storage> Connection<S> {
     ) -> Result<(), S::Error> {
         let mut rec = AVec::new();
         encode_record(vals, &mut rec);
+        self.env.nested(1);
         btree::btree_replace(&mut self.pager, root, k, rec.as_slice()).await
     }
 
-    /// Apply an index operation's writes, in order.
+    /// Delete row `k` of the rowid table at `root`, if there.
+    pub(super) async fn ft_rm(&mut self, root: u32, k: i64) -> Result<(), S::Error> {
+        let hit = btree::btree_delete(&mut self.pager, root, k).await?;
+        self.env.nested(i64::from(hit));
+        Ok(())
+    }
+
+    /// Apply an index operation's writes, in order. Its last `%_data`
+    /// row is the last insert rowid, until a sync restores it.
     async fn ft_apply(&mut self, t: &Tab, log: &[FtOp]) -> Result<(), S::Error> {
         let orders = binary_orders(2);
         for op in log.iter() {
             match op {
                 FtOp::Put(id, b) => {
+                    self.env.last_rowid.set(*id);
                     self.ft_put(t.data, *id, &[Value::Null, Value::Blob(b.as_slice())])
                         .await?
                 }
@@ -686,10 +662,11 @@ impl<S: Storage> Connection<S> {
                         }
                     }
                     for id in gone.iter() {
-                        btree::btree_delete(&mut self.pager, t.data, *id).await?;
+                        self.ft_rm(t.data, *id).await?;
                     }
                 }
                 FtOp::IdxPut(seg, term, pg) => {
+                    self.env.nested(1);
                     let mut rec = AVec::new();
                     encode_record(
                         &[
@@ -735,6 +712,7 @@ impl<S: Storage> Connection<S> {
                         encode_record(vals.as_slice(), &mut rec);
                         gone.push(rec);
                     }
+                    self.env.nested(gone.len() as i64);
                     for rec in gone.iter() {
                         btree::index_delete_core(
                             &mut self.pager,
@@ -770,6 +748,7 @@ impl<S: Storage> Connection<S> {
                         encode_record(vals.as_slice(), &mut rec);
                         gone.push(rec);
                     }
+                    self.env.nested(gone.len() as i64);
                     for rec in gone.iter() {
                         btree::index_delete_core(
                             &mut self.pager,
@@ -891,6 +870,7 @@ impl<S: Storage> Connection<S> {
         }
         let mut rec = AVec::new();
         encode_record(&[Value::Text(k), v.as_value()], &mut rec);
+        self.env.nested(1);
         btree::index_insert_core(&mut self.pager, t.config, rec.as_slice(), orders.as_slice()).await
     }
 
@@ -963,6 +943,7 @@ impl<S: Storage> Connection<S> {
 
     /// `sqlite3Fts5StorageSync`: the totals, then the pending terms.
     async fn ft_sync(&mut self, t: &Tab, rt: &Runtime, st: &mut FtState) -> Result<(), S::Error> {
+        let last = self.env.last_rowid.get();
         if let Some(tot) = st.totals.take() {
             let b = encode_totals(&tot);
             self.ft_put(
@@ -972,7 +953,9 @@ impl<S: Storage> Connection<S> {
             )
             .await?;
         }
-        self.ft_flush_index(t, rt, st).await
+        self.ft_flush_index(t, rt, st).await?;
+        self.env.last_rowid.set(last);
+        Ok(())
     }
 
     /// The table and settings a state belongs to.
@@ -1143,6 +1126,12 @@ impl<S: Storage> Connection<S> {
     /// (And an fts3 / fts4 table's `automerge` setting is read again.)
     #[cfg(any(feature = "fts5_delete", feature = "fts4"))]
     pub(super) fn fts5_schema_reset(&mut self) {
+        #[cfg(feature = "vtab_db")]
+        {
+            self.fts_reset = true;
+        }
+        // (The table's object goes, and `nPendingRow` with it.)
+        self.fts_rows.clear();
         #[cfg(feature = "fts5_delete")]
         self.fts_sd.clear();
         #[cfg(feature = "fts4")]
@@ -1352,9 +1341,19 @@ impl<S: Storage> Statement<'_, S> {
         s.clear();
         if cfg.has_content() {
             let mut cols = copy_vec(b"id INTEGER PRIMARY KEY");
-            for i in 0..cfg.cols.len() {
-                cols.extend_from_slice(b", c");
-                crate::record::render_int(i as i64, &mut cols);
+            for (sfx, on) in [(b'c', true), (b'l', cfg.locale())] {
+                for i in 0..cfg.cols.len() {
+                    if on
+                        && (if sfx == b'c' {
+                            cfg.stores(i)
+                        } else {
+                            !cfg.unindexed(i)
+                        })
+                    {
+                        cols.extend_from_slice(&[b',', b' ', sfx]);
+                        crate::record::render_int(i as i64, &mut cols);
+                    }
+                }
             }
             self.ft_shadow(name, b"_content", cols.as_slice(), false)
                 .await?;
@@ -1373,6 +1372,9 @@ impl<S: Storage> Statement<'_, S> {
         let orders = binary_orders(1);
         let mut rec = AVec::new();
         encode_record(&[Value::Text(b"version"), Value::Integer(4)], &mut rec);
+        self.conn.env.nested(1);
+        // The structure record was the last rowid row written.
+        self.conn.env.last_rowid.set(crate::fts5::STRUCTURE_ROWID);
         btree::index_insert_core(
             &mut self.conn.pager,
             config,
@@ -1399,7 +1401,9 @@ impl<S: Storage> Statement<'_, S> {
             if cfg.columnsize {
                 v.push(b"_docsize");
             }
-            if cfg.has_content() {
+            // (The pin leaves a contentless table's `%_content`, of its
+            // UNINDEXED columns, behind.)
+            if cfg.content == Content::Normal {
                 v.push(b"_content");
             }
         }
@@ -1589,37 +1593,169 @@ impl<S: Storage> Statement<'_, S> {
     /// Row `r`'s column values (`FTS5_STMT_LOOKUP`), `None` when it
     /// has none.
     async fn ft_lookup(&mut self, t: &Tab, r: i64) -> Result<Option<AVec<OwnedValue>>, S::Error> {
-        let ncol = t.cfg.cols.len();
         match t.cfg.content {
-            Content::Normal => {
-                let root = t.content.ok_or(corrupt())?;
-                let Some(p) = btree::seek_rowid(&mut self.conn.pager, root, r).await? else {
-                    return Ok(None);
-                };
-                let vals = crate::record::decode_record::<S::Error>(p.as_slice(), ncol + 1)?;
-                let mut out = AVec::new();
-                for i in 0..ncol {
-                    out.push(
-                        vals.as_slice()
-                            .get(i + 1)
-                            .map_or(OwnedValue::Null, |v| OwnedValue::from_value(*v)),
-                    );
-                }
-                Ok(Some(out))
-            }
             Content::External => {
                 let q = Self::ext_sql(t, Some(r));
                 let rows = self.ft_sql(q.as_slice()).await?;
-                Ok(rows.as_slice().first().map(|row| {
-                    let mut out = AVec::new();
-                    for v in row.iter().skip(1) {
-                        out.push(v.clone());
-                    }
-                    out
-                }))
+                rows.as_slice()
+                    .first()
+                    .map(|row| self.ft_ext_row(&t.cfg, row, Loc::Read).map(|r| r.1))
+                    .transpose()
             }
             Content::None => Ok(None),
+            _ => {
+                let root = t.content.ok_or(corrupt())?;
+                match btree::seek_rowid(&mut self.conn.pager, root, r).await? {
+                    Some(p) => Self::ft_row(&t.cfg, p.as_slice()).map(Some),
+                    None => Ok(None),
+                }
+            }
         }
+    }
+
+    /// A `%_content` row's column values (NULL for one the table does
+    /// not keep), and a `locale=1` table's locales after them
+    /// (`zContentExprlist`).
+    fn ft_row(cfg: &Config, p: &[u8]) -> Result<AVec<OwnedValue>, S::Error> {
+        let ncol = cfg.cols.len();
+        let vals = crate::record::decode_record::<S::Error>(p, 2 * ncol + 1)?;
+        let mut f = vals.iter().skip(1);
+        let mut out = AVec::new();
+        for i in 0..ncol * (1 + usize::from(cfg.locale())) {
+            let kept = if i < ncol {
+                cfg.stores(i)
+            } else {
+                !cfg.unindexed(i - ncol) && !cfg.keeps_unindexed()
+            };
+            let v = if kept { f.next() } else { None };
+            out.push(v.map_or(OwnedValue::Null, |v| OwnedValue::from_value(*v)));
+        }
+        Ok(out)
+    }
+
+    /// Every `%_content` row (at most `need` of those `inside` takes).
+    async fn ft_rows(
+        &mut self,
+        t: &Tab,
+        inside: &dyn Fn(i64) -> bool,
+        need: Option<usize>,
+    ) -> Result<AVec<(i64, AVec<OwnedValue>)>, S::Error> {
+        let mut out = AVec::new();
+        let mut cur = ScanCursor::new(t.content.ok_or(corrupt())?);
+        let mut buf = AVec::new();
+        while let Some(id) = cur.next_row_into(&mut self.conn.pager, &mut buf).await? {
+            if inside(id) {
+                out.push((id, Self::ft_row(&t.cfg, buf.as_slice())?));
+                if need.is_some_and(|n| out.len() >= n) {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// An external content row (`ext_sql`): its rowid, and its values as
+    /// [`Self::ft_row`] gives them.
+    fn ft_ext_row(
+        &self,
+        cfg: &Config,
+        row: &AVec<OwnedValue>,
+        how: Loc,
+    ) -> Result<(i64, AVec<OwnedValue>), S::Error> {
+        let id = row.as_slice().first().map_or(0, crate::func::int64_value);
+        let mut vals = row.iter().skip(1).cloned().collect();
+        self.ft_locales(cfg, &mut vals, how)?;
+        Ok((id, vals))
+    }
+
+    /// Every external content row.
+    async fn ft_ext_rows(
+        &mut self,
+        t: &Tab,
+        how: Loc,
+    ) -> Result<AVec<(i64, AVec<OwnedValue>)>, S::Error> {
+        let q = Self::ext_sql(t, None);
+        let rows = self.ft_sql(q.as_slice()).await?;
+        let mut out = AVec::new();
+        for r in rows.iter() {
+            out.push(self.ft_ext_row(&t.cfg, r, how)?);
+        }
+        Ok(out)
+    }
+
+    /// The `fts5_locale()` values among a row's `vals` become their
+    /// text; a `locale=1` table's row gets each column's locale (or
+    /// NULL) after its values.
+    #[cfg(feature = "fts5_options")]
+    fn ft_locales(
+        &self,
+        cfg: &Config,
+        vals: &mut AVec<OwnedValue>,
+        how: Loc,
+    ) -> Result<(), S::Error> {
+        if !cfg.locale && how == Loc::Read {
+            return Ok(());
+        }
+        let mut locs: AVec<OwnedValue> = AVec::new();
+        for v in vals.as_mut_slice().iter_mut().take(cfg.cols.len()) {
+            let mut loc = OwnedValue::Null;
+            if let Some(p) = crate::fts5::config::locale_parts(&self.conn.env.locale_hdr, v) {
+                // "fts5_locale() requires locale=1".
+                if !cfg.locale && how == Loc::Write {
+                    return Err(ft_err(SchemaKind::DatatypeMismatch));
+                }
+                let (text, l) = p.ok_or_else(|| ft_err(SchemaKind::DatatypeMismatch))?;
+                *v = OwnedValue::Text(text);
+                loc = OwnedValue::Text(l);
+            }
+            locs.push(loc);
+        }
+        if cfg.locale {
+            for l in locs.into_iter() {
+                vals.push(l);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(feature = "fts5_options"))]
+    #[allow(clippy::unnecessary_wraps, clippy::unused_self)]
+    fn ft_locales(&self, _: &Config, _: &mut AVec<OwnedValue>, _: Loc) -> Result<(), S::Error> {
+        Ok(())
+    }
+
+    /// A MATCH argument's text (`fts5ExtractExprText`).
+    fn ft_query(&self, v: &OwnedValue) -> Result<AVec<u8>, S::Error> {
+        #[cfg(feature = "fts5_options")]
+        if let Some(p) = crate::fts5::config::locale_parts(&self.conn.env.locale_hdr, v) {
+            let (t, _) = p.ok_or_else(|| ft_err(SchemaKind::DatatypeMismatch))?;
+            return Ok(t.iter().copied().take_while(|c| *c != 0).collect());
+        }
+        Ok(crate::fts5::aux::text_of(v).unwrap_or_default())
+    }
+
+    /// A row's `%_content` record ([`Self::ft_row`]'s inverse).
+    fn ft_content_rec(cfg: &Config, vals: &[OwnedValue]) -> Result<AVec<u8>, S::Error> {
+        let ncol = cfg.cols.len();
+        let mut v = AVec::new();
+        v.push(Value::Null);
+        for (i, x) in vals.iter().enumerate() {
+            if i < ncol {
+                if cfg.stores(i) {
+                    v.push(x.as_value());
+                }
+            } else if !cfg.unindexed(i - ncol) {
+                // The pin's INSERT leaves out the locale columns its
+                // CREATE made here: "database disk image is malformed".
+                if cfg.keeps_unindexed() {
+                    return Err(corrupt());
+                }
+                v.push(x.as_value());
+            }
+        }
+        let mut rec = AVec::new();
+        encode_record(v.as_slice(), &mut rec);
+        Ok(rec)
     }
 
     // -----------------------------------------------------------
@@ -1701,6 +1837,7 @@ impl<S: Storage> Statement<'_, S> {
             tot.0 = tot.0.wrapping_add(1);
         }
         if let Some(ds) = t.docsize {
+            self.conn.env.last_rowid.set(rowid);
             let mut blob = AVec::new();
             for s in sizes.iter() {
                 crate::fts5::pv(&mut blob, *s as u64);
@@ -1765,7 +1902,11 @@ impl<S: Storage> Statement<'_, S> {
         self.ft_begin(t, rt, st, true, rowid).await?;
         #[cfg(feature = "fts5_delete")]
         if t.cfg.contentless_delete {
-            return self.ft_contentless_delete(t, rt, st, rowid).await;
+            self.ft_contentless_delete(t, rt, st, rowid).await?;
+            if let Some(c) = t.content {
+                self.conn.ft_rm(c, rowid).await?;
+            }
+            return Ok(());
         }
         let old = match vals {
             Some(v) => Some(v.iter().cloned().collect::<AVec<_>>()),
@@ -1787,10 +1928,10 @@ impl<S: Storage> Statement<'_, S> {
             }
         }
         if let Some(ds) = t.docsize {
-            btree::btree_delete(&mut self.conn.pager, ds, rowid).await?;
+            self.conn.ft_rm(ds, rowid).await?;
         }
         if let Some(c) = t.content {
-            btree::btree_delete(&mut self.conn.pager, c, rowid).await?;
+            self.conn.ft_rm(c, rowid).await?;
         }
         Ok(())
     }
@@ -1881,7 +2022,7 @@ impl<S: Storage> Statement<'_, S> {
                 st.pstruct = Some(s.encode());
             }
         }
-        btree::btree_delete(&mut self.conn.pager, ds, rowid).await?;
+        self.conn.ft_rm(ds, rowid).await?;
         Ok(())
     }
 
@@ -1907,14 +2048,10 @@ impl<S: Storage> Statement<'_, S> {
                     "constraint failed"
                 ));
             }
-            let mut v = AVec::new();
-            v.push(Value::Null);
-            for x in vals.iter() {
-                v.push(x.as_value());
-            }
-            let mut rec = AVec::new();
-            encode_record(v.as_slice(), &mut rec);
+            let rec = Self::ft_content_rec(&t.cfg, vals)?;
+            self.conn.env.nested(1);
             btree::btree_insert(&mut self.conn.pager, c, r, rec.as_slice()).await?;
+            self.conn.env.last_rowid.set(r);
             return Ok(r);
         }
         match rowid {
@@ -1927,6 +2064,7 @@ impl<S: Storage> Statement<'_, S> {
                 let r = btree::new_rowid(&mut self.conn.pager, ds).await?;
                 let mut rec = AVec::new();
                 encode_record(&[Value::Null, Value::Null], &mut rec);
+                self.conn.env.nested(1);
                 btree::btree_insert(&mut self.conn.pager, ds, r, rec.as_slice()).await?;
                 Ok(r)
             }
@@ -2001,25 +2139,15 @@ impl<S: Storage> Statement<'_, S> {
         }
         let cfg = tab.fts.as_deref().ok_or(corrupt())?.clone();
         let ncol = cfg.cols.len();
-        // An UPDATE's indexed columns: how many it sets and leaves.
+        // The columns an UPDATE sets.
         #[cfg(feature = "fts5_delete")]
-        let upd = match &kind {
+        let set: AVec<bool> = match &kind {
             FtKind::Change {
                 sets: Some(sets), ..
-            } => {
-                let mut u = (0usize, 0usize);
-                for (c, un) in cfg.unindexed.iter().enumerate() {
-                    if !*un {
-                        if sets.iter().any(|t| *t == Target::Col(c)) {
-                            u.0 += 1;
-                        } else {
-                            u.1 += 1;
-                        }
-                    }
-                }
-                u
-            }
-            _ => (0, 0),
+            } => (0..ncol)
+                .map(|c| sets.iter().any(|t| *t == Target::Col(c)))
+                .collect(),
+            _ => AVec::new(),
         };
         let work = self.ft_work(kind, ncol, ncol).await?;
         let t = self.conn.ft_tab(name.as_slice(), &cfg)?;
@@ -2047,7 +2175,7 @@ impl<S: Storage> Statement<'_, S> {
                 user_sp,
                 ret.as_slice(),
                 #[cfg(feature = "fts5_delete")]
-                upd,
+                set.as_slice(),
             )
             .await;
         match r {
@@ -2080,7 +2208,22 @@ impl<S: Storage> Statement<'_, S> {
                             kind: SchemaKind::UniqueViolation,
                         }
                     );
-                if kept {
+                // An unknown setting's name is found after the pending
+                // terms went to disk, which the pin does not undo: such
+                // a statement has no savepoint of its own.
+                let flushed = explicit
+                    && !multi
+                    && !in_prog
+                    && matches!(
+                        e,
+                        Error::Schema {
+                            kind: SchemaKind::Fts5Command,
+                        }
+                    );
+                if flushed {
+                    self.keep_stmt();
+                }
+                if kept || flushed {
                     self.conn.fts.push(st);
                 } else if let Some(s) = snapshot {
                     self.conn.fts.push(s);
@@ -2088,6 +2231,35 @@ impl<S: Storage> Statement<'_, S> {
                 Err(e)
             }
         }
+    }
+
+    /// A new row's RETURNING values: their subqueries search the table
+    /// with the terms this statement has added so far (`st`, which the
+    /// connection holds meanwhile).
+    pub(super) async fn ft_returning(
+        &mut self,
+        st: &mut FtState,
+        ret: &[RExpr],
+        rd: &RowData,
+    ) -> Result<AVec<OwnedValue>, S::Error> {
+        let mut subs = AVec::new();
+        for e in ret {
+            crate::query::collect_subs(e, &mut subs);
+        }
+        let lent = !subs.is_empty();
+        let name = st.name.clone();
+        if lent {
+            let blank = FtState::new(AVec::new(), Detail::Full, st.sp, st.epoch);
+            self.conn.fts.push(core::mem::replace(st, blank));
+        }
+        let v = Box::pin(self.eval_returning(ret, rd)).await;
+        if lent {
+            let at = self.conn.fts.iter().position(|s| s.name == name);
+            *st = at
+                .and_then(|i| self.conn.fts.remove_at(i))
+                .ok_or(corrupt())?;
+        }
+        v
     }
 
     /// The rows of a write of a table of `ncol` columns (`all`: with
@@ -2210,7 +2382,7 @@ impl<S: Storage> Statement<'_, S> {
         stmt_level: bool,
         user_sp: usize,
         ret: &[RExpr],
-        #[cfg(feature = "fts5_delete")] upd: (usize, usize),
+        #[cfg(feature = "fts5_delete")] set: &[bool],
     ) -> Result<(), S::Error> {
         let mut rt = rt.clone();
         if stmt_level {
@@ -2219,14 +2391,17 @@ impl<S: Storage> Statement<'_, S> {
             st.sp = user_sp + 1;
         }
         let cfg = t.cfg.clone();
-        let normal = cfg.has_content();
-        let contentless = cfg.content == Content::None;
+        let normal = cfg.content == Content::Normal;
+        let contentless = cfg.contentless();
         let econflict = if normal || cfg.contentless_delete {
             conflict
         } else {
             ConflictAction::Abort
         };
-        for (old, new) in work.into_iter() {
+        // (SQLITE_VTAB_CONSTRAINT_SUPPORT is a normal table's alone: a
+        // contentless one's `%_content` conflict fails under OR IGNORE.)
+        let ignore = normal && econflict == ConflictAction::Ignore;
+        for (old, mut new) in work.into_iter() {
             if old.is_none()
                 && !ret.is_empty()
                 && let Some((rid, vals, _, _)) = &new
@@ -2240,9 +2415,33 @@ impl<S: Storage> Statement<'_, S> {
                     _ => -1,
                 };
                 rd.rowids.push(Some(r));
-                let v = self.eval_returning(ret, &rd).await?;
+                let v = self.ft_returning(st, ret, &rd).await?;
                 self.ret_rows.push(v);
                 self.ret_rowids.push(Some(r));
+            }
+            if let Some((_, vals, cmd, _)) = &mut new {
+                let how = match cmd {
+                    OwnedValue::Null => Loc::Write,
+                    _ => Loc::Read,
+                };
+                self.ft_locales(&cfg, vals, how)?;
+                // A column an UPDATE leaves alone keeps its locale.
+                #[cfg(feature = "fts5_options")]
+                if let Some(o) = old
+                    && cfg.locale
+                    && normal
+                    && let Some(was) = self.ft_lookup(t, o).await?
+                {
+                    let ncol = cfg.cols.len();
+                    let kept = set.iter().map(|s| !*s);
+                    for ((v, w), keep) in
+                        vals.as_mut_slice().iter_mut().zip(was).skip(ncol).zip(kept)
+                    {
+                        if keep {
+                            *v = w;
+                        }
+                    }
+                }
             }
             match (old, new) {
                 (None, Some((rid, vals, cmd, rank))) if !matches!(cmd, OwnedValue::Null) => {
@@ -2257,8 +2456,8 @@ impl<S: Storage> Statement<'_, S> {
                         }
                     } else {
                         self.ft_special(t, &mut rt, st, z.as_slice(), &rank).await?;
-                        self.conn.env.last_rowid.set(0);
                     }
+                    self.conn.env.last_rowid.set(0);
                     self.conn.env.note_change();
                 }
                 (Some(o), None) => {
@@ -2279,7 +2478,7 @@ impl<S: Storage> Statement<'_, S> {
                         Ok(r) => r,
                         Err(Error::Schema {
                             kind: SchemaKind::UniqueViolation,
-                        }) if econflict == ConflictAction::Ignore => continue,
+                        }) if ignore => continue,
                         Err(e) => return Err(e),
                     };
                     self.ft_index_insert(t, &rt, st, r, vals.as_slice()).await?;
@@ -2293,7 +2492,8 @@ impl<S: Storage> Statement<'_, S> {
                     #[cfg(feature = "fts5_delete")]
                     if contentless {
                         // fts5ContentlessUpdate: an UPDATE of UNINDEXED
-                        // columns alone is a no-op; otherwise every
+                        // columns alone writes only the content kept of
+                        // them, if any; otherwise every
                         // indexed column must be set, on a
                         // contentless_delete table only.
                         // The pin compares the rowids as
@@ -2301,13 +2501,26 @@ impl<S: Storage> Statement<'_, S> {
                         // `'1'` counted as a move); a new rowid that is
                         // not an integer is checked after these rules
                         // (the no-op's mismatch, or the one below).
-                        let (seen, unset) = upd;
+                        let indexed = |on| {
+                            set.iter()
+                                .zip(cfg.unindexed.iter())
+                                .any(|(s, u)| !*u && *s == on)
+                        };
                         let moved = crate::query::int_value(&rid) != o;
-                        if seen == 0 && !moved {
+                        if !indexed(true) && !moved {
                             // (NULL reads as rowid 0 but is no integer:
                             // the no-op's "datatype mismatch".)
                             if !matches!(Self::ft_rowid_value(&rid)?, OwnedValue::Integer(_)) {
                                 return Err(ft_err(SchemaKind::DatatypeMismatch));
+                            }
+                            if let Some(c) = t.content
+                                && self.ft_lookup(t, o).await?.is_some()
+                            {
+                                let rec = Self::ft_content_rec(&cfg, vals.as_slice())?;
+                                self.conn.ft_rm(c, o).await?;
+                                btree::btree_insert(&mut self.conn.pager, c, o, rec.as_slice())
+                                    .await?;
+                                self.conn.env.last_rowid.set(o);
                             }
                             self.conn.env.note_change();
                             continue;
@@ -2315,7 +2528,7 @@ impl<S: Storage> Statement<'_, S> {
                         if !cfg.contentless_delete {
                             return Err(self.contentless("UPDATE", t));
                         }
-                        if unset > 0 {
+                        if indexed(false) {
                             return Err(ft_err(SchemaKind::Fts5ContentlessSubset));
                         }
                     }
@@ -2342,7 +2555,7 @@ impl<S: Storage> Statement<'_, S> {
                                 Ok(r) => r,
                                 Err(Error::Schema {
                                     kind: SchemaKind::UniqueViolation,
-                                }) if econflict == ConflictAction::Ignore => continue,
+                                }) if ignore => continue,
                                 Err(e) => return Err(e),
                             };
                             self.ft_delete_moved(t, &rt, st, o).await?;
@@ -2355,7 +2568,6 @@ impl<S: Storage> Statement<'_, S> {
                             .await?;
                         self.ft_index_insert(t, &rt, st, r, vals.as_slice()).await?;
                     }
-                    self.conn.env.last_rowid.set(n);
                     self.conn.env.note_change();
                 }
                 (None, None) => {}
@@ -2399,48 +2611,19 @@ impl<S: Storage> Statement<'_, S> {
         let detail = t.cfg.detail;
         let cookie = |s: &Store| s.structure().map(|x| x.cookie).unwrap_or(0);
         if eq_ci(cmd, b"delete-all") {
-            if t.cfg.has_content() {
+            if t.cfg.content == Content::Normal {
                 return Err(ft_err(SchemaKind::Fts5Command));
             }
             self.ft_delete_all(t, st).await?;
         } else if eq_ci(cmd, b"rebuild") {
-            if t.cfg.content == Content::None {
+            if t.cfg.contentless() {
                 return Err(ft_err(SchemaKind::Fts5Command));
             }
             self.ft_delete_all(t, st).await?;
             self.conn.ft_totals(t, st).await?;
-            let rows: AVec<(i64, AVec<OwnedValue>)> = match t.cfg.content {
-                Content::External => {
-                    let q = Self::ext_sql(t, None);
-                    let rows = self.ft_sql(q.as_slice()).await?;
-                    rows.iter()
-                        .map(|r| {
-                            let id = r.as_slice().first().map_or(0, crate::func::int64_value);
-                            (id, r.iter().skip(1).cloned().collect())
-                        })
-                        .collect()
-                }
-                _ => {
-                    let mut out = AVec::new();
-                    let root = t.content.ok_or(corrupt())?;
-                    let mut cur = ScanCursor::new(root);
-                    let mut buf = AVec::new();
-                    let ncol = t.cfg.cols.len();
-                    while let Some(id) = cur.next_row_into(&mut self.conn.pager, &mut buf).await? {
-                        let vals =
-                            crate::record::decode_record::<S::Error>(buf.as_slice(), ncol + 1)?;
-                        let mut row = AVec::new();
-                        for i in 0..ncol {
-                            row.push(
-                                vals.as_slice()
-                                    .get(i + 1)
-                                    .map_or(OwnedValue::Null, |v| OwnedValue::from_value(*v)),
-                            );
-                        }
-                        out.push((id, row));
-                    }
-                    out
-                }
+            let rows = match t.cfg.content {
+                Content::External => self.ft_ext_rows(t, Loc::Index).await?,
+                _ => self.ft_rows(t, &|_| true, None).await?,
             };
             for (id, vals) in rows.iter() {
                 self.ft_begin(t, rt, st, false, *id).await?;
@@ -2507,14 +2690,12 @@ impl<S: Storage> Statement<'_, S> {
             let store = self.conn.ft_store(t).await?;
             let mut s = store.structure().map_err(|_| corrupt())?;
             s.cookie = cookie(&store).wrapping_add(1);
-            let b = s.encode();
-            self.conn
-                .ft_put(
-                    t.data,
-                    crate::fts5::STRUCTURE_ROWID,
-                    &[Value::Null, Value::Blob(b.as_slice())],
-                )
-                .await?;
+            // (Through a blob handle: no change is counted.)
+            let mut rec = AVec::new();
+            encode_record(&[Value::Null, Value::Blob(s.encode().as_slice())], &mut rec);
+            let (p, id) = (&mut self.conn.pager, crate::fts5::STRUCTURE_ROWID);
+            btree::btree_delete(p, t.data, id).await?;
+            btree::btree_insert(p, t.data, id, rec.as_slice()).await?;
             #[cfg(feature = "fts5_delete")]
             self.conn.ft_hold(t, None, Some(probe.secure_delete));
             *rt = probe;
@@ -2529,7 +2710,8 @@ impl<S: Storage> Statement<'_, S> {
             let store = self.conn.ft_store(t).await?;
             store.structure().map(|s| s.cookie).unwrap_or(0)
         };
-        for root in [Some(t.data), t.docsize].into_iter().flatten() {
+        let kept = t.content.filter(|_| t.cfg.keeps_unindexed());
+        for root in [Some(t.data), t.docsize, kept].into_iter().flatten() {
             let mut gone = AVec::new();
             let mut cur = ScanCursor::new(root);
             let mut buf = AVec::new();
@@ -2537,7 +2719,7 @@ impl<S: Storage> Statement<'_, S> {
                 gone.push(id);
             }
             for id in gone.iter() {
-                btree::btree_delete(&mut self.conn.pager, root, *id).await?;
+                self.conn.ft_rm(root, *id).await?;
             }
             if root == t.data {
                 // DELETE FROM %_idx.
@@ -2550,6 +2732,7 @@ impl<S: Storage> Statement<'_, S> {
                     encode_record(vals.as_slice(), &mut rec);
                     recs.push(rec);
                 }
+                self.conn.env.nested(recs.len() as i64);
                 for r in recs.iter() {
                     btree::index_delete_core(
                         &mut self.conn.pager,
@@ -2570,6 +2753,44 @@ impl<S: Storage> Statement<'_, S> {
             .await
     }
 
+    /// The rows of the table at `root`.
+    async fn ft_count(&mut self, root: u32) -> Result<i64, S::Error> {
+        let (mut cur, mut buf, mut n) = (ScanCursor::new(root), AVec::new(), 0);
+        while cur
+            .next_row_into(&mut self.conn.pager, &mut buf)
+            .await?
+            .is_some()
+        {
+            n += 1;
+        }
+        Ok(n)
+    }
+
+    /// fts5's xIntegrity (`PRAGMA integrity_check`): whether table
+    /// `name`'s index, pending terms included, is sound.
+    pub(super) async fn fts5_intact(
+        &mut self,
+        name: &[u8],
+        cfg: &Config,
+    ) -> Result<bool, S::Error> {
+        let t = self.conn.ft_tab(name, cfg)?;
+        let mut st = match self.conn.ft_pending(name) {
+            Some(s) => s.clone(),
+            None => FtState::new(copy_vec(name), cfg.detail, 0, 0),
+        };
+        match self.ft_integrity(&t, &mut st, false).await {
+            Ok(()) => Ok(true),
+            Err(
+                Error::CorruptPage { .. }
+                | Error::CorruptRecord
+                | Error::Schema {
+                    kind: SchemaKind::VtabCorrupt,
+                },
+            ) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     /// `integrity-check`: the index decodes, its doclists match the
     /// content's tokens, and the totals and docsize rows agree.
     async fn ft_integrity(&mut self, t: &Tab, st: &mut FtState, arg: bool) -> Result<(), S::Error> {
@@ -2580,42 +2801,14 @@ impl<S: Storage> Statement<'_, S> {
         let detail = t.cfg.detail;
         let reader =
             crate::fts5::Reader::new(&store, Some(&st.hash), detail).map_err(|_| corrupt())?;
-        if t.cfg.content == Content::None || (t.cfg.content == Content::External && !arg) {
+        if t.cfg.contentless() || (t.cfg.content == Content::External && !arg) {
             return Ok(());
         }
         // The expected index: every row's tokens.
         let mut tmp = FtState::new(AVec::new(), detail, 0, 0);
-        let rows: AVec<(i64, AVec<OwnedValue>)> = match t.cfg.content {
-            Content::External => {
-                let q = Self::ext_sql(t, None);
-                let rows = self.ft_sql(q.as_slice()).await?;
-                rows.iter()
-                    .map(|r| {
-                        let id = r.as_slice().first().map_or(0, crate::func::int64_value);
-                        (id, r.iter().skip(1).cloned().collect())
-                    })
-                    .collect()
-            }
-            _ => {
-                let mut out = AVec::new();
-                let root = t.content.ok_or(corrupt())?;
-                let mut cur = ScanCursor::new(root);
-                let mut buf = AVec::new();
-                let ncol = t.cfg.cols.len();
-                while let Some(id) = cur.next_row_into(&mut self.conn.pager, &mut buf).await? {
-                    let vals = crate::record::decode_record::<S::Error>(buf.as_slice(), ncol + 1)?;
-                    let mut row = AVec::new();
-                    for i in 0..ncol {
-                        row.push(
-                            vals.as_slice()
-                                .get(i + 1)
-                                .map_or(OwnedValue::Null, |v| OwnedValue::from_value(*v)),
-                        );
-                    }
-                    out.push((id, row));
-                }
-                out
-            }
+        let rows = match t.cfg.content {
+            Content::External => self.ft_ext_rows(t, Loc::Index).await?,
+            _ => self.ft_rows(t, &|_| true, None).await?,
         };
         let mut sorted = rows;
         crate::arena::sort_by(sorted.as_mut_slice(), &mut |a, b| a.0.cmp(&b.0));
@@ -2657,8 +2850,13 @@ impl<S: Storage> Statement<'_, S> {
             }
         }
         self.conn.ft_totals(t, st).await?;
+        // (`%_docsize` has no row but the content's.)
+        let sizes = match t.docsize {
+            Some(ds) => self.ft_count(ds).await?,
+            None => sorted.len() as i64,
+        };
         if let Some(tot) = &st.totals
-            && (tot.0 != sorted.len() as i64 || tot.1 != ntot)
+            && (tot.0 != sorted.len() as i64 || tot.0 != sizes || tot.1 != ntot)
         {
             return Err(corrupt());
         }
@@ -2702,6 +2900,15 @@ impl<S: Storage> Statement<'_, S> {
             one.ors.clear();
             one.idx_num = *num;
             one.idx_str = st.clone();
+            #[cfg(feature = "vtab_db")]
+            if vt.db != 0 {
+                let (rows, e) = self.vt_away(&one, argv.as_slice(), None).await?;
+                if let Some(e) = e {
+                    return Err(e);
+                }
+                or_rows(rows, eq, argv.as_slice(), &mut seen, &mut out);
+                continue;
+            }
             #[cfg(feature = "fts4")]
             let rows = if vt.tab.fts3.is_some() {
                 let (rows, e) = self.ft3_filter(&one, argv.as_slice(), None).await?;
@@ -2714,22 +2921,7 @@ impl<S: Storage> Statement<'_, S> {
             };
             #[cfg(not(feature = "fts4"))]
             let rows = self.fts5_rows(&one, argv.as_slice(), None).await?;
-            for (r, id) in rows {
-                let Some(i) = id else {
-                    continue;
-                };
-                if eq.iter().any(|(j, op)| {
-                    argv.as_slice()
-                        .get(*j)
-                        .is_none_or(|v| !rowid_cmp(i, v, *op))
-                }) {
-                    continue;
-                }
-                if let Err(p) = seen.as_slice().binary_search(&i) {
-                    seen.insert_at(p, i);
-                    out.push((r, id));
-                }
-            }
+            or_rows(rows, eq, argv.as_slice(), &mut seen, &mut out);
         }
         Ok(out)
     }
@@ -2763,7 +2955,7 @@ impl<S: Storage> Statement<'_, S> {
                         col = col * 10 + usize::from(d - b'0');
                         i += 1;
                     }
-                    let q = crate::fts5::aux::text_of(&v).unwrap_or_default();
+                    let q = self.ft_query(&v)?;
                     if q.as_slice().first() == Some(&b'*') {
                         #[cfg(feature = "error_text")]
                         {
@@ -2840,51 +3032,8 @@ impl<S: Storage> Statement<'_, S> {
             // A scan or rowid lookup of the content.
             let mut rows: AVec<(i64, AVec<OwnedValue>)> = AVec::new();
             match cfg.content {
-                Content::Normal => {
-                    let root = t.content.ok_or(corrupt())?;
-                    if let (Some(l), Some(h)) = (lo, hi)
-                        && l == h
-                    {
-                        if let Some(v) = self.ft_lookup(&t, l).await? {
-                            rows.push((l, v));
-                        }
-                    } else {
-                        let mut cur = ScanCursor::new(root);
-                        let mut buf = AVec::new();
-                        while let Some(id) =
-                            cur.next_row_into(&mut self.conn.pager, &mut buf).await?
-                        {
-                            if !inside(id) {
-                                continue;
-                            }
-                            let vals =
-                                crate::record::decode_record::<S::Error>(buf.as_slice(), ncol + 1)?;
-                            let mut row = AVec::new();
-                            for i in 0..ncol {
-                                row.push(
-                                    vals.as_slice()
-                                        .get(i + 1)
-                                        .map_or(OwnedValue::Null, |v| OwnedValue::from_value(*v)),
-                                );
-                            }
-                            rows.push((id, row));
-                            if need.is_some_and(|n| rows.len() >= n) {
-                                break;
-                            }
-                        }
-                    }
-                }
                 Content::External => {
-                    let q = Self::ext_sql(&t, None);
-                    let mut all: AVec<(i64, AVec<OwnedValue>)> = self
-                        .ft_sql(q.as_slice())
-                        .await?
-                        .iter()
-                        .map(|r| {
-                            let id = r.as_slice().first().map_or(0, crate::func::int64_value);
-                            (id, r.iter().skip(1).cloned().collect())
-                        })
-                        .collect();
+                    let mut all = self.ft_ext_rows(&t, Loc::Read).await?;
                     crate::arena::sort_by(all.as_mut_slice(), &mut |a, b| a.0.cmp(&b.0));
                     for r in all.into_iter() {
                         if inside(r.0) {
@@ -2904,6 +3053,14 @@ impl<S: Storage> Statement<'_, S> {
                         }
                     }
                 }
+                _ => match (lo, hi) {
+                    (Some(l), Some(h)) if l == h => {
+                        if let Some(v) = self.ft_lookup(&t, l).await? {
+                            rows.push((l, v));
+                        }
+                    }
+                    _ => rows = self.ft_rows(&t, &inside, need).await?,
+                },
             }
             let tab = Rc::new(AuxTab {
                 cfg: cfg.clone(),
@@ -2913,12 +3070,12 @@ impl<S: Storage> Statement<'_, S> {
                 nhit: AVec::new(),
                 nrow: 0,
                 ntok: 0,
-                contentless: cfg.content == Content::None,
+                contentless: cfg.contentless(),
                 expr: None,
                 sorted: false,
             });
             for (n, (id, vals)) in rows.into_iter().enumerate() {
-                let mut row = vals.clone();
+                let mut row: AVec<OwnedValue> = vals.iter().take(ncol).cloned().collect();
                 row.push(OwnedValue::Integer((base + n) as i64));
                 row.push(OwnedValue::Null);
                 if let Ok(mut r) = self.conn.env.fts_rows.try_borrow_mut() {
@@ -3014,7 +3171,7 @@ impl<S: Storage> Statement<'_, S> {
             nhit,
             nrow: totals.0,
             ntok: totals.1.iter().sum(),
-            contentless: cfg.content == Content::None,
+            contentless: cfg.contentless(),
             expr: (detail != Detail::Full && sorted).then(|| e.clone()),
             sorted: false,
         });
@@ -3049,7 +3206,7 @@ impl<S: Storage> Statement<'_, S> {
                 // pin's lookup fails (corrupt for a normal table; for
                 // an external one when the statement reads a content
                 // column or an auxiliary function its text).
-                None if cfg.content == Content::Normal || vt.content_used => {
+                None if cfg.has_content() || vt.content_used => {
                     return Err(corrupt());
                 }
                 None => {
@@ -3108,7 +3265,7 @@ impl<S: Storage> Statement<'_, S> {
                 fr.push(Slot::Five(aux));
                 fr.len() - 1
             };
-            let mut row = vals;
+            let mut row: AVec<OwnedValue> = vals.into_iter().take(ncol).collect();
             row.push(OwnedValue::Integer(h as i64));
             row.push(crate::fts5::aux::real_or_null(rank));
             if sorted {
@@ -3342,6 +3499,33 @@ impl<S: Storage> Statement<'_, S> {
             }
         }
         Ok(out)
+    }
+}
+
+/// One branch's `rows` (`fts5_or_rows`) added to `out`: those its
+/// rowid comparisons `eq` (against `argv`) keep, less the rowids
+/// already `seen`.
+fn or_rows(
+    rows: AVec<(AVec<OwnedValue>, Option<i64>)>,
+    eq: &AVec<(usize, crate::vtab::Op)>,
+    argv: &[OwnedValue],
+    seen: &mut AVec<i64>,
+    out: &mut AVec<(AVec<OwnedValue>, Option<i64>)>,
+) {
+    for (r, id) in rows {
+        let Some(i) = id else {
+            continue;
+        };
+        if eq
+            .iter()
+            .any(|(j, op)| argv.get(*j).is_none_or(|v| !rowid_cmp(i, v, *op)))
+        {
+            continue;
+        }
+        if let Err(p) = seen.as_slice().binary_search(&i) {
+            seen.insert_at(p, i);
+            out.push((r, id));
+        }
     }
 }
 

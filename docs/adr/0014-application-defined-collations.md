@@ -21,10 +21,13 @@
    the next collation of the same name, so the leak is bounded by the number
    of names. Without `std` each new connection that defines a collation leaks
    one slot (about 40 bytes and the name).
-3. **The catalog is read again after a change.** A table whose collation is
-   not defined stays refused (as before), rather than compared as BINARY:
-   that would misplace index entries. The next `prepare` after a change
-   reads the schema again, for main, TEMP and each attached database.
+3. **The catalog is read again after a change.** The next `prepare` after a
+   change reads the schema again, for main, TEMP and each attached database.
+   A name that is not defined gets a slot marked missing. Nothing compares by
+   it: the planner fails where SQLite looks the collation up
+   (`Coll::refused`), an index it orders is `opaque` (queries skip it, writes
+   to it fail), and a WITHOUT ROWID table that has it is refused. Comparing as
+   BINARY instead would misplace index entries.
 4. **BINARY cannot be replaced.** The engine compares with it directly.
    SQLite accepts the call but applies it only to a written `COLLATE binary`,
    and its own schema lookups can then fail. NOCASE and RTRIM can be replaced.

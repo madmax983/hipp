@@ -33,9 +33,20 @@ pub const SUPPORTED: bool = cfg!(all(
 ));
 
 /// A second handle on an open file, through which its locks are taken
-/// and released. The locks go when every handle on that opening of
-/// the file is closed.
+/// and released.
 pub struct OsLocks(pub File);
+
+/// The locks would go by themselves only with the last handle on that
+/// opening of the file, and a process being started has copies of all
+/// of them until it runs its program: a closed connection stayed in the
+/// others' way for that moment.
+#[cfg(unix)]
+impl Drop for OsLocks {
+    fn drop(&mut self) {
+        // (Length 0: to the end, however far.)
+        sys::set(&self.0, 0, 0, LockKind::Unlock);
+    }
+}
 
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 mod sys {
@@ -220,5 +231,41 @@ impl FileLocks for OsLocks {
     }
     fn held(&self, start: u64, len: u64) -> bool {
         sys::held(&self.0, start, len)
+    }
+}
+
+#[cfg(all(test, unix, not(miri)))]
+mod tests {
+    use super::{LockKind, OsLocks, SUPPORTED};
+    use crate::storage::FileLocks;
+    use std::fs::File;
+
+    /// A copy of the handle, such as a process being started has, does
+    /// not keep the locks of a closed connection.
+    #[test]
+    fn dropped_locks_go_at_once() {
+        if !SUPPORTED {
+            return;
+        }
+        let path = std::env::temp_dir().join(std::format!("hipp-oslock-{}", std::process::id()));
+        let open = || {
+            File::options()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)
+                .expect("open")
+        };
+        let file = open();
+        let copy = file.try_clone().expect("copy");
+        let (a, b) = (OsLocks(file), OsLocks(open()));
+        let far = 0x4000_0000;
+        assert!(a.set(1, 1, LockKind::Shared) && a.set(far, 512, LockKind::Exclusive));
+        assert!(!b.set(1, 1, LockKind::Exclusive) && !b.set(far, 1, LockKind::Shared));
+        drop(a);
+        assert!(b.set(1, 1, LockKind::Exclusive) && b.set(far, 512, LockKind::Exclusive));
+        drop(copy);
+        std::fs::remove_file(&path).expect("remove");
     }
 }

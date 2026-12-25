@@ -61,6 +61,7 @@ and writes pages through the caller's `Storage`.
 | `session/xfer` | `INSERT INTO d SELECT * FROM s` between tables of one shape, as a copy of records | `sql` |
 | `session/alter`, `session/temp` | ALTER TABLE, the TEMP database | `sql` |
 | `session/trigger`, `session/fkey` | trigger programs, foreign-key actions and checks | `triggers`, `foreign_keys` |
+| `session/alter/cons` | ALTER TABLE adding and dropping constraints | `alter_constraints` |
 | `session/trigger/xdb`, `session/alter/texts` | TEMP triggers that reach across databases, and ALTER TABLE's edits of the TEMP schema | `temp_triggers` |
 | `session/xindex` | the access planner for expression / partial indexes | `expr_index` |
 | `session/join`, `session/flatten` | the join planner (path solver, automatic indexes, Bloom filters, stat1), the subquery flattener, push-down | `planner` |
@@ -70,9 +71,10 @@ and writes pages through the caller's `Storage`.
 | `session/attach` | ATTACH / DETACH, cross-database statements, the super-journal | `attach` |
 | `session/far` | other databases lent to a write of an attached or TEMP table, read a page at a time | `attach`, `attach_index` |
 | `session/vtab`, `vtab` | the virtual-table module abstraction, `generate_series`, `dbstat` | `vtab` |
+| `session/vtab_db` | virtual tables of the TEMP and attached databases: name lookup, their rows read through their own connection, pending full-text terms flushed together | `vtab_db` |
 | `session/json_tvf` | `json_each` / `json_tree` | `json` |
 | `rtree`, `session/rtree` | the R*Tree module | `rtree` |
-| `fts5/`, `session/fts5` | FTS5: tokenizers, the query language, segments, merges, `bm25` / `highlight` / `snippet`. `fts5/sdel` holds tombstones and secure-delete. | `fts5`, `fts5_delete` |
+| `fts5/`, `session/fts5` | FTS5: tokenizers, the query language, segments, merges, `bm25` / `highlight` / `snippet`. `fts5/sdel` holds tombstones and secure-delete. | `fts5`, `fts5_delete`, `fts5_options` |
 | `fts3/`, `session/fts3` | FTS3 / FTS4: `tok` and `config` (tokenizers, table options), `expr` and `eval` (the query language and its cursor), `doclist` and `seg` (position lists, segments), `aux` (`snippet` / `offsets` / `matchinfo`); the session part reads and writes the shadow tables, flushes and merges. | `fts4` |
 | `query` | the resolved-expression evaluator: operators, CAST, CASE, comparison and collation rules | `query` |
 | `agg` | aggregate folding: SQLite's sum / avg rules, the percentile family, aggregate ORDER BY and DISTINCT | `query` |
@@ -80,7 +82,7 @@ and writes pages through the caller's `Storage`.
 | `math` | correctly rounded math functions (no libm) | `math` |
 | `window` | window functions on SQLite's frame engine | `window` |
 | `json` | JSON and JSONB | `json` |
-| `jsub` | where a nested JSON value keeps its subtype: subqueries, min / max, GROUP BY, windows | `json` |
+| `jsub` | where a nested JSON value keeps its subtype: subqueries, min / max, GROUP BY, windows, generated columns, values being written | `json` |
 | `datetime` | a model of SQLite's `date.c` | `datetime` |
 | `rules` | CHECK, generated-column, STRICT and DEFAULT rules | `query` |
 | `systime` | the host clock and time zone | `std` |

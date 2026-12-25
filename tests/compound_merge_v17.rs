@@ -195,6 +195,62 @@ fn merge_answers() {
     ]);
 }
 
+/// A trailing UNION ALL appends its core's rows to the merge before it,
+/// so a FROM subquery ending in one is not sorted: its reader's GROUP
+/// BY and ORDER BY sort it (`sub_spec`; equal groups came out split).
+fn trailing_union_all_cases() -> Vec<(String, &'static [&'static str])> {
+    let q = "(SELECT 1 v UNION SELECT 5 UNION ALL SELECT 1) q";
+    let w =
+        "(SELECT 1 v, 2 w UNION SELECT 5,1 UNION ALL SELECT 1,1 UNION ALL SELECT 1,2 ORDER BY 1) q";
+    vec![
+        (format!("SELECT v, count(*) FROM {q} GROUP BY v"), &["1|2", "5|1"]),
+        (format!("SELECT v FROM {q} ORDER BY v"), &["1", "1", "5"]),
+        (format!("SELECT v FROM {q} ORDER BY v LIMIT 2"), &["1", "1"]),
+        (format!("SELECT v FROM {q} GROUP BY v ORDER BY v DESC"), &["5", "1"]),
+        (
+            "WITH q AS (SELECT 1 v UNION SELECT 5 UNION ALL SELECT 1) SELECT v, count(*) FROM q GROUP BY v".into(),
+            &["1|2", "5|1"],
+        ),
+        (
+            "SELECT v, count(*) FROM (SELECT 1 v INTERSECT SELECT 1 UNION ALL SELECT 0 UNION ALL SELECT 1) GROUP BY v".into(),
+            &["0|1", "1|2"],
+        ),
+        (
+            "SELECT v, count(*) FROM (SELECT 1 v EXCEPT SELECT 5 UNION ALL SELECT 1 UNION ALL SELECT 0) GROUP BY v".into(),
+            &["0|1", "1|2"],
+        ),
+        // A last UNION sorts by every column.
+        (
+            "SELECT v, count(*) FROM (SELECT 5 v UNION ALL SELECT 1 UNION SELECT 5) GROUP BY v".into(),
+            &["1|1", "5|1"],
+        ),
+        // A written ORDER BY is all the order there is.
+        (
+            format!("SELECT v, w, count(*) FROM {w} GROUP BY v, w"),
+            &["1|1|1", "1|2|2", "5|1|1"],
+        ),
+        (
+            format!("SELECT v, w FROM {w} ORDER BY v, w"),
+            &["1|1", "1|2", "1|2", "5|1"],
+        ),
+        // The appended core runs on its own: its FROM subquery keeps its
+        // ORDER BY. A merged core's is dropped.
+        (
+            "SELECT 9 UNION SELECT 8 UNION ALL SELECT a FROM (SELECT a FROM t ORDER BY a DESC)".into(),
+            &["8", "9", "4", "3", "2", "1"],
+        ),
+        (
+            "SELECT 9 UNION ALL SELECT 8 UNION SELECT a FROM (SELECT a FROM t ORDER BY a DESC)".into(),
+            &["1", "2", "3", "4", "8", "9"],
+        ),
+    ]
+}
+
+#[test]
+fn a_trailing_union_all_is_not_sorted() {
+    check(&trailing_union_all_cases());
+}
+
 /// `SQLITE_BalancedMerge` in EXPLAIN QUERY PLAN.
 #[cfg(feature = "explain")]
 #[test]
@@ -242,7 +298,7 @@ fn merge_matches_the_live_pin() {
     }
     let path = common::temp_db("v17-merge");
     common::cli(&path, &(SCHEMA.join(";\n") + ";"));
-    for (q, want) in lazy_cases() {
+    for (q, want) in lazy_cases().into_iter().chain(trailing_union_all_cases()) {
         let out = std::process::Command::new(common::oracle())
             .arg(&path)
             .arg(&q)

@@ -544,6 +544,25 @@ pub enum SchemaKind {
     /// instead (CREATE TABLE ... AS / INSERT ... SELECT).
     #[cfg(feature = "sql")]
     CannotDropColumn,
+    /// A row of the table breaks the NOT NULL or CHECK constraint an
+    /// `ALTER TABLE` adds (v0.17, `alter_constraints`; the pin's
+    /// "constraint failed"). Fix the rows first.
+    #[cfg(feature = "alter_constraints")]
+    ConstraintFailed,
+    /// `ALTER TABLE ... DROP CONSTRAINT` of a name the table has no
+    /// constraint of (v0.17, `alter_constraints`).
+    #[cfg(feature = "alter_constraints")]
+    UnknownConstraint,
+    /// `ALTER TABLE ... ADD CONSTRAINT` under a name the table's
+    /// definition uses (v0.17, `alter_constraints`).
+    #[cfg(feature = "alter_constraints")]
+    DuplicateConstraint,
+    /// `ALTER TABLE ... DROP CONSTRAINT` of a PRIMARY KEY or UNIQUE
+    /// constraint, or of one whose removal leaves a definition that
+    /// does not parse (v0.17, `alter_constraints`; the pin takes only
+    /// the text up to the `NOT` of a foreign key's `NOT DEFERRABLE`).
+    #[cfg(feature = "alter_constraints")]
+    CannotDropConstraint,
     /// An AUTOINCREMENT table has handed out rowid
     /// 9223372036854775807, or its largest rowid is that value
     /// (v0.16, `sql`; the pin's "database or disk is full"): no
@@ -1131,6 +1150,12 @@ pub enum Error<E> {
     /// it).
     #[cfg(feature = "wal")]
     DatabaseBusy,
+    /// A write in a WAL-mode transaction that has read an older state
+    /// than another connection has committed since (v0.17, `locking`;
+    /// the pin's `SQLITE_BUSY_SNAPSHOT`). Trying again cannot help:
+    /// end the transaction and begin a new one.
+    #[cfg(feature = "locking")]
+    BusySnapshot,
     /// A SELECT the bytecode VM does not cover yet, prepared under
     /// `Config::vm_strict` (ADR 0005 Stage 2, hidden `vm` feature: a
     /// test switch that makes the fallback to today's executor an
@@ -1181,6 +1206,8 @@ impl<E> Error<E> {
             Error::ResetRequired => Error::ResetRequired,
             #[cfg(feature = "wal")]
             Error::DatabaseBusy => Error::DatabaseBusy,
+            #[cfg(feature = "locking")]
+            Error::BusySnapshot => Error::BusySnapshot,
             #[cfg(feature = "vm")]
             Error::VmFallback => Error::VmFallback,
             Error::Storage(e) => Error::Storage(e.into()),
@@ -1229,6 +1256,8 @@ impl<E> Error<E> {
             Error::ResetRequired => Error::ResetRequired,
             #[cfg(feature = "wal")]
             Error::DatabaseBusy => Error::DatabaseBusy,
+            #[cfg(feature = "locking")]
+            Error::BusySnapshot => Error::BusySnapshot,
             #[cfg(feature = "vm")]
             Error::VmFallback => Error::VmFallback,
         }
@@ -1277,6 +1306,8 @@ impl<E> Error<E> {
             Error::ResetRequired => Error::ResetRequired,
             #[cfg(feature = "wal")]
             Error::DatabaseBusy => Error::DatabaseBusy,
+            #[cfg(feature = "locking")]
+            Error::BusySnapshot => Error::BusySnapshot,
             #[cfg(feature = "vm")]
             Error::VmFallback => Error::VmFallback,
         }
@@ -1447,6 +1478,22 @@ macro_rules! says {
     };
 }
 pub(crate) use says;
+
+/// Note `ambiguous column name: a.b.c`, a name in `parts`, placed at
+/// `at`: an error of a column `*` stands for.
+#[cfg(feature = "error_text")]
+pub(crate) fn say_ambiguous(arena: &crate::arena::Arena, at: Option<&[u8]>, parts: &[&[u8]]) {
+    let mut name = crate::arena::AVec::new();
+    for (i, p) in parts.iter().enumerate() {
+        if i > 0 {
+            name.push(b'.');
+        }
+        name.extend_from_slice(p);
+    }
+    let key = Key::Schema(SchemaKind::AmbiguousColumn);
+    let name = Nm(name.as_slice());
+    arena.say(key, at, format_args!("ambiguous column name: {name}"));
+}
 
 /// `$r`, a `Result`: with `error_text`, `$note` runs first when it is an
 /// error matching `$p`. Without the feature it is `$r` alone, which

@@ -56,11 +56,16 @@ pub type Params = std::collections::BTreeMap<String, OwnedValue>;
 /// expression and parser depth
 /// limits (1000, 2500), which `main`'s thread has the stack for,
 /// with a statement arena big enough to expand them (the default
-/// 64 KiB holds about 800 nested views, or 2500 tokens).
+/// 64 KiB holds about 800 nested views, or 2500 tokens), and a seed
+/// from the system's entropy (`random()` gave every run the same
+/// values).
 fn cli_config() -> Config {
+    use std::hash::{BuildHasher, Hasher};
+    let seed = std::hash::RandomState::new().build_hasher().finish();
     let d = Config::default();
     let (init, max) = (d.stmt_init, d.stmt_max.max(4 * 1024 * 1024));
-    d.max_nesting(1000)
+    d.nonce_seed(seed)
+        .max_nesting(1000)
         .max_trigger_depth(1000)
         .depth_limits(
             hipp::sql::parser::PIN_EXPR_DEPTH,

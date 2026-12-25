@@ -109,6 +109,10 @@ struct Outer {
     /// function (whose rewrite moves the FROM clause into a subquery
     /// of its own).
     omit: bool,
+    /// How many of its first sources are left of a RIGHT / FULL JOIN
+    /// (the pin's `JT_LTORJ`): their rows are padded with NULLs too.
+    #[cfg(feature = "planner")]
+    right: usize,
 }
 
 /// The expansion walk (see the module docs).
@@ -171,6 +175,10 @@ struct Expander<'c> {
     /// a TEMP table's (the pin's `sqlite3FixSrcList`), so a temp
     /// table neither shadows them nor is read for a missing one.
     fix_main: bool,
+    /// On the connection ALTER TABLE resolves the TEMP database's texts
+    /// on (`alter::texts`), where names stay as written.
+    #[cfg(feature = "temp_triggers")]
+    scratch: bool,
     /// Walking the SELECT of an `x IN (SELECT ...)` (v0.17 review
     /// fix, `planner`; see `cte`).
     #[cfg(feature = "planner")]
@@ -233,6 +241,8 @@ impl<S: Storage> Connection<S> {
             fix_main: self.trig.fix_main.get(),
             #[cfg(not(feature = "triggers"))]
             fix_main: false,
+            #[cfg(feature = "temp_triggers")]
+            scratch: self.trig.scratch.is_some(),
             #[cfg(feature = "planner")]
             in_rhs: false,
             #[cfg(feature = "attach")]
@@ -248,7 +258,14 @@ impl<S: Storage> Connection<S> {
             #[cfg(feature = "attach")]
             db: None,
             #[cfg(feature = "pragma_settings")]
-            own_temp: self.is_temp,
+            own_temp: {
+                // (An ALTER TABLE's scratch connection stands for it.)
+                #[cfg(feature = "temp_triggers")]
+                let scratch = self.trig.scratch.is_some();
+                #[cfg(not(feature = "temp_triggers"))]
+                let scratch = false;
+                self.is_temp || scratch
+            },
             #[cfg(feature = "pragma_settings")]
             trusted: self.setting(super::settings::Flag::TrustedSchema),
             #[cfg(feature = "pragma_settings")]
@@ -641,11 +658,35 @@ impl Expander<'_> {
                     self.expr::<E>(e)?;
                 }
                 // UPDATE ... FROM joins the target to the sources.
-                let o = Outer {
+                #[allow(unused_mut)]
+                let mut o = Outer {
                     nsrc: from.len() + 1,
                     filter: filter.is_some(),
                     ..Outer::default()
                 };
+                // Values that aggregate or call a window function make it a
+                // SELECT of that kind (`update_agg`).
+                #[cfg(feature = "nested_from")]
+                if !from.is_empty() {
+                    let mut s = crate::sql::parser::star_select(
+                        *table,
+                        None,
+                        filter.clone(),
+                        AVec::new(),
+                        self.arena,
+                    );
+                    s.items.clear();
+                    for (_, e) in assignments.iter() {
+                        s.items
+                            .push(SelectItem::Expr(e.clone(), None, ABytes::EMPTY));
+                    }
+                    for f in from.iter() {
+                        s.from.push(f.clone());
+                    }
+                    if core_is_agg(&s, self.arena) || core_win(&s) {
+                        o = outer_of(&s, false, false, self.arena);
+                    }
+                }
                 self.sources::<E>(from.as_mut_slice(), &o)?;
                 if let Some(f) = filter {
                     self.expr::<E>(f)?;
@@ -791,12 +832,18 @@ impl Expander<'_> {
         let mut head = outer_of(s, n == 0, n > 0, self.arena);
         head.limit |= implicit && n == 0;
         // A compound's cores run under its ORDER BY, or the merge key
-        // of an operator other than UNION ALL (`multiSelectOrderBy`).
-        let merged = !s.order_by.is_empty()
-            || s.compound
+        // of an operator other than UNION ALL (`multiSelectOrderBy`):
+        // the first `merged` of them. Cores a trailing UNION ALL adds
+        // run after that merge, on their own.
+        let merged = if s.order_by.is_empty() {
+            s.compound
                 .iter()
-                .any(|(op, _)| *op != crate::sql::CompoundOp::UnionAll);
-        head.omit |= n > 0 && merged && !core_win(s) && !order_reqd(s, self.arena);
+                .rposition(|(op, _)| *op != crate::sql::CompoundOp::UnionAll)
+                .map_or(0, |i| i + 2)
+        } else {
+            n + 1
+        };
+        head.omit |= n > 0 && merged > 0 && !core_win(s) && !order_reqd(s, self.arena);
         let pre = core::mem::take(&mut self.precounted);
         // (A view copy's cores are numbered right to left, as the pin's
         // walker meets them.)
@@ -814,7 +861,7 @@ impl Expander<'_> {
                 break;
             };
             let mut o = outer_of(c, false, true, self.arena);
-            o.omit |= merged && !core_win(c) && !order_reqd(c, self.arena);
+            o.omit |= k + 1 < merged && !core_win(c) && !order_reqd(c, self.arena);
             // The compound's ORDER BY / LIMIT belong to its last
             // SELECT, as in the pin's parse tree.
             if k + 1 == n {
@@ -923,15 +970,12 @@ impl Expander<'_> {
         let n = from.len();
         // v0.17 (`planner`): which sources hipp's flattener may
         // splice next to (a table of main or a FROM subquery; no
-        // virtual table, table-valued function or RIGHT / FULL join).
+        // virtual table or table-valued function).
         #[cfg(feature = "planner")]
         let plain: AVec<bool> = {
-            let rf = from
-                .iter()
-                .any(|f| matches!(f.kind, JoinKind::Right | JoinKind::Full));
             let mut v = AVec::new();
             for f in from.iter() {
-                v.push(!rf && self.plain_src(f));
+                v.push(self.plain_src(f));
             }
             v
         };
@@ -1085,13 +1129,11 @@ impl Expander<'_> {
     /// `planner`): `flattens` and the restrictions it leaves to the
     /// planner — no shared materialization, MATERIALIZED or recursive
     /// CTE (28, 22), no window function on either side (25), no
-    /// compound reader. hipp's own limits: no compound body, no
-    /// top-level COLLATE result column (the pin's substituted column
-    /// keeps an implicit collation hipp's expressions cannot carry),
-    /// only tables read in place (main's; with `attach_index` another
-    /// database's) and FROM subqueries in the body, and a
-    /// LEFT JOIN's right side only as one table with a rowid (whose
-    /// NULL row guards the substituted expressions).
+    /// compound reader. hipp's own limits: no compound body,
+    /// and only tables read in place (main's; with `attach_index` another
+    /// database's) and FROM subqueries in the body. What an outer join
+    /// forbids is left to `Connection::flatten_core`: the WHERE clause
+    /// may make it an inner join first.
     #[cfg(feature = "planner")]
     fn flat_ok(&self, f: &FromSource, o: &Outer, idx: usize, next: Option<JoinKind>) -> bool {
         if self.returning || o.win {
@@ -1112,18 +1154,11 @@ impl Expander<'_> {
         if !d.compound.is_empty() || !self.arm_ok(d) {
             return false;
         }
-        if f.kind == JoinKind::Left {
-            let Some(g) = d.from.as_slice().first() else {
-                return false;
-            };
-            let t = self
-                .catalog
-                .find(self.ca, handle_bytes(self.arena, g.table));
-            #[cfg(feature = "attach_index")]
-            let t = self.foreign_table(g).unwrap_or(t);
-            if g.derived.is_some() || !t.is_some_and(|t| t.has_rowid()) {
-                return false;
-            }
+        // (Without a WHERE clause, or an inner join's ON, no outer join
+        // is simplified.)
+        if o.filter || o.nsrc > 2 {
+            let o = Outer { right: 0, ..*o };
+            return flattens(d, &o, JoinKind::Inner, idx, next, self.arena);
         }
         flattens(d, o, f.kind, idx, next, self.arena)
     }
@@ -1151,20 +1186,11 @@ impl Expander<'_> {
             && flattens(d, o, f.kind, idx, next, self.arena)
     }
 
-    /// Whether hipp's flattener can merge body `d` as far as its result
-    /// list and sources go.
+    /// Whether hipp's flattener can merge body `d` as far as its
+    /// sources go.
     #[cfg(feature = "planner")]
     fn arm_ok(&self, d: &SelectStmt) -> bool {
-        d.values.is_empty()
-            && !core_win(d)
-            && !d
-                .items
-                .iter()
-                .any(|it| matches!(it, SelectItem::Expr(Expr::Collate(..), ..)))
-            && !d
-                .from
-                .iter()
-                .any(|g| matches!(g.kind, JoinKind::Right | JoinKind::Full) || !self.plain_src(g))
+        d.values.is_empty() && !core_win(d) && d.from.iter().all(|g| self.plain_src(g))
     }
 
     /// Whether FROM subquery `f` of a reader shaped `o` is a multi-row
@@ -1354,7 +1380,11 @@ impl Expander<'_> {
         if self.att_source::<E>(f, name.as_slice())? {
             return Ok(());
         }
-        if self.fix_main {
+        #[cfg(feature = "temp_triggers")]
+        let bind = self.fix_main && !self.scratch;
+        #[cfg(not(feature = "temp_triggers"))]
+        let bind = self.fix_main;
+        if bind {
             f.qualified = true;
         }
         if self.catalog.find(self.ca, name.as_slice()).is_some() {
@@ -1845,7 +1875,7 @@ impl Expander<'_> {
             | Expr::Not(a)
             | Expr::IsNull(a, _)
             | Expr::Cast(a, _)
-            | Expr::Collate(a, _)
+            | Expr::Collate(a, ..)
             | Expr::BitNot(a)
             | Expr::RowItem(a, ..) => self.expr::<E>(a)?,
             Expr::Vector(l) => {
@@ -1978,6 +2008,12 @@ fn outer_of(s: &SelectStmt, tail: bool, compound: bool, arena: &Arena) -> Outer 
         omit: (tail && !s.order_by.is_empty() || s.from.len() > 1)
             && !core_win(s)
             && !order_reqd(s, arena),
+        #[cfg(feature = "planner")]
+        right: s
+            .from
+            .iter()
+            .rposition(|f| matches!(f.kind, JoinKind::Right | JoinKind::Full))
+            .unwrap_or(0),
     }
 }
 
@@ -2122,8 +2158,18 @@ fn flattens(
 ) -> bool {
     // The right operand of a RIGHT or FULL JOIN never is (26); a
     // LEFT JOIN's only as one source, under a reader that is not
-    // DISTINCT (3a, 3c — probed: a GROUP BY reader flattens it).
+    // DISTINCT (3a, 3c — probed: a GROUP BY reader flattens it), and
+    // so a source left of a RIGHT or FULL JOIN (`planner`: smaller
+    // builds read either whole).
     let outer_rhs = matches!(kind, JoinKind::Left);
+    #[cfg(feature = "planner")]
+    let outer_rhs = outer_rhs || idx < o.right;
+    // (27: a body with a RIGHT JOIN only as the first source.)
+    let right = |c: &SelectStmt| {
+        c.from
+            .iter()
+            .any(|f| matches!(f.kind, JoinKind::Right | JoinKind::Full))
+    };
     if matches!(kind, JoinKind::Right | JoinKind::Full) {
         return false;
     }
@@ -2161,6 +2207,10 @@ fn flattens(
         if d.was_union {
             return false;
         }
+        #[cfg(feature = "planner")]
+        if idx > 0 && (right(d) || d.compound.iter().any(|(_, c)| right(c))) {
+            return false;
+        }
         return !order
             && !o.agg
             && !o.distinct
@@ -2176,14 +2226,7 @@ fn flattens(
     if outer_rhs && (d.from.len() > 1 || o.distinct) {
         return false;
     }
-    if idx > 0
-        && d.from
-            .iter()
-            .any(|f| matches!(f.kind, JoinKind::Right | JoinKind::Full))
-    {
-        return false;
-    }
-    true
+    !(idx > 0 && right(d))
 }
 
 /// `flattens`, for `FromSource::merged`: a UNION ALL's LIMIT under an
@@ -2573,6 +2616,10 @@ impl<S: Storage> Connection<S> {
             exists: false,
             #[cfg(feature = "planner")]
             vclause: false,
+            #[cfg(feature = "planner")]
+            unmatched: None,
+            #[cfg(feature = "planner")]
+            nullable: false,
         });
         Ok(w)
     }

@@ -325,7 +325,7 @@ impl Src {
             | RExpr::Pos(a)
             | RExpr::Not(a)
             | RExpr::Cast(a, _)
-            | RExpr::Collate(a, _)
+            | RExpr::Collate(a, ..)
             | RExpr::Between(a, ..) => self.non_null_row(a),
             _ => false,
         }
@@ -354,7 +354,7 @@ impl Src {
 pub(crate) fn has_collate(e: &RExpr) -> bool {
     let f = has_collate;
     match e {
-        RExpr::Collate(..) => true,
+        RExpr::Collate(_, _, implicit) => !implicit.get(),
         RExpr::Literal(_)
         | RExpr::AffLiteral(..)
         | RExpr::Column(..)
@@ -402,7 +402,7 @@ pub fn skip_collate_likely(e: &RExpr) -> &RExpr {
     let mut p = e;
     loop {
         match p {
-            RExpr::Collate(a, _) => p = a,
+            RExpr::Collate(a, ..) => p = a,
             RExpr::Scalar(crate::query::ScalarFn::Likely, a) => match a.as_slice().first() {
                 Some(x) => p = x,
                 None => return p,
@@ -534,7 +534,7 @@ fn and_terms<'x>(e: &'x RExpr, out: &mut AVec<&'x RExpr>) {
 
 pub(crate) fn strip(e: &RExpr) -> &RExpr {
     match e {
-        RExpr::Collate(x, _) => strip(x),
+        RExpr::Collate(x, ..) => strip(x),
         _ => e,
     }
 }
@@ -1192,7 +1192,7 @@ impl IdxModel {
             | RExpr::Not(a)
             | RExpr::IsNull(a, _)
             | RExpr::Cast(a, _)
-            | RExpr::Collate(a, _) => f(a),
+            | RExpr::Collate(a, ..) => f(a),
             RExpr::InList(x, l, ..) => f(x) || l.iter().any(f),
             RExpr::Between(x, a, b, _) => f(x) || f(a) || f(b),
             RExpr::Case {
@@ -1240,7 +1240,7 @@ impl IdxModel {
             | RExpr::Not(a)
             | RExpr::IsNull(a, _)
             | RExpr::Cast(a, _)
-            | RExpr::Collate(a, _) => [&**a].into_iter().collect(),
+            | RExpr::Collate(a, ..) => [&**a].into_iter().collect(),
             RExpr::InList(x, l, ..) => core::iter::once(&**x).chain(l.iter()).collect(),
             RExpr::Between(x, a, b, _) => [&**x, &**a, &**b].into_iter().collect(),
             RExpr::Case {
@@ -1420,7 +1420,7 @@ fn not_null(c: &RExpr, x: &RExpr) -> bool {
                 stack.push((l, sn));
                 stack.push((r, sn));
             }
-            RExpr::Collate(l, _) | RExpr::Pos(l) | RExpr::Neg(l) => stack.push((l, seen_not)),
+            RExpr::Collate(l, ..) | RExpr::Pos(l) | RExpr::Neg(l) => stack.push((l, seen_not)),
             RExpr::Not(l) => stack.push((l, true)),
             RExpr::Scalar(crate::query::ScalarFn::BitNot, args) => {
                 if let Some(l) = args.as_slice().first() {
@@ -1531,6 +1531,11 @@ pub struct JMask<'x> {
     /// source's LEFT JOIN ON terms, and only this source's own ON
     /// terms when it is a LEFT JOIN's right side.
     pub pconj: &'x [&'x RExpr],
+    /// Per `Query::conj` entry: the term before constant propagation,
+    /// and whether it compares two columns of one table (no usable
+    /// operator to the pin). Empty: `conj` as it is.
+    pub written: &'x [&'x RExpr],
+    pub same: &'x [bool],
 }
 
 /// The table being planned.
@@ -2173,6 +2178,10 @@ fn adjust(q: &Query<'_>, s: &Src, ts: &[Term], used: &[usize], n_row: i32, out: 
 /// terms (`terms`).
 pub fn choose(q: &Query<'_>, s: &Src, tab: &Table<'_>, ts: &[Term]) -> Option<IdxAccess> {
     let mut loops = candidates(q, s, tab, ts);
+    #[cfg(feature = "planner")]
+    if tab.wr {
+        loops = insert_loops(q, s, tab, ts, loops);
+    }
     for l in loops.as_mut_slice() {
         let (sorted, reverse, bignull) = order_sat(q, s, tab, ts, l, false);
         l.sorted = sorted;
@@ -2382,6 +2391,9 @@ pub(crate) fn candidates(q: &Query<'_>, s: &Src, tab: &Table<'_>, ts: &[Term]) -
             &mut loops,
         );
     }
+    // (`planner`'s callers put every loop through `xjoin::insert`,
+    // which knows each one's prerequisites.)
+    #[cfg(not(feature = "planner"))]
     if tab.wr {
         loops = insert_loops(q, s, tab, ts, loops);
     }
@@ -2395,6 +2407,9 @@ pub(crate) fn candidates(q: &Query<'_>, s: &Src, tab: &Table<'_>, ts: &[Term]) -
 #[cfg(feature = "planner")]
 pub fn where_out(q: &Query<'_>, s: &Src, tab: &Table<'_>, ts: &[Term]) -> i32 {
     let mut loops = candidates(q, s, tab, ts);
+    if tab.wr {
+        loops = insert_loops(q, s, tab, ts, loops);
+    }
     for l in loops.as_mut_slice() {
         l.sorted = order_sat(q, s, tab, ts, l, false).0;
     }
@@ -2419,8 +2434,9 @@ fn pick(q: &Query<'_>, tab: &Table<'_>, loops: &[Loop]) -> usize {
         let n_row = bk.map_or(tab.nrow(), |b| b.1) + 1;
         let n_ob = q.order.len();
         let cost = |l: &Loop| {
+            // (Added to the empty path's cost 0, as its solver does.)
             #[cfg(feature = "planner")]
-            let run = l.run + q.start;
+            let run = log_est_add(l.run + q.start, 0);
             #[cfg(not(feature = "planner"))]
             let run = l.run;
             if l.sorted >= n_ob {
@@ -3017,19 +3033,27 @@ fn lookup_cut(q: &Query<'_>, s: &Src, m: &IdxModel, wr: bool) -> i32 {
     let col = |e: &RExpr| matches!(strip(e), RExpr::Column(..) | RExpr::Rowid(_));
     let mut cut = 0;
     let mut virt = 0;
-    for c in q.conj.iter() {
+    let (written, same) =
+        q.jm.filter(|j| !j.written.is_empty())
+            .map_or((q.conj, &[][..]), |j| (j.written, j.same));
+    for (ci, c) in written.iter().enumerate() {
         if !covered(c) {
             return cut;
         }
+        let same = same.get(ci).copied().unwrap_or(false);
         let c = strip(c);
         match c {
-            RExpr::Binary(BinOp::Eq | BinOp::Is, l, r) if col(l) || col(r) => {
+            RExpr::Binary(BinOp::Eq | BinOp::Is, l, r) if !same && (col(l) || col(r)) => {
                 cut -= 20;
                 if col(l) && col(r) {
                     virt -= 20;
                 }
             }
-            RExpr::Binary(BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, l, r) => {
+            RExpr::Binary(
+                BinOp::Eq | BinOp::Is | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge,
+                l,
+                r,
+            ) => {
                 cut -= 1;
                 if col(l) && col(r) {
                     virt -= 1;

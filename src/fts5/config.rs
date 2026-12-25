@@ -16,6 +16,10 @@ pub enum Content {
     None,
     /// `content=<table>`.
     External,
+    /// `content='', contentless_unindexed=1` with an UNINDEXED column:
+    /// `%_content` holds the UNINDEXED columns only.
+    #[cfg(feature = "fts5_options")]
+    Unindexed,
 }
 
 /// A parsed fts5 table definition.
@@ -33,6 +37,14 @@ pub struct Config {
     pub columnsize: bool,
     pub detail: Detail,
     pub contentless_delete: bool,
+    /// `locale=1`: `%_content` keeps each value's locale.
+    #[cfg(feature = "fts5_options")]
+    pub locale: bool,
+    /// `tokendata=1`. The built-in tokenizers never make a token with
+    /// data (a NUL and what follows it), so only the order of `ORDER BY
+    /// rowid DESC` changes: the table no longer delivers it.
+    #[cfg(feature = "fts5_options")]
+    pub tokendata: bool,
 }
 
 /// Why a definition is refused (the pin's messages, string-free).
@@ -59,7 +71,8 @@ pub enum CfgErr {
     /// "too many prefix indexes".
     Prefixes,
     /// "contentless_delete=1 requires a contentless table", "... is
-    /// incompatible with columnsize=0".
+    /// incompatible with columnsize=0", "contentless_unindexed=1
+    /// requires a contentless table".
     ContentlessDelete,
     /// No columns, or a column named twice ("vtable constructor
     /// failed").
@@ -185,7 +198,12 @@ impl Config {
             columnsize: true,
             detail: Detail::Full,
             contentless_delete: false,
+            #[cfg(feature = "fts5_options")]
+            locale: false,
+            #[cfg(feature = "fts5_options")]
+            tokendata: false,
         };
+        let mut keep_unindexed = false;
         let mut have_tok = false;
         let mut have_rowid = false;
         for a in args.iter() {
@@ -210,7 +228,13 @@ impl Config {
             }
             if option {
                 let v = two.unwrap_or_default();
-                c.special(one.as_slice(), v.as_slice(), &mut have_tok, &mut have_rowid)?;
+                c.special(
+                    one.as_slice(),
+                    v.as_slice(),
+                    &mut have_tok,
+                    &mut have_rowid,
+                    &mut keep_unindexed,
+                )?;
             } else {
                 if one.as_slice().eq_ignore_ascii_case(b"rank")
                     || one.as_slice().eq_ignore_ascii_case(b"rowid")
@@ -232,6 +256,13 @@ impl Config {
         }
         if c.contentless_delete && !c.columnsize {
             return Err(CfgErr::ContentlessDelete);
+        }
+        if keep_unindexed && c.content != Content::None {
+            return Err(CfgErr::ContentlessDelete);
+        }
+        #[cfg(feature = "fts5_options")]
+        if keep_unindexed && c.unindexed.iter().any(|u| *u) {
+            c.content = Content::Unindexed;
         }
         if c.cols.is_empty() {
             return Err(CfgErr::Columns);
@@ -257,6 +288,7 @@ impl Config {
         v: &[u8],
         have_tok: &mut bool,
         have_rowid: &mut bool,
+        keep_unindexed: &mut bool,
     ) -> Result<(), CfgErr> {
         let bit = |v: &[u8]| match v {
             b"0" => Ok(false),
@@ -325,8 +357,9 @@ impl Config {
             self.contentless_delete = bit(v)?;
             Ok(())
         } else if abbrev(b"contentless_unindexed", cmd) {
-            // Accepted only in its default form.
-            if bit(v)? {
+            // (Without `fts5_options`, only in its default form.)
+            *keep_unindexed = bit(v)?;
+            if *keep_unindexed && cfg!(not(feature = "fts5_options")) {
                 return Err(CfgErr::Syntax);
             }
             Ok(())
@@ -341,7 +374,13 @@ impl Config {
             self.columnsize = bit(v)?;
             Ok(())
         } else if abbrev(b"locale", cmd) {
-            if bit(v)? {
+            let on = bit(v)?;
+            #[cfg(feature = "fts5_options")]
+            {
+                self.locale = on;
+            }
+            #[cfg(not(feature = "fts5_options"))]
+            if on {
                 return Err(CfgErr::Syntax);
             }
             Ok(())
@@ -362,7 +401,13 @@ impl Config {
             self.detail = hit.ok_or(CfgErr::Malformed)?;
             Ok(())
         } else if abbrev(b"tokendata", cmd) {
-            if bit(v)? {
+            let on = bit(v)?;
+            #[cfg(feature = "fts5_options")]
+            {
+                self.tokendata = on;
+            }
+            #[cfg(not(feature = "fts5_options"))]
+            if on {
                 return Err(CfgErr::Syntax);
             }
             Ok(())
@@ -373,8 +418,82 @@ impl Config {
 
     /// Whether the table has a `%_content` table.
     pub fn has_content(&self) -> bool {
-        self.content == Content::Normal
+        self.content == Content::Normal || self.keeps_unindexed()
     }
+
+    /// Whether `%_content` holds the UNINDEXED columns alone.
+    pub fn keeps_unindexed(&self) -> bool {
+        #[cfg(feature = "fts5_options")]
+        return self.content == Content::Unindexed;
+        #[cfg(not(feature = "fts5_options"))]
+        false
+    }
+
+    /// `fts5IsContentless(tab, 1)`: no content of the indexed columns.
+    pub fn contentless(&self) -> bool {
+        self.content == Content::None || self.keeps_unindexed()
+    }
+
+    /// `locale=1`.
+    pub fn locale(&self) -> bool {
+        #[cfg(feature = "fts5_options")]
+        return self.locale;
+        #[cfg(not(feature = "fts5_options"))]
+        false
+    }
+
+    /// Column `i` is UNINDEXED.
+    pub fn unindexed(&self, i: usize) -> bool {
+        self.unindexed.as_slice().get(i) == Some(&true)
+    }
+
+    /// Whether `%_content` stores column `i`'s value.
+    pub fn stores(&self, i: usize) -> bool {
+        !self.keeps_unindexed() || self.unindexed(i)
+    }
+}
+
+/// The bytes before an `fts5_locale()` value's locale
+/// (`FTS5_LOCALE_HDR`): the connection's own, so that a value stored in
+/// a table by another connection is an ordinary blob, as on the pin.
+#[cfg(feature = "fts5_options")]
+pub type LocaleHdr = [u8; 16];
+
+/// `fts5_locale(loc, text)`: `text` when the locale is NULL or empty,
+/// else a blob of the header, the locale, a NUL and the text.
+#[cfg(feature = "fts5_options")]
+pub fn locale_value(hdr: &LocaleHdr, loc: &OwnedValue, text: &OwnedValue) -> OwnedValue {
+    let t = super::aux::text_of(text);
+    match super::aux::text_of(loc) {
+        Some(l) if !matches!(l.as_slice().first(), None | Some(0)) => {
+            let mut b: AVec<u8> = hdr.iter().copied().collect();
+            b.extend_from_slice(l.as_slice());
+            b.push(0);
+            b.extend_from_slice(t.unwrap_or_default().as_slice());
+            OwnedValue::Blob(b)
+        }
+        _ => t.map_or(OwnedValue::Null, OwnedValue::Text),
+    }
+}
+
+/// An `fts5_locale()` value's text and locale
+/// (`sqlite3Fts5DecodeLocaleValue`): `None` for any other value,
+/// `Some(None)` for one without its NUL (the pin's "datatype
+/// mismatch").
+#[cfg(feature = "fts5_options")]
+pub fn locale_parts(hdr: &LocaleHdr, v: &OwnedValue) -> Option<Option<(AVec<u8>, AVec<u8>)>> {
+    let OwnedValue::Blob(b) = v else {
+        return None;
+    };
+    let rest = b.as_slice().strip_prefix(hdr.as_slice())?;
+    if rest.is_empty() {
+        return None;
+    }
+    let n = rest.iter().position(|c| *c == 0);
+    Some(n.map(|n| {
+        let own = |b: &[u8]| b.iter().copied().collect();
+        (own(rest.get(n + 1..).unwrap_or(&[])), own(&rest[..n]))
+    }))
 }
 
 /// The pin's message for why table `name`'s module arguments are
@@ -472,6 +591,11 @@ pub struct Runtime {
     /// `secure-delete` (`bSecureDelete`): hipp cannot remove index
     /// entries in place, so deletes are refused while it is set.
     pub secure_delete: bool,
+    /// `insttoken` (`bPrefixInsttoken`): what the extension API's
+    /// `xInstToken` says of a prefix query's tokens. No built-in
+    /// function asks.
+    #[cfg(feature = "fts5_options")]
+    pub insttoken: bool,
 }
 
 /// `sqlite3_value_numeric_type(v) == SQLITE_INTEGER` and the value.
@@ -497,6 +621,8 @@ impl Runtime {
             version: 4,
             rank: AVec::new(),
             secure_delete: false,
+            #[cfg(feature = "fts5_options")]
+            insttoken: false,
         }
     }
 
@@ -551,6 +677,12 @@ impl Runtime {
         } else if k(b"secure-delete") {
             match i32v {
                 Some(p) if p >= 0 => self.secure_delete = p != 0,
+                _ => return Err(BadSetting),
+            }
+        } else if cfg!(feature = "fts5_options") && k(b"insttoken") {
+            match i32v {
+                #[cfg(feature = "fts5_options")]
+                Some(p) if p >= 0 => self.insttoken = p != 0,
                 _ => return Err(BadSetting),
             }
         } else if k(b"rank") {

@@ -1,5 +1,5 @@
 //! What hipp's engine does not have yet, answered with an error:
-//! collations, virtual tables in C, online backup, incremental blob I/O,
+//! virtual tables in C, online backup, incremental blob I/O,
 //! extensions, authorizers and VFSes.
 
 use core::ffi::{c_char, c_int, c_void};
@@ -46,25 +46,6 @@ macro_rules! entry {
 }
 
 entry! {
-    // ---- Collations.
-
-    /// Registers a collation: refused. (No destructor call: the caller
-    /// keeps the data when this fails.)
-    sqlite3_create_collation(
-        db: *mut sqlite3, _name: *const c_char, _enc: c_int, _arg: Any, _f: Any
-    ) -> c_int = refuse(db, "application-defined collations");
-    sqlite3_create_collation16(
-        db: *mut sqlite3, _name: *const c_void, _enc: c_int, _arg: Any, _f: Any
-    ) -> c_int = refuse(db, "application-defined collations");
-    sqlite3_create_collation_v2(
-        db: *mut sqlite3, _name: *const c_char, _enc: c_int, _arg: Any, _f: Any,
-        _del: Destructor
-    ) -> c_int = refuse(db, "application-defined collations");
-    sqlite3_collation_needed(db: *mut sqlite3, _arg: Any, f: Any) -> c_int =
-        unset_or(db, f, "application-defined collations");
-    sqlite3_collation_needed16(db: *mut sqlite3, _arg: Any, f: Any) -> c_int =
-        unset_or(db, f, "application-defined collations");
-
     // ---- Virtual tables.
 
     /// Registers a virtual table module: refused.

@@ -338,3 +338,33 @@ fn temp_triggers_across_databases_call_functions() {
     assert!(sql[0].contains("f(b) AS x, b REGEXP"), "{sql:?}");
     assert_eq!(run(&mut db, "SELECT count(*) FROM v"), ["= 1"]);
 }
+
+/// A CHECK that ALTER TABLE adds may call one, and is checked with it.
+#[cfg(feature = "alter_constraints")]
+#[test]
+fn an_added_check_calls_a_function() {
+    let mut db = open();
+    define(&mut db, "i same 1 D");
+    for sql in [
+        "CREATE TABLE t(a, b)",
+        "INSERT INTO t VALUES (3, 'pq')",
+        "ALTER TABLE t ADD CONSTRAINT k CHECK (same(a) > 2)",
+        "ALTER TABLE t ALTER b SET NOT NULL",
+        "INSERT INTO t VALUES (4, 1)",
+    ] {
+        assert_eq!(run(&mut db, sql), [""; 0], "{sql}");
+    }
+    for sql in [
+        "INSERT INTO t VALUES (1, 1)",
+        "ALTER TABLE t ADD CHECK (same(a) > 3)",
+        "ALTER TABLE t ADD CHECK (nosuch(a) > 3)",
+    ] {
+        assert!(run(&mut db, sql)[0].starts_with('!'), "{sql}");
+    }
+    for sql in [
+        "ALTER TABLE t DROP CONSTRAINT k",
+        "INSERT INTO t VALUES (1, 1)",
+    ] {
+        assert_eq!(run(&mut db, sql), [""; 0], "{sql}");
+    }
+}

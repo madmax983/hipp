@@ -36,7 +36,10 @@
 # -16 B (v0.17, rest of #54): codegen shift; `error_text`'s texts
 # compile out.
 # Merged (13 parity PRs, #109 to #125): measured 77,324.
-ratchet = 77324
+# +140 B (v0.17): a comment after a column's type is no part of it
+# (`lexer::token_end`): `INTEGER /* c */ PRIMARY KEY` was no rowid
+# alias, so SQLite's files read back a NULL key (ADR 0001: ungated).
+ratchet = 77464
 # Hard gate (SPEC §4.1): 128 KiB.
 budget = 131072
 # Engine statics (.data + .bss, minus the demo's caller-supplied heap).
@@ -263,7 +266,31 @@ justify_over = 4096
 # +112 B (v0.17, #65): parameters in a table-valued function's arguments
 # are bound (they read as NULL).
 # Merged (13 parity PRs, #109 to #125): measured 507,032.
-ratchet = 507032
+# +40 B (v0.17, ungated correctness): a FROM subquery ending in UNION
+# ALL is not taken to be sorted (`sub_spec`). STATUS.md.
+# +16 B (v0.17, #67, collations not defined): layout.
+# +280 B (v0.17): a comment after a column's type is no part of it
+# (`lexer::token_end`): `INTEGER /* c */ PRIMARY KEY` was no rowid
+# alias, so SQLite's files read back a NULL key (ADR 0001: ungated).
+# An automatic index of such a key is refused.
+# +1,296 B (v0.17, #112): wrong answers fixed. #112: a constant
+# a WHERE term gives a computed subquery column stands in for it
+# (`query::fix_constants`, and `query::Merge` for what the pin merges).
+# +376 B (v0.17): `x.*` tells a subquery or CTE from a table of its name
+# (a wrong answer).
+# +2,960 B (v0.17, ungated correctness): a whole-table copy between main
+# and TEMP keeps its rowids (`session::xfer` reads either side's catalog,
+# and rows handed over bring their rowids). STATUS.md.
+# +264 B (v0.17, #54 follow-up): `true.x` is a column of a table named
+# `true`, and one more token test in every literal.
+# -16 B (v0.17, virtual tables in every database).
+# +256 B (v0.17 aggregates in writes, target aliases; STATUS.md): one check for every
+# place that takes none, and ALTER TABLE reading names past it.
+# +32 B (v0.17, JSON): the generated-column writer's signature.
+# Merged (13 follow-up PRs, #130 and #132 to #143): measured 510,784. The
+# entries above add to 512,536; writing out the `Clone` of the syntax tree
+# and the plans, which each crate had compiled again, takes 1,544 B back.
+ratchet = 510784
 budget = 524288
 statics_budget = 8192
 justify_over = 16384
@@ -535,7 +562,39 @@ justify_over = 16384
 # +168 B (v0.17, #65): parameters in a table-valued function's arguments
 # are bound (they read as NULL); a failed ATTACH names the file.
 # Merged (13 parity PRs, #109 to #125): measured 1,035,156.
-ratchet = 1035156
+# +8 B (v0.17, ungated correctness): a FROM subquery ending in UNION
+# ALL is not taken to be sorted (`sub_spec`). STATUS.md.
+# +40 B (v0.17, #67, collations not defined): layout.
+# +344 B (v0.17): a comment after a column's type is no part of it
+# (`lexer::token_end`): `INTEGER /* c */ PRIMARY KEY` was no rowid
+# alias, so SQLite's files read back a NULL key (ADR 0001: ungated).
+# +1,240 B (v0.17, #112): wrong answers fixed. #112: a constant
+# a WHERE term gives a computed subquery column stands in for it
+# (`query::fix_constants`, and `query::Merge` for what the pin merges).
+# +1,856 B (v0.17): other databases' and TEMP views read by CREATE TABLE ...
+# AS and beside CTEs of their name, CTE scopes in the name walk (wrong
+# answers), a scalar subquery's affinity in an index probe (a wrong
+# answer), UPDATE / DELETE targets sought by one, and EXPLAIN QUERY
+# PLAN's changes() and whole-table DELETE.
+# +5,400 B (v0.17, ungated correctness): full's +2,960 B, the same for
+# attached databases, and the foreign keys a whole-table copy does not
+# check. STATUS.md.
+# +120 B (v0.17, #54 follow-up): `true.x`, as full, and ALTER checks the
+# views and triggers in the schema's order.
+# +3,464 B (v0.17, virtual tables in every database, the ungated part;
+# STATUS.md): R*Tree and fts5 checks in integrity_check (~2.9 KB), fts5's
+# shadow writes counted, RETURNING over the written virtual table, R*Tree
+# RETURNING / UPDATE FROM. Renames past views and triggers went to the xl
+# leaf `vtab_alter` (-3.1 KB here).
+# +680 B (v0.17 aggregates in writes, target aliases; STATUS.md): full's, an INSTEAD OF
+# UPDATE's misused aggregate (a wrong answer), trigger VALUES under ALTER.
+# +6,816 B (v0.17, JSON, ungated wrong answers): the JSON subtype of
+# generated columns and of the values a write gives its CHECK, RETURNING,
+# upsert and triggers.
+# Merged (13 follow-up PRs, #130 and #132 to #143): measured 1,047,788. The
+# units came to 1,055,220, past the budget. FTS5's Unicode tables, packed
+# (-3,928 B), and `Clone` written out (-3,504 B; see full) bring it back.
+ratchet = 1047788
 budget = 1048576
 statics_budget = 8192
 justify_over = 32768
@@ -798,7 +857,44 @@ justify_over = 32768
 # are bound (they read as NULL); a failed ATTACH names the file.
 # Merged (13 parity PRs, #109 to #125): measured 1,473,944,
 # +270,036 B on main. Justified in STATUS.md.
-ratchet = 1473944
+# -8 B (v0.17, ungated correctness): a FROM subquery ending in UNION
+# ALL is not taken to be sorted (`sub_spec`). STATUS.md.
+# +2,888 B (v0.17, #67): tables whose collation is not defined can be
+# read (`Coll::refused` where the pin looks one up). STATUS.md.
+# +584 B (v0.17, #67): settings and BEGIN on a file locked since the
+# open, `Error::BusySnapshot`.
+# +10,960 B (v0.17): the `alter_constraints` leaf (ALTER TABLE adding
+# and dropping NOT NULL / CHECK constraints, `session::alter::cons`,
+# with SQLite's messages) and the comment after a column's type (see tiny).
+# +9,944 B (v0.17): index paths, join order and subquery merging for
+# RIGHT / FULL joins (`join::lone_access`, `SubSource::unmatched`,
+# `JoinState::keys`, the per-source outer-join simplification). STATUS.md.
+# +3,080 B (v0.17, #112, #108, #111): wrong answers fixed. #112: a constant
+# a WHERE term gives a computed subquery column stands in for it
+# (`query::fix_constants`, and `query::Merge` for what the pin merges).
+# #108: a substituted subquery column's collation is implicit
+# (`record::Implicit`). #111: the terms of an EXISTS made a join are
+# pushed down (`flatten::exists_bodies`), and UNION ALL arms of
+# different collations merge.
+# +1,952 B (v0.17): `max`'s views and CTEs across databases and scalar
+# subquery probes.
+# +5,528 B (v0.17, ungated correctness): max's +5,400 B, and copies read
+# from a lent database. STATUS.md.
+# +5,332 B (v0.17, #54 follow-up): `error_text` for the features merged
+# beside it: columns `*` stands for, the places of ORDER BY / GROUP BY
+# numbers, tables without a schema row, TEMP texts of an ALTER, EXPLAIN
+# and CREATE syntax errors.
+# +22,172 B (v0.17; STATUS.md): the leaves `vtab_db`, `fts5_options`
+# and `vtab_alter`, and max's +3,464 B.
+# +5,984 B (v0.17 aggregates in writes, target aliases; STATUS.md): max's, UPDATE ...
+# FROM whose values aggregate (`nested_from`), and a rowid's seek with an
+# unknown collation (`planner`).
+# +8,216 B (v0.17, JSON, ungated wrong answers): the JSON subtype of
+# generated columns and of the values a write gives its CHECK, RETURNING,
+# upsert and triggers (TEMP and cross-database ones included).
+# Merged (13 follow-up PRs, #130 and #132 to #143): measured 1,539,064,
+# +65,120 B on main, with full's and max's savings. Justified in STATUS.md.
+ratchet = 1539064
 # (1.5 MiB since 2026-12-23, 1.25 MiB before: ADR 0004.)
 budget = 1572864
 statics_budget = 8192

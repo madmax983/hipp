@@ -84,7 +84,7 @@ impl VtPlan {
 }
 
 /// `(column values, rowid)` rows a module produced.
-type VRows = AVec<(AVec<OwnedValue>, Option<i64>)>;
+pub(super) type VRows = AVec<(AVec<OwnedValue>, Option<i64>)>;
 
 /// An open virtual-table cursor (v0.17; `Statement::vtab_open`).
 pub(super) enum VtCur {
@@ -458,22 +458,34 @@ impl<S: Storage> Connection<S> {
         plans: &mut AVec<SourcePlan>,
     ) -> Result<Option<usize>, S::Error> {
         let n = handle_bytes(arena, s.table);
-        // The temp database has no virtual tables of its own; it
-        // computes `generate_series` (v0.17 review fix: a TEMP write
-        // reading one failed), and main answers `dbstat`
+        // Without `vtab_db` the temp database has no virtual tables of
+        // its own; it computes `generate_series` (v0.17 review fix: a
+        // TEMP write reading one failed), and main answers `dbstat`
         // (`temp::eponymous`).
+        #[cfg(not(feature = "vtab_db"))]
         if self.is_temp && !eq_ci(n, b"generate_series") {
             return Ok(None);
         }
         // (A pragma function's qualifier is ignored, as on the pin.)
-        #[cfg(feature = "attach")]
+        #[cfg(all(feature = "attach", not(feature = "vtab_db")))]
         if s.schema
             .is_some_and(|h| !eq_ci(handle_bytes(arena, h), b"main"))
             && !n.get(..7).is_some_and(|p| eq_ci(p, b"pragma_"))
         {
             return Ok(None);
         }
-        let Some(found) = self.vtab_named(n) else {
+        // Another database's virtual table, read through it.
+        #[cfg(feature = "vtab_db")]
+        let (found, db, home) = match self.vt_find(s, arena)? {
+            Some((t, db, home)) => (Some(Ok((t, true))), db, home),
+            None if self.vt_elsewhere(s, arena) => return Ok(None),
+            None => (self.vtab_named(n), 0, 0),
+        };
+        #[cfg(not(feature = "vtab_db"))]
+        let found = self.vtab_named(n);
+        #[cfg(all(feature = "vtab_alter", not(feature = "vtab_db")))]
+        let home = 0;
+        let Some(found) = found else {
             return Ok(None);
         };
         let (tab, own) = found?;
@@ -508,6 +520,21 @@ impl<S: Storage> Connection<S> {
         let mut desc = SourceDesc::new(qual, cols, None, true);
         desc.kind = s.kind;
         desc.db = 1;
+        // (A three-part name reaches it by its database's.)
+        #[cfg(feature = "vtab_db")]
+        match home {
+            0 => desc.db = self.db_no(),
+            1 => desc.db = 2,
+            d => {
+                desc.db = d.saturating_add(2);
+                desc.dbname = self.db_label(d);
+            }
+        }
+        #[cfg(feature = "temp_triggers")]
+        if let Some(dbs) = &self.trig.scratch {
+            let table = handle_bytes(arena, s.table);
+            super::alter::texts::scratch_source(&mut desc, table, dbs.as_slice());
+        }
         desc.vt_visible = if tab.visible() < w { tab.visible() } else { 0 };
         #[cfg(feature = "fts5")]
         if tab.is_fts() {
@@ -516,6 +543,16 @@ impl<S: Storage> Connection<S> {
             {
                 desc.fts3 = tab.fts3.is_some();
             }
+        }
+        // An ALTER TABLE RENAME tracing references to its table.
+        #[cfg(feature = "vtab_alter")]
+        if own
+            && home == 0
+            && let Some(tr) = &self.alter_trace
+            && eq_ci(tr.borrow().table.as_slice(), n)
+        {
+            tr.borrow_mut().from.push(s.table.pos);
+            desc.trace = Some((tr.clone(), s.alias.is_some()));
         }
         descs.push(desc);
         let mut affs = AVec::new();
@@ -550,6 +587,8 @@ impl<S: Storage> Connection<S> {
             #[cfg(feature = "planner")]
             backwards: false,
             result_names: names,
+            #[cfg(feature = "json")]
+            gen_slots: AVec::new(),
             result_affs,
             result_named,
             id: 0,
@@ -596,6 +635,8 @@ impl<S: Storage> Connection<S> {
             vt: Some(Box::new(VtSrc {
                 tab,
                 name: vname,
+                #[cfg(feature = "vtab_db")]
+                db,
                 idx_num: 0,
                 idx_str: AVec::new(),
                 nargs,
@@ -622,6 +663,10 @@ impl<S: Storage> Connection<S> {
             exists: false,
             #[cfg(feature = "planner")]
             vclause: false,
+            #[cfg(feature = "planner")]
+            unmatched: None,
+            #[cfg(feature = "planner")]
+            nullable: false,
         });
         Ok(Some(w))
     }
@@ -1112,6 +1157,87 @@ impl<S: Storage> Connection<S> {
         Ok(consumed)
     }
 
+    /// Whether `n` names a table every database has without a schema row
+    /// for it (`json_each`, `pragma_table_info`), and no object made
+    /// here has the name. The answer is the name as the pin gives it.
+    #[cfg(feature = "error_text")]
+    pub(super) fn eponymous_name<'a>(&self, n: &'a [u8]) -> Option<&'a [u8]> {
+        const JSON: [&[u8]; 4] = [b"json_each", b"json_tree", b"jsonb_each", b"jsonb_tree"];
+        if self.catalog.taken(&self.catalog_arena, n).is_some() {
+            return None;
+        }
+        #[cfg(feature = "json")]
+        if let Some(j) = JSON.iter().find(|j| eq_ci(j, n)) {
+            return Some(j);
+        }
+        #[cfg(not(feature = "json"))]
+        let _ = JSON;
+        #[cfg(feature = "pragma_tables")]
+        if super::pragma::tvf_tab(n).is_some() {
+            return Some(n);
+        }
+        crate::vtab::Module::lookup(n)
+            .filter(|m| m.eponymous())
+            .map(|_| n)
+    }
+
+    /// The pin refuses to write, drop, alter or index such a table, or to
+    /// give it a trigger.
+    #[cfg(feature = "error_text")]
+    fn no_eponymous(&self, arena: &Arena, ast: &Ast) -> Result<(), S::Error> {
+        let (h, what) = match ast {
+            Ast::Insert { table, .. } | Ast::Update { table, .. } | Ast::Delete { table, .. } => {
+                (*table, "modified")
+            }
+            Ast::DropTable { name, .. } | Ast::DropView { name, .. } => (*name, "dropped"),
+            Ast::CreateIndex { table, .. } => (*table, "indexed"),
+            Ast::AlterAddColumn { table, .. } => (*table, ""),
+            Ast::AlterRename { table, .. }
+            | Ast::AlterRenameColumn { table, .. }
+            | Ast::AlterDropColumn { table, .. } => (*table, "altered"),
+            #[cfg(feature = "triggers")]
+            Ast::CreateTrigger(t) => return self.no_eponymous_trigger(arena, t),
+            _ => return Ok(()),
+        };
+        let Some(n) = self.eponymous_name(handle_bytes(arena, h)) else {
+            return Ok(());
+        };
+        let n = Nm(n);
+        Err(match what {
+            "indexed" if self.is_temp => says!(
+                arena,
+                VtabNotIndexable,
+                "cannot create a TEMP index on non-TEMP table \"{n}\""
+            ),
+            "indexed" => says!(arena, VtabNotIndexable, "virtual tables may not be indexed"),
+            "" => says!(arena, VtabNotAlterable, "virtual tables may not be altered"),
+            "altered" => says!(arena, VtabNotAlterable, "table {n} may not be altered"),
+            _ => says!(arena, VtabReadOnly, "table {n} may not be {what}"),
+        })
+    }
+
+    #[cfg(all(feature = "error_text", feature = "triggers"))]
+    fn no_eponymous_trigger(
+        &self,
+        arena: &Arena,
+        t: &crate::sql::ast::CreateTrigger,
+    ) -> Result<(), S::Error> {
+        // (A TEMP trigger's table is another database's:
+        // `foreign_trigger_table`.)
+        #[cfg(feature = "temp_triggers")]
+        if self.trig.create_on.get().is_some() {
+            return Ok(());
+        }
+        match self.eponymous_name(handle_bytes(arena, t.table)) {
+            None => Ok(()),
+            Some(_) => Err(says!(
+                arena,
+                VtabNotIndexable,
+                "cannot create triggers on virtual tables"
+            )),
+        }
+    }
+
     /// The statements that name a virtual table or a shadow table
     /// (`None`: any other statement): CREATE VIRTUAL TABLE, DROP
     /// TABLE, writes, and the pin's refusals (a shadow table may
@@ -1122,6 +1248,9 @@ impl<S: Storage> Connection<S> {
         arena: &Arena,
         ast: &Ast,
     ) -> Result<Option<Plan>, S::Error> {
+        #[cfg(feature = "error_text")]
+        self.no_eponymous(arena, ast)?;
+        #[cfg(not(feature = "vtab_db"))]
         if self.is_temp {
             return Ok(None);
         }
@@ -1159,6 +1288,8 @@ impl<S: Storage> Connection<S> {
             Ast::AlterRename { table, .. }
             | Ast::AlterRenameColumn { table, .. }
             | Ast::AlterDropColumn { table, .. } => Some((*table, 3)),
+            #[cfg(feature = "alter_constraints")]
+            Ast::AlterConstraint { table, .. } => Some((*table, 3)),
             _ => None,
         };
         let Some((h, what)) = target else {
@@ -1178,6 +1309,14 @@ impl<S: Storage> Connection<S> {
             let n = Nm(t);
             return Err(if what == 1 {
                 says!(arena, ShadowNoDrop, "table {n} may not be dropped")
+            } else if cfg!(feature = "error_text") && what == 3 {
+                says!(arena, ShadowReadOnly, "table {n} may not be altered")
+            } else if cfg!(feature = "error_text") && what == 4 {
+                says!(
+                    arena,
+                    ShadowReadOnly,
+                    "cannot create triggers on shadow tables"
+                )
             } else {
                 says!(arena, ShadowReadOnly, "table {n} may not be modified")
             });
@@ -1231,6 +1370,20 @@ impl<S: Storage> Connection<S> {
                 }
                 #[cfg(feature = "fts4")]
                 let tab = self.ft3_complete(t, tab)?;
+                // An index on a shadow table (one the pin made) would
+                // not be maintained by these writes.
+                #[cfg(any(feature = "rtree", feature = "fts5"))]
+                for sfx in created_shadows(&tab).iter() {
+                    let mut n = copy_vec(t);
+                    n.extend_from_slice(sfx);
+                    if self
+                        .catalog
+                        .indexes_for(ca, n.as_slice())
+                        .any(|i| i.sql.is_some())
+                    {
+                        return Err(Error::Unsupported);
+                    }
+                }
                 #[cfg(feature = "fts5")]
                 if tab.is_fts() {
                     return self.plan_fts5_write(arena, ast, t, tab).map(Some);
@@ -1249,9 +1402,9 @@ impl<S: Storage> Connection<S> {
     }
 
     /// Plan `ALTER TABLE vt RENAME TO new` of R*Tree or fts5 table
-    /// `vt` (another module's table cannot be renamed here; neither
-    /// can one while the schema has views or triggers, whose text the
-    /// pin would edit too).
+    /// `vt` (another module's table cannot be renamed here; without
+    /// `vtab_alter` neither can one while the schema has views or
+    /// triggers, whose text the pin would edit too).
     #[cfg(any(feature = "rtree", feature = "fts5"))]
     fn plan_vtab_rename(
         &self,
@@ -1266,12 +1419,15 @@ impl<S: Storage> Connection<S> {
         let Ok(sfxs) = v.tab.as_ref().map(shadow_suffixes) else {
             return Err(vt_err(SchemaKind::VtabNotAlterable));
         };
-        #[cfg(feature = "triggers")]
-        let trig = !self.catalog.triggers.is_empty();
-        #[cfg(not(feature = "triggers"))]
-        let trig = false;
-        if trig || !self.catalog.views.is_empty() {
-            return Err(vt_err(SchemaKind::VtabNotAlterable));
+        #[cfg(not(feature = "vtab_alter"))]
+        {
+            #[cfg(feature = "triggers")]
+            let trig = !self.catalog.triggers.is_empty();
+            #[cfg(not(feature = "triggers"))]
+            let trig = false;
+            if trig || !self.catalog.views.is_empty() {
+                return Err(vt_err(SchemaKind::VtabNotAlterable));
+            }
         }
         let new = handle_bytes(arena, *to);
         reserved_name::<S::Error>(arena, new)?;
@@ -1290,6 +1446,72 @@ impl<S: Storage> Connection<S> {
         }))))
     }
 
+    /// An INSERT's RETURNING list over virtual table `name`'s new row.
+    #[cfg(any(feature = "rtree", feature = "fts5"))]
+    pub(super) fn plan_vtab_returning(
+        &self,
+        arena: &Arena,
+        name: &[u8],
+        tab: &VTab,
+        returning: &AVec<SelectItem>,
+    ) -> Result<AVec<RExpr>, S::Error> {
+        let mut cols = AVec::new();
+        for c in tab.cols.iter() {
+            cols.push((c.name.clone(), c.affinity()));
+        }
+        let mut src = SourceDesc::new(copy_vec(name), cols, None, true);
+        if tab.visible() < tab.cols.len() {
+            src.vt_visible = tab.visible();
+        }
+        let (mut srcs, mut offs) = (AVec::new(), AVec::new());
+        srcs.push(src);
+        offs.push(0);
+        self.plan_returning_in(arena, srcs, offs, returning)
+    }
+
+    #[cfg(any(feature = "rtree", feature = "fts5"))]
+    /// `SELECT *, <extra> FROM <target> WHERE <filter>`, planned: the
+    /// rows an UPDATE or DELETE of a virtual table writes. (`own`: how
+    /// many of `extra` are the table's own columns.)
+    pub(super) fn vt_change_select(
+        &self,
+        arena: &Arena,
+        ast: &Ast,
+        alias: Option<crate::arena::ABytes>,
+        filter: Option<Expr>,
+        extra: AVec<Expr>,
+        own: usize,
+    ) -> Result<crate::query::SubPlan, S::Error> {
+        let (Ast::Update { table, .. } | Ast::Delete { table, .. }) = ast else {
+            return Err(Error::Unsupported);
+        };
+        let mut sel = crate::sql::parser::star_select(*table, alias, filter, extra, arena);
+        // UPDATE ... FROM (v0.16 review fix: refused): the table's own
+        // columns (`t.*`) and rowid, the FROM sources joined first (the
+        // pin's plan probes the table per joined row, so rows are
+        // written in the join's order).
+        if let Ast::Update { from, .. } = ast
+            && !from.is_empty()
+        {
+            let q = alias.unwrap_or(*table);
+            if let Some(it) = sel.items.as_mut_slice().first_mut() {
+                *it = SelectItem::TableStar(q);
+            }
+            for it in sel.items.as_mut_slice().iter_mut().skip(1).take(own) {
+                if let SelectItem::Expr(Expr::Column { table: t, .. }, ..) = it {
+                    *t = Some(q);
+                }
+            }
+            let mut srcs = from.clone();
+            for mut f in core::mem::take(&mut sel.from).into_iter() {
+                f.kind = crate::sql::JoinKind::Inner;
+                srcs.push(f);
+            }
+            sel.from = srcs;
+        }
+        self.plan_subquery(&sel, arena, &[])
+    }
+
     fn plan_create_vtab(
         &self,
         arena: &Arena,
@@ -1300,6 +1522,11 @@ impl<S: Storage> Connection<S> {
         text: crate::arena::ABytes,
     ) -> Result<Plan, S::Error> {
         reserved_name::<S::Error>(arena, name)?;
+        // (An attached or TEMP one needs `vtab_db`.)
+        #[cfg(all(feature = "attach", not(feature = "vtab_db")))]
+        if self.alias.is_some() {
+            return Err(Error::Unsupported);
+        }
         let ca = &self.catalog_arena;
         match self.catalog.taken(ca, name) {
             Some(true) => {
@@ -1353,13 +1580,37 @@ impl<S: Storage> Connection<S> {
             Ok(t) => t,
             Err(z) => return Ok(Plan::Vtab(Box::new(VtPlan::Refused(z)))),
         };
+        // `fts5vocab(db, t, type)`, `fts4aux(db, t)`: a TEMP table's.
+        #[cfg(feature = "fts5")]
+        if tab.vocab.is_some() && !tab.schema.is_empty() && !self.is_temp {
+            let (kind, z): (_, &[u8]) = if m == Module::Fts5Vocab {
+                (
+                    SchemaKind::Fts5Definition,
+                    b"wrong number of vtable arguments",
+                )
+            } else {
+                #[cfg(feature = "fts4")]
+                {
+                    (
+                        SchemaKind::Fts4Definition,
+                        b"invalid arguments to fts4aux constructor",
+                    )
+                }
+                #[cfg(not(feature = "fts4"))]
+                (SchemaKind::Fts5Definition, b"")
+            };
+            self.env.notes.note(kind, &[z]);
+            return Err(vt_err(kind));
+        }
         // dbstat's schema argument must name a database (v0.16 review
         // fix: the pin's "no such database"; hipp made a table that
         // read no rows).
         if m == Module::Dbstat && !tab.schema.is_empty() {
             let d = tab.schema.as_slice();
+            // (The TEMP or attached database does not see the others:
+            // `route_attach` checked it.)
             #[cfg(feature = "attach")]
-            let attached = self.att_index(d).is_some();
+            let attached = self.is_temp || self.alias.is_some() || self.att_index(d).is_some();
             #[cfg(not(feature = "attach"))]
             let attached = false;
             if !(eq_ci(d, b"main") || eq_ci(d, b"temp") || attached) {
@@ -1392,16 +1643,29 @@ impl<S: Storage> Connection<S> {
     }
 }
 
+impl VtPlan {
+    /// How many columns the statement returns (RETURNING).
+    #[cfg(any(feature = "rtree", feature = "fts5"))]
+    pub(super) fn returns(&self) -> usize {
+        match self {
+            #[cfg(feature = "rtree")]
+            VtPlan::Write(w) => w.returning.len(),
+            #[cfg(feature = "fts5")]
+            VtPlan::Fts5Write(w) => w.returning.len(),
+            _ => 0,
+        }
+    }
+}
+
 impl<S: Storage> Statement<'_, S> {
     /// Run a `Plan::Vtab` statement.
     pub(super) async fn step_vtab(&mut self) -> Result<Step, S::Error> {
         if self.phase == Phase::Done {
             return Ok(Step::Done);
         }
-        // An fts5 INSERT ... RETURNING: its rows, served one per step.
-        #[cfg(feature = "fts5")]
-        if matches!(&self.plan, Plan::Vtab(p) if matches!(&**p, VtPlan::Fts5Write(w) if !w.returning.is_empty()))
-        {
+        // An INSERT ... RETURNING: its rows, served one per step.
+        #[cfg(any(feature = "rtree", feature = "fts5"))]
+        if matches!(&self.plan, Plan::Vtab(p) if p.returns() > 0) {
             if !self.ret_loaded {
                 if let Err(e) = self.exec_vtab().await {
                     return Err(self.write_failed(e).await);
@@ -1427,6 +1691,11 @@ impl<S: Storage> Statement<'_, S> {
             }
             Err(e) => {
                 abort_write!(self, &e);
+                // (A rename's checks read the catalog of the new names.)
+                #[cfg(any(feature = "rtree", feature = "fts5"))]
+                if matches!(&self.plan, Plan::Vtab(p) if matches!(**p, VtPlan::Rename { .. })) {
+                    let _ = self.conn.rebuild_catalog().await;
+                }
                 Err(e)
             }
         }
@@ -1496,7 +1765,12 @@ impl<S: Storage> Statement<'_, S> {
             #[cfg(any(feature = "rtree", feature = "fts5"))]
             VtPlan::Rename { old, new } => {
                 let (old, new) = (old.clone(), new.clone());
-                self.rename_vtab(old.as_slice(), new.as_slice()).await
+                let r = self.rename_vtab(old.as_slice(), new.as_slice()).await;
+                #[cfg(feature = "fts5")]
+                if r.is_err() {
+                    self.conn.fts5_renamed(new.as_slice(), old.as_slice());
+                }
+                r
             }
         }
     }
@@ -1505,7 +1779,9 @@ impl<S: Storage> Statement<'_, S> {
     /// schema row's name and the name token of its text, which takes
     /// the pin's quoted form (`CREATE VIRTUAL TABLE "new" USING ...`,
     /// `CREATE TABLE "new_node"(...)`). An fts5 table's pending terms
-    /// follow it.
+    /// follow it. The views, triggers and foreign keys that name the
+    /// table are edited as for an ordinary one (`session::alter`,
+    /// leaf `vtab_alter`).
     #[cfg(any(feature = "rtree", feature = "fts5"))]
     async fn rename_vtab(&mut self, old: &[u8], new: &[u8]) -> Result<(), S::Error> {
         let tab = self
@@ -1527,119 +1803,146 @@ impl<S: Storage> Statement<'_, S> {
             self.conn.ft3_sync_one(old).await?;
             self.conn.fts5_renamed(old, new);
         }
-        // (schema rowid, new name, type, root page, new text).
-        type Edit = (i64, AVec<u8>, AVec<u8>, i64, AVec<u8>);
-        let mut edits: AVec<Edit> = AVec::new();
-        #[cfg(feature = "fts4")]
-        let mut index: Option<(i64, AVec<u8>)> = None;
+        let arena = Arena::new(
+            crate::error::Scope::Statement,
+            self.conn.cfg.stmt_init,
+            self.conn.cfg.stmt_max,
+        )
+        .with_functions(&self.conn.env.notes);
+        // `PRAGMA legacy_alter_table`: no other object's body changes.
+        #[cfg(feature = "pragma_settings")]
+        let legacy = self.conn.setting(super::settings::Flag::LegacyAlterTable);
+        #[cfg(not(feature = "pragma_settings"))]
+        let legacy = false;
+        #[cfg(not(all(feature = "temp_triggers", feature = "vtab_alter")))]
         {
-            let mut cursor = ScanCursor::new(1);
-            let mut buf = AVec::new();
-            while let Some(rowid) = cursor.next_row_into(&mut self.conn.pager, &mut buf).await? {
-                let values = crate::record::decode_record::<S::Error>(buf.as_slice(), 5)?;
-                #[cfg(feature = "fts4")]
-                if let [
-                    Value::Text(ty),
-                    Value::Text(_),
-                    Value::Text(t),
-                    Value::Integer(root),
-                    ..,
-                ] = values.as_slice()
-                    && eq_ci(ty, b"index")
-                    && tab.fts3.is_some()
-                    && t.len() == old.len() + 7
-                    && eq_ci(&t[..old.len()], old)
-                    && eq_ci(&t[old.len()..], b"_segdir")
-                {
-                    // `%_segdir`'s automatic index.
-                    let mut tbl = copy_vec(new);
-                    tbl.extend_from_slice(b"_segdir");
+            // TEMP texts that may read it (`temp_views_read`).
+            #[cfg(feature = "temp_triggers")]
+            let (read, _) = (self.conn.alter_env().is_some(), &arena);
+            #[cfg(not(feature = "temp_triggers"))]
+            let read = self.conn.temp_views_read(old, &arena);
+            if !legacy && read {
+                return Err(Error::Unsupported);
+            }
+        }
+        #[cfg(feature = "vtab_alter")]
+        let op = super::alter::AlterOp::Rename { new: copy_vec(new) };
+        // (As in `exec_alter16`: functions are not asked whether they
+        // are safe, and the TEMP database's texts change too.)
+        #[cfg(any(feature = "functions", feature = "pragma_settings"))]
+        let any_fn = self.conn.env.notes.allow_any();
+        #[cfg(all(feature = "temp_triggers", feature = "vtab_alter"))]
+        let (mut own, side) = (
+            Box::pin(self.conn.own_texts(legacy)).await?,
+            Box::pin(self.conn.alter_temp(old, &op, legacy)).await?,
+        );
+        let named = |sfx: &[u8]| {
+            let mut n = copy_vec(new);
+            n.extend_from_slice(sfx);
+            n
+        };
+        // `t`'s or a shadow table's: the suffix.
+        let sfx_of = |n: &[u8]| -> Option<AVec<u8>> {
+            let rest = n.get(old.len()..)?;
+            let ours = rest.is_empty() || sfxs.iter().any(|s| eq_ci(s, rest));
+            (eq_ci(&n[..old.len()], old) && ours).then(|| copy_vec(rest))
+        };
+        // (the row, its new name, table and text).
+        type Edit = (usize, AVec<u8>, AVec<u8>, Option<AVec<u8>>);
+        let mut edits: AVec<Edit> = AVec::new();
+        let rows = Box::pin(super::alter::schema_rows(self.conn)).await?;
+        for (i, row) in rows.iter().enumerate() {
+            let sfx = sfx_of(row.tbl.as_slice());
+            let Some(sql) = &row.sql else {
+                // A shadow table's automatic index (fts4's `%_segdir`).
+                if let Some(sfx) = sfx {
+                    let tbl = named(sfx.as_slice());
                     let mut n = copy_vec(b"sqlite_autoindex_");
                     n.extend_from_slice(tbl.as_slice());
-                    n.extend_from_slice(b"_1");
-                    let mut rec = AVec::new();
-                    encode_record(
-                        &[
-                            Value::Text(ty),
-                            Value::Text(n.as_slice()),
-                            Value::Text(tbl.as_slice()),
-                            Value::Integer(*root),
-                            Value::Null,
-                        ],
-                        &mut rec,
-                    );
-                    index = Some((rowid, rec));
-                    continue;
+                    let at = (n.len() + old.len()).saturating_sub(new.len());
+                    n.extend_from_slice(row.name.as_slice().get(at..).unwrap_or(&[]));
+                    edits.push((i, n, tbl, None));
                 }
-                let (
-                    Some(Value::Text(ty)),
-                    Some(Value::Text(n)),
-                    Some(Value::Integer(root)),
-                    Some(Value::Text(sql)),
-                ) = (
-                    values.as_slice().first(),
-                    values.as_slice().get(1),
-                    values.as_slice().get(3),
-                    values.as_slice().get(4),
-                )
-                else {
-                    continue;
-                };
-                if !eq_ci(ty, b"table") {
-                    continue;
-                }
-                let sfx = if eq_ci(n, old) {
-                    &[][..]
-                } else if n.len() > old.len() && n.get(..old.len()).is_some_and(|p| eq_ci(p, old)) {
-                    match n.get(old.len()..) {
-                        Some(x) if sfxs.iter().any(|s| eq_ci(s, x)) => x,
-                        _ => continue,
-                    }
-                } else {
-                    continue;
-                };
-                let mut name = copy_vec(new);
-                name.extend_from_slice(sfx);
+                continue;
+            };
+            let sql = sql.as_slice();
+            if eq_ci(row.ty.as_slice(), b"table")
+                && let Some(sfx) = &sfx
+            {
                 let head: &[u8] = if sfx.is_empty() {
                     b"CREATE VIRTUAL TABLE "
                 } else {
                     b"CREATE TABLE "
                 };
-                let at = head.len().min(sql.len());
-                let end = crate::sql::parser::token_end(sql, at);
+                let end = crate::sql::parser::token_end(sql, head.len().min(sql.len()));
+                let name = named(sfx.as_slice());
                 let mut text = copy_vec(head);
-                text.push(b'"');
-                for b in name.iter() {
-                    if *b == b'"' {
-                        text.push(b'"');
-                    }
-                    text.push(*b);
-                }
-                text.push(b'"');
+                text.extend_from_slice(super::alter::quoted(name.as_slice()).as_slice());
                 text.extend_from_slice(sql.get(end..).unwrap_or(&[]));
-                edits.push((rowid, name, copy_vec(ty), *root, text));
+                edits.push((i, name.clone(), name, Some(text)));
+                continue;
+            }
+            // An index the pin made on a shadow table.
+            #[cfg(not(feature = "vtab_alter"))]
+            if sfx.is_some() {
+                return Err(Error::Unsupported);
+            }
+            #[cfg(feature = "vtab_alter")]
+            {
+                #[cfg(feature = "temp_triggers")]
+                if let Some(t) = own.as_mut().filter(|_| super::alter::texts::is_text(row)) {
+                    let (tbl, text) = t.edit(row, old, &op).await?;
+                    edits.push((i, row.name.clone(), tbl, Some(text)));
+                    continue;
+                }
+                let ckpt = arena.checkpoint();
+                // An index on a shadow table (made by the pin).
+                if eq_ci(row.ty.as_slice(), b"index")
+                    && let Some(sfx) = &sfx
+                {
+                    let tbl = named(sfx.as_slice());
+                    let op = super::alter::AlterOp::Rename { new: tbl.clone() };
+                    let text = self.edit_row(&arena, row, sql, row.tbl.as_slice(), &op, legacy)?;
+                    arena.rewind(ckpt);
+                    edits.push((i, row.name.clone(), tbl, text));
+                    continue;
+                }
+                let text = self.edit_row(&arena, row, sql, old, &op, legacy)?;
+                arena.rewind(ckpt);
+                if text.as_ref().is_some_and(|t| t.as_slice() != sql) {
+                    edits.push((i, row.name.clone(), row.tbl.clone(), text));
+                }
             }
         }
-        #[cfg(feature = "fts4")]
-        if let Some((rowid, rec)) = index {
-            btree::btree_delete(&mut self.conn.pager, 1, rowid).await?;
-            btree::btree_insert(&mut self.conn.pager, 1, rowid, rec.as_slice()).await?;
+        super::alter::write_rows(self.conn, rows.as_slice(), edits.as_slice(), None).await?;
+        self.conn.rebuild_catalog().await?;
+        #[cfg(feature = "vtab_alter")]
+        {
+            #[cfg(feature = "temp_triggers")]
+            let own = match own {
+                Some(t) => {
+                    Box::pin(self.conn.own_texts_end(t, &op)).await?;
+                    true
+                }
+                None => false,
+            };
+            #[cfg(not(feature = "temp_triggers"))]
+            let own = false;
+            if !own && !legacy {
+                self.conn.check_texts(
+                    &arena,
+                    rows.as_slice(),
+                    #[cfg(feature = "error_text")]
+                    op.after(),
+                )?;
+            }
+            #[cfg(feature = "temp_triggers")]
+            if let Some(t) = side {
+                Box::pin(self.conn.alter_temp_end(t, &op)).await?;
+            }
         }
-        for (rowid, name, ty, root, text) in edits.iter() {
-            let mut rec = AVec::new();
-            encode_record(
-                &[
-                    Value::Text(ty.as_slice()),
-                    Value::Text(name.as_slice()),
-                    Value::Text(name.as_slice()),
-                    Value::Integer(*root),
-                    Value::Text(text.as_slice()),
-                ],
-                &mut rec,
-            );
-            btree::btree_replace(&mut self.conn.pager, 1, *rowid, rec.as_slice()).await?;
-        }
-        self.conn.pager.bump_schema_cookie();
+        #[cfg(any(feature = "functions", feature = "pragma_settings"))]
+        drop(any_fn);
         if !self.conn.explicit_txn {
             auto_commit!(self.conn)?;
         }
@@ -1851,6 +2154,8 @@ impl<S: Storage> Statement<'_, S> {
             let r = match vt.tab.module {
                 #[cfg(feature = "attach")]
                 Module::Pragma { quick } => self.integrity_tvf(argv.as_slice(), quick).await,
+                #[cfg(feature = "vtab_db")]
+                _ if vt.db != 0 => self.vt_away(vt, argv.as_slice(), need).await,
                 #[cfg(feature = "fts4")]
                 Module::Fts3 { .. } => self.ft3_filter(vt, argv.as_slice(), need).await,
                 _ => {
@@ -1938,6 +2243,11 @@ impl<S: Storage> Statement<'_, S> {
             return Ok(VtCur::Rows(rows, 0, self.defer(e)));
         }
         let argv = self.vtab_argv(sp, row).await?;
+        #[cfg(feature = "vtab_db")]
+        if vt.away() {
+            let (rows, e) = self.vt_away(vt, argv.as_slice(), need).await?;
+            return Ok(VtCur::Rows(rows, 0, self.defer(e)));
+        }
         Ok(match vt.tab.module {
             Module::Series => VtCur::Series(crate::vtab::SeriesCursor::filter(
                 vt.idx_num,
@@ -2011,7 +2321,7 @@ impl<S: Storage> Statement<'_, S> {
     }
 
     /// `vtab_rows` once the arguments are evaluated.
-    async fn vtab_rows_of(
+    pub(super) async fn vtab_rows_of(
         &mut self,
         vt: &VtSrc,
         argv: AVec<OwnedValue>,
@@ -2019,6 +2329,11 @@ impl<S: Storage> Statement<'_, S> {
         need: Option<usize>,
     ) -> Result<VRows, S::Error> {
         let _ = row;
+        #[cfg(feature = "vtab_db")]
+        if vt.away() {
+            let (rows, e) = self.vt_away(vt, argv.as_slice(), need).await?;
+            return whole(rows, e, need);
+        }
         match vt.tab.module {
             Module::Series => {
                 let mut c = crate::vtab::SeriesCursor::filter(vt.idx_num, argv.as_slice());
@@ -2191,8 +2506,11 @@ fn shadow_suffixes(t: &VTab) -> &'static [&'static [u8]] {
         return &[b"_node", b"_parent", b"_rowid"];
     }
     #[cfg(feature = "fts5")]
-    if t.fts.is_some() {
-        return &[b"_data", b"_idx", b"_content", b"_docsize", b"_config"];
+    if let Some(c) = t.fts.as_deref() {
+        // (The pin renames no `%_content` that keeps only UNINDEXED
+        // columns: the renamed table has lost it.)
+        let all: &[&[u8]] = &[b"_content", b"_data", b"_idx", b"_docsize", b"_config"];
+        return if c.keeps_unindexed() { &all[1..] } else { all };
     }
     #[cfg(feature = "fts4")]
     if t.fts3.is_some() {

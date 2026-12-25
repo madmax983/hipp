@@ -616,12 +616,12 @@ fn numbering_errors_match_the_pin() {
             ("SELECT ?32766, :a", ParseKind::TooManyVariables),
             ("SELECT #1", ParseKind::UnexpectedToken),
             ("SELECT #12a", ParseKind::UnexpectedToken),
-            ("SELECT :", ParseKind::UnexpectedToken),
-            ("SELECT @", ParseKind::UnexpectedToken),
-            ("SELECT $", ParseKind::UnexpectedToken),
-            ("SELECT #", ParseKind::UnexpectedToken),
-            ("SELECT $a(x y)", ParseKind::UnexpectedToken),
-            ("SELECT $a(", ParseKind::UnexpectedToken),
+            ("SELECT :", ParseKind::InvalidLiteral),
+            ("SELECT @", ParseKind::InvalidLiteral),
+            ("SELECT $", ParseKind::InvalidLiteral),
+            ("SELECT #", ParseKind::InvalidLiteral),
+            ("SELECT $a(x y)", ParseKind::InvalidLiteral),
+            ("SELECT $a(", ParseKind::InvalidLiteral),
         ] {
             let e = db.prepare(sql).await.err().map(kind);
             assert_eq!(e, Some(Some(want)), "{sql}");

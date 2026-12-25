@@ -20,7 +20,7 @@ struct Meta {
 }
 
 /// A name or string without its quotes.
-fn unquote(t: &[u8]) -> Vec<u8> {
+pub fn unquote(t: &[u8]) -> Vec<u8> {
     let close = match t.first() {
         Some(b'[') => b']',
         Some(&q @ (b'"' | b'\'' | b'`')) => q,

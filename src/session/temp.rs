@@ -47,6 +47,8 @@
 //! connection's `last_insert_rowid()` / `changes()` /
 //! `total_changes()` follow writes to either.
 
+#[cfg(feature = "indexes")]
+use super::xfer::Rowwise;
 use super::*;
 use crate::arena::ABytes;
 #[cfg(feature = "triggers")]
@@ -81,6 +83,9 @@ pub(super) struct FedRoute {
     ctas: Option<AVec<u8>>,
     /// The INSERT's VALUES width.
     width: usize,
+    /// A whole table copied into another (v0.17; `session::xfer`).
+    #[cfg(feature = "indexes")]
+    whole: Option<super::xfer::Whole>,
 }
 
 /// The planned main half of a temp write that reads main (v0.16,
@@ -93,6 +98,9 @@ pub(super) struct TempFeed {
     /// A CREATE TABLE ... AS's FLEXNUM columns (`rules::flex_col`):
     /// a REAL goes in as it is (v0.17).
     flex: AVec<bool>,
+    /// `FedRoute::whole`.
+    #[cfg(feature = "indexes")]
+    whole: Option<super::xfer::Whole>,
 }
 
 #[cfg(feature = "temp_triggers")]
@@ -136,15 +144,67 @@ pub(super) enum Kind {
     Func,
 }
 
+/// A CTE of a statement: its name, and the names of `ast_names`'
+/// list that are in its scope (from the one, up to the other). Only
+/// there is an unqualified name the CTE.
+pub(super) struct Cte {
+    pub(super) name: ABytes,
+    from: usize,
+    to: usize,
+}
+
+/// Whether name `n`, unqualified, the `k`-th of `ast_names`' list, is
+/// one of `ctes`.
+pub(super) fn is_cte(ctes: &[Cte], k: usize, n: &[u8], arena: &Arena) -> bool {
+    ctes.iter()
+        .any(|c| c.from <= k && k < c.to && eq_ci(handle_bytes(arena, c.name), n))
+}
+
+/// Whether one of `ctes` is named `n`.
+pub(super) fn names_cte(ctes: &[Cte], n: &[u8], arena: &Arena) -> bool {
+    ctes.iter().any(|c| eq_ci(handle_bytes(arena, c.name), n))
+}
+
+/// The table a write or a CREATE TABLE names.
+fn target_of(ast: &Ast) -> Option<ABytes> {
+    match ast {
+        Ast::Insert { table, .. }
+        | Ast::Update { table, .. }
+        | Ast::Delete { table, .. }
+        | Ast::CreateTable { name: table, .. } => Some(*table),
+        Ast::With { body, .. } => target_of(body),
+        _ => None,
+    }
+}
+
+/// Enter `w`'s scope: its CTEs' names and those they read. Returns
+/// what `leave` ends it with.
+fn enter(w: &crate::sql::With, out: &mut AVec<(ABytes, Kind)>, ctes: &mut AVec<Cte>) -> usize {
+    let (first, from) = (ctes.len(), out.len());
+    for c in w.ctes.iter() {
+        ctes.push(Cte {
+            name: c.name,
+            from,
+            to: usize::MAX,
+        });
+    }
+    for c in w.ctes.iter() {
+        select_names(&c.select, out, ctes);
+    }
+    first
+}
+
+/// End the scope of the `n` CTEs from `first` on at name `to`.
+fn leave(ctes: &mut AVec<Cte>, first: usize, n: usize, to: usize) {
+    for c in ctes.as_mut_slice().iter_mut().skip(first).take(n) {
+        c.to = to;
+    }
+}
+
 /// Every table / view name a SELECT reads (handles), and its CTE
 /// names (never routed).
-fn select_names(s: &SelectStmt, out: &mut AVec<(ABytes, Kind)>, ctes: &mut AVec<ABytes>) {
-    if let Some(w) = &s.with {
-        for c in w.ctes.iter() {
-            ctes.push(c.name);
-            select_names(&c.select, out, ctes);
-        }
-    }
+fn select_names(s: &SelectStmt, out: &mut AVec<(ABytes, Kind)>, ctes: &mut AVec<Cte>) {
+    let first = s.with.as_deref().map(|w| enter(w, out, ctes));
     core_names(s, out, ctes);
     for (_, c) in s.compound.iter() {
         core_names(c, out, ctes);
@@ -158,15 +218,18 @@ fn select_names(s: &SelectStmt, out: &mut AVec<(ABytes, Kind)>, ctes: &mut AVec<
     if let Some(e) = &s.offset {
         expr_names(e, out, ctes);
     }
+    if let (Some(first), Some(w)) = (first, &s.with) {
+        leave(ctes, first, w.ctes.len(), out.len());
+    }
 }
 
-fn core_names(s: &SelectStmt, out: &mut AVec<(ABytes, Kind)>, ctes: &mut AVec<ABytes>) {
+fn core_names(s: &SelectStmt, out: &mut AVec<(ABytes, Kind)>, ctes: &mut AVec<Cte>) {
     from_names(s.from.as_slice(), out, ctes);
     for it in s.items.iter() {
         match it {
             SelectItem::Expr(e, _, _) => expr_names(e, out, ctes),
             SelectItem::TableStar(h) => out.push((*h, Kind::Qual)),
-            SelectItem::Star => {}
+            SelectItem::Star(_) => {}
             #[cfg(feature = "nested_from")]
             SelectItem::Nested => {}
         }
@@ -193,7 +256,7 @@ fn core_names(s: &SelectStmt, out: &mut AVec<(ABytes, Kind)>, ctes: &mut AVec<AB
 fn from_names(
     from: &[crate::sql::FromSource],
     out: &mut AVec<(ABytes, Kind)>,
-    ctes: &mut AVec<ABytes>,
+    ctes: &mut AVec<Cte>,
 ) {
     for f in from {
         match &f.derived {
@@ -212,7 +275,7 @@ fn from_names(
     }
 }
 
-fn expr_names(e: &Expr, out: &mut AVec<(ABytes, Kind)>, ctes: &mut AVec<ABytes>) {
+fn expr_names(e: &Expr, out: &mut AVec<(ABytes, Kind)>, ctes: &mut AVec<Cte>) {
     use crate::sql::Expr as X;
     match e {
         X::Column { table: Some(h), .. } => out.push((*h, Kind::Qual)),
@@ -228,7 +291,7 @@ fn expr_names(e: &Expr, out: &mut AVec<(ABytes, Kind)>, ctes: &mut AVec<ABytes>)
         X::Neg(a) | X::Pos(a) | X::Not(a) | X::IsNull(a, _) | X::Cast(a, _) => {
             expr_names(a, out, ctes)
         }
-        X::Collate(a, _) | X::BitNot(a) | X::RowItem(a, _, _) => expr_names(a, out, ctes),
+        X::Collate(a, ..) | X::BitNot(a) | X::RowItem(a, _, _) => expr_names(a, out, ctes),
         X::InList(a, l, _) => {
             expr_names(a, out, ctes);
             for x in l.iter() {
@@ -282,12 +345,12 @@ fn expr_names(e: &Expr, out: &mut AVec<(ABytes, Kind)>, ctes: &mut AVec<ABytes>)
     }
 }
 
-fn returning_names(items: &[SelectItem], out: &mut AVec<(ABytes, Kind)>, ctes: &mut AVec<ABytes>) {
+fn returning_names(items: &[SelectItem], out: &mut AVec<(ABytes, Kind)>, ctes: &mut AVec<Cte>) {
     for it in items {
         match it {
             SelectItem::Expr(e, _, _) => expr_names(e, out, ctes),
             SelectItem::TableStar(h) => out.push((*h, Kind::Qual)),
-            SelectItem::Star => {}
+            SelectItem::Star(_) => {}
             #[cfg(feature = "nested_from")]
             SelectItem::Nested => {}
         }
@@ -299,15 +362,12 @@ fn returning_names(items: &[SelectItem], out: &mut AVec<(ABytes, Kind)>, ctes: &
 pub(super) fn ast_names(
     ast: &Ast,
     out: &mut AVec<(ABytes, Kind)>,
-    ctes: &mut AVec<ABytes>,
+    ctes: &mut AVec<Cte>,
 ) -> Option<(ABytes, bool)> {
     match ast {
         Ast::Select(s) => select_names(s, out, ctes),
         Ast::With { with, body } => {
-            for c in with.ctes.iter() {
-                ctes.push(c.name);
-                select_names(&c.select, out, ctes);
-            }
+            enter(with, out, ctes);
             return ast_names(body, out, ctes);
         }
         Ast::Insert {
@@ -382,6 +442,8 @@ pub(super) fn ast_names(
         | Ast::AlterRename { table, .. }
         | Ast::AlterRenameColumn { table, .. }
         | Ast::AlterDropColumn { table, .. } => out.push((*table, Kind::Object)),
+        #[cfg(feature = "alter_constraints")]
+        Ast::AlterConstraint { table, .. } => out.push((*table, Kind::Object)),
         Ast::CreateTable {
             name, as_select, ..
         } => {
@@ -394,6 +456,8 @@ pub(super) fn ast_names(
             select_names(select, out, ctes);
             return Some((*name, false));
         }
+        #[cfg(feature = "vtab")]
+        Ast::CreateVirtual { name, .. } => return Some((*name, false)),
         Ast::CreateIndex { name, table, .. } => {
             out.push((*table, Kind::Object));
             return Some((*name, true));
@@ -459,7 +523,7 @@ pub(super) fn apply_cuts(src: &[u8], cuts: &mut AVec<(usize, usize)>) -> AVec<u8
 /// The end of the name token starting at byte `a` of `src`: a
 /// quoted name (`"x"`, `` `x` ``, `[x]`, `'x'`) through its closing
 /// quote, a bare one through its last name byte.
-fn token_end(src: &[u8], a: usize) -> usize {
+pub(super) fn token_end(src: &[u8], a: usize) -> usize {
     let close = match src.get(a) {
         Some(b'"') => b'"',
         Some(b'`') => b'`',
@@ -496,6 +560,18 @@ fn token_end(src: &[u8], a: usize) -> usize {
 /// `generate_series` itself (`plan_vtab_source`).
 pub(super) fn eponymous(n: &[u8]) -> bool {
     cfg!(feature = "vtab") && eq_ci(n, b"dbstat")
+}
+
+/// `n` is a table-valued function of a module (the pin ignores its
+/// qualifier).
+fn eponymous_fn(n: &[u8]) -> bool {
+    #[cfg(feature = "vtab_db")]
+    return crate::vtab::Module::lookup(n).is_some_and(|m| crate::vtab::Vtab::eponymous(&m));
+    #[cfg(not(feature = "vtab_db"))]
+    {
+        let _ = n;
+        false
+    }
 }
 
 /// `n` names `pragma_integrity_check` / `pragma_quick_check` (v0.17,
@@ -535,6 +611,20 @@ pub(super) fn view_head(t: &[Token], vh: ABytes, arena: &Arena) -> Option<(usize
         t.get(as_at)?.offset,
         t.get(as_at + 1)?.offset,
     ))
+}
+
+/// Whether `ast` reads its tables (and does not drop or alter one).
+#[cfg(feature = "vtab_db")]
+fn created_or_read(ast: &Ast) -> bool {
+    matches!(
+        ast,
+        Ast::Select(_)
+            | Ast::With { .. }
+            | Ast::Insert { .. }
+            | Ast::Update { .. }
+            | Ast::Delete { .. }
+            | Ast::CreateTable { .. }
+    )
 }
 
 pub(super) fn is_temp_schema_name(n: &[u8]) -> bool {
@@ -668,6 +758,18 @@ impl<S: Storage> Connection<S> {
             }) if temp_kw => return Err(Error::Unsupported),
             // The main database's parse reports the error (or the
             // TEMP keyword is not followed by TABLE / VIEW).
+            // (Placed in the text as it was given.)
+            #[cfg(feature = "error_text")]
+            Err(Error::Parse { offset, kind }) if temp_kw => {
+                let cut = match (t.get(1), t.get(2)) {
+                    (Some(a), Some(b)) if offset >= a.offset => b.offset.saturating_sub(a.offset),
+                    _ => 0,
+                };
+                return Err(Error::Parse {
+                    offset: offset.saturating_add(cut),
+                    kind,
+                });
+            }
             Err(e) if temp_kw => return Err(e),
             Err(_) => return Ok(Route::Main),
         };
@@ -873,6 +975,7 @@ impl<S: Storage> Connection<S> {
         let mut names = AVec::new();
         let mut ctes = AVec::new();
         let created = ast_names(&ast, &mut names, &mut ctes);
+        let target = target_of(&ast).and_then(|h| tok_index(t, h));
         let mut temp = 0usize;
         let mut main = 0usize;
         let mut cuts: AVec<(usize, usize)> = AVec::new();
@@ -898,7 +1001,7 @@ impl<S: Storage> Connection<S> {
             } => returning.is_empty(),
             _ => false,
         } || self.target_in_main(&ast, t, arena);
-        for (h, kind) in names.iter() {
+        for (at, (h, kind)) in names.iter().enumerate() {
             let n = handle_bytes(arena, *h);
             // A name the parser copied (`x IN [schema.]t`) is found
             // by its text among the qualified names not yet placed.
@@ -912,7 +1015,9 @@ impl<S: Storage> Connection<S> {
             let on_main = ic_fn(n) || (main_reads && prag_fn(n));
             if *kind == Kind::Func || ic_fn(n) || prag_fn(n) {
                 // (Its `temp.` qualifier is ignored on main.)
-                if on_main && let Some(i) = i {
+                if (on_main || eponymous_fn(n))
+                    && let Some(i) = i
+                {
                     routed.push(i);
                 }
                 main += usize::from(
@@ -929,7 +1034,8 @@ impl<S: Storage> Connection<S> {
                 continue;
             }
             let q = i.and_then(|i| qualifier(t, i, arena));
-            if q.is_none() && ctes.iter().any(|c| eq_ci(handle_bytes(arena, *c), n)) {
+            // (A CTE name never names the target.)
+            if q.is_none() && i != target && is_cte(ctes.as_slice(), at, n, arena) {
                 continue;
             }
             if let Some(i) = i {
@@ -952,8 +1058,18 @@ impl<S: Storage> Connection<S> {
                 Some(false) => false,
                 None => is_temp_schema_name(n) || self.temp_has(n, *kind == Kind::Index),
             };
-            if let (Some(true), Some(c)) = (q, i.and_then(|i| qual_cut(t, i))) {
+            // (Kept where a CTE has the name, which the name alone
+            // would read: v0.17 fix.)
+            if let (Some(true), Some(c)) = (q, i.and_then(|i| qual_cut(t, i)))
+                && (i == target || !names_cte(ctes.as_slice(), n, arena))
+            {
                 cuts.push(c);
+            }
+            // One that reads another database is read by main
+            // (`session::vtab_db`).
+            #[cfg(feature = "vtab_db")]
+            if in_temp && self.vt_in(1, n).1 && created_or_read(&ast) {
+                main += 1;
             }
             if in_temp && *kind == Kind::Object && self.temp_view(n).is_some() {
                 views.push(copy_vec(n));
@@ -1118,6 +1234,10 @@ impl<S: Storage> Connection<S> {
             if let Some(f) = self.fed_route(&ast, &text, t, create_temp, arena)? {
                 return Ok(Route::TempFed(Box::new(f)));
             }
+        }
+        #[cfg(feature = "vtab_db")]
+        if create_temp {
+            self.vt_check(&ast, arena)?;
         }
         let to_temp = create_temp || (temp > 0 && main == 0 && created.is_none());
         if !to_temp {
@@ -1291,7 +1411,7 @@ impl<S: Storage> Connection<S> {
         let mut ctes = AVec::new();
         select_names(&select, &mut names, &mut ctes);
         let (mut reads_temp, mut reads_main) = (false, false);
-        for (h, kind) in names.iter() {
+        for (at, (h, kind)) in names.iter().enumerate() {
             let n = handle_bytes(arena, *h);
             if *kind == Kind::Func || ic_fn(n) || prag_fn(n) {
                 reads_main |= prag_fn(n) || self.func_reads_main(t, tok_index(t, *h), n, arena);
@@ -1301,7 +1421,7 @@ impl<S: Storage> Connection<S> {
                 continue;
             }
             let q = tok_index(t, *h).and_then(|i| qualifier(t, i, arena));
-            if q.is_none() && ctes.iter().any(|c| eq_ci(handle_bytes(arena, *c), n)) {
+            if q.is_none() && is_cte(ctes.as_slice(), at, n, arena) {
                 continue;
             }
             // (`aux.t`, whatever TEMP objects are named `t`.)
@@ -1350,7 +1470,7 @@ impl<S: Storage> Connection<S> {
         text: &AVec<u8>,
         t: &[Token],
         views: &[AVec<u8>],
-        ctes: &[ABytes],
+        ctes: &[Cte],
         cuts: &[(usize, usize)],
         (temp, main): (bool, bool),
         start: usize,
@@ -1372,7 +1492,7 @@ impl<S: Storage> Connection<S> {
         // A CTE of the statement's own named like a view or a name
         // a view reads would take its place there.
         let clash = ctes.iter().any(|c| {
-            let c = handle_bytes(arena, *c);
+            let c = handle_bytes(arena, c.name);
             order.iter().any(|(n, _)| eq_ci(n.as_slice(), c))
                 || refs.iter().any(|r| eq_ci(r.as_slice(), c))
         });
@@ -1468,13 +1588,8 @@ impl<S: Storage> Connection<S> {
     /// the statement writes none (v0.16): `main.x`, or an unqualified
     /// name the temp database does not have.
     fn target_in_main(&self, ast: &Ast, t: &[Token], arena: &Arena) -> bool {
-        let target = match ast {
-            Ast::Insert { table, .. }
-            | Ast::Update { table, .. }
-            | Ast::Delete { table, .. }
-            | Ast::CreateTable { name: table, .. } => *table,
-            Ast::With { body, .. } => return self.target_in_main(body, t, arena),
-            _ => return true,
+        let Some(target) = target_of(ast) else {
+            return true;
         };
         match tok_index(t, target).and_then(|i| qualifier(t, i, arena)) {
             Some(q) => !q,
@@ -1514,9 +1629,7 @@ impl<S: Storage> Connection<S> {
                 c.catalog.find_view(ca, tn).map(|_| (c.db_id, true))
             }
         };
-        let system = || Error::Schema {
-            kind: SchemaKind::SystemTable,
-        };
+        let system = || super::trigger::on_system(arena);
         let q = match (tq, other) {
             (Some(_), _) => Some(&b"main"[..]),
             (None, q) => q,
@@ -1535,6 +1648,14 @@ impl<S: Storage> Connection<S> {
             if Catalog::is_schema_name(tn) {
                 return Err(system());
             }
+        }
+        #[cfg(all(feature = "error_text", feature = "vtab"))]
+        if self.eponymous_name(tn).is_some() {
+            return Err(crate::error::says!(
+                arena,
+                VtabNotIndexable,
+                "cannot create triggers on virtual tables"
+            ));
         }
         let mut parts: AVec<&[u8]> = AVec::new();
         parts.push(b"no such table: ");
@@ -1615,6 +1736,10 @@ impl<S: Storage> Connection<S> {
             c.prag.foreign_keys = p.foreign_keys;
             c.prag.recursive_triggers = p.recursive_triggers;
             c.prag.ignore_checks = p.ignore_checks;
+            #[cfg(feature = "vtab_db")]
+            {
+                c.prag.writable_schema = p.writable_schema;
+            }
             c.prag.busy_timeout = p.busy_timeout;
             c.prag.like_redefined = p.like_redefined;
             c.env.case_like.set(like);
@@ -1634,9 +1759,69 @@ impl<S: Storage> Connection<S> {
     /// database to the temp database too.
     pub(super) async fn mirror_temp(&mut self, sql: &[u8]) {
         if let Some(c) = self.temp.as_deref_mut() {
+            #[cfg(all(feature = "vtab_db", feature = "fts5"))]
+            let mut tally = super::vtab_db::Tally::new(&self.env);
+            #[cfg(all(feature = "vtab_db", feature = "fts5"))]
+            tally.enter(&c.env);
             let _ = run_temp(c, sql).await;
+            #[cfg(all(feature = "vtab_db", feature = "fts5"))]
+            {
+                tally.leave(&c.env);
+                tally.apply(&self.env);
+            }
         }
     }
+}
+
+/// The rows of a table read from another database: values (defaults
+/// materialised, VIRTUAL columns computed, REAL forced) and rowids.
+pub(super) type Rows = AVec<(AVec<OwnedValue>, Option<i64>)>;
+
+/// Every row of table `name` of `c`, as a query reads them (rowid
+/// order; defaults materialised, VIRTUAL columns computed, REAL
+/// columns forced).
+pub(super) async fn table_rows<T: Storage>(
+    c: &mut Connection<T>,
+    name: &[u8],
+) -> Result<Rows, T::Error> {
+    let arena =
+        Arena::new(Scope::Statement, c.cfg.stmt_init, c.cfg.stmt_max).with_functions(&c.env.notes);
+    let ca = &c.catalog_arena;
+    let Some(t) = c.catalog.find_readable(ca, name) else {
+        return Err(Error::Schema {
+            kind: SchemaKind::UnknownTable,
+        });
+    };
+    let t = t.usable::<T::Error>()?;
+    // A WITHOUT ROWID table comes in key order, under handles that
+    // are no rowids.
+    let (root, ncols, rowid_alias, has_rowid) =
+        (t.root, t.columns.len(), t.rowid_alias, t.has_rowid());
+    let mut affs = AVec::new();
+    let mut defaults = AVec::new();
+    for col in t.columns.iter() {
+        affs.push(col.affinity);
+        defaults.push(super::read_default(ca, col));
+    }
+    let gcols = if t.has_generated() {
+        c.table_rules(&arena, t)?.and_then(|r| r.gcols)
+    } else {
+        None
+    };
+    let mut rows = AVec::new();
+    let mut cursor = crate::btree::ScanCursor::new(root);
+    let mut buf = AVec::new();
+    while let Some(rowid) = cursor.next_row_into(&mut c.pager, &mut buf).await? {
+        let virt = gcols.as_ref().map(|g| g.virt.as_slice());
+        let mut rec =
+            crate::rules::decode_rec::<T::Error>(buf.as_slice(), ncols, defaults.as_slice(), virt)?;
+        if let Some(g) = &gcols {
+            g.fill::<T::Error>(rec.as_mut_slice(), rowid, true)?;
+        }
+        let rd = crate::rules::eval_row(rowid_alias, affs.as_slice(), rec.as_slice(), rowid);
+        rows.push((rd.vals, has_rowid.then_some(rowid)));
+    }
+    Ok(rows)
 }
 
 /// Run one statement on the temp database to completion.
@@ -1663,6 +1848,11 @@ struct TempRun {
     /// The rows an INSERT reading main is fed, and `TempFeed::flex`.
     fed: Option<AVec<AVec<OwnedValue>>>,
     flex: AVec<bool>,
+    /// `Statement::kept`, of a whole table copied from main.
+    kept: AVec<i64>,
+    /// `FkState::free`.
+    #[cfg(feature = "foreign_keys")]
+    free: bool,
     #[cfg(feature = "params")]
     binds: AVec<OwnedValue>,
 }
@@ -1723,6 +1913,7 @@ async fn run_fed_steps(
         create,
         fed,
         flex,
+        kept,
         ..
     } = t;
     #[cfg(feature = "params")]
@@ -1732,6 +1923,10 @@ async fn run_fed_steps(
     };
     if let Some(ct) = create {
         run_temp(c, ct.as_slice()).await?;
+    }
+    #[cfg(feature = "foreign_keys")]
+    {
+        c.fk.free = t.free;
     }
     let prep: Boxed<'_, Result<Statement<'_, MemStorage>, MemError>> = Box::pin(c.prepare(text));
     let mut st = prep.await?;
@@ -1746,6 +1941,7 @@ async fn run_fed_steps(
         },
     ) = (fed, &mut st.plan)
     {
+        st.kept = kept.clone();
         *rows_v = rows.clone();
         *rows_r = None;
         *select = None;
@@ -1805,11 +2001,43 @@ impl<'c, S: Storage> Statement<'c, S> {
             // A temp write reading main (v0.16): its rows first, read
             // here; a CTAS's table is created before they go in, and
             // it changes no counter (as on the pin).
+            let mut kept = AVec::new();
+            #[cfg(feature = "foreign_keys")]
+            let mut free = false;
             let (fed, create, flex) = match feed {
                 Some(f) => {
                     let (select, create, flex) =
                         (f.select.clone(), f.create.clone(), f.flex.clone());
-                    let rows = self.exec_subplan(&select, &RowData::empty()).await?;
+                    #[cfg(feature = "indexes")]
+                    let whole = f
+                        .whole
+                        .as_ref()
+                        .and_then(|w| self.conn.kept_feed(w, &select));
+                    #[cfg(feature = "foreign_keys")]
+                    {
+                        free = matches!(whole, Some((_, _, Rowwise::Free)));
+                    }
+                    #[cfg(feature = "indexes")]
+                    let whole = whole
+                        .filter(|w| w.2 == Rowwise::Keep)
+                        .map(|(db, name, _)| (db, name));
+                    #[cfg(not(feature = "indexes"))]
+                    let whole: Option<(u8, AVec<u8>)> = None;
+                    let rows = if let Some((db, name)) = whole {
+                        #[cfg(feature = "attach")]
+                        let rows = self.conn.ext_rows(db, name.as_slice()).await?;
+                        #[cfg(not(feature = "attach"))]
+                        let rows = {
+                            let _ = db;
+                            let f: Boxed<'_, Result<Rows, S::Error>> =
+                                Box::pin(table_rows(self.conn, name.as_slice()));
+                            f.await?
+                        };
+                        kept = rows.iter().rev().filter_map(|(_, r)| *r).collect();
+                        rows.into_iter().map(|(v, _)| v).collect()
+                    } else {
+                        self.exec_subplan(&select, &RowData::empty()).await?
+                    };
                     (Some(rows), create, flex)
                 }
                 None => (None, None, AVec::new()),
@@ -1827,6 +2055,9 @@ impl<'c, S: Storage> Statement<'c, S> {
                 create,
                 fed,
                 flex,
+                kept,
+                #[cfg(feature = "foreign_keys")]
+                free,
                 #[cfg(feature = "params")]
                 binds,
             };
@@ -1875,6 +2106,8 @@ impl<'c, S: Storage> Statement<'c, S> {
                 env.changes.set(ran.changes);
                 env.total_changes.set(total.saturating_add(ran.added));
             }
+            #[cfg(all(feature = "vtab_db", feature = "fts5"))]
+            self.conn.fts_spread(Some(last)).await?;
             // A failure that ended the temp database's transaction
             // (OR ROLLBACK, an I/O-class error) ends the main one.
             if r.is_err() && ran.ended && self.conn.explicit_txn {
@@ -2005,6 +2238,10 @@ impl<S: Storage> Connection<S> {
             exists: false,
             #[cfg(feature = "planner")]
             vclause: false,
+            #[cfg(feature = "planner")]
+            unmatched: None,
+            #[cfg(feature = "planner")]
+            nullable: false,
         });
         Ok(t.columns.len())
     }
@@ -2158,6 +2395,8 @@ impl<S: Storage> Connection<S> {
                     insert: Some(insert),
                     ctas: None,
                     width,
+                    #[cfg(feature = "indexes")]
+                    whole: super::xfer::Whole::of(ast, arena),
                 }))
             }
             Ast::CreateTable {
@@ -2180,6 +2419,8 @@ impl<S: Storage> Connection<S> {
                     insert: None,
                     ctas: Some(copy_vec(handle_bytes(arena, *name))),
                     width: 0,
+                    #[cfg(feature = "indexes")]
+                    whole: None,
                 }))
             }
             _ => Ok(None),
@@ -2259,7 +2500,15 @@ impl<S: Storage> Connection<S> {
         };
         #[cfg(feature = "temp_triggers")]
         let nest = self.xdb_nest();
+        #[cfg(feature = "foreign_keys")]
+        let free = (f.whole.as_ref())
+            .and_then(|w| self.kept_feed(w, &select))
+            .is_some_and(|w| w.2 == Rowwise::Free);
         let c = self.temp_conn().await?;
+        #[cfg(feature = "foreign_keys")]
+        {
+            c.fk.free = free;
+        }
         // The temp half's own prepare errors are the statement's (a
         // CTAS's INSERT names a table that does not exist yet).
         if create.is_none() {
@@ -2271,6 +2520,10 @@ impl<S: Storage> Connection<S> {
             let prep: Boxed<'_, Result<Statement<'_, MemStorage>, MemError>> =
                 Box::pin(c.prepare(t));
             let r = prep.await.map(|_| ());
+            #[cfg(feature = "foreign_keys")]
+            {
+                c.fk.free = false;
+            }
             #[cfg(feature = "temp_triggers")]
             if let Some(e) = e {
                 super::trigger::xdb::xdb_leave(c, e);
@@ -2298,6 +2551,8 @@ impl<S: Storage> Connection<S> {
                 select,
                 create,
                 flex,
+                #[cfg(feature = "indexes")]
+                whole: f.whole,
             })),
         })
     }

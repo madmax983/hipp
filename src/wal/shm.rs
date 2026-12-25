@@ -559,8 +559,8 @@ impl<F: SidecarFile> Wal<F> {
     }
 
     /// Take the write lock (`sqlite3WalBeginWriteTransaction`).
-    /// `false`: another connection writes, or has committed since this
-    /// read transaction began.
+    /// `false`: another connection writes. `BusySnapshot`: one has
+    /// committed since this read transaction began.
     pub async fn begin_write(&mut self) -> Result<bool, F::Error> {
         let s = self.sh()?;
         if s.locks.wal_write() {
@@ -573,7 +573,7 @@ impl<F: SidecarFile> Wal<F> {
             return Ok(true);
         }
         s.locks.set_wal_write(false);
-        Ok(false)
+        Err(Error::BusySnapshot)
     }
 
     /// Before the transaction's first frame (`walRestartLog`, and the

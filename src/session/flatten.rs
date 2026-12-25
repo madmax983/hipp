@@ -99,8 +99,9 @@ fn tvf_source(sp: &SourcePlan) -> bool {
 
 /// A FROM subquery the splice may merge: a plain core (no compound,
 /// VALUES, aggregate, DISTINCT, OFFSET, window function or recursion,
-/// no shared materialization) over tables and FROM subqueries.
-fn mergeable(dp: &SubPlan) -> bool {
+/// no shared materialization) over tables and FROM subqueries, with a
+/// RIGHT / FULL join only as the reader's `first` source.
+fn mergeable(dp: &SubPlan, first: bool) -> bool {
     dp.compound.is_empty()
         && dp.values.is_empty()
         && !dp.has_agg
@@ -115,23 +116,61 @@ fn mergeable(dp: &SubPlan) -> bool {
             .items
             .iter()
             .any(|e| has_win(e) || crate::query::has_agg(e))
-        && dp
-            .sources
-            .iter()
-            .all(|s| !tvf_source(s) && s.rec == 0 && !s.kind.pads_left() && s.access.is_none())
+        && dp.sources.iter().all(|s| {
+            !tvf_source(s) && s.rec == 0 && (first || !s.kind.pads_left()) && s.access.is_none()
+        })
+}
+
+/// Whether the rows of source `i` may be padded with NULLs, for a
+/// merge: the right side of a LEFT JOIN, or left of a RIGHT / FULL JOIN
+/// (the pin's `isOuterJoin`).
+fn padded(sources: &[SourcePlan], i: usize) -> bool {
+    sources.get(i).is_some_and(|s| s.kind.pads_right()) || super::join::ltorj(sources, i)
+}
+
+/// Whether the joins of a reader (`distinct`: a DISTINCT one), once
+/// simplified, let the flattener merge its FROM subquery `i`: not the
+/// right operand of a RIGHT / FULL JOIN (26), and one whose rows may be
+/// padded only as one source (3a) of a reader that is not DISTINCT
+/// (3d). hipp's own limit: a column of such a one that is an expression
+/// needs a table of its own, whose rowid or key tells the NULL row
+/// (`if_null_row`).
+fn joins_allow(sources: &[SourcePlan], i: usize, distinct: bool, base: (usize, usize)) -> bool {
+    let Some(dp) = sources.get(i).and_then(|s| s.derived.as_deref()) else {
+        return false;
+    };
+    if sources.get(i).is_some_and(|s| s.kind.pads_left()) {
+        return false;
+    }
+    if !padded(sources, i) {
+        return true;
+    }
+    let [s] = dp.sources.as_slice() else {
+        return false;
+    };
+    let columns = || {
+        dp.items.iter().all(|e| match e {
+            RExpr::Column(c, ..) => (base.0..base.0.saturating_add(s.ncols)).contains(c),
+            _ => false,
+        })
+    };
+    !distinct && (s.derived.is_none() || columns())
 }
 
 /// The NULL-row guard of a LEFT JOIN's merged column (the pin's
-/// `TK_IF_NULL_ROW`): NULL while source `src` is the NULL row, else
-/// `x`, evaluated only then. The guard goes under a CAST, COLLATE or
+/// `TK_IF_NULL_ROW`): NULL while its table's `key` (the rowid, or a
+/// WITHOUT ROWID table's NOT NULL column) is,
+/// else `x`, evaluated only then. The guard goes under a CAST, COLLATE or
 /// unary plus, which a comparison reads the affinity and collation of
 /// (#89: `ON s.n = w.g` over `CAST(x AS INTEGER) n` lost both), and
-/// around no column of `src` itself (`is_col`), NULL there anyway.
-fn if_null_row(src: usize, x: RExpr, is_col: &dyn Fn(&RExpr) -> bool) -> RExpr {
+/// around no column of its own source (`is_col`), NULL there anyway.
+fn if_null_row(key: &RExpr, x: RExpr, is_col: &dyn Fn(&RExpr) -> bool) -> RExpr {
     let x = match x {
-        RExpr::Cast(y, a) => return RExpr::Cast(Box::new(if_null_row(src, *y, is_col)), a),
-        RExpr::Collate(y, c) => return RExpr::Collate(Box::new(if_null_row(src, *y, is_col)), c),
-        RExpr::Pos(y) => return RExpr::Pos(Box::new(if_null_row(src, *y, is_col))),
+        RExpr::Cast(y, a) => return RExpr::Cast(Box::new(if_null_row(key, *y, is_col)), a),
+        RExpr::Collate(y, c, i) => {
+            return RExpr::Collate(Box::new(if_null_row(key, *y, is_col)), c, i);
+        }
+        RExpr::Pos(y) => return RExpr::Pos(Box::new(if_null_row(key, *y, is_col))),
         x if is_col(&x) => return x,
         x => x,
     };
@@ -140,7 +179,7 @@ fn if_null_row(src: usize, x: RExpr, is_col: &dyn Fn(&RExpr) -> bool) -> RExpr {
         whens: {
             let mut w = AVec::new();
             w.push((
-                RExpr::IsNull(Box::new(RExpr::Rowid(src)), false),
+                RExpr::IsNull(Box::new(key.clone()), false),
                 RExpr::Literal(OwnedValue::Null),
             ));
             w
@@ -189,7 +228,7 @@ fn fill_expr(e: &mut RExpr, xs: &[RExpr], nested: bool) -> bool {
         | RExpr::Not(a)
         | RExpr::IsNull(a, _)
         | RExpr::Cast(a, _)
-        | RExpr::Collate(a, _) => f(a),
+        | RExpr::Collate(a, ..) => f(a),
         RExpr::InList(x, l, ..) => f(x) && l.as_mut_slice().iter_mut().all(f),
         RExpr::Between(x, a, b, _) => f(x) && f(a) && f(b),
         RExpr::Case {
@@ -260,10 +299,10 @@ fn fill_plan(p: &mut SubPlan, xs: &[RExpr]) -> bool {
         if !s.on.iter_mut().all(f) || !s.derived.iter_mut().all(|d| fill_plan(d, xs)) {
             return false;
         }
-        if let Some(a) = &mut s.access
-            && !fill_access(a, xs)
-        {
-            return false;
+        for a in [&mut s.access, &mut s.unmatched] {
+            if !a.iter_mut().all(|a| fill_access(a, xs)) {
+                return false;
+            }
         }
         #[cfg(feature = "fts5")]
         if let Some(vt) = &mut s.vt {
@@ -320,10 +359,16 @@ fn and_opt(a: Option<RExpr>, b: Option<RExpr>) -> Option<RExpr> {
 /// Merge FROM subquery `i` (marked `flat`, planned raw) into the
 /// core; the number of sources it brought, or `None` when the splice
 /// cannot take it (nothing is changed then).
-fn splice(p: &mut Parts<'_>, i: usize, base: (usize, usize)) -> Option<usize> {
+/// (`wr`: a NOT NULL column of a source's WITHOUT ROWID table.)
+fn splice(
+    p: &mut Parts<'_>,
+    i: usize,
+    base: (usize, usize),
+    wr: &dyn Fn(&SourcePlan) -> Option<usize>,
+) -> Option<usize> {
     let sp = p.sources.as_slice().get(i)?;
     let dp = sp.derived.as_deref()?;
-    if tvf_source(sp) || !mergeable(dp) {
+    if tvf_source(sp) || !mergeable(dp, i == 0) {
         return None;
     }
     // hipp's own limits: no virtual table or table-valued function
@@ -346,7 +391,7 @@ fn splice(p: &mut Parts<'_>, i: usize, base: (usize, usize)) -> Option<usize> {
         return None;
     }
     let kind = sp.kind;
-    let left = kind == crate::sql::JoinKind::Left;
+    let left = padded(p.sources.as_slice(), i);
     if left && dp.sources.len() != 1 {
         return None;
     }
@@ -400,12 +445,16 @@ fn splice(p: &mut Parts<'_>, i: usize, base: (usize, usize)) -> Option<usize> {
             (v - nk).saturating_add(w1)
         }
     };
+    let key = match dp.sources.as_slice().first().and_then(wr) {
+        Some(c) => RExpr::Column(o_k.saturating_add(c), crate::record::Affinity::Blob, None),
+        None => RExpr::Rowid(s_here),
+    };
     let mut dp = dp.clone();
     // The column expressions, in the merged layout.
     let mut xs: AVec<RExpr> = AVec::new();
-    for e in dp.items.as_mut_slice() {
-        remap_expr(e, &ms);
-        let mut x = e.clone();
+    for mut x in core::mem::take(&mut dp.items) {
+        remap_expr(&mut x, &ms);
+        let coll = crate::query::expr_coll(&x).unwrap_or_default();
         if left {
             let is_col = |x: &RExpr| match x {
                 RExpr::Column(s, ..) => (o_k..o_k.saturating_add(w1)).contains(s),
@@ -413,11 +462,17 @@ fn splice(p: &mut Parts<'_>, i: usize, base: (usize, usize)) -> Option<usize> {
                 _ => false,
             };
             let aff = crate::query::item_result_affinity(&x);
-            x = if_null_row(s_here, x, &is_col);
+            x = if_null_row(&key, x, &is_col);
             // (A scalar subquery's affinity the guard would hide.)
             if crate::query::item_result_affinity(&x) != aff {
                 return None;
             }
+        }
+        // The column's collation, kept as an implicit one (`substExpr`):
+        // the reader's other operand takes over only an expression that
+        // has none (#108).
+        if !matches!(x, RExpr::Column(..) | RExpr::Rowid(_)) {
+            x = RExpr::Collate(Box::new(x), coll, crate::record::Implicit::YES);
         }
         xs.push(x);
     }
@@ -490,6 +545,7 @@ fn splice(p: &mut Parts<'_>, i: usize, base: (usize, usize)) -> Option<usize> {
     }
     if let Some(first) = body.as_mut_slice().first_mut() {
         first.kind = kind;
+        first.nullable |= left;
         first.on = if left {
             and_opt(sub_filter.take(), own_on)
         } else {
@@ -553,12 +609,54 @@ impl<S: Storage> Connection<S> {
         // review fix): before a body is merged, before a term is
         // pushed down, before an EXISTS body's WHERE joins the core's.
         let first_src = p.cur.first_src;
-        super::join::simplify_left(
-            p.sources.as_mut_slice(),
-            p.cur.offsets.as_slice(),
-            first_src,
-            p.filter.as_ref(),
-        );
+        // Source by source, a subquery merged where the pin's loop over
+        // the FROM clause meets it (the loop then starts again): each
+        // one's joins are those simplified by then.
+        // (In the table's own database: another one's root pages are not
+        // this one's.)
+        let wr = |s: &SourcePlan| {
+            let o = self.owner(s)?;
+            let t = o.table(s.root).filter(|t| !t.has_rowid())?;
+            o.not_null_cols(t).iter().position(|n| *n)
+        };
+        let mut flat: AVec<Option<bool>> = AVec::new();
+        for _ in stmt.from.iter() {
+            flat.push(None);
+        }
+        let aligned = p.sources.len() == stmt.from.len();
+        for i in 0..p.sources.len() {
+            let n = padded(p.sources.as_slice(), i);
+            if let Some(s) = p.sources.as_mut_slice().get_mut(i) {
+                s.nullable |= n;
+            }
+        }
+        let mut front = false;
+        let mut i = 0;
+        while i < p.sources.len() {
+            super::join::simplify_at(
+                p.sources.as_mut_slice(),
+                p.cur.offsets.as_slice(),
+                first_src,
+                p.filter.as_ref(),
+                i,
+                front,
+            );
+            if let (Some(f), Some(m)) =
+                (stmt.from.as_slice().get(i), flat.as_mut_slice().get_mut(i))
+                && m.is_none()
+            {
+                let ok = f.flat
+                    && (!aligned || joins_allow(p.sources.as_slice(), i, stmt.distinct, base));
+                *m = Some(ok);
+                if ok {
+                    front |= f.derived.as_deref().is_some_and(|d| d.filter.is_some());
+                    i = 0;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        let flat = |k: usize| flat.as_slice().get(k).copied().flatten().unwrap_or(false);
         // A VALUES co-routine on a DISTINCT reader's LEFT JOIN right
         // side stays a subquery of its own (the flattener's 3c; v0.17,
         // #60).
@@ -575,8 +673,15 @@ impl<S: Storage> Connection<S> {
                 }
             }
         }
-        self.push_down(arena, stmt, enclosing, &mut p)?;
-        if stmt.from.iter().any(|f| f.flat) {
+        // The subqueries marked for a merge that the joins forbid are
+        // planned as the others.
+        for (k, f) in stmt.from.iter().enumerate() {
+            if f.flat && !flat(k) {
+                self.replan_flat(arena, f, enclosing, &mut p, k)?;
+            }
+        }
+        self.push_down(arena, stmt, enclosing, &mut p, &flat)?;
+        if (0..stmt.from.len()).any(flat) {
             names = self.col_names_of(
                 p.items.as_slice(),
                 p.sources.as_slice(),
@@ -600,12 +705,13 @@ impl<S: Storage> Connection<S> {
                     .get(i)
                     .copied()
                     .flatten()
+                    .filter(|k| flat(*k))
                     .and_then(|k| stmt.from.as_slice().get(k));
-                let Some(f) = f.filter(|f| f.flat) else {
+                let Some(f) = f else {
                     i += 1;
                     continue;
                 };
-                match splice(&mut p, i, base) {
+                match splice(&mut p, i, base, &wr) {
                     Some(n1) => {
                         merged = true;
                         if let Some(x) = ast.as_mut_slice().get_mut(i) {
@@ -631,7 +737,22 @@ impl<S: Storage> Connection<S> {
                     }
                 }
             }
-            if !merged {
+            if merged {
+                // (The WHERE now reads the merged tables: it may reject
+                // the NULL rows of the joins they came with.)
+                for (i, k) in ast.iter().enumerate() {
+                    if k.is_none() {
+                        super::join::simplify_at(
+                            p.sources.as_mut_slice(),
+                            p.cur.offsets.as_slice(),
+                            first_src,
+                            p.filter.as_ref(),
+                            i,
+                            front,
+                        );
+                    }
+                }
+            } else {
                 names.clear();
             }
             // The pin's `sqlite3WhereBegin` counts the sources after
@@ -757,25 +878,28 @@ impl<S: Storage> Connection<S> {
     /// its own affinity (v0.17 fix: arms of different affinities took
     /// no term). Not into a LIMITed, recursive, MATERIALIZED
     /// or shared subquery, a UNION / INTERSECT / EXCEPT with a
-    /// non-BINARY column, a VALUES body, or past a RIGHT / FULL join;
-    /// the term stays in the reader too.
+    /// non-BINARY column, a VALUES body, or one left of a RIGHT / FULL
+    /// join or its right side; the term stays in the reader too.
+    /// `flat`: whether the flattener merges a source.
     fn push_down(
         &self,
         arena: &Arena,
         stmt: &SelectStmt,
         enclosing: &[crate::query::ScopeGroup],
         p: &mut Parts<'_>,
+        flat: &dyn Fn(usize) -> bool,
     ) -> Result<(), S::Error> {
         use crate::sql::JoinKind;
-        if p.sources.len() != stmt.from.len()
-            || stmt
-                .from
-                .iter()
-                .any(|f| matches!(f.kind, JoinKind::Right | JoinKind::Full))
-        {
+        if p.sources.len() != stmt.from.len() {
             return Ok(());
         }
+        let right_join = p.sources.iter().any(|s| s.kind.pads_left());
         let mut planner = self.sub_planner(arena);
+        let bodies = if stmt.from.iter().any(|f| f.derived.is_some()) {
+            self.exists_bodies(arena, stmt, enclosing, p.cur)?
+        } else {
+            AVec::new()
+        };
         for (k, f) in stmt.from.iter().enumerate() {
             let Some(d) = f.derived.as_deref() else {
                 continue;
@@ -784,12 +908,13 @@ impl<S: Storage> Connection<S> {
             // pass it on to the one FROM subquery it reads, as the pin
             // pushes it once the merge brought that subquery up: v0.17
             // review fix, `SELECT x FROM (SELECT * FROM (compound))`.)
-            if (f.flat && !passes_on(d))
+            if (flat(k) && !passes_on(d))
                 || f.cte
                     .as_ref()
                     .is_some_and(|c| c.mat != 0 || !matches!(c.rec, crate::sql::RecMark::None))
                 || d.limit.is_some()
-                || !matches!(f.kind, JoinKind::Inner | JoinKind::Cross | JoinKind::Left)
+                || p.sources.as_slice().get(k).is_none_or(|s| s.kind.pads_left())
+                || super::join::ltorj(p.sources.as_slice(), k)
                 // (A VALUES chain of one-row selects throughout, the
                 // pin's `SF_MultiValue`, takes no term: v0.17, probed.)
                 || (d.vchain && d.compound.iter().all(|(_, c)| c.vchain))
@@ -827,6 +952,21 @@ impl<S: Storage> Connection<S> {
             // (A UNION / INTERSECT / EXCEPT takes the terms only when
             // no arm's column has a collation other than BINARY: the
             // pin's restriction (8); v0.17 fix.)
+            #[cfg(feature = "functions")]
+            if ok && !union_all && (stmt.filter.is_some() || f.on.is_some()) {
+                // (It asks each arm's columns, the last arm first, up to
+                // one that is not BINARY; an undefined one fails.)
+                'arms: for (_, q) in arms.iter().rev() {
+                    for it in arm_row(q) {
+                        crate::query::lead_row::<S::Error>(core::slice::from_ref(it))?;
+                        if crate::query::expr_coll(it).unwrap_or_default()
+                            != crate::record::Coll::Binary
+                        {
+                            break 'arms;
+                        }
+                    }
+                }
+            }
             ok &= arms.iter().all(|(a, q)| {
                 (a.items.iter().all(|it| matches!(it, SelectItem::Expr(..))) || star_arm(a, q))
                     && (!windowed(q) || d.compound.is_empty() && !partition(q).is_empty())
@@ -846,6 +986,10 @@ impl<S: Storage> Connection<S> {
             let nk = sp.ncols;
             // The candidate terms.
             let mut cand: AVec<&Expr> = AVec::new();
+            // (How many of them are the WHERE's.)
+            let mut nwhere = 0;
+            // The scopes of those an EXISTS brings, the last ones.
+            let mut scopes: AVec<&[crate::query::ScopeGroup]> = AVec::new();
             fn conj<'e>(e: &'e Expr, out: &mut AVec<&'e Expr>) {
                 match e {
                     Expr::Binary(crate::sql::BinOp::And, a, b) => {
@@ -866,14 +1010,35 @@ impl<S: Storage> Connection<S> {
                 if let Some(w) = &stmt.filter {
                     conj(w, &mut cand);
                 }
-                for (g, s) in stmt.from.iter().zip(p.sources.iter()) {
+                nwhere = cand.len();
+                // (Not from before a RIGHT / FULL join: restriction 9.)
+                for (j, (g, s)) in stmt.from.iter().zip(p.sources.iter()).enumerate() {
                     if matches!(s.kind, JoinKind::Inner | JoinKind::Cross)
+                        && !super::join::ltorj(p.sources.as_slice(), j)
                         && let Some(on) = &g.on
                     {
                         conj(on, &mut cand);
                     }
                 }
+                let own = cand.len();
+                for (w, groups) in bodies.iter() {
+                    conj(w, &mut cand);
+                    while scopes.len() < cand.len() - own {
+                        scopes.push(groups.as_slice());
+                    }
+                }
             }
+            let own = cand.len() - scopes.len();
+            // Candidate `i`'s expression `e`, resolved where it stands.
+            let cur: &crate::query::ScopeGroup = p.cur;
+            let mut resolve = |i: usize, e: &Expr| {
+                let body = i.checked_sub(own).and_then(|j| scopes.as_slice().get(j));
+                let (cur, enclosing) = match body.and_then(|g| g.split_first()) {
+                    Some(x) => x,
+                    None => (cur, enclosing),
+                };
+                crate::query::resolve_scoped::<S::Error>(e, arena, cur, enclosing, &mut planner)
+            };
             // Per arm: the terms for its WHERE and its HAVING.
             let mut adds: AVec<(AVec<Expr>, AVec<Expr>)> = AVec::new();
             for _ in arms.iter() {
@@ -890,41 +1055,48 @@ impl<S: Storage> Connection<S> {
             let mut fixed: AVec<Option<core::result::Result<Expr, ()>>> = AVec::new();
             if sp.kind != JoinKind::Left {
                 let mut rs: AVec<RExpr> = AVec::new();
-                for e in cand.iter() {
-                    rs.push(
-                        crate::query::resolve_scoped::<S::Error>(
-                            e,
-                            arena,
-                            p.cur,
-                            enclosing,
-                            &mut planner,
-                        )
-                        .unwrap_or(RExpr::Literal(OwnedValue::Null)),
-                    );
+                // (Beside a RIGHT / FULL join an inner join's ON takes no
+                // part.)
+                let part = |i: usize| !right_join || i < nwhere || i >= own;
+                for (i, e) in cand.iter().enumerate() {
+                    if !part(i) {
+                        rs.push(RExpr::Literal(OwnedValue::Null));
+                        continue;
+                    }
+                    rs.push(resolve(i, e).unwrap_or(RExpr::Literal(OwnedValue::Null)));
                 }
                 let mut refs: AVec<&RExpr> = AVec::new();
                 for r in rs.iter() {
                     refs.push(r);
                 }
-                let binds = crate::query::prop_columns(refs.as_slice());
+                let binds = crate::query::prop_columns::<S::Error>(refs.as_slice(), &self.env);
                 for (i, c) in cand.iter().enumerate() {
+                    if !part(i) {
+                        fixed.push(None);
+                        continue;
+                    }
                     let mut x = (*c).clone();
                     let mut state = Ok(false);
-                    subst_cols(&mut x, &mut |e| {
-                        let r = crate::query::resolve_scoped::<S::Error>(
-                            e,
-                            arena,
-                            p.cur,
-                            enclosing,
-                            &mut planner,
-                        )
-                        .ok()?;
-                        match crate::query::prop_value(binds.as_slice(), i, &r) {
+                    subst_cols(&mut x, Place::Other, &mut |e, place| {
+                        // (The operands `query::propagate` names.)
+                        let operand = match place {
+                            Place::Other => false,
+                            Place::Left => true,
+                            Place::Right(l) => resolve(i, l).is_ok_and(|l| {
+                                crate::query::item_result_affinity(&l)
+                                    != Some(crate::record::Affinity::Text)
+                            }),
+                            Place::In(c) => {
+                                resolve(i, c).is_ok_and(|c| crate::query::factorable(&c))
+                            }
+                        };
+                        let r = resolve(i, e).ok()?;
+                        match crate::query::prop_value(binds.as_slice(), i, &r, operand) {
                             Ok(None) => None,
                             Ok(Some((v, aff, coll))) => {
                                 let lit = literal(arena, v);
                                 state = state.and(lit.map(|_| true).ok_or(()));
-                                Some(Expr::TrigValue(lit?, Some(aff), coll, None))
+                                Some(Expr::TrigValue(lit?, Some(aff), coll, None, false))
                             }
                             Err(()) => {
                                 state = Err(());
@@ -955,13 +1127,7 @@ impl<S: Storage> Connection<S> {
                 if subq {
                     continue;
                 }
-                let Ok(r) = crate::query::resolve_scoped::<S::Error>(
-                    t,
-                    arena,
-                    p.cur,
-                    enclosing,
-                    &mut planner,
-                ) else {
+                let Ok(r) = resolve(ci, t) else {
                     continue;
                 };
                 let band = crate::query::RefRange {
@@ -1001,6 +1167,10 @@ impl<S: Storage> Connection<S> {
                 // the same test (a chain's rows are an honest gap).
                 let mut per: AVec<Option<Expr>> = AVec::new();
                 let mut cols: AVec<usize> = AVec::new();
+                // (An arm's column the term reads whose collation is not
+                // defined: `substExpr` looks it up.)
+                #[cfg(feature = "functions")]
+                let mut undefined = Ok(());
                 for (a, q) in arms.iter() {
                     if a.values.len() > 1 {
                         per.push(None);
@@ -1009,14 +1179,8 @@ impl<S: Storage> Connection<S> {
                     let row = a.values.as_slice().first();
                     let mut x = t.clone();
                     let mut fine = true;
-                    subst_cols(&mut x, &mut |e| {
-                        let Ok(RExpr::Column(slot, ..)) = crate::query::resolve_scoped::<S::Error>(
-                            e,
-                            arena,
-                            p.cur,
-                            enclosing,
-                            &mut planner,
-                        ) else {
+                    subst_cols(&mut x, Place::Other, &mut |e, _| {
+                        let Ok(RExpr::Column(slot, ..)) = resolve(ci, e) else {
                             fine = false;
                             return None;
                         };
@@ -1026,7 +1190,7 @@ impl<S: Storage> Connection<S> {
                             None => match a.items.as_slice() {
                                 // (`SELECT * FROM (...)`: the column by
                                 // its name, v0.17 review fix.)
-                                [SelectItem::Star] => {
+                                [SelectItem::Star(_)] => {
                                     let n = q.result_names.as_slice().get(c)?;
                                     Some((
                                         c,
@@ -1046,36 +1210,38 @@ impl<S: Storage> Connection<S> {
                         match it {
                             Some((c, ie)) => {
                                 cols.push(c);
+                                #[cfg(feature = "functions")]
+                                if undefined.is_ok() {
+                                    undefined = crate::query::lead_row::<S::Error>(
+                                        arm_row(q).get(c..=c).unwrap_or(&[]),
+                                    );
+                                }
                                 // The column's collating sequence is
                                 // the leftmost arm's (the pin's
                                 // `pCList`): an arm whose expression
-                                // has another — or is neither a column
-                                // nor a COLLATE — gets it explicitly
+                                // has another — or is no column — gets it
+                                // implicitly
                                 // (`substExpr`; v0.17 fix: a plain
                                 // column has BINARY there, an
                                 // expression none, so `x IS NOT NULL`
                                 // pushed under an `i+0` arm is no
                                 // index range).
                                 let coll = |q: &SubPlan| {
-                                    let items = match q.values.as_slice() {
-                                        [r] => r.as_slice(),
-                                        _ => q.items.as_slice(),
-                                    };
-                                    items.get(c).and_then(|e| match e {
+                                    arm_row(q).get(c).and_then(|e| match e {
                                         RExpr::Column(_, _, k) => Some(k.unwrap_or_default()),
                                         e => crate::query::expr_coll(e),
                                     })
                                 };
                                 let want = coll(dp);
-                                Some(
-                                    if want == coll(q)
-                                        && matches!(ie, Expr::Column { .. } | Expr::Collate(..))
-                                    {
-                                        ie
-                                    } else {
-                                        Expr::Collate(Box::new(ie), want.unwrap_or_default())
-                                    },
-                                )
+                                Some(if want == coll(q) && matches!(ie, Expr::Column { .. }) {
+                                    ie
+                                } else {
+                                    Expr::Collate(
+                                        Box::new(ie),
+                                        want.unwrap_or_default(),
+                                        crate::record::Implicit::YES,
+                                    )
+                                })
                             }
                             _ => {
                                 fine = false;
@@ -1105,6 +1271,8 @@ impl<S: Storage> Connection<S> {
                 {
                     continue;
                 }
+                #[cfg(feature = "functions")]
+                undefined?;
                 for ((x, (a, q)), add) in per
                     .into_iter()
                     .zip(arms.iter())
@@ -1163,8 +1331,8 @@ impl<S: Storage> Connection<S> {
             f2.derived = Some(Box::new(d2));
             // (A merged body is planned for its splice again, and keeps
             // its own WHERE: the term stays in the reader once.)
-            let old = f.flat.then(|| dp.filter.clone());
-            self.flat_raw.set(f.flat);
+            let old = flat(k).then(|| dp.filter.clone());
+            self.flat_raw.set(flat(k));
             let r = self.replan_flat(arena, &f2, enclosing, p, k);
             self.flat_raw.set(false);
             r?;
@@ -1179,6 +1347,84 @@ impl<S: Storage> Connection<S> {
             }
         }
         Ok(())
+    }
+
+    /// The WHERE clause of each EXISTS of `stmt`'s own that the pin
+    /// makes a join before it pushes terms down (`existsToJoin`; see
+    /// `exists_join`), so that its terms over one FROM subquery alone go
+    /// there too (v0.17, #111: `EXISTS (SELECT 1 FROM t WHERE s.a <>
+    /// s.b)` compared the columns of UNION ALL arms by the compound's
+    /// affinity, not each arm's). With the scopes it reads, its own
+    /// table's first.
+    #[inline(never)]
+    #[allow(clippy::type_complexity)]
+    fn exists_bodies<'e>(
+        &self,
+        arena: &Arena,
+        stmt: &'e SelectStmt,
+        enclosing: &[crate::query::ScopeGroup],
+        cur: &crate::query::ScopeGroup,
+    ) -> Result<AVec<(&'e Expr, AVec<crate::query::ScopeGroup>)>, S::Error> {
+        fn walk<'e>(e: &'e Expr, out: &mut AVec<&'e SelectStmt>) {
+            match e {
+                Expr::Binary(crate::sql::BinOp::And, a, b) => {
+                    walk(a, out);
+                    walk(b, out);
+                }
+                Expr::ExistsSubquery(q) => out.push(q),
+                _ => {}
+            }
+        }
+        let mut found = AVec::new();
+        if let Some(w) = &stmt.filter {
+            walk(w, &mut found);
+        }
+        let mut out = AVec::new();
+        let end = cur
+            .sources
+            .iter()
+            .zip(cur.offsets.iter())
+            .map(|(d, o)| o.saturating_add(d.columns.len()))
+            .max()
+            .unwrap_or(0);
+        for q in found {
+            let ([f], Some(w)) = (q.from.as_slice(), &q.filter) else {
+                continue;
+            };
+            if f.derived.is_some()
+                || f.args.is_some()
+                || q.limit.is_some()
+                || !q.compound.is_empty()
+                || super::cte::core_is_agg(q, arena)
+            {
+                continue;
+            }
+            let (mut descs, mut offs, mut plans) = (AVec::new(), AVec::new(), AVec::new());
+            self.plan_from(
+                q.from.as_slice(),
+                arena,
+                enclosing,
+                end,
+                &mut descs,
+                &mut offs,
+                &mut plans,
+            )?;
+            if !matches!(plans.as_slice(), [s] if s.derived.is_none() && s.rec == 0) {
+                continue;
+            }
+            let mut groups = AVec::new();
+            groups.push(crate::query::ScopeGroup::new(
+                descs,
+                offs,
+                cur.first_src.saturating_add(cur.sources.len()),
+            ));
+            groups.push(cur.clone());
+            for g in enclosing {
+                groups.push(g.clone());
+            }
+            out.push((w, groups));
+        }
+        Ok(out)
     }
 
     /// A subquery marked `flat` that the splice gave up: planned again
@@ -1206,6 +1452,7 @@ impl<S: Storage> Connection<S> {
         self.plan_derived_source(f, d, arena, enclosing, &mut descs, &mut plans)?;
         if let Some(mut sp) = plans.pop() {
             sp.kind = old.kind;
+            sp.nullable = old.nullable;
             sp.on = old.on.take();
             #[cfg(feature = "explain")]
             {
@@ -1214,6 +1461,15 @@ impl<S: Storage> Connection<S> {
             *old = sp;
         }
         Ok(())
+    }
+}
+
+/// The result columns of one arm: its items, or its only VALUES row.
+#[cfg(feature = "planner")]
+fn arm_row(q: &SubPlan) -> &[RExpr] {
+    match q.values.as_slice() {
+        [r] => r.as_slice(),
+        _ => q.items.as_slice(),
     }
 }
 
@@ -1251,7 +1507,7 @@ fn passes_on(d: &SelectStmt) -> bool {
 /// subquery that reads a compound).
 fn star_arm(a: &SelectStmt, q: &SubPlan) -> bool {
     let n = q.result_names.as_slice();
-    matches!(a.items.as_slice(), [SelectItem::Star])
+    matches!(a.items.as_slice(), [SelectItem::Star(_)])
         && a.from.len() == 1
         && n.iter().enumerate().all(|(i, x)| {
             !n.iter()
@@ -1408,7 +1664,7 @@ pub(super) fn prune_sources(
                 if let Some(on) = s.on.as_mut() {
                     remap_expr(on, &mark);
                 }
-                if let Some(a) = s.access.as_mut() {
+                for a in s.access.iter_mut().chain(s.unmatched.iter_mut()) {
                     crate::query::remap_access(a, &mark);
                 }
                 // A table-valued function's arguments may read it; a
@@ -1736,43 +1992,69 @@ fn exists_join(p: &mut Parts<'_>, base: (usize, usize), stmt: &SelectStmt) {
     *p.filter = and_all(terms);
 }
 
+/// Where an expression stands in its parent, for `subst_cols`.
+#[derive(Clone, Copy)]
+enum Place<'e> {
+    /// The left operand of `=`, `<`, `<=`, `>`, `>=` or IS.
+    Left,
+    /// Their right one, beside this left one.
+    Right(&'e Expr),
+    /// The left operand of an IN over this one item.
+    In(&'e Expr),
+    Other,
+}
+
 /// Replace each column reference of `e` (outside subqueries, which
-/// the caller has none of) for which `f` gives an expression.
-fn subst_cols(e: &mut Expr, f: &mut dyn FnMut(&Expr) -> Option<Expr>) {
+/// the caller has none of) for which `f` gives an expression; `place`
+/// is where `e` stands.
+fn subst_cols(e: &mut Expr, place: Place<'_>, f: &mut dyn FnMut(&Expr, Place<'_>) -> Option<Expr>) {
     if matches!(e, Expr::Column { .. }) {
-        if let Some(x) = f(e) {
+        if let Some(x) = f(e, place) {
             *e = x;
         }
         return;
     }
+    use crate::sql::BinOp;
     match e {
+        Expr::Binary(
+            BinOp::Eq | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Is,
+            a,
+            c,
+        ) => {
+            subst_cols(a, Place::Left, f);
+            subst_cols(c, Place::Right(a), f);
+        }
         Expr::Binary(_, a, c) | Expr::Like(a, c, _) => {
-            subst_cols(a, f);
-            subst_cols(c, f);
+            subst_cols(a, Place::Other, f);
+            subst_cols(c, Place::Other, f);
         }
         Expr::Neg(a)
         | Expr::Pos(a)
         | Expr::Not(a)
         | Expr::IsNull(a, _)
         | Expr::Cast(a, _)
-        | Expr::Collate(a, _)
+        | Expr::Collate(a, ..)
         | Expr::BitNot(a)
-        | Expr::RowItem(a, ..) => subst_cols(a, f),
+        | Expr::RowItem(a, ..) => subst_cols(a, Place::Other, f),
         Expr::Vector(l) => {
             for x in l.as_mut_slice() {
-                subst_cols(x, f);
+                subst_cols(x, Place::Other, f);
             }
         }
         Expr::InList(a, l, _) => {
-            subst_cols(a, f);
+            let place = match l.as_slice() {
+                [c] => Place::In(c),
+                _ => Place::Other,
+            };
+            subst_cols(a, place, f);
             for x in l.as_mut_slice() {
-                subst_cols(x, f);
+                subst_cols(x, Place::Other, f);
             }
         }
         Expr::Between(a, c, d, _) => {
-            subst_cols(a, f);
-            subst_cols(c, f);
-            subst_cols(d, f);
+            subst_cols(a, Place::Other, f);
+            subst_cols(c, Place::Other, f);
+            subst_cols(d, Place::Other, f);
         }
         Expr::Case {
             base,
@@ -1780,31 +2062,31 @@ fn subst_cols(e: &mut Expr, f: &mut dyn FnMut(&Expr) -> Option<Expr>) {
             otherwise,
         } => {
             if let Some(x) = base {
-                subst_cols(x, f);
+                subst_cols(x, Place::Other, f);
             }
             for (w, t) in whens.as_mut_slice() {
-                subst_cols(w, f);
-                subst_cols(t, f);
+                subst_cols(w, Place::Other, f);
+                subst_cols(t, Place::Other, f);
             }
             if let Some(x) = otherwise {
-                subst_cols(x, f);
+                subst_cols(x, Place::Other, f);
             }
         }
         Expr::Func { args, clause, .. } => {
             for x in args.as_mut_slice() {
-                subst_cols(x, f);
+                subst_cols(x, Place::Other, f);
             }
             if let Some(c) = clause {
                 for (x, _) in c.order_by.as_mut_slice() {
-                    subst_cols(x, f);
+                    subst_cols(x, Place::Other, f);
                 }
                 if let Some(x) = &mut c.filter {
-                    subst_cols(x, f);
+                    subst_cols(x, Place::Other, f);
                 }
             }
         }
         #[cfg(feature = "triggers")]
-        Expr::Raise(_, Some(a), _) => subst_cols(a, f),
+        Expr::Raise(_, Some(a), _) => subst_cols(a, Place::Other, f),
         _ => {}
     }
 }

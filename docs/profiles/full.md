@@ -4,7 +4,7 @@
 hipp = { git = "https://github.com/madmax983/hipp", default-features = false, features = ["full"] }
 ```
 
-**Budget:** 512 KiB of code on thumbv7em (ratchet 507,032 B). `no_std`.
+**Budget:** 512 KiB of code on thumbv7em (ratchet 510,784 B). `no_std`.
 **Example:** [`examples/full.rs`](../../examples/full.rs).
 
 ```bash
@@ -191,6 +191,9 @@ sqlite> VALUES (1, 'one'), (2, 'two')
 sqlite> SELECT x FROM (SELECT 3 AS x UNION ALL SELECT 1 UNION ALL SELECT 2) ORDER BY x LIMIT 2
 1
 2
+sqlite> SELECT x, count(*) FROM (SELECT 1 AS x UNION SELECT 5 UNION ALL SELECT 1) GROUP BY x
+1|2
+5|1
 ```
 
 Result-column aliases work in WHERE, GROUP BY, HAVING and ORDER BY, as on
@@ -341,7 +344,7 @@ brian|110
 `DROP TABLE`:
 
 ```text
-sqlite> DELETE FROM emp WHERE dept IS NULL RETURNING id, name
+sqlite> DELETE FROM emp AS e WHERE e.dept IS NULL RETURNING id, name
 6|finn
 sqlite> SELECT * FROM archive
 finn|60
@@ -647,7 +650,7 @@ byte. Only pages on the freelist may hold other old bytes, which nothing
 reads (a larger `Config::cache_pages` makes those match too).
 
 `INSERT INTO d SELECT * FROM s`, with both tables of the same shape, copies
-the rows as they are. If `d` was empty, has an index and has no INTEGER
+the rows as they are, also from or to a TEMP table. If `d` was empty, has an index and has no INTEGER
 PRIMARY KEY, its rows keep the rowids they had in `s`:
 
 ```text

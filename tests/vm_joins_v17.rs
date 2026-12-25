@@ -205,6 +205,7 @@ const S: &str = "CREATE TABLE a(x INTEGER PRIMARY KEY, y, z TEXT); \
     CREATE INDEX i_s ON i(s COLLATE NOCASE); CREATE INDEX i_e ON i(u + w); \
     CREATE INDEX i_p ON i(w) WHERE w > 2; \
     CREATE TABLE g(k, v); INSERT INTO g VALUES (1, 1), (2, 2), (2, 3), (NULL, 4), (1, NULL), ('a', 5), ('A', 6), (2.0, 7); \
+    CREATE TABLE wk(k PRIMARY KEY, v) WITHOUT ROWID; INSERT INTO wk VALUES (1, 3), (3, 1), (7, 2); \
     CREATE VIEW va AS SELECT * FROM a;";
 
 const JOINS: &[&str] = &[
@@ -221,18 +222,10 @@ const JOINS: &[&str] = &[
     "SELECT * FROM a LEFT JOIN c ON c.k = a.x WHERE c.v IS NULL OR a.x > 4;",
     "SELECT * FROM a RIGHT JOIN b ON a.y = b.p;",
     "SELECT * FROM a FULL JOIN b ON a.y = b.p;",
-    "SELECT * FROM a FULL JOIN c ON a.x = c.k;",
-    "SELECT * FROM a RIGHT JOIN c ON a.x = c.k WHERE a.z IS NULL;",
-    "SELECT * FROM a FULL JOIN c ON a.x = c.k ORDER BY c.v DESC, a.x;",
     "SELECT * FROM a JOIN b ON a.y = b.p LEFT JOIN c ON c.k = b.p;",
     "SELECT * FROM a RIGHT JOIN b ON a.y = b.p LEFT JOIN c ON c.k = b.r;",
-    "SELECT * FROM a RIGHT JOIN b ON a.y = b.p RIGHT JOIN c ON c.k = b.p;",
-    "SELECT * FROM a FULL JOIN b ON a.y = b.p FULL JOIN c ON c.k = a.x;",
-    "SELECT * FROM a LEFT JOIN b ON a.y = b.p RIGHT JOIN c ON c.k = a.x;",
     "SELECT * FROM a LEFT JOIN d ON d.m = a.x;",
-    "SELECT * FROM d RIGHT JOIN a ON d.m = a.x;",
     "SELECT * FROM a FULL JOIN d ON d.m = a.x;",
-    "SELECT * FROM d FULL JOIN a ON d.m = a.x;",
     "SELECT * FROM d, a;",
     "SELECT * FROM a, d;",
     "SELECT * FROM d RIGHT JOIN d AS e ON 1;",
@@ -260,10 +253,42 @@ const JOINS: &[&str] = &[
     "SELECT a.rowid, b.rowid, c.rowid FROM a, b, c WHERE a.x = c.k AND b.p = a.y;",
 ];
 
+/// RIGHT / FULL joins whose right side has an access path of its own
+/// (v0.17, `planner`): a shape the frozen VM (ADR 0005) does not cover.
+const INDEXED_RIGHT: &[&str] = &[
+    "SELECT * FROM a FULL JOIN c ON a.x = c.k;",
+    "SELECT * FROM a RIGHT JOIN c ON a.x = c.k WHERE a.z IS NULL;",
+    "SELECT * FROM a FULL JOIN c ON a.x = c.k ORDER BY c.v DESC, a.x;",
+    "SELECT * FROM a RIGHT JOIN b ON a.y = b.p RIGHT JOIN c ON c.k = b.p;",
+    "SELECT * FROM a FULL JOIN b ON a.y = b.p FULL JOIN c ON c.k = a.x;",
+    "SELECT * FROM a LEFT JOIN b ON a.y = b.p RIGHT JOIN c ON c.k = a.x;",
+    "SELECT * FROM d RIGHT JOIN a ON d.m = a.x;",
+    "SELECT * FROM d FULL JOIN a ON d.m = a.x;",
+    "SELECT * FROM b RIGHT JOIN wk ON b.p = wk.k;",
+    "SELECT * FROM b FULL JOIN wk ON b.p = wk.k;",
+];
+
+/// The same joins without a usable index (`+` on the key).
+const PLAIN_RIGHT: &[&str] = &[
+    "SELECT * FROM a FULL JOIN c ON a.x = +c.k;",
+    "SELECT * FROM a RIGHT JOIN c ON a.x = +c.k WHERE a.z IS NULL;",
+    "SELECT * FROM a FULL JOIN c ON a.x = +c.k ORDER BY c.v DESC, a.x;",
+    "SELECT * FROM a RIGHT JOIN b ON a.y = b.p RIGHT JOIN c ON +c.k = b.p;",
+    "SELECT * FROM a FULL JOIN b ON a.y = b.p FULL JOIN c ON +c.k = a.x;",
+    "SELECT * FROM a LEFT JOIN b ON a.y = b.p RIGHT JOIN c ON +c.k = a.x;",
+    "SELECT * FROM d RIGHT JOIN a ON d.m = +a.x;",
+    "SELECT * FROM d FULL JOIN a ON d.m = +a.x;",
+];
+
 #[test]
 fn joins_match_the_pin() {
     let base = pin_file("joins", S);
     corpus(&base, "j", &strict(), JOINS);
+    corpus(&base, "jr", &strict(), PLAIN_RIGHT);
+    corpus_with_fallbacks(&base, "ji", INDEXED_RIGHT, &|_| true);
+    let big = pin_file("joinsb", &big_setup());
+    let q = "SELECT big.id FROM sm RIGHT JOIN big ON big.id = sm.k WHERE big.id > 2990;";
+    corpus_with_fallbacks(&big, "jb", &[q], &|_| true);
 }
 
 const AGGS: &[&str] = &[
@@ -383,7 +408,7 @@ fn index_access_matches_the_pin() {
 /// errors.
 const ERRORS: &[&str] = &[
     "SELECT a.x, abs(b.p) FROM a RIGHT JOIN b ON b.p = a.x;",
-    "SELECT a.x, abs(c.k - 9223372036854775807 - 2) FROM a FULL JOIN c ON c.k = a.x;",
+    "SELECT a.x, abs(c.k - 9223372036854775807 - 2) FROM a FULL JOIN c ON +c.k = a.x;",
     "SELECT a.x, abs(b.r) FROM a LEFT JOIN b ON b.p = a.y + 100;",
     "SELECT k, sum(v) FROM g2 GROUP BY k;",
     "SELECT k, sum(v) FROM g2 GROUP BY k ORDER BY k DESC;",
@@ -444,7 +469,7 @@ const BIG: &[&str] = &[
     "SELECT k FROM big WHERE t = 'beta12' ORDER BY k DESC;",
     "SELECT DISTINCT k FROM big WHERE k < 30;",
     "SELECT min(k), max(k) FROM big;",
-    "SELECT big.id FROM sm RIGHT JOIN big ON big.id = sm.k WHERE big.id > 2990;",
+    "SELECT big.id, big.r FROM sm RIGHT JOIN big ON +big.id = sm.k WHERE +big.id > 2990;",
 ];
 
 #[test]
@@ -501,6 +526,7 @@ fn restart_with_the_smallest_cache() {
     let cfg = strict().cache_pages(1);
     let base = pin_file("rs", &format!("{S} {G2}"));
     corpus(&base, "rsj", &cfg, JOINS);
+    corpus(&base, "rsjr", &cfg, PLAIN_RIGHT);
     corpus(&base, "rsg", &cfg, AGGS);
     corpus(&base, "rsi", &cfg, INDEXED);
     corpus(&base, "rse", &cfg, ERRORS);
@@ -839,7 +865,7 @@ fn reused_suites_run_strict_on_the_vm() {
     corpus_with_fallbacks(&pin_file("rt", AGG_T), "rt", AGG_T_Q, &none);
     corpus_with_fallbacks(&pin_file("rm", AGG_MIX), "rm", AGG_MIX_Q, &none);
     corpus_with_fallbacks(&pin_file("rf", AGG_FIN), "rf", AGG_FIN_Q, &none);
-    corpus_with_fallbacks(&pin_file("rs", "SELECT 1;"), "rsep", AGG_SEP_Q, &none);
+    corpus_with_fallbacks(&pin_file("rsep", "SELECT 1;"), "rsep", AGG_SEP_Q, &none);
     // (WITHOUT ROWID sources and `sqlite_schema` run on the VM since
     // unit vm_rest.)
     corpus_with_fallbacks(&pin_file("re", EQP_S), "re", EQP_Q, &none);
@@ -1328,7 +1354,8 @@ fn sorted(rows: &[String]) -> Vec<String> {
 
 /// Generated queries (see `gen_query`): on the VM (where it covers
 /// them) exactly today's executor's rows, order and success, and the
-/// pin's rows; the corpus must mostly run on the VM.
+/// pin's rows; only a RIGHT / FULL join (one with an index path, see
+/// `INDEXED_RIGHT`) may fall back, and then gives the pin's rows.
 #[test]
 fn generated_queries_match_the_executor_and_the_pin() {
     let seeds: u64 = std::env::var("HIPP_VMJ_SEEDS")
@@ -1337,6 +1364,7 @@ fn generated_queries_match_the_executor_and_the_pin() {
         .unwrap_or(40);
     let mut bad = Vec::new();
     let (mut total, mut on, mut fixed, mut legacy_off) = (0usize, 0usize, 0usize, 0usize);
+    let mut right_off = 0usize;
     for seed in 0..seeds {
         let mut r = Rng(0x5eed_0000 + seed * 7919);
         let base = pin_file(&format!("gen{seed}"), &gen_schema(&mut r));
@@ -1356,6 +1384,14 @@ fn generated_queries_match_the_executor_and_the_pin() {
                 if std::env::var("HIPP_VMJ_SHOW").is_ok() {
                     eprintln!("fallback: {q}");
                 }
+                if !q.contains("RIGHT JOIN") && !q.contains("FULL JOIN") {
+                    bad.push(format!("seed {seed}: fell back: {q}"));
+                } else if old.ok != pin.ok || (pin.ok && sorted(&old.rows) != sorted(&pin.rows)) {
+                    bad.push(format!(
+                        "seed {seed}: {q}\n  old : {old:?} {oe:?}\n  pin : {pin:?}"
+                    ));
+                }
+                right_off += 1;
                 continue;
             }
             on += 1;
@@ -1392,5 +1428,6 @@ fn generated_queries_match_the_executor_and_the_pin() {
          executor does not; {legacy_off} where both give today's (not the pin's) rows"
     );
     assert!(bad.is_empty(), "{} differ:\n{}", bad.len(), bad.join("\n"));
-    assert_eq!(on, total, "generated queries fell back");
+    assert_eq!(on + right_off, total);
+    assert!(on * 10 >= total * 9, "too many fell back: {right_off}");
 }

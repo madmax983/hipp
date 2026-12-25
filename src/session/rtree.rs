@@ -43,6 +43,10 @@ pub(super) struct RtWrite {
     name: AVec<u8>,
     tab: VTab,
     kind: RtKind,
+    /// An INSERT's RETURNING list, over the row given (the pin reads it
+    /// before xUpdate, so an id or rowid it assigns shows as NULL and
+    /// -1).
+    pub returning: AVec<RExpr>,
 }
 
 impl RtWrite {
@@ -105,17 +109,7 @@ impl<S: Storage> Connection<S> {
         name: &[u8],
         tab: VTab,
     ) -> Result<Plan, S::Error> {
-        use crate::query::{ScopeGroup, has_agg, resolve_scoped};
-        // An index on a shadow table (one the pin made) would not be
-        // maintained by these writes.
-        let ca = &self.catalog_arena;
-        for sfx in [b"_node" as &[u8], b"_parent", b"_rowid"] {
-            let mut n = copy_vec(name);
-            n.extend_from_slice(sfx);
-            if self.catalog.indexes_for(ca, n.as_slice()).next().is_some() {
-                return Err(Error::Unsupported);
-            }
-        }
+        use crate::query::{ScopeGroup, resolve_plain};
         let col_of = |n: &[u8]| -> Result<Option<usize>, S::Error> {
             if let Some(i) = tab.cols.iter().position(|c| eq_ci(c.name.as_slice(), n)) {
                 return Ok(Some(i));
@@ -125,6 +119,7 @@ impl<S: Storage> Connection<S> {
             }
             Err(no_such_col(arena, ast, name, n))
         };
+        let mut ret = AVec::new();
         let (conflict, kind) = match ast {
             Ast::Insert {
                 columns,
@@ -135,8 +130,11 @@ impl<S: Storage> Connection<S> {
                 returning,
                 ..
             } => {
-                if upsert.is_some() || !returning.is_empty() {
+                if upsert.is_some() {
                     return Err(Error::Unsupported);
+                }
+                if !returning.is_empty() {
+                    ret = self.plan_vtab_returning(arena, name, &tab, returning)?;
                 }
                 let mut targets = AVec::new();
                 match columns {
@@ -167,10 +165,7 @@ impl<S: Storage> Connection<S> {
                     }
                     let mut out = AVec::new();
                     for e in row.iter() {
-                        let r = resolve_scoped::<S::Error>(e, arena, &cur, &[], &mut planner)?;
-                        if has_agg(&r) {
-                            return Err(agg_unsupported(arena, e, &[], false));
-                        }
+                        let r = resolve_plain::<S::Error>(e, arena, &cur, &[], &mut planner)?;
                         out.push(r);
                     }
                     rr.push(out);
@@ -205,12 +200,11 @@ impl<S: Storage> Connection<S> {
                 alias,
                 conflict,
                 assignments,
-                from,
                 filter,
                 returning,
                 ..
             } => {
-                if !from.is_empty() || !returning.is_empty() {
+                if !returning.is_empty() {
                     return Err(Error::Unsupported);
                 }
                 let mut sets = AVec::new();
@@ -220,7 +214,7 @@ impl<S: Storage> Connection<S> {
                     sets.push(col_of(handle_bytes(arena, *c))?);
                     extra.push(e.clone());
                 }
-                let sel = self.change_select(arena, ast, *alias, filter.clone(), extra)?;
+                let sel = self.vt_change_select(arena, ast, *alias, filter.clone(), extra, 1)?;
                 (
                     *conflict,
                     RtKind::Change {
@@ -230,14 +224,17 @@ impl<S: Storage> Connection<S> {
                 )
             }
             Ast::Delete {
-                filter, returning, ..
+                alias,
+                filter,
+                returning,
+                ..
             } => {
                 if !returning.is_empty() {
                     return Err(Error::Unsupported);
                 }
                 let mut extra = AVec::new();
                 extra.push(rowid_expr(arena)?);
-                let sel = self.change_select(arena, ast, None, filter.clone(), extra)?;
+                let sel = self.vt_change_select(arena, ast, *alias, filter.clone(), extra, 1)?;
                 (
                     ConflictAction::Abort,
                     RtKind::Change {
@@ -258,23 +255,8 @@ impl<S: Storage> Connection<S> {
             name: copy_vec(name),
             tab,
             kind,
+            returning: ret,
         })))))
-    }
-
-    /// `SELECT *, <extra> FROM <target> WHERE <filter>`, planned.
-    fn change_select(
-        &self,
-        arena: &Arena,
-        ast: &Ast,
-        alias: Option<crate::arena::ABytes>,
-        filter: Option<Expr>,
-        extra: AVec<Expr>,
-    ) -> Result<crate::query::SubPlan, S::Error> {
-        let (Ast::Update { table, .. } | Ast::Delete { table, .. }) = ast else {
-            return Err(Error::Unsupported);
-        };
-        let sel = crate::sql::parser::star_select(*table, alias, filter, extra, arena);
-        self.plan_subquery(&sel, arena, &[])
     }
 }
 
@@ -291,6 +273,16 @@ impl<S: Storage> Statement<'_, S> {
     /// The shadow tables of R*Tree `name` (`tab` declared): their
     /// roots, and the node size node 1's blob gives.
     async fn rt_shadow(&mut self, name: &[u8], tab: &VTab) -> Result<Shadow, S::Error> {
+        let sh = Box::pin(self.rt_roots(name, tab)).await?;
+        // The pin's "undersize RTree blobs".
+        if sh.g.node_size < 512 - 64 {
+            return Err(corrupt());
+        }
+        Ok(sh)
+    }
+
+    /// [`Self::rt_shadow`] of a table whose nodes may be damaged.
+    async fn rt_roots(&mut self, name: &[u8], tab: &VTab) -> Result<Shadow, S::Error> {
         let ca = &self.conn.catalog_arena;
         let root = |sfx: &[u8]| -> Result<u32, S::Error> {
             let mut n = copy_vec(name);
@@ -310,10 +302,6 @@ impl<S: Storage> Statement<'_, S> {
             },
             None => 0,
         };
-        // The pin's "undersize RTree blobs".
-        if size < 512 - 64 {
-            return Err(corrupt());
-        }
         Ok(Shadow {
             node,
             parent,
@@ -546,8 +534,13 @@ impl<S: Storage> Statement<'_, S> {
         let VtPlan::Write(w) = &**p else {
             return Err(Error::Unsupported);
         };
-        let (name, tab, conflict, kind) =
-            (w.name.clone(), w.tab.clone(), w.conflict, w.kind.clone());
+        let (name, tab, conflict, kind, ret) = (
+            w.name.clone(),
+            w.tab.clone(),
+            w.conflict,
+            w.kind.clone(),
+            w.returning.clone(),
+        );
         let is_insert = matches!(kind, RtKind::Insert { .. });
         let ncols = tab.cols.len();
         let ndim2 = usize::from(tab.ndim2);
@@ -555,6 +548,9 @@ impl<S: Storage> Statement<'_, S> {
         // materialised first, as the pin collects them.
         let mut work: AVec<(Option<i64>, Option<AVec<OwnedValue>>)> = AVec::new();
         let empty = RowData::empty();
+        // Each new row's `rowid` value, which only RETURNING shows (the
+        // module takes its id from its first column).
+        let mut rets: AVec<OwnedValue> = AVec::new();
         match kind {
             RtKind::Insert {
                 targets,
@@ -578,13 +574,18 @@ impl<S: Storage> Statement<'_, S> {
                     for _ in 0..ncols {
                         cols.push(OwnedValue::Null);
                     }
+                    let mut rid = OwnedValue::Null;
                     for (t, v) in targets.iter().zip(r.iter()) {
-                        if let Some(c) = t
-                            && let Some(slot) = cols.as_mut_slice().get_mut(*c)
-                        {
-                            *slot = v.clone();
+                        match t {
+                            Some(c) => {
+                                if let Some(slot) = cols.as_mut_slice().get_mut(*c) {
+                                    *slot = v.clone();
+                                }
+                            }
+                            None => rid = v.clone(),
                         }
                     }
+                    rets.push(rid);
                     work.push((None, Some(cols)));
                 }
             }
@@ -629,7 +630,24 @@ impl<S: Storage> Statement<'_, S> {
         let sh = self.rt_shadow(name.as_slice(), &tab).await?;
         let mut st = Store::default();
         let mut result = Ok(());
-        for (old, new) in work.iter() {
+        for (i, (old, new)) in work.iter().enumerate() {
+            if !ret.is_empty()
+                && let (Some(cols), Some(rid)) = (new, rets.as_slice().get(i))
+            {
+                let mut rd = RowData::empty();
+                for (v, c) in cols.iter().zip(tab.cols.iter()) {
+                    rd.vals
+                        .push(crate::record::apply_affinity(v.clone(), c.affinity()));
+                }
+                let r = match rid {
+                    OwnedValue::Null => -1,
+                    v => crate::func::int64_value(v),
+                };
+                rd.rowids.push(Some(r));
+                let v = self.eval_returning(ret.as_slice(), &rd).await?;
+                self.ret_rows.push(v);
+                self.ret_rowids.push(Some(r));
+            }
             let row = match new {
                 None => None,
                 Some(cols) => {
@@ -834,6 +852,51 @@ impl<S: Storage> Statement<'_, S> {
         )
     }
 
+    /// The report lines of `rtreeCheckTable` on R*Tree `table`, if any.
+    pub(super) async fn rtree_report(
+        &mut self,
+        table: &[u8],
+        tab: &VTab,
+    ) -> Result<Option<AVec<u8>>, S::Error> {
+        let sh = self.rt_roots(table, tab).await?;
+        let mut st = Store::default();
+        let mut counts = (0i64, 0i64);
+        let mut buf = AVec::new();
+        let mut cur = ScanCursor::new(sh.node);
+        while let Some(k) = cur.next_row_into(&mut self.conn.pager, &mut buf).await? {
+            let v = match field::<S::Error>(buf.as_slice(), 1)? {
+                OwnedValue::Blob(b) | OwnedValue::Text(b) => b,
+                _ => AVec::new(),
+            };
+            st.add_node(k, Some(v));
+        }
+        for (root, is_parent) in [(sh.parent, true), (sh.rowid, false)] {
+            let mut cur = ScanCursor::new(root);
+            while let Some(k) = cur.next_row_into(&mut self.conn.pager, &mut buf).await? {
+                let v = crate::func::int64_value(&field::<S::Error>(buf.as_slice(), 1)?);
+                if is_parent {
+                    st.add_parent(k, Some(v));
+                    counts.1 += 1;
+                } else {
+                    st.add_rowid(k, Some(v));
+                    counts.0 += 1;
+                }
+            }
+        }
+        // The pin reads `int` from the first row's type: a table
+        // with no rows checks as REAL.
+        let int = sh.g.int && counts.0 > 0;
+        let lines = crate::rtree::check(sh.g.ndim2 / 2, int, &st, counts);
+        let mut report = AVec::new();
+        for (i, l) in lines.iter().enumerate() {
+            if i > 0 {
+                report.push(b'\n');
+            }
+            report.extend_from_slice(l.as_slice());
+        }
+        Ok((!lines.is_empty()).then_some(report))
+    }
+
     /// `rtreecheck([schema,] table)`'s one row: "ok", or the report
     /// lines of `rtreeCheckTable`.
     pub(super) async fn rtreecheck_rows(
@@ -905,45 +968,8 @@ impl<S: Storage> Statement<'_, S> {
                 return Ok(out);
             }
         };
-        let sh = self.rt_shadow(table.as_slice(), &tab).await?;
-        let mut st = Store::default();
-        let mut counts = (0i64, 0i64);
-        let mut buf = AVec::new();
-        let mut cur = ScanCursor::new(sh.node);
-        while let Some(k) = cur.next_row_into(&mut self.conn.pager, &mut buf).await? {
-            let v = match field::<S::Error>(buf.as_slice(), 1)? {
-                OwnedValue::Blob(b) | OwnedValue::Text(b) => b,
-                _ => AVec::new(),
-            };
-            st.add_node(k, Some(v));
-        }
-        for (root, is_parent) in [(sh.parent, true), (sh.rowid, false)] {
-            let mut cur = ScanCursor::new(root);
-            while let Some(k) = cur.next_row_into(&mut self.conn.pager, &mut buf).await? {
-                let v = crate::func::int64_value(&field::<S::Error>(buf.as_slice(), 1)?);
-                if is_parent {
-                    st.add_parent(k, Some(v));
-                    counts.1 += 1;
-                } else {
-                    st.add_rowid(k, Some(v));
-                    counts.0 += 1;
-                }
-            }
-        }
-        // The pin reads `int` from the first row's type: a table
-        // with no rows checks as REAL.
-        let int = sh.g.int && counts.0 > 0;
-        let lines = crate::rtree::check(sh.g.ndim2 / 2, int, &st, counts);
-        let mut report = AVec::new();
-        for (i, l) in lines.iter().enumerate() {
-            if i > 0 {
-                report.push(b'\n');
-            }
-            report.extend_from_slice(l.as_slice());
-        }
-        if lines.is_empty() {
-            report.extend_from_slice(b"ok");
-        }
+        let report = self.rtree_report(table.as_slice(), &tab).await?;
+        let report = report.unwrap_or_else(|| copy_vec(b"ok"));
         let mut row = AVec::new();
         row.push(OwnedValue::Text(report));
         row.push(OwnedValue::Null);
