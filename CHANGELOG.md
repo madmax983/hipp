@@ -5,6 +5,20 @@ All notable changes to hipp. Versions follow the milestones in
 
 ## Unreleased (0.17)
 
+### Shared files from C (issue #67, ADR 0013)
+
+- `hipp-capi`: connections share a file with each other and with other
+  processes, through SQLite's own locks (ADR 0012). `sqlite3_busy_timeout()`
+  and `sqlite3_busy_handler()` wait for a lock, `sqlite3_serialize()` reads
+  one state of a file that others write, and `sqlite3_txn_state()` reports
+  the read transaction of an open `BEGIN`.
+- For Rust callers: `Connection::in_read_transaction()` (`locking`).
+
+### Collations from C (issue #67, ADR 0013)
+
+- `hipp-capi`: `sqlite3_create_collation()`, `_v2()` and `16()`, and
+  `sqlite3_collation_needed()` and `16()` work. BINARY cannot be replaced.
+
 ### hipp writes the same file as SQLite, byte for byte (ADR 0011)
 
 - The same statements now give the same database file: every row on the
@@ -281,8 +295,8 @@ Statements that were refused and now run:
   `sqlite3_deserialize()`, checkpoints, `sqlite3_mprintf()` and the rest of
   the interface that the engine can serve. This supersedes decision D3
   ("no C ABI, ever").
-- What the engine lacks returns an error: custom collations,
-  online backup, incremental blob I/O, virtual tables in C, extensions and
+- What the engine lacks returns an error: online
+  backup, incremental blob I/O, virtual tables in C, extensions and
   authorizers. The four commit, rollback, update and WAL hooks cannot return
   one, so they are not exported.
 - `cargo xtask capi` compiles C programs against the pinned SQLite and

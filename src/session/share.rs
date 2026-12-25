@@ -39,6 +39,14 @@ impl<S: Storage> Connection<S> {
         });
     }
 
+    /// Whether the connection has a read (or write) transaction open on
+    /// its main database's file, which other connections may share:
+    /// `sqlite3_txn_state` above `SQLITE_TXN_NONE`. `false` for storage
+    /// without locks.
+    pub fn in_read_transaction(&self) -> bool {
+        self.pager.shared() && self.pager.reading()
+    }
+
     fn set_busy(&mut self, b: Busy) {
         for a in self.attached.as_mut_slice().iter_mut() {
             a.conn.prag.busy_timeout = self.prag.busy_timeout;

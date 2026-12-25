@@ -22,6 +22,7 @@
 )]
 
 pub mod abi;
+pub mod collation;
 pub mod config;
 pub mod db;
 pub mod exec;

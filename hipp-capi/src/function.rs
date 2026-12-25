@@ -28,7 +28,7 @@ use crate::storage::{Stop, Store};
 use crate::value::{Buf, NATIVE, Val, from_utf16, sqlite3_value, wide_bytes};
 use crate::{guard, mem};
 
-type Destructor = Option<unsafe extern "C" fn(*mut c_void)>;
+pub type Destructor = Option<unsafe extern "C" fn(*mut c_void)>;
 /// `xFunc`, `xStep` and `xInverse`.
 type RowFn = unsafe extern "C" fn(*mut sqlite3_context, c_int, *mut *mut sqlite3_value);
 /// `xFinal` and `xValue`.
@@ -39,10 +39,11 @@ type EndFn = unsafe extern "C" fn(*mut sqlite3_context);
 const MAX_NAME: usize = 255;
 const MAX_ARGS: c_int = 1000;
 
-/// The application's data for a function, destroyed when dropped.
-struct UserData {
-    p: *mut c_void,
-    del: Destructor,
+/// The application's data for a function or a collation, destroyed when
+/// dropped.
+pub struct UserData {
+    pub p: *mut c_void,
+    pub del: Destructor,
 }
 
 impl Drop for UserData {
@@ -453,7 +454,11 @@ impl Db {
 }
 
 /// The name behind a C string.
-unsafe fn name_of<'a>(z: *const c_char) -> Option<&'a [u8]> {
+///
+/// # Safety
+///
+/// `z` is null or a C string.
+pub unsafe fn name_of<'a>(z: *const c_char) -> Option<&'a [u8]> {
     // SAFETY: the callers' promise.
     (!z.is_null()).then(|| unsafe { CStr::from_ptr(z) }.to_bytes())
 }
