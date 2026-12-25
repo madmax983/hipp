@@ -1477,7 +1477,7 @@ fn derive_view_columns(
         match item {
             #[cfg(feature = "nested_from")]
             crate::sql::SelectItem::Nested => return AVec::new(),
-            crate::sql::SelectItem::Star => {
+            crate::sql::SelectItem::Star(_) => {
                 #[cfg(feature = "query")]
                 let mut joined_it = joined.iter();
                 for (_, cols) in sources.iter() {

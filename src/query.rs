@@ -883,6 +883,21 @@ impl Merge {
 }
 
 impl SourceDesc {
+    /// The database's name the pin writes before this source's columns
+    /// when it expands `*`.
+    #[cfg(feature = "error_text")]
+    fn db_name(&self) -> &[u8] {
+        #[cfg(feature = "attach")]
+        if !self.dbname.is_empty() {
+            return self.dbname.as_slice();
+        }
+        match self.db {
+            1 => b"main",
+            2 => b"temp",
+            _ => b"*",
+        }
+    }
+
     /// A source joined as an inner join with no USING columns
     /// (the planner fills `kind` / `using` for joined sources).
     pub fn new(
@@ -2333,6 +2348,7 @@ pub(crate) fn own_column<E>(
     si: usize,
     ci: usize,
     several: bool,
+    #[cfg(feature = "error_text")] at: (&Arena, Option<&[u8]>),
 ) -> Result<RExpr, E> {
     let unknown = Error::Schema {
         kind: SchemaKind::UnknownColumn,
@@ -2351,6 +2367,12 @@ pub(crate) fn own_column<E>(
         #[cfg(not(feature = "sql"))]
         let r = group_column::<E>(cur, q, n.as_slice());
         if let Some(r) = r {
+            // The pin's message has the name it writes for the column.
+            #[cfg(feature = "error_text")]
+            if r.is_err() {
+                let (db, q) = (src.db_name(), src.qualifier.as_slice());
+                crate::error::say_ambiguous(at.0, at.1, &[db, q, n.as_slice()]);
+            }
             return r;
         }
     }
@@ -2377,6 +2399,7 @@ pub fn expand_star<E>(
     cur: &ScopeGroup,
     qual: Option<&[u8]>,
     out: &mut AVec<(RExpr, AVec<u8>)>,
+    #[cfg(feature = "error_text")] at: (&Arena, Option<&[u8]>),
 ) -> Result<bool, E> {
     let srcs = cur.sources.as_slice();
     let last_right = srcs.iter().rposition(|s| s.kind.pads_left());
@@ -2414,7 +2437,12 @@ pub fn expand_star<E>(
                 if srcs.len() == 1 {
                     let e = group_column::<E>(cur, None, n, 0).ok_or(Error::Schema {
                         kind: SchemaKind::UnknownColumn,
-                    })??;
+                    })?;
+                    #[cfg(feature = "error_text")]
+                    if e.is_err() {
+                        crate::error::say_ambiguous(at.0, at.1, &[n]);
+                    }
+                    let e = e?;
                     out.push((e, cname.clone()));
                     continue;
                 }
@@ -2430,7 +2458,14 @@ pub fn expand_star<E>(
                     None => src.column_ref(cur, si, ci),
                 }
             } else {
-                own_column::<E>(cur, si, ci, srcs.len() > 1)?
+                own_column::<E>(
+                    cur,
+                    si,
+                    ci,
+                    srcs.len() > 1,
+                    #[cfg(feature = "error_text")]
+                    at,
+                )?
             };
             out.push((e, cname.clone()));
         }
@@ -8541,7 +8576,14 @@ fn fts5_aux<E>(
     #[cfg(not(feature = "fts4"))]
     let crate::fts5::aux::Slot::Five(row) = row;
     crate::fts5::aux::call(f, row, v.get(1..).unwrap_or(&[])).map_err(|e| match e {
-        AuxErr::Args => err(SchemaKind::Fts5Arguments),
+        AuxErr::Args => {
+            #[cfg(feature = "error_text")]
+            env.notes.note(
+                SchemaKind::Fts5Arguments,
+                &[b"wrong number of arguments to function ", f.name(), b"()"],
+            );
+            err(SchemaKind::Fts5Arguments)
+        }
         AuxErr::Context => ctxerr(),
         AuxErr::Range => err(SchemaKind::Fts5Context),
         AuxErr::Corrupt => err(SchemaKind::VtabCorrupt),

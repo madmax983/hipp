@@ -114,6 +114,7 @@ pub fn rowid_alias(mut has: impl FnMut(&[u8]) -> bool) -> Option<&'static [u8]> 
 pub fn expand<E>(
     cur: &ScopeGroup,
     out: &mut AVec<(RExpr, AVec<u8>)>,
+    #[cfg(feature = "error_text")] arena: &crate::arena::Arena,
 ) -> Result<AVec<Nest>, Error<E>> {
     let srcs = cur.sources.as_slice();
     let mut nest: AVec<Nest> = AVec::new();
@@ -141,7 +142,14 @@ pub fn expand<E>(
             if src.is_hidden(ci) || inner.is_some_and(|c| c.kind == NestKind::Rowid) {
                 continue;
             }
-            let e = own_column::<E>(cur, si, ci, true)?;
+            let e = own_column::<E>(
+                cur,
+                si,
+                ci,
+                true,
+                #[cfg(feature = "error_text")]
+                (arena, None),
+            )?;
             let joined = src.uses(n) || next.is_some_and(|s| s.uses(n));
             nest.push(match inner {
                 Some(c) => Nest {

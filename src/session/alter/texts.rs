@@ -543,8 +543,14 @@ impl Texts {
         let sql = row.sql.as_ref().map_or(&[][..], |s| s.as_slice());
         let trigger = eq_ci(row.ty.as_slice(), b"trigger");
         let r = self.trace(sql, trigger, table, op).await;
-        let Traced { eds, on, second } =
-            on_err!(r, e => self.name_in(e, row, "")).map_err(mem_err)?;
+        // (The pin's UPDATE of the `tbl_name` of the renamed table's TEMP
+        // triggers resolves each once more, before it edits its text.)
+        let Traced { eds, on, second } = on_err!(r, e => {
+            let own = trigger && self.db != TEMP && matches!(op, AlterOp::Rename { .. });
+            let own = own && eq_ci(row.tbl.as_slice(), table);
+            self.name_in(e, row, if own { " after rename" } else { "" });
+        })
+        .map_err(mem_err)?;
         // RENAME TO of a TEMP table gives every trigger on a table of
         // that name the new `tbl_name`, whichever database it is in,
         // and the pin then fails to read the one on another's.

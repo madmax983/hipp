@@ -596,7 +596,12 @@ impl<S: Storage> Connection<S> {
         let table = handle_bytes(arena, *th);
         let Some(t) = self.catalog.find(&self.catalog_arena, table) else {
             return Err(if Catalog::is_schema_name(table) {
-                says!(arena, SystemTable, "table {} may not be altered", Nm(table))
+                says!(
+                    arena,
+                    SystemTable,
+                    "table {} may not be altered",
+                    Nm(self.schema_name())
+                )
             } else if self.catalog.find_view(&self.catalog_arena, table).is_some() {
                 let v = Nm(self.view_name(arena, table));
                 match ast {
@@ -744,13 +749,31 @@ impl<S: Storage> Connection<S> {
         })
     }
 
-    /// Every view and trigger must plan.
+    /// Every view and trigger of the schema `rows` must plan, in their
+    /// order (the first that does not is the one the pin names).
     fn check_texts(
         &mut self,
         arena: &Arena,
+        rows: &[Row],
         #[cfg(feature = "error_text")] after: &str,
     ) -> Result<(), S::Error> {
-        for v in self.catalog.views.iter() {
+        for row in rows {
+            let name = row.name.as_slice();
+            #[cfg(feature = "triggers")]
+            if eq_ci(row.ty.as_slice(), b"trigger") {
+                self.check_trigger(
+                    arena,
+                    name,
+                    #[cfg(feature = "error_text")]
+                    after,
+                )?;
+            }
+            if !eq_ci(row.ty.as_slice(), b"view") {
+                continue;
+            }
+            let Some(v) = self.catalog.find_view(&self.catalog_arena, name) else {
+                continue;
+            };
             let ckpt = arena.checkpoint();
             macro_rules! named {
                 ($r:expr) => {
@@ -766,12 +789,6 @@ impl<S: Storage> Connection<S> {
             named!(self.plan_uncoded(&select, arena, true));
             arena.rewind(ckpt);
         }
-        #[cfg(feature = "triggers")]
-        self.check_triggers(
-            arena,
-            #[cfg(feature = "error_text")]
-            after,
-        )?;
         Ok(())
     }
 
@@ -816,7 +833,9 @@ impl<S: Storage> Connection<S> {
                 for c in w.ctes.iter() {
                     let mut probe = select.clone();
                     probe.items = AVec::new();
-                    probe.items.push(SelectItem::Star);
+                    probe
+                        .items
+                        .push(SelectItem::Star(crate::sql::ast::StarAt::default()));
                     probe.from = AVec::new();
                     probe.from.push(crate::sql::FromSource {
                         table: arena.alloc_copy_handle(handle_bytes(arena, c.name))?,
@@ -893,43 +912,37 @@ impl<S: Storage> Connection<S> {
 
 #[cfg(feature = "triggers")]
 impl<S: Storage> Connection<S> {
-    /// Every trigger must still read as the pin reads it after an
+    /// Trigger `name` must still read as the pin reads it after an
     /// ALTER TABLE (`trace_trigger` with no table to edit).
-    fn check_triggers(
+    fn check_trigger(
         &mut self,
         arena: &Arena,
+        name: &[u8],
         #[cfg(feature = "error_text")] after: &str,
     ) -> Result<(), S::Error> {
         let ca = &self.catalog_arena;
-        let mut texts: AVec<AVec<u8>> = AVec::new();
-        for t in self.catalog.triggers.iter() {
-            texts.push(copy_vec(handle_bytes(ca, t.sql)));
-        }
-        for t in texts.iter() {
-            let ckpt = arena.checkpoint();
-            let r = self.trace_trigger(
-                arena,
-                t.as_slice(),
-                &[],
-                &AlterOp::Drop {
-                    col: usize::MAX,
-                    name: AVec::new(),
-                },
-                false,
-            );
-            #[cfg(feature = "error_text")]
-            if let Err(e) = &r
-                && let Ok(Ast::CreateTrigger(ct)) =
-                    crate::sql::parse::<S::Error>(t.as_slice(), arena, self.lim())
-            {
-                let n = Nm(handle_bytes(arena, ct.name));
-                self.env
-                    .notes
-                    .within(e, format_args!("error in trigger {n} after {after}: "));
-            }
-            arena.rewind(ckpt);
-            r?;
-        }
+        let Some(text) = self
+            .catalog
+            .triggers
+            .iter()
+            .find(|t| eq_ci(handle_bytes(ca, t.name), name))
+            .map(|t| copy_vec(handle_bytes(ca, t.sql)))
+        else {
+            return Ok(());
+        };
+        let ckpt = arena.checkpoint();
+        let none = AlterOp::Drop {
+            col: usize::MAX,
+            name: AVec::new(),
+        };
+        let r = self.trace_trigger(arena, text.as_slice(), &[], &none, false);
+        on_err!(r, e => {
+            let n = Nm(name);
+            self.env
+                .notes
+                .within(e, format_args!("error in trigger {n} after {after}: "));
+        })?;
+        arena.rewind(ckpt);
         Ok(())
     }
 
@@ -1063,12 +1076,31 @@ impl<S: Storage> Connection<S> {
                 }
             }
             second = second.max(target_edits(&step, arena, table, op, &off, sql, &mut eds));
-            // An INSERT's target must exist (the pin resolves it).
-            if let Ast::Insert { table: t, .. } = &step {
+            // An INSERT's target must exist (the pin resolves it; another
+            // write's is found missing below, but its schema name is lost
+            // by then).
+            #[cfg(feature = "temp_triggers")]
+            let written = self.trig.scratch.is_some();
+            #[cfg(not(feature = "temp_triggers"))]
+            let written = false;
+            let target = match &step {
+                Ast::Insert { table: t, .. } => Some(t),
+                Ast::Update { table: t, .. } | Ast::Delete { table: t, .. } if written => Some(t),
+                _ => None,
+            };
+            if let Some(t) = target {
                 let n = handle_bytes(arena, *t);
                 if self.catalog.find(&self.catalog_arena, n).is_none()
                     && self.catalog.find_view(&self.catalog_arena, n).is_none()
                 {
+                    // (A TEMP trigger's as written: `texts`.)
+                    #[cfg(feature = "temp_triggers")]
+                    if written {
+                        let q = super::temp::tok_index(st, *t)
+                            .and_then(|i| super::attach::schema_tok(st, i))
+                            .and_then(|i| super::attach::ident(st, i, arena));
+                        return Err(says!(arena, UnknownTable, "no such table: {}", Qn(q, n)));
+                    }
                     #[cfg(feature = "error_text")]
                     return Err(says!(
                         arena,
@@ -1585,10 +1617,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         // TEMP views and triggers may name any database's tables
         // (v0.17, #97; `texts`).
         #[cfg(feature = "temp_triggers")]
-        let (mut own, side) = (
-            self.conn.own_texts(legacy).await?,
-            self.conn.alter_temp(tn, &op, legacy).await?,
-        );
+        let mut own = self.conn.own_texts(legacy).await?;
         // The dropped column's record layout, read before the schema
         // changes: (stored, default) per column, and its position.
         let mut layout: AVec<(bool, OwnedValue)> = AVec::new();
@@ -1709,6 +1738,9 @@ impl<'c, S: Storage> Statement<'c, S> {
                 changed.push((i, name, tbl, Some(new_sql.unwrap_or_else(|| copy_vec(sql)))));
             }
         }
+        // (After this database's own: the pin names the first that fails.)
+        #[cfg(feature = "temp_triggers")]
+        let side = self.conn.alter_temp(tn, &op, legacy).await?;
         #[cfg(any(feature = "functions", feature = "pragma_settings"))]
         drop(any_fn);
         // Phase 2: write the changed rows in place.
@@ -1768,6 +1800,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         if !own && !legacy {
             self.conn.check_texts(
                 &arena,
+                rows.as_slice(),
                 #[cfg(feature = "error_text")]
                 op.after(),
             )?;

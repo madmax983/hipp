@@ -90,6 +90,15 @@ pub enum AuxFn {
 }
 
 impl AuxFn {
+    #[cfg(feature = "error_text")]
+    pub const fn name(self) -> &'static [u8] {
+        match self {
+            Self::Bm25 => b"bm25",
+            Self::Highlight => b"highlight",
+            Self::Snippet => b"snippet",
+        }
+    }
+
     pub fn lookup(name: &[u8]) -> Option<AuxFn> {
         if name.eq_ignore_ascii_case(b"bm25") {
             Some(AuxFn::Bm25)

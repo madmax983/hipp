@@ -470,7 +470,7 @@ impl<'a, S: Storage> Namer<'a, S> {
             match it {
                 #[cfg(feature = "nested_from")]
                 SelectItem::Nested => out = nested(srcs),
-                SelectItem::Star => {
+                SelectItem::Star(_) => {
                     for (k, s) in srcs.iter().enumerate() {
                         for c in s.cols.iter().filter(|c| c.shown(None)) {
                             if !joined(srcs, k, c.name.as_slice()) {

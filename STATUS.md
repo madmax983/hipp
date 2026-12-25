@@ -288,6 +288,45 @@ Justification for xl: eight new leaves, each justified in its own entry:
 main's tables without their indexes, so without an ORDER BY its rows may be
 taken in another order than the pin's.
 
+### Parity: error messages of the merged features (2026-12-24, issue #54)
+
+The features merged beside `error_text` were written without it, so their
+errors were probed against the pin: 540 statements, then 170 around each
+difference found.
+
+**Built** (`error_text`, xl). `ambiguous column name: main.t.a` for a column
+that `*` or `t.*` stands for, at the `*` (`StarAt`); the place of a number
+out of range in ORDER BY and GROUP BY (`SelectStmt::ordinals`); refusals to
+write, drop, alter, index or give a trigger to a table with no schema row
+(`json_each`, `pragma_table_info`, `generate_series`, `dbstat`; `DROP TABLE
+IF EXISTS json_each` succeeded); a shadow table `may not be altered`;
+`sqlite_temp_master` by that name; `highlight()` and `snippet()` named when
+their argument count is wrong; the token after CREATE or EXPLAIN that is no
+statement's; a missing table in an attached database's view as `x.t`.
+
+ALTER TABLE beside TEMP views and triggers: a missing table is named as the
+text writes it, `after rename` is said where the pin says it, and the altered
+database's own texts are checked first.
+
+**Fixed in other profiles too.** After an ALTER TABLE the first broken view
+or trigger *in the schema's order* is named (views came first). `true.x` and
+`false.x` are columns of tables so named, not syntax errors (full and up). A
+lone `@`, `$`, `:` or `#` is an `unrecognized token`; `?0`, `?99999`, `#1` and
+an unsupported window frame have no offset (`params`, `window`).
+
+**Evidence.** `tests/fixtures/error_text_v17.tsv` has 229 more statements,
+with the message and offset of the 3.54.1 amalgamation called through its C
+interface; both engines run each. One old line had a wrong offset (a trigger
+name in use) and is corrected.
+
+**Size.** tiny +0 B, full +264 B, max +120 B, xl +5,332 B.
+
+**Honest gaps.** `x.*` of a joined group with a repeated name says the column
+is ambiguous (the pin: `no such table: x`). `CREATE INDEX temp.i ON
+sqlite_schema(a)` is refused without the pin's text. A trigger with both a
+missing table and a syntax error in its body reports the syntax error. An
+index on a shadow table is refused (the pin makes it).
+
 ### Parity: the rest of the error messages (2026-12-22, issue #54)
 
 **Built** (new `xl` leaf `error_text`, implies `sql`; ADR 0008's
@@ -317,7 +356,7 @@ profile).
 **Evidence.** Of 896 probed statements (435 of them the main list, where
 277 differed on main), 70 still differ in message, offset or in whether
 they fail, most of them probes that lack a set-up statement in one of the
-two engines. `tests/fixtures/error_text_v17.tsv` holds the 759 statements
+two engines. `tests/fixtures/error_text_v17.tsv` holds the 759 statements (988 since 2026-12-24)
 that agree, with the 3.54.1 amalgamation's message and offset (through
 apsw 3.54.1.0); `tests/error_text_v17.rs` runs each on hipp, and each on
 the pin's shell. Also there: a note never outlives its error, routed
@@ -337,9 +376,8 @@ that parsed with an error type of `()` had added a second copy of the
 parser (24 KB); they use the caller's now.
 
 **Honest gaps.**
-- Offsets: an out-of-range ORDER BY term has none; a cross-database name
-  in a trigger body has one the pin lacks; statements with a TEMP keyword
-  have none. `full` and `max` also place a name in JOIN ON, which the pin
+- Offsets: a cross-database name in a trigger body has one the pin lacks;
+  statements with a TEMP keyword have none, syntax errors excepted. `full` and `max` also place a name in JOIN ON, which the pin
   does not, and name a CHECK that starts with a quoted name by its whole
   text (`"a"<>7`, the pin: `a`).
 - Another text: dropping the last ordinary column beside generated ones
@@ -350,7 +388,7 @@ parser (24 KB); they use the caller's now.
   `highlight(1, 2) FILTER (...)`, an aggregate in VACUUM INTO / ATTACH / DEFAULT, the hint for a
   name holding a quote (`"it""s"`), `CREATE VIEW` reading a database that
   does not exist, `CREATE INDEX temp.i`, `CREATE TRIGGER ... ON temp.t`,
-  writes to dbstat, `pragma_foreign_key_check()`, `PRAGMA
+  `pragma_foreign_key_check()`, `PRAGMA
   x.integrity_check(t)` for a table of another database, and the order of
   two errors in one CREATE TABLE.
 - Accepted where the pin refuses: `UNIQUE(a,(a))`, `ON CONFLICT DO UPDATE

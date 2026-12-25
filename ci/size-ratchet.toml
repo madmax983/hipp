@@ -281,6 +281,8 @@ justify_over = 4096
 # +2,960 B (v0.17, ungated correctness): a whole-table copy between main
 # and TEMP keeps its rowids (`session::xfer` reads either side's catalog,
 # and rows handed over bring their rowids). STATUS.md.
+# +264 B (v0.17, #54 follow-up): `true.x` is a column of a table named
+# `true`, and one more token test in every literal.
 ratchet = 507072
 budget = 524288
 statics_budget = 8192
@@ -570,6 +572,8 @@ justify_over = 16384
 # +5,400 B (v0.17, ungated correctness): full's +2,960 B, the same for
 # attached databases, and the foreign keys a whole-table copy does not
 # check. STATUS.md.
+# +120 B (v0.17, #54 follow-up): `true.x`, as full, and ALTER checks the
+# views and triggers in the schema's order.
 ratchet = 1035164
 budget = 1048576
 statics_budget = 8192
@@ -856,6 +860,10 @@ justify_over = 32768
 # subquery probes.
 # +5,528 B (v0.17, ungated correctness): max's +5,400 B, and copies read
 # from a lent database. STATUS.md.
+# +5,332 B (v0.17, #54 follow-up): `error_text` for the features merged
+# beside it: columns `*` stands for, the places of ORDER BY / GROUP BY
+# numbers, tables without a schema row, TEMP texts of an ALTER, EXPLAIN
+# and CREATE syntax errors.
 ratchet = 1473936
 # (1.5 MiB since 2026-12-23, 1.25 MiB before: ADR 0004.)
 budget = 1572864

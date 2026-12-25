@@ -1283,7 +1283,7 @@ fn lex_inner<E>(
             #[cfg(feature = "params")]
             b'?' | b':' | b'@' | b'$' | b'#' => {
                 let rest = sql.get(i..).unwrap_or(&[]);
-                let len = param_len(rest).ok_or(perr(off, ParseKind::UnexpectedToken))?;
+                let len = param_len(rest).ok_or(perr(off, ParseKind::InvalidLiteral))?;
                 let z = rest.get(..len).unwrap_or(&[]);
                 // `#` and a digit is the pin's register syntax,
                 // a syntax error outside its nested parses.

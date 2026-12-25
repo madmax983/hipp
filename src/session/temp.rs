@@ -229,7 +229,7 @@ fn core_names(s: &SelectStmt, out: &mut AVec<(ABytes, Kind)>, ctes: &mut AVec<Ct
         match it {
             SelectItem::Expr(e, _, _) => expr_names(e, out, ctes),
             SelectItem::TableStar(h) => out.push((*h, Kind::Qual)),
-            SelectItem::Star => {}
+            SelectItem::Star(_) => {}
             #[cfg(feature = "nested_from")]
             SelectItem::Nested => {}
         }
@@ -350,7 +350,7 @@ fn returning_names(items: &[SelectItem], out: &mut AVec<(ABytes, Kind)>, ctes: &
         match it {
             SelectItem::Expr(e, _, _) => expr_names(e, out, ctes),
             SelectItem::TableStar(h) => out.push((*h, Kind::Qual)),
-            SelectItem::Star => {}
+            SelectItem::Star(_) => {}
             #[cfg(feature = "nested_from")]
             SelectItem::Nested => {}
         }
@@ -730,6 +730,18 @@ impl<S: Storage> Connection<S> {
             }) if temp_kw => return Err(Error::Unsupported),
             // The main database's parse reports the error (or the
             // TEMP keyword is not followed by TABLE / VIEW).
+            // (Placed in the text as it was given.)
+            #[cfg(feature = "error_text")]
+            Err(Error::Parse { offset, kind }) if temp_kw => {
+                let cut = match (t.get(1), t.get(2)) {
+                    (Some(a), Some(b)) if offset >= a.offset => b.offset.saturating_sub(a.offset),
+                    _ => 0,
+                };
+                return Err(Error::Parse {
+                    offset: offset.saturating_add(cut),
+                    kind,
+                });
+            }
             Err(e) if temp_kw => return Err(e),
             Err(_) => return Ok(Route::Main),
         };
@@ -1577,9 +1589,7 @@ impl<S: Storage> Connection<S> {
                 c.catalog.find_view(ca, tn).map(|_| (c.db_id, true))
             }
         };
-        let system = || Error::Schema {
-            kind: SchemaKind::SystemTable,
-        };
+        let system = || super::trigger::on_system(arena);
         let q = match (tq, other) {
             (Some(_), _) => Some(&b"main"[..]),
             (None, q) => q,
@@ -1598,6 +1608,14 @@ impl<S: Storage> Connection<S> {
             if Catalog::is_schema_name(tn) {
                 return Err(system());
             }
+        }
+        #[cfg(all(feature = "error_text", feature = "vtab"))]
+        if self.eponymous_name(tn).is_some() {
+            return Err(crate::error::says!(
+                arena,
+                VtabNotIndexable,
+                "cannot create triggers on virtual tables"
+            ));
         }
         let mut parts: AVec<&[u8]> = AVec::new();
         parts.push(b"no such table: ");

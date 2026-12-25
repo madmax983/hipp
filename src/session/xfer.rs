@@ -206,7 +206,7 @@ fn whole_copy(ast: &Ast) -> Option<(ABytes, &FromSource, ConflictAction)> {
     else {
         return None;
     };
-    let ([SelectItem::Star], [src]) = (sel.items.as_slice(), sel.from.as_slice()) else {
+    let ([SelectItem::Star(_)], [src]) = (sel.items.as_slice(), sel.from.as_slice()) else {
         return None;
     };
     let plain = upsert.is_none()
