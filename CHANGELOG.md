@@ -97,6 +97,28 @@ All notable changes to hipp. Versions follow the milestones in
   view or trigger read a virtual table.
 - Shell: `random()` and `randomblob()` differ from run to run. Every run gave
   the same values.
+### Aggregates in writes, target aliases, COLLATE on a rowid, ALTER TABLE over a broken view
+
+- An aggregate where a write may have none (`UPDATE t SET a = max(b)`,
+  `DELETE FROM t WHERE a = (SELECT max(t.b) FROM v)`, INSERT values, upserts,
+  RETURNING, an ON clause, LIMIT, ATTACH, a table-valued function's
+  arguments, trigger bodies) is "misuse of aggregate", as in SQLite. It was
+  "not supported by this build". In a column's DEFAULT it is an unknown
+  function.
+- `UPDATE view SET a = max(b)` through an INSTEAD OF trigger is the same
+  error. It ran the trigger once, a wrong answer.
+- `UPDATE t SET a = max(s.b) FROM s ...` runs, and changes the one row SQLite
+  changes; window functions work there too (`nested_from`, in `xl`).
+- `WHERE rowid = 1 COLLATE bogus` runs: a condition the rowid is searched by
+  never looks its collation up (`planner`, in `xl`).
+- ALTER TABLE works beside a view or trigger that only fails when it runs: a
+  GROUP BY or ORDER BY number that names an aggregate or no column, or a
+  misused aggregate.
+- `DELETE FROM t AS q WHERE q.a = 1` works; it was a syntax error. As in
+  SQLite the alias needs its `AS` (`UPDATE t q SET ...` ran before), and hides
+  the table's own name in the WHERE clause and SET, but not in RETURNING,
+  where only the table's name qualifies a column.
+- `PRAGMA table_info` of a view that cannot run fails when it is prepared.
 
 ### hipp writes the same file as SQLite, byte for byte (ADR 0011)
 

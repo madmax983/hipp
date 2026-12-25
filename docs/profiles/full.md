@@ -344,7 +344,7 @@ brian|110
 `DROP TABLE`:
 
 ```text
-sqlite> DELETE FROM emp WHERE dept IS NULL RETURNING id, name
+sqlite> DELETE FROM emp AS e WHERE e.dept IS NULL RETURNING id, name
 6|finn
 sqlite> SELECT * FROM archive
 finn|60

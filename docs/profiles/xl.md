@@ -27,7 +27,7 @@ xl is [max](max.md) plus the leaves that do not fit max's 1 MiB
 | `attach_index` | index and rowid access into other databases from a write of an attached or TEMP table |
 | `pragma_tables` | the `pragma_*` functions as table sources: joined to other tables, `arg` and `schema` as hidden columns, `pragma_foreign_key_check` and `temp.pragma_*` |
 | `pragma_settings` | the settings pragmas max refuses: `trusted_schema`, `count_changes`, `reverse_unordered_selects`, `automatic_index`, `legacy_alter_table`, `full_column_names` / `short_column_names`, `default_cache_size` and the stored-only ones |
-| `nested_from` | parenthesised joins in a FROM clause: `a LEFT JOIN (b JOIN c USING (id)) ON ...`, `(a, b)`, `(t) AS x`, nested to any depth |
+| `nested_from` | parenthesised joins in a FROM clause: `a LEFT JOIN (b JOIN c USING (id)) ON ...`, `(a, b)`, `(t) AS x`, nested to any depth; aggregates and window calls in `UPDATE ... FROM` values |
 | `json_constraints` | `FROM json_each WHERE json = X`: the JSON table-valued functions take their arguments from constraints on their hidden columns |
 | `error_text` | SQLite's full error messages and error offsets, for every error (max names only missing and duplicate objects and failed constraints) |
 | `functions` | SQL functions the application defines: scalar, aggregate and window ones, in place of a built-in one if it likes, the REGEXP operator, and collating sequences |
@@ -610,6 +610,22 @@ alias after the parentheses when there is one (`q.carrier`, though not
 `q.*`, which SQLite refuses too). `*` shows their columns, and a USING or NATURAL column once, as without the
 parentheses. Without `nested_from` (in max) a parenthesis in a FROM clause
 may hold only a SELECT, VALUES or WITH; a join in one is a parse error.
+
+The same feature lets the values of an `UPDATE ... FROM` aggregate. The
+joined rows then make one row, as in a SELECT without GROUP BY, so one row
+of the table changes: the one the maximum (or minimum) came from, or the
+last one read for the other aggregates:
+
+```text
+sqlite> UPDATE shipment SET carrier = 'latest, ' || max(o.id) FROM orders o WHERE o.id = order_id
+sqlite> SELECT * FROM shipment
+1|post
+199|post
+399|latest, 399
+```
+
+Without `nested_from` that is "misuse of aggregate", as it is in every
+profile without a FROM clause.
 
 ## Pragma functions as tables (`pragma_tables`)
 

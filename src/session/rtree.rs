@@ -109,7 +109,7 @@ impl<S: Storage> Connection<S> {
         name: &[u8],
         tab: VTab,
     ) -> Result<Plan, S::Error> {
-        use crate::query::{ScopeGroup, has_agg, resolve_scoped};
+        use crate::query::{ScopeGroup, resolve_plain};
         let col_of = |n: &[u8]| -> Result<Option<usize>, S::Error> {
             if let Some(i) = tab.cols.iter().position(|c| eq_ci(c.name.as_slice(), n)) {
                 return Ok(Some(i));
@@ -165,10 +165,7 @@ impl<S: Storage> Connection<S> {
                     }
                     let mut out = AVec::new();
                     for e in row.iter() {
-                        let r = resolve_scoped::<S::Error>(e, arena, &cur, &[], &mut planner)?;
-                        if has_agg(&r) {
-                            return Err(agg_unsupported(arena, e, &[], false));
-                        }
+                        let r = resolve_plain::<S::Error>(e, arena, &cur, &[], &mut planner)?;
                         out.push(r);
                     }
                     rr.push(out);
@@ -227,14 +224,17 @@ impl<S: Storage> Connection<S> {
                 )
             }
             Ast::Delete {
-                filter, returning, ..
+                alias,
+                filter,
+                returning,
+                ..
             } => {
                 if !returning.is_empty() {
                     return Err(Error::Unsupported);
                 }
                 let mut extra = AVec::new();
                 extra.push(rowid_expr(arena)?);
-                let sel = self.vt_change_select(arena, ast, None, filter.clone(), extra, 1)?;
+                let sel = self.vt_change_select(arena, ast, *alias, filter.clone(), extra, 1)?;
                 (
                     ConflictAction::Abort,
                     RtKind::Change {

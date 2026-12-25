@@ -1229,10 +1229,13 @@ pub enum Ast {
         #[cfg(feature = "sql")]
         indexed: Option<IndexHint>,
     },
-    /// `DELETE FROM <t> [WHERE <expr>] [RETURNING ...]` (v0.5;
-    /// RETURNING is v0.7).
+    /// `DELETE FROM <t> [AS <alias>] [WHERE <expr>] [RETURNING ...]`
+    /// (v0.5; RETURNING is v0.7).
     Delete {
         table: ABytes,
+        /// The name the WHERE clause knows the target by (v0.17, `sql`).
+        #[cfg(feature = "sql")]
+        alias: Option<ABytes>,
         filter: Option<Expr>,
         returning: AVec<SelectItem>,
         /// The target's `INDEXED BY` / `NOT INDEXED` (v0.16, `sql`).

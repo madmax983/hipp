@@ -802,6 +802,10 @@ impl<S: Storage> Connection<S> {
                     }
                 })
         };
+        // An aliased target's name, which no statement can write.
+        let hidden = |alias: &Option<crate::arena::ABytes>| {
+            alias.map(|_| arena.alloc_copy_handle(b"\0v")).transpose()
+        };
         let mut map = AVec::new();
         let mut assigned = AVec::new();
         let ret_items;
@@ -872,8 +876,9 @@ impl<S: Storage> Connection<S> {
                     }
                     extra.push(e.clone());
                 }
-                // The pin reads the view under its own name: an alias
-                // qualifies nothing there ("no such column: w.a").
+                // The pin reads the view under its own name, which an
+                // alias hides, and the alias qualifies nothing there
+                // either ("no such column: w.a").
                 // Joined to a FROM clause it answers to its alias, and
                 // each joined row fires the triggers (v0.17: the pin's
                 // `updateFromSelect`, which keeps one row per rowid of
@@ -881,7 +886,7 @@ impl<S: Storage> Connection<S> {
                 let joined = !from.is_empty();
                 let mut s = crate::sql::parser::star_select(
                     table,
-                    alias.filter(|_| joined),
+                    if joined { *alias } else { hidden(alias)? },
                     filter.clone(),
                     extra,
                     arena,
@@ -895,10 +900,14 @@ impl<S: Storage> Connection<S> {
                 s
             }
             Ast::Delete {
-                filter, returning, ..
+                alias,
+                filter,
+                returning,
+                ..
             } => {
                 ret_items = Some(returning);
-                crate::sql::parser::star_select(table, None, filter.clone(), AVec::new(), arena)
+                let alias = hidden(alias)?;
+                crate::sql::parser::star_select(table, alias, filter.clone(), AVec::new(), arena)
             }
             _ => return Ok(None),
         };
@@ -934,6 +943,23 @@ impl<S: Storage> Connection<S> {
             return Err(Error::Unsupported);
         };
         let source = self.plan_subquery(sel, arena, &[])?;
+        // The values of an UPDATE aggregate only with a FROM clause.
+        if let Ast::Update {
+            from,
+            #[cfg(feature = "error_text")]
+            assignments,
+            ..
+        } = ast
+            && from.is_empty()
+            && source.has_agg
+        {
+            // (The first one's message is the last noted.)
+            #[cfg(feature = "error_text")]
+            for (_, e) in assignments.as_slice().iter().rev() {
+                let _: Error<S::Error> = crate::query::agg_misuse(arena, e, &[], false);
+            }
+            return Err(err(SchemaKind::MisusedAggregate));
+        }
         let width = source
             .items
             .len()

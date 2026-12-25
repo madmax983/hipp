@@ -1214,7 +1214,8 @@ impl<S: Storage> Connection<S> {
 
 /// A trigger statement as the SELECT that reads what it reads: an
 /// UPDATE's SET values over its target and FROM sources, a DELETE's
-/// target, an INSERT's rows (`None`: nothing to plan).
+/// target, an INSERT's rows as result columns, where
+/// an aggregate passes as on the pin (`None`: nothing to plan).
 #[cfg(feature = "triggers")]
 fn as_select(step: &Ast, arena: &Arena) -> Option<SelectStmt> {
     match step {
@@ -1226,12 +1227,16 @@ fn as_select(step: &Ast, arena: &Arena) -> Option<SelectStmt> {
             let mut s = crate::sql::parser::star_select(*table, None, None, AVec::new(), arena);
             s.items.clear();
             s.from.clear();
-            s.values = rows.clone();
+            for e in rows.iter().flat_map(|r| r.iter()) {
+                s.items
+                    .push(SelectItem::Expr(e.clone(), None, ABytes::EMPTY));
+            }
             Some(s)
         }
+        // (The pin does not see the target's alias here, though the trigger
+        // runs with it: a name it qualifies is "no such column".)
         Ast::Update {
             table,
-            alias,
             assignments,
             from,
             filter,
@@ -1241,8 +1246,7 @@ fn as_select(step: &Ast, arena: &Arena) -> Option<SelectStmt> {
             for (_, e) in assignments.iter() {
                 extra.push(e.clone());
             }
-            let mut s =
-                crate::sql::parser::star_select(*table, *alias, filter.clone(), extra, arena);
+            let mut s = crate::sql::parser::star_select(*table, None, filter.clone(), extra, arena);
             let mut items = AVec::new();
             for it in s.items.iter().skip(1) {
                 items.push(it.clone());

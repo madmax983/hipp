@@ -2429,14 +2429,11 @@ impl<S: Storage> Connection<S> {
     /// Plan ATTACH / DETACH: the operands are resolved against no
     /// table (subqueries allowed), evaluated when it runs.
     pub(super) fn plan_attach(&self, arena: &Arena, ast: &Ast) -> Result<Plan, S::Error> {
-        use crate::query::{ScopeGroup, has_agg, resolve_scoped};
+        use crate::query::{ScopeGroup, resolve_plain};
         let res = |e: &Expr| -> Result<RExpr, S::Error> {
             let cur = ScopeGroup::new(AVec::new(), AVec::new(), 0);
             let mut planner = self.sub_planner(arena);
-            let re = resolve_scoped::<S::Error>(e, arena, &cur, &[], &mut planner)?;
-            if has_agg(&re) {
-                return Err(Error::Unsupported);
-            }
+            let re = resolve_plain::<S::Error>(e, arena, &cur, &[], &mut planner)?;
             Ok(re)
         };
         let p = match ast {

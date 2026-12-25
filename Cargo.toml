@@ -410,7 +410,10 @@ json_constraints = ["json"]
 # names, and `*` shows their columns as it would without the
 # parentheses (`crate::nested`). Without it a parenthesis in a FROM
 # clause may hold only a SELECT, VALUES or WITH, and anything else is a
-# parse error. Builds on FROM subqueries, so it implies `sql`.
+# parse error. Also UPDATE ... FROM whose SET values aggregate or call a
+# window function (`session::update_agg`, which joins the target to the
+# FROM clause as one such source): without it that is "misuse of
+# aggregate". Builds on FROM subqueries, so it implies `sql`.
 nested_from = ["sql"]
 # The rest of the pin's error messages (issue #54, ADR 0008; past
 # `max`'s budget, in `xl`): `Connection::error_message` /

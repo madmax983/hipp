@@ -179,13 +179,10 @@ impl<S: Storage> Connection<S> {
                     (true, _) => Maint::Nothing,
                     (false, None) => Maint::Vacuum { into: None },
                     (false, Some(e)) => {
-                        use crate::query::{ScopeGroup, has_agg, resolve_scoped};
+                        use crate::query::{ScopeGroup, resolve_plain};
                         let cur = ScopeGroup::new(AVec::new(), AVec::new(), 0);
                         let mut planner = self.sub_planner(arena);
-                        let re = resolve_scoped::<S::Error>(e, arena, &cur, &[], &mut planner)?;
-                        if has_agg(&re) {
-                            return Err(Error::Unsupported);
-                        }
+                        let re = resolve_plain::<S::Error>(e, arena, &cur, &[], &mut planner)?;
                         Maint::Vacuum { into: Some(re) }
                     }
                 }

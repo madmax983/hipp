@@ -175,7 +175,7 @@ impl<S: Storage> Connection<S> {
         plan: &mut SourcePlan,
         planner: crate::query::SubPlanner<'_, S::Error>,
     ) -> Result<(), S::Error> {
-        use crate::query::{RefRange, expr_refs_range, has_agg, resolve_scoped};
+        use crate::query::{RefRange, expr_refs_range, resolve_plain};
         let n = cur.sources.len();
         let end = cur.offsets.as_slice().last().copied().unwrap_or(0)
             + cur.sources.as_slice().last().map_or(0, |s| s.columns.len());
@@ -213,8 +213,8 @@ impl<S: Storage> Connection<S> {
             },
         );
         for a in s.args.iter().flat_map(|a| a.iter()) {
-            let r = resolve_scoped::<S::Error>(a, arena, cur, enclosing, &mut *planner)?;
-            if has_agg(&r) || expr_refs_range(&r, &later) {
+            let r = resolve_plain::<S::Error>(a, arena, cur, enclosing, &mut *planner)?;
+            if expr_refs_range(&r, &later) {
                 return Err(Error::Unsupported);
             }
             lateral |= expr_refs_range(&r, &left);

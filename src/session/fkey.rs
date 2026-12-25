@@ -2634,6 +2634,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         if act == CASCADE && new.is_none() {
             return Ok(Ast::Delete {
                 table,
+                alias: None,
                 filter,
                 returning: AVec::new(),
                 indexed: None,

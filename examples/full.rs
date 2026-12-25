@@ -485,7 +485,7 @@ async fn writes(db: &mut Db) {
     .await;
     check(
         db,
-        "DELETE FROM emp WHERE dept IS NULL RETURNING id, name",
+        "DELETE FROM emp AS e WHERE e.dept IS NULL RETURNING id, name",
         &["6|finn"],
     )
     .await;

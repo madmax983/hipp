@@ -307,6 +307,68 @@ reported as `ok`, a wrong answer, so they are not gated (ADR 0001).
   both. Inside a transaction the pin keeps what it had subtracted by then.
 - Library builds draw `fts5_locale()`'s header from `Config::nonce_seed`.
 
+### Parity: aggregates in writes, target aliases, COLLATE on a rowid, ALTER past misuse (2026-12-24)
+
+**Built.** The three leftovers of the small SQL gaps. `resolve_plain` is
+the one resolver of a place that takes no aggregate (INSERT values, SET,
+a write's WHERE, upsert, RETURNING, ATTACH, VACUUM INTO, table-valued
+arguments): the pin's "misuse of aggregate", which was `Unsupported`; ON
+and LIMIT keep the check of their own (`Connection::coded`), and with
+`error_text` each names the function and its place. A DEFAULT's aggregate is an
+unknown function. `plan_instead` reports it for an INSTEAD OF UPDATE
+without a FROM clause, which ran once over an aggregated view: a silent
+wrong answer, fixed ungated.
+
+`session::update_agg` (`nested_from`): the pin collects an UPDATE ...
+FROM's rows with a SELECT of the target's key and the SET values
+(`updateFromSelect`), so values that aggregate, or call a window function,
+make it that kind of SELECT. hipp plans it as the one FROM subquery of an
+UPDATE that finds its row by the key; EXPLAIN QUERY PLAN shows the SELECT.
+
+`resolve_where` (`planner`): a WHERE term that is the rowid's seek (`=`,
+`IS`, `<`, `>`, BETWEEN against a constant; the first of each bound) looks
+no collation up. In a SELECT an `=` beside other terms still does
+(`propagateConstants`).
+
+ALTER TABLE only resolves names in views and trigger bodies, so an ordinal
+that names an aggregate or nothing, and a misused aggregate, pass
+(`Connection::uncoded`, the pin's `IN_RENAME_OBJECT`).
+
+A target's alias (`Parser::target_alias`, the pin's `xfullname`): DELETE takes
+one, both want its AS, and RETURNING sees the table's name alone. A view's
+alias hides its name and qualifies nothing (`plan_instead`). ALTER TABLE does
+not see it in a trigger body, as on the pin, where `y.a` of a `DELETE FROM m
+AS y` step fails every ALTER TABLE; a statement refused, not misread.
+
+**Evidence.** Ten more messages in `tests/fixtures/error_text_v17.tsv`, and
+242 more statements in `tests/fixtures/small_sql_v17.txt`
+(groups `write_agg`, `rowid_collate`, `alter_names`, `target_alias`,
+`target_alias_objects`, and nine plans)
+against 3.54.1; `aggregates_in_writes_are_misused` pins the error's kind in
+every profile. A scratch fuzzer ran about 41,000 random UPDATE ... FROM
+statements with aggregates: 99.3% agree. Those looked at differ in the order
+rows are read beside a RIGHT / FULL JOIN (#60) or of two equal maxima.
+
+**Size.** tiny +0, full +256 B, max +680 B, xl +5,984 B.
+
+**Honest gaps.**
+- An unknown collation on a rowid's seek still fails, where the pin runs,
+  in an ON clause, against a scalar subquery, in a row value, and through a
+  FROM subquery's column. It runs, where the pin fails, when the pin reads
+  another index (`INDEXED BY`, or an ORDER BY an index gives).
+- ALTER TABLE fails, where the pin passes, over a view or trigger with a
+  misused window function or an aggregate inside an aggregate; it passes,
+  where the pin fails, over a view that reads another view whose GROUP BY
+  number is wrong.
+- A misused aggregate in an upsert's DO UPDATE on a table with no unique
+  constraint is an error; the pin never reads that clause.
+- `RETURNING x.k.a` of an attached database's table runs; it is "no such
+  column" on the pin. EXPLAIN QUERY PLAN lists a subquery in the WHERE clause
+  of a write to a view once, the pin twice (both existed before).
+- `SELECT t.id, row_number() OVER () FROM t, u` joins in another order than
+  the pin when an index covers `t`, so the numbers go to other rows
+  (existed before; an UPDATE ... FROM with such a value shows it too).
+
 ### Merge: thirteen parity units in one (2026-12-24)
 
 PRs #109, #110, #113 to #118, #120, #121 and #123 to #125 changed the same
@@ -439,7 +501,7 @@ parser (24 KB); they use the caller's now.
 - Another text: `CREATE INDEX i ON x.t(a)` and `main.x.*` (the token named
   in the syntax error), `unknown function: f()` in an added CHECK (a
   generated column that calls it is refused, the pin adds it),
-  `highlight(1, 2) FILTER (...)`, an aggregate in VACUUM INTO / ATTACH / DEFAULT, the hint for a
+  `highlight(1, 2) FILTER (...)`, the hint for a
   name holding a quote (`"it""s"`), `CREATE VIEW` reading a database that
   does not exist, `CREATE INDEX temp.i`, `CREATE TRIGGER ... ON temp.t`,
   `pragma_foreign_key_check()`, `PRAGMA
@@ -712,9 +774,6 @@ leaf is most).
 **Honest gaps.**
 - `last_insert_rowid()` in an INSERT ... SELECT with GROUP BY reads one
   value (the pin's moves between groups).
-- `WHERE rowid = 1 COLLATE bogus` (and `IN (1 COLLATE bogus)` over an
-  INTEGER PRIMARY KEY) fails with "no such collation sequence"; the pin
-  seeks and never looks it up.
 - Bare columns beside a min() / max() whose FILTER rejects a row, with an
   unfiltered min() / max() before it and no GROUP BY, read another row
   than the pin's: `SELECT max(b), max(b) FILTER (WHERE 0), a FROM t`

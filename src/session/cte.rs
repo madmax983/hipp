@@ -658,11 +658,35 @@ impl Expander<'_> {
                     self.expr::<E>(e)?;
                 }
                 // UPDATE ... FROM joins the target to the sources.
-                let o = Outer {
+                #[allow(unused_mut)]
+                let mut o = Outer {
                     nsrc: from.len() + 1,
                     filter: filter.is_some(),
                     ..Outer::default()
                 };
+                // Values that aggregate or call a window function make it a
+                // SELECT of that kind (`update_agg`).
+                #[cfg(feature = "nested_from")]
+                if !from.is_empty() {
+                    let mut s = crate::sql::parser::star_select(
+                        *table,
+                        None,
+                        filter.clone(),
+                        AVec::new(),
+                        self.arena,
+                    );
+                    s.items.clear();
+                    for (_, e) in assignments.iter() {
+                        s.items
+                            .push(SelectItem::Expr(e.clone(), None, ABytes::EMPTY));
+                    }
+                    for f in from.iter() {
+                        s.from.push(f.clone());
+                    }
+                    if core_is_agg(&s, self.arena) || core_win(&s) {
+                        o = outer_of(&s, false, false, self.arena);
+                    }
+                }
                 self.sources::<E>(from.as_mut_slice(), &o)?;
                 if let Some(f) = filter {
                     self.expr::<E>(f)?;

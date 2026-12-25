@@ -337,16 +337,13 @@ impl<'a, S: Storage> Namer<'a, S> {
             }
             Ast::Insert {
                 table, returning, ..
-            } => self.write(*table, None, returning.as_slice(), "rows inserted"),
+            } => self.write(*table, returning.as_slice(), "rows inserted"),
             Ast::Update {
-                table,
-                alias,
-                returning,
-                ..
-            } => self.write(*table, *alias, returning.as_slice(), "rows updated"),
+                table, returning, ..
+            } => self.write(*table, returning.as_slice(), "rows updated"),
             Ast::Delete {
                 table, returning, ..
-            } => self.write(*table, None, returning.as_slice(), "rows deleted"),
+            } => self.write(*table, returning.as_slice(), "rows deleted"),
             Ast::Pragma { name, .. } => pragma::column_names(handle_bytes(self.arena, *name))
                 .iter()
                 .map(|n| col(n.as_slice(), None))
@@ -383,7 +380,6 @@ impl<'a, S: Storage> Namer<'a, S> {
     fn write(
         &mut self,
         table: crate::arena::ABytes,
-        alias: Option<crate::arena::ABytes>,
         items: &'a [SelectItem],
         label: &str,
     ) -> AVec<Col> {
@@ -392,19 +388,15 @@ impl<'a, S: Storage> Namer<'a, S> {
             return core::iter::once(col(label.as_bytes(), None)).collect();
         }
         let _ = label;
-        self.returning(table, alias, items)
+        self.returning(table, items)
     }
 
     /// A RETURNING clause's columns, over the target table.
-    fn returning(
-        &mut self,
-        table: crate::arena::ABytes,
-        alias: Option<crate::arena::ABytes>,
-        items: &'a [SelectItem],
-    ) -> AVec<Col> {
+    fn returning(&mut self, table: crate::arena::ABytes, items: &'a [SelectItem]) -> AVec<Col> {
         let tname = self.bytes(table);
         let found = self.table(None, tname.as_slice());
-        let key = alias.map_or_else(|| tname.clone(), |a| self.bytes(a));
+        // (An alias of the target is not visible here.)
+        let key = tname.clone();
         let mut srcs = AVec::new();
         srcs.push(Src {
             key,

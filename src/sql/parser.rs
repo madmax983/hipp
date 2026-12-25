@@ -7879,6 +7879,10 @@ impl<'a> Parser<'a> {
         // The alias is optional, but `SET` must not be eaten as
         // one (it is not in the clause-keyword stop list), nor
         // (v0.16) the `INDEXED` of `INDEXED BY`.
+        // (The pin wants the `AS`: `sql`.)
+        #[cfg(feature = "sql")]
+        let alias = self.target_alias::<E>()?;
+        #[cfg(not(feature = "sql"))]
         let alias = if self.cur_is_kw(b"SET") || self.at_index_hint() {
             None
         } else {
@@ -7933,6 +7937,16 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// The optional `AS name` of an UPDATE's or DELETE's target (v0.17,
+    /// `sql`; the pin's `xfullname`).
+    #[cfg(feature = "sql")]
+    fn target_alias<E>(&mut self) -> Result<Option<ABytes>, E> {
+        if !self.eat_kw(b"AS") {
+            return Ok(None);
+        }
+        Ok(Some(self.nm_tok::<E>()?.0))
+    }
+
     /// An optional `INDEXED BY name` / `NOT INDEXED` (v0.16, `sql`;
     /// the pin's `indexed_opt`: the name is a plain `nm`).
     #[cfg(feature = "sql")]
@@ -7965,6 +7979,8 @@ impl<'a> Parser<'a> {
         self.expect_kw::<E>(b"FROM")?;
         let table = self.name::<E>()?;
         #[cfg(feature = "sql")]
+        let alias = self.target_alias::<E>()?;
+        #[cfg(feature = "sql")]
         let indexed = self.index_hint::<E>()?;
         // `with DELETE FROM xfullname indexed_opt WHERE expr`.
         let filter = if self.eat_kw(b"WHERE") {
@@ -7978,6 +7994,8 @@ impl<'a> Parser<'a> {
         let returning: AVec<SelectItem> = AVec::new();
         Ok(Ast::Delete {
             table,
+            #[cfg(feature = "sql")]
+            alias,
             filter,
             returning,
             #[cfg(feature = "sql")]
@@ -8479,6 +8497,7 @@ pub fn alias_at(t: &[Token], i: usize, arena: &Arena) -> bool {
     feature = "triggers",
     feature = "rtree",
     feature = "fts5",
+    feature = "nested_from",
     feature = "planner"
 ))]
 pub fn star_select(

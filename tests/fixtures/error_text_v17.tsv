@@ -990,3 +990,13 @@ SELECT 1 $a::b	9	near "$a::b": syntax error
 SELECT 1 @a(b)	9	near "@a(b)": syntax error
 SELECT :::	7	unrecognized token: ":::"
 SELECT $::	7	unrecognized token: "$::"
+CREATE TABLE t(a,b) ;; CREATE VIEW v AS SELECT a, b FROM t ;; CREATE TRIGGER vt INSTEAD OF UPDATE ON v BEGIN SELECT 1; END ;; UPDATE v SET a = max(b)	17	misuse of aggregate function max()
+CREATE TABLE t(a,b) ;; CREATE VIEW v AS SELECT a, b FROM t ;; CREATE TRIGGER vt INSTEAD OF UPDATE ON v BEGIN SELECT 1; END ;; UPDATE v SET a = 1, b = abs(max(b))	28	misuse of aggregate function max()
+CREATE TABLE t(a,b) ;; UPDATE t SET a = 1 WHERE max(b)	25	misuse of aggregate function max()
+CREATE TABLE t(a,b) ;; ATTACH max('a') AS b	7	misuse of aggregate function max()
+CREATE TABLE t(a,b) ;; VACUUM INTO max('a')	12	misuse of aggregate function max()
+CREATE TABLE t(a,b) ;; SELECT * FROM t, json_each(max(a))	27	misuse of aggregate function max()
+CREATE TABLE t(a,b) ;; CREATE TABLE s(b) ;; UPDATE t SET a = max(max(s.b)) FROM s	21	misuse of aggregate function max()
+CREATE TABLE d(a, b DEFAULT (max(1))) ;; INSERT INTO d(a) VALUES(1)	-	unknown function: max()
+CREATE TABLE t(a,b) ;; DELETE FROM t AS q WHERE t.a=1	25	no such column: t.a
+CREATE TABLE t(a,b) ;; UPDATE t AS q SET b=1 RETURNING q.b	32	no such column: q.b
