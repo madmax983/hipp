@@ -401,6 +401,7 @@ impl<S: Storage> Connection<S> {
     /// Whether a statement here reads the table-valued functions that
     /// answer from main: main itself, and another database while its
     /// statement can reach main.
+    #[cfg(any(feature = "pragma_tables", not(feature = "vtab_db")))]
     fn has_main_fns(&self) -> bool {
         #[cfg(feature = "temp_triggers")]
         if self.reaches_main() {
