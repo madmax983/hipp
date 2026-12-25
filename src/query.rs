@@ -49,6 +49,65 @@ use crate::sql::{BinOp, Expr, Literal, SortOrder, eq_ci, handle_bytes};
 pub struct RowData {
     pub vals: AVec<OwnedValue>,
     pub rowids: AVec<Option<i64>>,
+    /// The values that have the JSON subtype (a row being written).
+    pub subs: Subs,
+}
+
+/// The columns of a row being written whose value still has the JSON
+/// subtype its expression gave it (`json`; empty without): the pin
+/// keeps the row in registers until it is stored, and its generated
+/// columns, CHECK constraints, RETURNING and triggers read them there.
+#[derive(Debug, Clone, Default)]
+pub struct Subs {
+    #[cfg(feature = "json")]
+    cols: Option<Box<AVec<usize>>>,
+}
+
+#[cfg_attr(not(feature = "json"), allow(unused_variables, clippy::unused_self))]
+impl Subs {
+    /// Whether column `i`'s value has it.
+    #[inline]
+    pub fn has(&self, i: usize) -> bool {
+        #[cfg(feature = "json")]
+        return self
+            .cols
+            .as_ref()
+            .is_some_and(|c| c.iter().any(|x| *x == i));
+        #[cfg(not(feature = "json"))]
+        false
+    }
+
+    /// Whether no value has it.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        #[cfg(feature = "json")]
+        return self.cols.is_none();
+        #[cfg(not(feature = "json"))]
+        true
+    }
+
+    /// Record whether column `i`'s value has it.
+    #[inline]
+    pub fn set(&mut self, i: usize, on: bool) {
+        #[cfg(feature = "json")]
+        if self.has(i) != on {
+            let mut c: AVec<usize> = self.cols.take().map_or_else(AVec::new, |c| *c);
+            if on {
+                c.push(i);
+            } else {
+                c = c.iter().copied().filter(|x| *x != i).collect();
+            }
+            self.cols = (!c.is_empty()).then(|| Box::new(c));
+        }
+    }
+
+    /// Add the columns of `o`, a row laid out from slot `at`.
+    #[cfg(feature = "json")]
+    pub fn add(&mut self, o: &Subs, at: usize) {
+        for i in o.cols.iter().flat_map(|c| c.iter()) {
+            self.set(at + *i, true);
+        }
+    }
 }
 
 impl RowData {
@@ -70,6 +129,7 @@ impl RowData {
         RowData {
             vals: AVec::new(),
             rowids: AVec::new(),
+            subs: Subs::default(),
         }
     }
 }
@@ -254,6 +314,17 @@ pub enum ScalarFn {
     /// first argument is a full-text table's hidden column.
     #[cfg(feature = "fts5")]
     Fts5(crate::fts5::aux::AuxFn),
+    /// `fts5_locale(locale, text)`: a value a `locale=1` table stores
+    /// with its locale (`config::locale_value`).
+    #[cfg(feature = "fts5_options")]
+    Fts5Locale,
+    /// `fts5_insttoken(query)`: its argument (the subtype the pin gives
+    /// it is read by extension functions only).
+    #[cfg(feature = "fts5_options")]
+    Fts5Insttoken,
+    /// `fts5_source_id()`.
+    #[cfg(feature = "fts5_options")]
+    Fts5SourceId,
     /// `snippet()`, `offsets()`, `matchinfo()` and `optimize()` of an
     /// fts3 / fts4 table (leaf `fts4`).
     #[cfg(feature = "fts4")]
@@ -432,6 +503,13 @@ impl ScalarFn {
                 | ScalarFn::CompileoptionUsed
                 | ScalarFn::CompileoptionGet
         ) || {
+            #[cfg(feature = "fts5_options")]
+            {
+                matches!(self, ScalarFn::Fts5Locale | ScalarFn::Fts5Insttoken)
+            }
+            #[cfg(not(feature = "fts5_options"))]
+            false
+        } || {
             #[cfg(feature = "datetime")]
             {
                 matches!(self, ScalarFn::Date(d) if d.nondeterministic())
@@ -482,7 +560,7 @@ pub fn any_scalar(e: &RExpr, f: &dyn Fn(ScalarFn) -> bool) -> bool {
         | RExpr::Not(a)
         | RExpr::IsNull(a, _)
         | RExpr::Cast(a, _)
-        | RExpr::Collate(a, _) => any(a),
+        | RExpr::Collate(a, ..) => any(a),
         RExpr::InList(x, l, ..) => any(x) || l.iter().any(any),
         RExpr::Between(x, a, b, _) => any(x) || any(a) || any(b),
         RExpr::Case {
@@ -508,7 +586,7 @@ pub type WinBox = core::convert::Infallible;
 
 /// A resolved expression: column references are flat slot indices
 /// into `RowData::vals`; `Rowid(src)` reads `RowData::rowids[src]`.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum RExpr {
     Literal(OwnedValue),
     /// A computed subquery result value carrying the result
@@ -577,7 +655,7 @@ pub enum RExpr {
     /// operand wins over column collations). Also produced by
     /// `substitute` to carry an IN subquery's comparison
     /// collation onto its left operand.
-    Collate(Box<RExpr>, Coll),
+    Collate(Box<RExpr>, Coll, crate::record::Implicit),
     Agg {
         kind: AggKind,
         distinct: bool,
@@ -648,6 +726,74 @@ pub enum RExpr {
     Win(WinBox, AVec<RExpr>),
 }
 
+/// Written out, not derived: a derived `clone` is `#[inline]`, so the
+/// library and each crate that uses it got a copy of its own (v0.17 size
+/// pass).
+#[allow(clippy::clone_on_copy)]
+impl Clone for RExpr {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Literal(a) => Self::Literal(a.clone()),
+            Self::AffLiteral(a, b, c) => Self::AffLiteral(a.clone(), b.clone(), c.clone()),
+            Self::Column(a, b, c) => Self::Column(a.clone(), b.clone(), c.clone()),
+            Self::Rowid(a) => Self::Rowid(a.clone()),
+            Self::Binary(a, b, c) => Self::Binary(a.clone(), b.clone(), c.clone()),
+            Self::Neg(a) => Self::Neg(a.clone()),
+            Self::Pos(a) => Self::Pos(a.clone()),
+            Self::Not(a) => Self::Not(a.clone()),
+            Self::IsNull(a, b) => Self::IsNull(a.clone(), b.clone()),
+            Self::InList(a, b, c, d) => Self::InList(a.clone(), b.clone(), c.clone(), d.clone()),
+            Self::SubScalar(a) => Self::SubScalar(a.clone()),
+            Self::SubExists(a) => Self::SubExists(a.clone()),
+            Self::InSub(a, b, c) => Self::InSub(a.clone(), b.clone(), c.clone()),
+            Self::Between(a, b, c, d) => Self::Between(a.clone(), b.clone(), c.clone(), d.clone()),
+            Self::Like(a, b, c) => Self::Like(a.clone(), b.clone(), c.clone()),
+            Self::Case {
+                base,
+                whens,
+                otherwise,
+            } => Self::Case {
+                base: base.clone(),
+                whens: whens.clone(),
+                otherwise: otherwise.clone(),
+            },
+            Self::Scalar(a, b) => Self::Scalar(a.clone(), b.clone()),
+            Self::Cast(a, b) => Self::Cast(a.clone(), b.clone()),
+            Self::Collate(a, b, c) => Self::Collate(a.clone(), b.clone(), c.clone()),
+            Self::Agg {
+                kind,
+                distinct,
+                star,
+                args,
+                lvl,
+                inert,
+                alias,
+                #[cfg(feature = "sql")]
+                ext,
+                #[cfg(feature = "sql")]
+                end,
+            } => Self::Agg {
+                kind: kind.clone(),
+                distinct: distinct.clone(),
+                star: star.clone(),
+                args: args.clone(),
+                lvl: lvl.clone(),
+                inert: inert.clone(),
+                alias: alias.clone(),
+                #[cfg(feature = "sql")]
+                ext: ext.clone(),
+                #[cfg(feature = "sql")]
+                end: end.clone(),
+            },
+            Self::Raise(a) => Self::Raise(a.clone()),
+            #[cfg(feature = "window")]
+            Self::Win(a, b) => Self::Win(a.clone(), b.clone()),
+            #[cfg(not(feature = "window"))]
+            Self::Win(a, _) => match *a {},
+        }
+    }
+}
+
 /// `SourceDesc::db` of a CHECK constraint's or partial index's
 /// table (v0.16 review fix, `sql`): the pin ignores the schema part
 /// of a three-part name there (`main.t.a`, `temp.t.a`, even
@@ -702,6 +848,9 @@ pub struct SourceDesc {
     /// `DB_ANY`, which every schema part reaches.
     #[cfg(feature = "sql")]
     pub db: u8,
+    /// How the pin's flattener treats this FROM subquery (#112).
+    #[cfg(feature = "sql")]
+    pub merge: Merge,
     /// The attached database's name a three-part name reaches this
     /// source by (v0.16, `attach`; empty for main / temp sources).
     #[cfg(feature = "attach")]
@@ -827,7 +976,74 @@ pub fn trace_star(cur: &ScopeGroup, q: crate::arena::ABytes, arena: &Arena) {
     }
 }
 
+/// Whether the pin merges a FROM subquery into its reader, where its
+/// computed columns are then expressions rather than columns: its
+/// constant propagation fixes only columns (`fix_constants`).
+#[cfg(feature = "sql")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Merge {
+    Never,
+    /// A UNION ALL, merged arm by arm into a reader that neither
+    /// aggregates nor is DISTINCT.
+    Arms,
+    /// One the reader joins with a RIGHT or FULL JOIN: merged where the
+    /// WHERE clause makes that an inner join, as a term comparing it
+    /// with the other side does. (hipp keeps such a join as written.)
+    Inner,
+    Always,
+}
+
+#[cfg(feature = "sql")]
+impl Merge {
+    /// Of a subquery planned as `d`. `flat`: the flattener's model
+    /// merges it, when it is one core.
+    pub fn of(d: &SubPlan, flat: bool) -> Merge {
+        // (No aggregate, DISTINCT or FROM-less core merges.)
+        let plain =
+            |c: &SubPlan| !c.has_agg && !c.distinct && !c.sources.is_empty() && c.limit.is_none();
+        if d.compound.is_empty() {
+            return if flat && !d.has_agg && !d.distinct && !d.sources.is_empty() {
+                Merge::Always
+            } else {
+                Merge::Never
+            };
+        }
+        let same = |c: &SubPlan| {
+            c.items.len() == d.items.len()
+                && c.items
+                    .iter()
+                    .zip(d.items.iter())
+                    .all(|(a, b)| item_result_affinity(a) == item_result_affinity(b))
+        };
+        if d.mat == 0
+            && plain(d)
+            && d.compound
+                .iter()
+                .all(|(op, c)| *op == crate::sql::CompoundOp::UnionAll && plain(c) && same(c))
+        {
+            Merge::Arms
+        } else {
+            Merge::Never
+        }
+    }
+}
+
 impl SourceDesc {
+    /// The database's name the pin writes before this source's columns
+    /// when it expands `*`.
+    #[cfg(feature = "error_text")]
+    fn db_name(&self) -> &[u8] {
+        #[cfg(feature = "attach")]
+        if !self.dbname.is_empty() {
+            return self.dbname.as_slice();
+        }
+        match self.db {
+            1 => b"main",
+            2 => b"temp",
+            _ => b"*",
+        }
+    }
+
     /// A source joined as an inner join with no USING columns
     /// (the planner fills `kind` / `using` for joined sources).
     pub fn new(
@@ -850,6 +1066,8 @@ impl SourceDesc {
             trace: None,
             #[cfg(feature = "sql")]
             db: 0,
+            #[cfg(feature = "sql")]
+            merge: Merge::Never,
             #[cfg(feature = "attach")]
             dbname: AVec::new(),
             #[cfg(feature = "json")]
@@ -1107,7 +1325,7 @@ impl ScopeGroup {
 /// One FROM source of a planned subquery (v0.6): the executor's
 /// view (root page + read rules), mirroring the session's query
 /// `SourcePlan` but self-contained so a `SubPlan` can nest.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct SubSource {
     pub root: u32,
     pub kind: crate::sql::JoinKind,
@@ -1193,6 +1411,63 @@ pub struct SubSource {
     /// the pin's default estimate of 1,048,576 rows.
     #[cfg(feature = "planner")]
     pub vclause: bool,
+    /// A RIGHT / FULL JOIN's right side (v0.17, `planner`): the access
+    /// path its no-match rows are read through once the join is done
+    /// (the pin's `sqlite3WhereRightJoinLoop`, a loop of its own over
+    /// the WHERE clause's terms; its probes read the sources before it
+    /// as NULL rows). `None` scans the table.
+    #[cfg(feature = "planner")]
+    pub unmatched: Option<Box<crate::xplan::IdxAccess>>,
+    /// Its rows may be NULL ones by the joins as written, whatever the
+    /// WHERE clause made of them (the pin's `EP_CanBeNull`).
+    #[cfg(feature = "planner")]
+    pub nullable: bool,
+}
+
+/// Written out, not derived: a derived `clone` is `#[inline]`, so the
+/// library and each crate that uses it got a copy of its own (v0.17 size
+/// pass).
+#[allow(clippy::clone_on_copy)]
+impl Clone for SubSource {
+    fn clone(&self) -> Self {
+        Self {
+            root: self.root.clone(),
+            kind: self.kind.clone(),
+            on: self.on.clone(),
+            rowid_alias: self.rowid_alias.clone(),
+            ncols: self.ncols.clone(),
+            affs: self.affs.clone(),
+            defaults: self.defaults.clone(),
+            derived: self.derived.clone(),
+            gcols: self.gcols.clone(),
+            #[cfg(feature = "sql")]
+            rec: self.rec.clone(),
+            #[cfg(any(feature = "json", feature = "vtab"))]
+            tvf: self.tvf.clone(),
+            #[cfg(any(feature = "json", feature = "vtab"))]
+            tvf_dead: self.tvf_dead.clone(),
+            #[cfg(feature = "vtab")]
+            vt: self.vt.clone(),
+            #[cfg(feature = "expr_index")]
+            access: self.access.clone(),
+            #[cfg(feature = "expr_index")]
+            hint: self.hint.clone(),
+            #[cfg(feature = "sql")]
+            temp: self.temp.clone(),
+            #[cfg(feature = "attach")]
+            ext: self.ext.clone(),
+            #[cfg(feature = "explain")]
+            eqp: self.eqp.clone(),
+            #[cfg(feature = "planner")]
+            exists: self.exists.clone(),
+            #[cfg(feature = "planner")]
+            vclause: self.vclause.clone(),
+            #[cfg(feature = "planner")]
+            unmatched: self.unmatched.clone(),
+            #[cfg(feature = "planner")]
+            nullable: self.nullable.clone(),
+        }
+    }
 }
 
 /// What EXPLAIN QUERY PLAN says of a FROM source (v0.16, `explain`;
@@ -1291,7 +1566,7 @@ pub struct RecInfo {
 /// it for one outer row is: scan its own sources, join them onto
 /// the outer row, project. Nested subqueries nest as further
 /// `RExpr` subquery nodes inside these expressions.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct SubPlan {
     pub sources: AVec<SubSource>,
     pub items: AVec<RExpr>,
@@ -1350,6 +1625,10 @@ pub struct SubPlan {
     /// ... (all pin-verified). Consumed by derived-table
     /// planning.
     pub result_names: AVec<AVec<u8>>,
+    /// The core's VIRTUAL generated columns that may have the JSON
+    /// subtype where a result item is read (`jsub::gen_cols`).
+    #[cfg(feature = "json")]
+    pub gen_slots: crate::jsub::GenSlots,
     /// Result column comparison affinities (v0.9), parallel to
     /// `result_names`: `Some` when the result item is a direct
     /// column reference, CAST, or rowid (the affinity it
@@ -1451,6 +1730,72 @@ pub struct SubPlan {
     pub nrow: i32,
 }
 
+/// Written out, not derived: a derived `clone` is `#[inline]`, so the
+/// library and each crate that uses it got a copy of its own (v0.17 size
+/// pass).
+#[allow(clippy::clone_on_copy)]
+impl Clone for SubPlan {
+    fn clone(&self) -> Self {
+        Self {
+            sources: self.sources.clone(),
+            items: self.items.clone(),
+            filter: self.filter.clone(),
+            group_by: self.group_by.clone(),
+            having: self.having.clone(),
+            order_by: self.order_by.clone(),
+            distinct: self.distinct.clone(),
+            limit: self.limit.clone(),
+            offset: self.offset.clone(),
+            has_agg: self.has_agg.clone(),
+            compound: self.compound.clone(),
+            values: self.values.clone(),
+            comp_order: self.comp_order.clone(),
+            #[cfg(feature = "sql")]
+            comp_sub: self.comp_sub.clone(),
+            #[cfg(feature = "planner")]
+            nest: self.nest.clone(),
+            #[cfg(feature = "planner")]
+            written: self.written.clone(),
+            #[cfg(feature = "planner")]
+            backwards: self.backwards.clone(),
+            result_names: self.result_names.clone(),
+            #[cfg(feature = "json")]
+            gen_slots: self.gen_slots.clone(),
+            result_affs: self.result_affs.clone(),
+            result_named: self.result_named.clone(),
+            id: self.id.clone(),
+            uncorrelated: self.uncorrelated.clone(),
+            scalar_col: self.scalar_col.clone(),
+            #[cfg(feature = "sql")]
+            rec: self.rec.clone(),
+            #[cfg(feature = "sql")]
+            mat: self.mat.clone(),
+            #[cfg(feature = "sql")]
+            real_cols: self.real_cols.clone(),
+            #[cfg(feature = "sql")]
+            vchain: self.vchain.clone(),
+            #[cfg(feature = "sql")]
+            ob_refs: self.ob_refs.clone(),
+            #[cfg(feature = "nested_from")]
+            cols_in: self.cols_in.clone(),
+            #[cfg(feature = "explain")]
+            sel: self.sel.clone(),
+            #[cfg(feature = "planner")]
+            view_names: self.view_names.clone(),
+            #[cfg(feature = "planner")]
+            is_cte: self.is_cte.clone(),
+            #[cfg(feature = "planner")]
+            lazy: self.lazy.clone(),
+            #[cfg(feature = "planner")]
+            grp: self.grp.clone(),
+            #[cfg(feature = "planner")]
+            in_loop: self.in_loop.clone(),
+            #[cfg(feature = "planner")]
+            nrow: self.nrow.clone(),
+        }
+    }
+}
+
 impl SubPlan {
     /// The plan's output width: a VALUES core's row length,
     /// else the item count.
@@ -1519,7 +1864,7 @@ pub fn expr_refs_range(e: &RExpr, r: &RefRange) -> bool {
         | RExpr::Not(a)
         | RExpr::IsNull(a, _)
         | RExpr::Cast(a, _)
-        | RExpr::Collate(a, _) => f(a),
+        | RExpr::Collate(a, ..) => f(a),
         RExpr::InList(x, l, ..) => f(x) || l.iter().any(f),
         RExpr::Between(x, a, b, _) => f(x) || f(a) || f(b),
         RExpr::Case {
@@ -1637,7 +1982,7 @@ pub fn item_result_affinity(r: &RExpr) -> Option<Affinity> {
         RExpr::Column(_, aff, _) | RExpr::Cast(_, aff) | RExpr::AffLiteral(_, Some(aff), _) => {
             Some(*aff)
         }
-        RExpr::Collate(x, _) => item_result_affinity(x),
+        RExpr::Collate(x, ..) => item_result_affinity(x),
         RExpr::Rowid(_) => Some(Affinity::Integer),
         // A scalar subquery carries its own result's affinity
         // (v0.16 review fix: `(SELECT (SELECT i FROM c)) = '1'`
@@ -2049,7 +2394,7 @@ pub(crate) fn remap_expr(e: &mut RExpr, m: &dyn Fn(usize, bool) -> usize) {
         | RExpr::Not(a)
         | RExpr::IsNull(a, _)
         | RExpr::Cast(a, _)
-        | RExpr::Collate(a, _) => remap_expr(a, m),
+        | RExpr::Collate(a, ..) => remap_expr(a, m),
         RExpr::InList(x, l, ..) => {
             remap_expr(x, m);
             for i in l.as_mut_slice() {
@@ -2191,6 +2536,10 @@ pub(crate) fn remap_plan(p: &mut SubPlan, m: &dyn Fn(usize, bool) -> usize) {
         if let Some(a) = &mut s.access {
             remap_access(a, m);
         }
+        #[cfg(feature = "planner")]
+        if let Some(a) = &mut s.unmatched {
+            remap_access(a, m);
+        }
         #[cfg(feature = "fts5")]
         if let Some(vt) = &mut s.vt {
             for (_, _, args, _) in vt.ors.as_mut_slice() {
@@ -2261,6 +2610,7 @@ pub(crate) fn own_column<E>(
     si: usize,
     ci: usize,
     several: bool,
+    #[cfg(feature = "error_text")] at: (&Arena, Option<&[u8]>),
 ) -> Result<RExpr, E> {
     let unknown = Error::Schema {
         kind: SchemaKind::UnknownColumn,
@@ -2279,6 +2629,12 @@ pub(crate) fn own_column<E>(
         #[cfg(not(feature = "sql"))]
         let r = group_column::<E>(cur, q, n.as_slice());
         if let Some(r) = r {
+            // The pin's message has the name it writes for the column.
+            #[cfg(feature = "error_text")]
+            if r.is_err() {
+                let (db, q) = (src.db_name(), src.qualifier.as_slice());
+                crate::error::say_ambiguous(at.0, at.1, &[db, q, n.as_slice()]);
+            }
             return r;
         }
     }
@@ -2305,6 +2661,7 @@ pub fn expand_star<E>(
     cur: &ScopeGroup,
     qual: Option<&[u8]>,
     out: &mut AVec<(RExpr, AVec<u8>)>,
+    #[cfg(feature = "error_text")] at: (&Arena, Option<&[u8]>),
 ) -> Result<bool, E> {
     let srcs = cur.sources.as_slice();
     let last_right = srcs.iter().rposition(|s| s.kind.pads_left());
@@ -2342,7 +2699,12 @@ pub fn expand_star<E>(
                 if srcs.len() == 1 {
                     let e = group_column::<E>(cur, None, n, 0).ok_or(Error::Schema {
                         kind: SchemaKind::UnknownColumn,
-                    })??;
+                    })?;
+                    #[cfg(feature = "error_text")]
+                    if e.is_err() {
+                        crate::error::say_ambiguous(at.0, at.1, &[n]);
+                    }
+                    let e = e?;
                     out.push((e, cname.clone()));
                     continue;
                 }
@@ -2358,7 +2720,14 @@ pub fn expand_star<E>(
                     None => src.column_ref(cur, si, ci),
                 }
             } else {
-                own_column::<E>(cur, si, ci, srcs.len() > 1)?
+                own_column::<E>(
+                    cur,
+                    si,
+                    ci,
+                    srcs.len() > 1,
+                    #[cfg(feature = "error_text")]
+                    at,
+                )?
             };
             out.push((e, cname.clone()));
         }
@@ -2483,6 +2852,102 @@ pub fn resolve_scoped<E>(
     Ok(r)
 }
 
+/// `resolve_scoped` for a WHERE clause: the terms that bound the rowid
+/// are its seek, which compares integers, so the pin codes no comparison
+/// and looks no collation up (`WHERE rowid = 1 COLLATE bogus`;
+/// `planner`, without which that is an unknown collation's error).
+/// `select` is a SELECT's clause, where one term beside others gives its
+/// value to the rest (`propagateConstants`, which does look up).
+#[cfg(feature = "planner")]
+pub fn resolve_where<E>(
+    expr: &Expr,
+    arena: &Arena,
+    cur: &ScopeGroup,
+    enclosing: &[ScopeGroup],
+    select: bool,
+    planner: SubPlanner<'_, E>,
+) -> Result<RExpr, E> {
+    let r = resolve_node::<E>(expr, arena, cur, enclosing, planner)?;
+    let alone = !select || !matches!(r, RExpr::Binary(BinOp::And, ..));
+    let mut seen = 0;
+    if where_misses(&r, alone, 0, &mut seen) || (seen > 4 && where_misses(&r, alone, 3, &mut 0)) {
+        late::<E>(SchemaKind::UnknownCollation, cur, enclosing)?;
+    }
+    Ok(r)
+}
+
+/// `resolve_scoped`.
+#[cfg(not(feature = "planner"))]
+#[inline]
+pub fn resolve_where<E>(
+    expr: &Expr,
+    arena: &Arena,
+    cur: &ScopeGroup,
+    enclosing: &[ScopeGroup],
+    _select: bool,
+    planner: SubPlanner<'_, E>,
+) -> Result<RExpr, E> {
+    resolve_scoped::<E>(expr, arena, cur, enclosing, planner)
+}
+
+/// `coll_misses` over a WHERE clause's terms, less the rowid's bounds
+/// (`resolve_where`). `seen` holds the bounds found: 1 lower, 2 upper,
+/// 4 equal; the pin seeks by the first of each, and by no other beside an
+/// equality (`skip`: the bounds to leave out).
+#[cfg(feature = "planner")]
+fn where_misses(e: &RExpr, alone: bool, skip: u8, seen: &mut u8) -> bool {
+    if let RExpr::Binary(BinOp::And, a, b) = e {
+        let a = where_misses(a, alone, skip, seen);
+        return where_misses(b, alone, skip, seen) || a;
+    }
+    let (x, bound) = match e {
+        RExpr::Binary(op, x, v) if is_constant(v) && !coll_misses(v) => (
+            x,
+            match op {
+                BinOp::Eq | BinOp::Is => 4,
+                BinOp::Gt | BinOp::Ge => 1,
+                BinOp::Lt | BinOp::Le => 2,
+                _ => 0,
+            },
+        ),
+        RExpr::Between(x, a, b, _) if is_constant(a) && is_constant(b) => (x, 3),
+        _ => return coll_misses(e),
+    };
+    let mut x = &**x;
+    while let RExpr::Collate(y, ..) = x {
+        x = y;
+    }
+    let seek = bound & !skip != 0 && matches!(x, RExpr::Rowid(_)) && *seen & (bound | 4) == 0;
+    *seen |= if seek { bound } else { 0 };
+    let shared = !alone && matches!(e, RExpr::Binary(BinOp::Eq, ..));
+    (!seek || shared) && coll_misses(e)
+}
+
+/// `resolve_scoped` where no aggregate of the query's own may stand: a
+/// value or condition of a write, an ON clause, an operand of ATTACH
+/// ("misuse of aggregate" on the pin).
+#[inline(never)]
+pub fn resolve_plain<E>(
+    expr: &Expr,
+    arena: &Arena,
+    cur: &ScopeGroup,
+    enclosing: &[ScopeGroup],
+    planner: SubPlanner<'_, E>,
+) -> Result<RExpr, E> {
+    let r = resolve_scoped::<E>(expr, arena, cur, enclosing, planner)?;
+    no_agg(arena, expr, &r, false)?;
+    Ok(r)
+}
+
+/// The error of an aggregate of the query's own in `r`, which `expr`
+/// resolved to (`resolve_plain`; `coded`: as in `agg_misuse`).
+pub fn no_agg<E>(arena: &Arena, expr: &Expr, r: &RExpr, coded: bool) -> Result<(), E> {
+    if has_agg(r) {
+        return Err(agg_misuse(arena, expr, &[], coded));
+    }
+    Ok(())
+}
+
 /// `resolve_scoped` with no collation looked up and no enclosing
 /// scope (v0.17 review fix, `sql`): a CHECK, whose collations are
 /// looked up only by the writes that code it (`TableRules::coded`).
@@ -2549,8 +3014,14 @@ fn resolve_node<E>(
         #[cfg(not(feature = "sql"))]
         Expr::Column { table, name } => resolve_col_ref::<E>(*table, *name, arena, cur, enclosing)?,
         #[cfg(any(feature = "triggers", feature = "foreign_keys", feature = "planner"))]
-        Expr::TrigValue(lit, aff, coll, _) => {
-            RExpr::AffLiteral(literal_value(arena, *lit), *aff, *coll)
+        #[cfg_attr(not(feature = "json"), allow(unused_variables))]
+        Expr::TrigValue(lit, aff, coll, _, json) => {
+            let v = RExpr::AffLiteral(literal_value(arena, *lit), *aff, *coll);
+            #[cfg(feature = "json")]
+            if *json {
+                return Ok(crate::jsub::wrap(crate::json::Op::Subtyped, false, v));
+            }
+            v
         }
         // Row-value comparisons (resolved out of line).
         #[cfg(feature = "sql")]
@@ -2592,9 +3063,10 @@ fn resolve_node<E>(
             crate::record::cast_affinity(handle_bytes(arena, *ty)),
         ),
         #[cfg(feature = "sql")]
-        Expr::Collate(e, c) => RExpr::Collate(
+        Expr::Collate(e, c, i) => RExpr::Collate(
             Box::new(resolve_node::<E>(e, arena, cur, enclosing, &mut *planner)?),
             *c,
+            *i,
         ),
         // Everything else (subqueries, row values, lists, CASE,
         // calls) is resolved out of line: this function is on the
@@ -2720,11 +3192,11 @@ fn binary_or_truth(op: BinOp, l: RExpr, r: RExpr, src: &Expr) -> RExpr {
     #[cfg_attr(not(feature = "sql"), allow(unused_mut))]
     let mut s = src;
     #[cfg(feature = "sql")]
-    while let Expr::Collate(x, _) = s {
+    while let Expr::Collate(x, ..) = s {
         s = x;
     }
     let mut v = &r;
-    while let RExpr::Collate(x, _) = v {
+    while let RExpr::Collate(x, ..) = v {
         v = x;
     }
     if let (BinOp::Is | BinOp::IsNot, Expr::Literal(Literal::Bool(b))) = (op, s)
@@ -3346,12 +3818,49 @@ pub(crate) fn lead_colls<E>(p: &SubPlan) -> Result<(), E> {
 /// `lead_colls` over one row of items.
 #[cfg(feature = "sql")]
 pub(crate) fn lead_row<E>(lead: &[RExpr]) -> Result<(), E> {
-    if lead.iter().any(|e| expr_coll(e) == Some(Coll::Unknown)) {
+    if lead.iter().any(|e| expr_coll(e).is_some_and(Coll::refused)) {
         return Err(Error::Schema {
             kind: SchemaKind::UnknownCollation,
         });
     }
     Ok(())
+}
+
+/// The columns `e` reads look their collations up (v0.17): the pin
+/// takes the types of a subquery that lists them.
+#[cfg(all(feature = "functions", feature = "window"))]
+pub(crate) fn column_colls<E>(e: &RExpr) -> Result<(), E> {
+    if matches!(e, RExpr::Column(..)) {
+        return lead_row::<E>(core::slice::from_ref(e));
+    }
+    let mut r = Ok(());
+    each_child(e, &mut |c| {
+        if r.is_ok() {
+            r = column_colls::<E>(c);
+        }
+    });
+    r
+}
+
+/// A WHERE or ON term that compares with a column on its right looks
+/// that column's collation up too (v0.17): the pin's planner also takes
+/// it the other way round (`exprCommute`), to find an index.
+#[cfg(all(feature = "functions", feature = "expr_index"))]
+pub(crate) fn commuted_colls<E>(e: &RExpr) -> Result<(), E> {
+    match e {
+        RExpr::Binary(BinOp::And | BinOp::Or, a, b) => {
+            commuted_colls::<E>(a)?;
+            commuted_colls::<E>(b)
+        }
+        RExpr::Binary(op, _, r)
+            if is_cmp_op(*op)
+                && !matches!(op, BinOp::Ne | BinOp::IsNot)
+                && matches!(&**r, RExpr::Column(..)) =>
+        {
+            lead_row::<E>(core::slice::from_ref(&**r))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// A sort or comparison key's collation (v0.17, `sql`): the pin
@@ -3362,7 +3871,7 @@ pub(crate) fn lead_row<E>(lead: &[RExpr]) -> Result<(), E> {
 /// group only).
 #[cfg(feature = "sql")]
 pub(crate) fn key_coll<E>(c: Coll, enclosing: &[ScopeGroup]) -> Result<(), E> {
-    if c != Coll::Unknown {
+    if !c.refused() {
         return Ok(());
     }
     let kind = SchemaKind::UnknownCollation;
@@ -3638,6 +4147,16 @@ fn scalar_fn(name: &[u8]) -> Option<ScalarFn> {
         if let Some(a) = crate::fts5::aux::AuxFn::lookup(name) {
             return Some(ScalarFn::Fts5(a));
         }
+        #[cfg(feature = "fts5_options")]
+        for (n, f) in [
+            (&b"fts5_locale"[..], ScalarFn::Fts5Locale),
+            (b"fts5_insttoken", ScalarFn::Fts5Insttoken),
+            (b"fts5_source_id", ScalarFn::Fts5SourceId),
+        ] {
+            if eq_ci(name, n) {
+                return Some(f);
+            }
+        }
         #[cfg(feature = "fts4")]
         {
             if eq_ci(name, b"fts3_tokenizer") {
@@ -3679,6 +4198,12 @@ fn arity(f: ScalarFn) -> (usize, usize) {
         ScalarFn::Match => (2, 2),
         #[cfg(feature = "fts5")]
         ScalarFn::Fts5(_) => (1, usize::MAX),
+        #[cfg(feature = "fts5_options")]
+        ScalarFn::Fts5Locale => (2, 2),
+        #[cfg(feature = "fts5_options")]
+        ScalarFn::Fts5Insttoken => (1, 1),
+        #[cfg(feature = "fts5_options")]
+        ScalarFn::Fts5SourceId => (0, 0),
         #[cfg(feature = "fts4")]
         ScalarFn::Fts3(a) => match a {
             crate::fts3::aux::AuxFn::Snippet => (1, usize::MAX),
@@ -3959,7 +4484,7 @@ enum Misuse {
 /// The name of the aggregate `e` itself calls (not a window call, nor
 /// the scalar `min` / `max` of several arguments).
 #[cfg(feature = "error_text")]
-fn agg_call(e: &Expr, arena: &Arena) -> Option<crate::arena::ABytes> {
+pub(crate) fn agg_call(e: &Expr, arena: &Arena) -> Option<crate::arena::ABytes> {
     let Expr::Func {
         name, args, clause, ..
     } = e
@@ -4794,7 +5319,7 @@ pub fn same_expr(a: &RExpr, b: &RExpr) -> bool {
         | (RExpr::Not(x), RExpr::Not(y)) => same_expr(x, y),
         (RExpr::IsNull(x, n), RExpr::IsNull(y, m)) => n == m && same_expr(x, y),
         (RExpr::Cast(x, f), RExpr::Cast(y, g)) => f == g && same_expr(x, y),
-        (RExpr::Collate(x, c), RExpr::Collate(y, d)) => c == d && same_expr(x, y),
+        (RExpr::Collate(x, c, i), RExpr::Collate(y, d, j)) => c == d && i == j && same_expr(x, y),
         (RExpr::Scalar(f, x), RExpr::Scalar(g, y)) => f == g && all(x.as_slice(), y.as_slice()),
         (RExpr::Between(x, p, q, n), RExpr::Between(y, r, s, m)) => {
             n == m && same_expr(x, y) && same_expr(p, r) && same_expr(q, s)
@@ -4972,7 +5497,7 @@ fn visit_all_aggs<'x>(e: &'x RExpr, d: u8, f: &mut dyn FnMut(&'x RExpr, u8)) {
         | RExpr::Not(a)
         | RExpr::IsNull(a, _)
         | RExpr::Cast(a, _)
-        | RExpr::Collate(a, _) => visit_aggs(a, d, f),
+        | RExpr::Collate(a, ..) => visit_aggs(a, d, f),
         RExpr::InList(x, l, ..) => {
             visit_aggs(x, d, f);
             for i in l.iter() {
@@ -5177,7 +5702,7 @@ pub(crate) fn agg_skippable(e: &RExpr) -> bool {
         | RExpr::Not(a)
         | RExpr::IsNull(a, _)
         | RExpr::Cast(a, _)
-        | RExpr::Collate(a, _) => f(a),
+        | RExpr::Collate(a, ..) => f(a),
         RExpr::Between(x, a, b, _) => f(x) || f(a) || f(b),
         RExpr::Scalar(_, args) => args.iter().any(f),
         _ => false,
@@ -5227,7 +5752,7 @@ fn direct_agg(e: &RExpr, p: &dyn Fn(&RExpr) -> bool) -> bool {
         | RExpr::Not(a)
         | RExpr::IsNull(a, _)
         | RExpr::Cast(a, _)
-        | RExpr::Collate(a, _) => f(a),
+        | RExpr::Collate(a, ..) => f(a),
         RExpr::InList(x, l, ..) => f(x) || l.iter().any(f),
         RExpr::Between(x, a, b, _) => f(x) || f(a) || f(b),
         RExpr::Case {
@@ -5333,9 +5858,14 @@ pub(crate) fn walk_aggs_mut(
     f: &mut dyn FnMut(&mut RExpr, u8) -> core::result::Result<bool, ()>,
 ) -> core::result::Result<(), ()> {
     let fold = f;
-    // (The JSON wrappers too: `jsub::drop_subtypes`.)
+    // (The JSON functions and wrappers too: `jsub::place_in`.)
     #[cfg(feature = "json")]
-    let hit = matches!(e, RExpr::Agg { .. } | RExpr::Scalar(ScalarFn::Json(_), _));
+    let hit = match e {
+        RExpr::Agg { .. } | RExpr::Scalar(ScalarFn::Json(_), _) => true,
+        #[cfg(feature = "functions")]
+        RExpr::Scalar(ScalarFn::User(_), _) => true,
+        _ => false,
+    };
     #[cfg(not(feature = "json"))]
     let hit = matches!(e, RExpr::Agg { .. });
     if hit && fold(e, d)? {
@@ -5363,7 +5893,7 @@ pub(crate) fn walk_aggs_mut(
         | RExpr::Not(a)
         | RExpr::IsNull(a, _)
         | RExpr::Cast(a, _)
-        | RExpr::Collate(a, _) => walk_aggs_mut(a, d, fold),
+        | RExpr::Collate(a, ..) => walk_aggs_mut(a, d, fold),
         RExpr::InList(x, l, ..) => {
             walk_aggs_mut(x, d, fold)?;
             for i in l.as_mut_slice() {
@@ -5406,7 +5936,7 @@ pub(crate) fn walk_aggs_mut(
 /// other expressions it evaluates (v0.17 review fix), as
 /// `remap_access` walks them.
 #[cfg(feature = "expr_index")]
-fn walk_access_aggs_mut(
+pub(crate) fn walk_access_aggs_mut(
     a: &mut crate::xplan::IdxAccess,
     d: u8,
     fold: &mut dyn FnMut(&mut RExpr, u8) -> core::result::Result<bool, ()>,
@@ -5445,7 +5975,7 @@ fn walk_access_aggs_mut(
 }
 
 /// `walk_aggs_mut` over every expression of a plan (v0.16).
-fn walk_plan_aggs_mut(
+pub(crate) fn walk_plan_aggs_mut(
     p: &mut SubPlan,
     d: u8,
     fold: &mut dyn FnMut(&mut RExpr, u8) -> core::result::Result<bool, ()>,
@@ -5463,6 +5993,10 @@ fn walk_plan_aggs_mut(
         // `MisusedAggregate`.)
         #[cfg(feature = "expr_index")]
         if let Some(a) = &mut s.access {
+            walk_access_aggs_mut(a, d, fold)?;
+        }
+        #[cfg(feature = "planner")]
+        if let Some(a) = &mut s.unmatched {
             walk_access_aggs_mut(a, d, fold)?;
         }
         #[cfg(feature = "fts5")]
@@ -5518,7 +6052,7 @@ pub fn has_sub(e: &RExpr) -> bool {
         | RExpr::Not(a)
         | RExpr::IsNull(a, _)
         | RExpr::Cast(a, _)
-        | RExpr::Collate(a, _) => has_sub(a),
+        | RExpr::Collate(a, ..) => has_sub(a),
         RExpr::InList(x, l, ..) => has_sub(x) || l.iter().any(has_sub),
         RExpr::Between(x, a, b, _) => has_sub(x) || has_sub(a) || has_sub(b),
         RExpr::Like(a, b, _) => has_sub(a) || has_sub(b),
@@ -5555,7 +6089,7 @@ pub fn has_corr_sub(e: &RExpr) -> bool {
         | RExpr::Not(a)
         | RExpr::IsNull(a, _)
         | RExpr::Cast(a, _)
-        | RExpr::Collate(a, _) => f(a),
+        | RExpr::Collate(a, ..) => f(a),
         RExpr::InList(x, l, ..) => f(x) || l.iter().any(f),
         RExpr::Between(x, a, b, _) => f(x) || f(a) || f(b),
         RExpr::Case {
@@ -5609,6 +6143,9 @@ pub(crate) fn plan_subs_reading(p: &SubPlan, root: u32, out: &mut AVec<usize>) {
     for c in cores.iter() {
         for s in c.sources.iter() {
             match &s.derived {
+                // (A virtual table has an empty derived plan.)
+                #[cfg(feature = "vtab")]
+                Some(_) if s.vt.is_some() => direct |= root == 0,
                 Some(d) => plan_subs_reading(d, root, out),
                 None if s.rec != 0 => {}
                 // (Another database's table may have the same root.)
@@ -5665,7 +6202,7 @@ pub fn collect_subs<'x>(e: &'x RExpr, out: &mut AVec<SubKind<'x>>) {
         | RExpr::Not(a)
         | RExpr::IsNull(a, _)
         | RExpr::Cast(a, _)
-        | RExpr::Collate(a, _) => collect_subs(a, out),
+        | RExpr::Collate(a, ..) => collect_subs(a, out),
         RExpr::InList(x, l, ..) => {
             collect_subs(x, out);
             for i in l.iter() {
@@ -5731,7 +6268,7 @@ fn in_sub_lhs(x: &RExpr, plan: &SubPlan, sx: RExpr) -> RExpr {
         Some(i) => binary_coll(x, i),
         None => expr_coll(x).unwrap_or_default(),
     };
-    RExpr::Collate(Box::new(sx), coll)
+    RExpr::Collate(Box::new(sx), coll, crate::record::Implicit::NO)
 }
 
 /// The collation `x IN (SELECT ...)` compares under (v0.16 review
@@ -5785,7 +6322,11 @@ fn in_sub_list(x: &RExpr, plan: &SubPlan, sx: RExpr, value: &SubValue, neg: bool
                 Some(i) => binary_coll(xe, i),
                 None => expr_coll(xe).unwrap_or_default(),
             };
-            lhs.push(RExpr::Collate(Box::new(se.clone()), coll));
+            lhs.push(RExpr::Collate(
+                Box::new(se.clone()),
+                coll,
+                crate::record::Implicit::NO,
+            ));
             affs.push(sub_col_affinity(plan, j));
         }
         let vals: &[OwnedValue] = match value {
@@ -5913,7 +6454,7 @@ pub fn substitute(e: &RExpr, values: &[SubValue], pos: &mut usize) -> RExpr {
             RExpr::Scalar(*f, out)
         }
         RExpr::Cast(a, aff) => RExpr::Cast(Box::new(substitute(a, values, pos)), *aff),
-        RExpr::Collate(a, c) => RExpr::Collate(Box::new(substitute(a, values, pos)), *c),
+        RExpr::Collate(a, c, i) => RExpr::Collate(Box::new(substitute(a, values, pos)), *c, *i),
         RExpr::Agg {
             kind,
             distinct,
@@ -5969,7 +6510,7 @@ pub fn sub_in_agg_args(e: &RExpr) -> bool {
         | RExpr::Not(a)
         | RExpr::IsNull(a, _)
         | RExpr::Cast(a, _)
-        | RExpr::Collate(a, _) => sub_in_agg_args(a),
+        | RExpr::Collate(a, ..) => sub_in_agg_args(a),
         RExpr::InList(x, l, ..) => sub_in_agg_args(x) || l.iter().any(sub_in_agg_args),
         RExpr::Between(x, a, b, _) => {
             sub_in_agg_args(x) || sub_in_agg_args(a) || sub_in_agg_args(b)
@@ -6011,7 +6552,7 @@ pub fn collect_outer_aggs<'x>(e: &'x RExpr, out: &mut AVec<&'x RExpr>) {
         | RExpr::Not(a)
         | RExpr::IsNull(a, _)
         | RExpr::Cast(a, _)
-        | RExpr::Collate(a, _) => collect_outer_aggs(a, out),
+        | RExpr::Collate(a, ..) => collect_outer_aggs(a, out),
         RExpr::InList(x, l, ..) => {
             collect_outer_aggs(x, out);
             for i in l.iter() {
@@ -6080,7 +6621,7 @@ pub fn collect_subs_outside_agg<'x>(e: &'x RExpr, out: &mut AVec<SubKind<'x>>) {
         | RExpr::Not(a)
         | RExpr::IsNull(a, _)
         | RExpr::Cast(a, _)
-        | RExpr::Collate(a, _) => collect_subs_outside_agg(a, out),
+        | RExpr::Collate(a, ..) => collect_subs_outside_agg(a, out),
         RExpr::InList(x, l, ..) => {
             collect_subs_outside_agg(x, out);
             for i in l.iter() {
@@ -6250,9 +6791,10 @@ pub fn substitute_group(
             Box::new(substitute_group(a, values, pos, agg_values, agg_pos)),
             *aff,
         ),
-        RExpr::Collate(a, c) => RExpr::Collate(
+        RExpr::Collate(a, c, i) => RExpr::Collate(
             Box::new(substitute_group(a, values, pos, agg_values, agg_pos)),
             *c,
+            *i,
         ),
     }
 }
@@ -6581,6 +7123,10 @@ pub struct Env {
     pub(crate) flags: alloc::rc::Rc<core::cell::Cell<u32>>,
     #[cfg(feature = "sql")]
     pub last_rowid: core::cell::Cell<i64>,
+    /// A statement counted its changes (`finish`) since this was
+    /// cleared.
+    #[cfg(all(feature = "vtab_db", feature = "fts5"))]
+    pub counted: core::cell::Cell<bool>,
     #[cfg(feature = "sql")]
     pub changes: core::cell::Cell<i64>,
     #[cfg(feature = "sql")]
@@ -6613,6 +7159,9 @@ pub struct Env {
     /// `snippet()` read. `Statement::step` drops the ones it added.
     #[cfg(feature = "fts5")]
     pub fts_rows: crate::fts5::aux::AuxRows,
+    /// What marks this connection's `fts5_locale()` values.
+    #[cfg(feature = "fts5_options")]
+    pub locale_hdr: crate::fts5::config::LocaleHdr,
     /// The database's text encoding (v0.16, `utf16`): what the
     /// BINARY collation, hex(), CAST(... AS BLOB) and blob-to-text
     /// conversions see (`crate::utf16`).
@@ -6706,6 +7255,8 @@ impl Env {
             )),
             #[cfg(feature = "sql")]
             last_rowid: core::cell::Cell::new(0),
+            #[cfg(all(feature = "vtab_db", feature = "fts5"))]
+            counted: core::cell::Cell::new(false),
             #[cfg(feature = "sql")]
             changes: core::cell::Cell::new(0),
             #[cfg(feature = "sql")]
@@ -6722,6 +7273,19 @@ impl Env {
             json_docs: core::cell::RefCell::new(AVec::new()),
             #[cfg(feature = "fts5")]
             fts_rows: core::cell::RefCell::new(AVec::new()),
+            #[cfg(feature = "fts5_options")]
+            locale_hdr: {
+                // (Its own stream: `random()`'s draws do not move.)
+                let p = crate::func::Prng::new(seed ^ 0x6c6f_6361_6c65_6864);
+                let mut h = [0; 16];
+                for (d, s) in h
+                    .iter_mut()
+                    .zip((0..2).flat_map(|_| p.next_u64().to_le_bytes()))
+                {
+                    *d = s;
+                }
+                h
+            },
             #[cfg(feature = "utf16")]
             enc: core::cell::Cell::new(crate::record::TextEnc::Utf8),
             #[cfg(feature = "datetime")]
@@ -6773,10 +7337,10 @@ impl Env {
             .set(self.total_changes.get().saturating_add(n));
     }
 
-    /// A module's internal statement changed `n` rows (leaf `fts4`):
+    /// A module's internal statement changed `n` rows (leaf `fts5`):
     /// they join `total_changes()`, and are `changes()` too unless
     /// the statement that caused it counts its own.
-    #[cfg(feature = "fts4")]
+    #[cfg(feature = "fts5")]
     pub fn nested(&self, n: i64) {
         self.changes.set(n);
         self.total_changes
@@ -6819,6 +7383,8 @@ impl Env {
     pub fn finish(&self, ok: bool) {
         let n = if ok { self.pending.get() } else { 0 };
         self.changes.set(n);
+        #[cfg(all(feature = "vtab_db", feature = "fts5"))]
+        self.counted.set(true);
         self.total_changes
             .set(self.total_changes.get().saturating_add(n));
         self.pending.set(0);
@@ -6970,7 +7536,7 @@ fn cmp_class(e: &RExpr) -> CmpClass {
             class_of_affinity(*aff)
         }
         // COLLATE is transparent to affinity (the pin's EP_Skip).
-        RExpr::Collate(x, _) => cmp_class(x),
+        RExpr::Collate(x, ..) => cmp_class(x),
         // A rowid reference behaves as an INTEGER-affinity
         // column (oracle-probed: `rowid = '1'` matches rowid 1).
         RExpr::Rowid(_) => CmpClass::Numeric,
@@ -7168,7 +7734,7 @@ pub fn values_equal_coll(a: &OwnedValue, b: &OwnedValue, c: Coll) -> bool {
 pub fn has_explicit_coll(e: &RExpr) -> bool {
     let f = has_explicit_coll;
     match e {
-        RExpr::Collate(..) => true,
+        RExpr::Collate(_, _, implicit) => !implicit.get(),
         RExpr::Literal(_)
         | RExpr::AffLiteral(..)
         | RExpr::Column(..)
@@ -7271,7 +7837,7 @@ pub fn expr_coll(e: &RExpr) -> Option<Coll> {
             RExpr::Column(_, _, c) => return *c,
             #[cfg(any(feature = "triggers", feature = "foreign_keys"))]
             RExpr::AffLiteral(_, _, Some(c)) => return Some(*c),
-            RExpr::Collate(_, c) => return Some(*c),
+            RExpr::Collate(_, c, _) => return Some(*c),
             RExpr::Cast(x, _) | RExpr::Pos(x) => p = x,
             #[cfg(feature = "json")]
             RExpr::Scalar(ScalarFn::Json(f), a) if f.op.is_wrapper() => p = a.as_slice().first()?,
@@ -7319,7 +7885,7 @@ pub(crate) fn each_child<'x>(e: &'x RExpr, f: &mut dyn FnMut(&'x RExpr)) {
         | RExpr::Not(x)
         | RExpr::IsNull(x, _)
         | RExpr::Cast(x, _)
-        | RExpr::Collate(x, _) => f(x),
+        | RExpr::Collate(x, ..) => f(x),
         RExpr::Binary(_, a, b) | RExpr::Like(a, b, _) => {
             f(a);
             f(b);
@@ -7369,8 +7935,8 @@ pub(crate) fn each_child<'x>(e: &'x RExpr, f: &mut dyn FnMut(&'x RExpr)) {
 /// looked up. Subquery plans are checked where they resolve.
 #[cfg(feature = "sql")]
 pub(crate) fn coll_misses(e: &RExpr) -> bool {
-    let u = |c: Coll| c == Coll::Unknown;
-    let k = |x: &RExpr| expr_coll(x) == Some(Coll::Unknown);
+    let u = Coll::refused;
+    let k = |x: &RExpr| expr_coll(x).is_some_and(u);
     let own = match e {
         RExpr::Binary(op, l, r) if is_cmp_op(*op) => u(binary_coll(l, r)),
         RExpr::Between(x, a, b, _) => u(binary_coll(x, a)) || u(binary_coll(x, b)),
@@ -7457,7 +8023,7 @@ pub fn is_constant(e: &RExpr) -> bool {
         | RExpr::Not(x)
         | RExpr::IsNull(x, _)
         | RExpr::Cast(x, _)
-        | RExpr::Collate(x, _) => is_constant(x),
+        | RExpr::Collate(x, ..) => is_constant(x),
         RExpr::Binary(_, a, b) | RExpr::Like(a, b, _) => is_constant(a) && is_constant(b),
         RExpr::InList(x, l, ..) => is_constant(x) && l.iter().all(is_constant),
         RExpr::Between(x, a, b, _) => is_constant(x) && is_constant(a) && is_constant(b),
@@ -7527,7 +8093,7 @@ fn has_raise(e: &RExpr) -> bool {
         | RExpr::Not(x)
         | RExpr::IsNull(x, _)
         | RExpr::Cast(x, _)
-        | RExpr::Collate(x, _) => has_raise(x),
+        | RExpr::Collate(x, ..) => has_raise(x),
         RExpr::Binary(_, a, b) | RExpr::Like(a, b, _) => has_raise(a) || has_raise(b),
         RExpr::InList(x, l, ..) => has_raise(x) || l.iter().any(has_raise),
         RExpr::Between(x, a, b, _) => has_raise(x) || has_raise(a) || has_raise(b),
@@ -8346,6 +8912,8 @@ fn eval_scalar16<E>(
         f,
         F::Coalesce | F::Nullif | F::Iif | F::MinN | F::MaxN | F::Likely | F::Typeof
     );
+    #[cfg(feature = "fts5_options")]
+    let pass = pass || f == F::Fts5Insttoken;
     if !pass {
         for (i, x) in vs.as_mut_slice().iter_mut().enumerate() {
             // A BLOB the function reads as bytes, or (sign() and
@@ -8425,7 +8993,14 @@ fn fts5_aux<E>(
     #[cfg(not(feature = "fts4"))]
     let crate::fts5::aux::Slot::Five(row) = row;
     crate::fts5::aux::call(f, row, v.get(1..).unwrap_or(&[])).map_err(|e| match e {
-        AuxErr::Args => err(SchemaKind::Fts5Arguments),
+        AuxErr::Args => {
+            #[cfg(feature = "error_text")]
+            env.notes.note(
+                SchemaKind::Fts5Arguments,
+                &[b"wrong number of arguments to function ", f.name(), b"()"],
+            );
+            err(SchemaKind::Fts5Arguments)
+        }
         AuxErr::Context => ctxerr(),
         AuxErr::Range => err(SchemaKind::Fts5Context),
         AuxErr::Corrupt => err(SchemaKind::VtabCorrupt),
@@ -8540,6 +9115,21 @@ fn scalar_values<E>(
             });
         }
         ScalarFn::Fts5(a) => return fts5_aux::<E>(a, v, ctx),
+        #[cfg(feature = "fts5_options")]
+        ScalarFn::Fts5Locale => {
+            let (Some(env), [l, t]) = (ctx.env, v) else {
+                return Err(Error::Unsupported);
+            };
+            return Ok(crate::fts5::config::locale_value(&env.locale_hdr, l, t));
+        }
+        #[cfg(feature = "fts5_options")]
+        ScalarFn::Fts5Insttoken => return Ok(v.first().cloned().unwrap_or(OwnedValue::Null)),
+        #[cfg(feature = "fts5_options")]
+        ScalarFn::Fts5SourceId => {
+            let mut s: AVec<u8> = b"fts5: ".iter().copied().collect();
+            s.extend_from_slice(crate::func::SOURCE_ID);
+            return Ok(OwnedValue::Text(s));
+        }
         #[cfg(feature = "fts4")]
         ScalarFn::Fts3(a) => return fts3_aux::<E>(a, v, ctx),
         #[cfg(feature = "fts4")]
@@ -9049,7 +9639,7 @@ pub(crate) fn json_arg16(
 /// `json_each` value, see `json::Op::EachValue`), any other function,
 /// a value read back from a table — does not.
 #[cfg(feature = "json")]
-pub(crate) fn eval_json_arg<E>(e: &RExpr, ctx: &Ctx<'_>) -> Result<(OwnedValue, bool), E> {
+fn eval_json_arg<E>(e: &RExpr, ctx: &Ctx<'_>) -> Result<(OwnedValue, bool), E> {
     let plain =
         |x: &RExpr| -> Result<(OwnedValue, bool), E> { Ok((eval_body::<E>(x, ctx)?, false)) };
     match e {
@@ -9060,7 +9650,7 @@ pub(crate) fn eval_json_arg<E>(e: &RExpr, ctx: &Ctx<'_>) -> Result<(OwnedValue, 
             let json = sub == JSON_SUBTYPE && matches!(v, OwnedValue::Text(_));
             Ok((v, json))
         }
-        RExpr::Pos(x) | RExpr::Collate(x, _) => eval_json_arg::<E>(x, ctx),
+        RExpr::Pos(x) | RExpr::Collate(x, ..) => eval_json_arg::<E>(x, ctx),
         RExpr::Cast(x, Affinity::Text) => {
             let (v, sub) = eval_json_arg::<E>(x, ctx)?;
             Ok(match v {
@@ -9182,6 +9772,8 @@ pub(crate) fn eval_json_arg<E>(e: &RExpr, ctx: &Ctx<'_>) -> Result<(OwnedValue, 
                 None => Ok((OwnedValue::Null, false)),
             }
         }
+        // A value of the row being written.
+        RExpr::Column(i, ..) => plain(e).map(|(v, _)| (v, ctx.rep.subs.has(*i))),
         _ => plain(e),
     }
 }
@@ -9404,6 +9996,15 @@ pub fn eval<E>(e: &RExpr, ctx: &Ctx<'_>) -> Result<OwnedValue, E> {
     eval_body::<()>(e, ctx).map_err(|x| x.map_storage(|()| Error::Unsupported))
 }
 
+/// `eval`, and whether the value has the JSON subtype.
+#[cfg(feature = "json")]
+pub(crate) fn eval_sub<E>(e: &RExpr, ctx: &Ctx<'_>) -> Result<(OwnedValue, bool), E> {
+    #[cfg(any(feature = "window", feature = "vm"))]
+    return eval_json_arg::<()>(e, ctx).map_err(|x| x.map_storage(|()| Error::Unsupported));
+    #[cfg(not(any(feature = "window", feature = "vm")))]
+    eval_json_arg(e, ctx)
+}
+
 /// Evaluate `e` against `ctx` (see the `window` variant above).
 #[cfg(not(any(feature = "window", feature = "vm")))]
 pub fn eval<E>(e: &RExpr, ctx: &Ctx<'_>) -> Result<OwnedValue, E> {
@@ -9500,7 +10101,7 @@ pub(crate) fn eval_body<E>(e: &RExpr, ctx: &Ctx<'_>) -> Result<OwnedValue, E> {
         RExpr::Cast(x, aff) => cast_in(eval_body::<E>(x, ctx)?, *aff, ctx),
         #[cfg(not(feature = "utf16"))]
         RExpr::Cast(x, aff) => cast_value(&eval_body::<E>(x, ctx)?, *aff),
-        RExpr::Collate(x, _) => eval_body::<E>(x, ctx)?,
+        RExpr::Collate(x, ..) => eval_body::<E>(x, ctx)?,
         // Everything else out of line: this function is on the
         // stack once per level of the expression tree, so its own
         // frame is kept to the common nodes (v0.16: see
@@ -9700,6 +10301,9 @@ pub fn constant_terms_hold<E>(filter: &RExpr, ctx: &Ctx<'_>) -> Result<bool, E> 
 /// it failed) and the column's affinity.
 pub(crate) type ConstBind = (usize, usize, RExpr, Affinity);
 
+/// What stands in for a column: `prop_binds`' `with`.
+type Fix<'f> = dyn FnMut(usize, &RExpr, Affinity, Option<Coll>) -> Option<RExpr> + 'f;
+
 /// A column (or a table's rowid: the INTEGER PRIMARY KEY column
 /// resolves to it) as a constant-propagation key, with its affinity
 /// and collation.
@@ -9769,27 +10373,18 @@ pub fn join_constants_hold<E>(
     ctx: &Ctx<'_>,
 ) -> Result<bool, E> {
     let mut terms: AVec<&RExpr> = AVec::new();
-    if let Some(f) = filter {
-        and_terms(f, &mut terms);
-    }
-    if !sources.iter().any(|s| s.kind.pads_left()) {
-        for s in sources {
-            if let Some(on) = &s.on
-                && !s.kind.pads_right()
-            {
-                and_terms(on, &mut terms);
-            }
-        }
-    }
-    let binds = prop_binds(terms.as_slice(), &mut |v, aff, coll| {
-        match match v {
-            RExpr::Literal(x) => Ok(x.clone()),
-            _ => eval::<E>(v, ctx),
-        } {
-            Ok(x) => RExpr::AffLiteral(crate::record::apply_affinity(x, aff), Some(aff), coll),
-            // It fails again wherever a term reads it.
-            Err(_) => v.clone(),
-        }
+    where_terms(filter, sources, &mut terms);
+    let binds = prop_binds(terms.as_slice(), &mut |_, v, aff, coll| {
+        Some(
+            match match v {
+                RExpr::Literal(x) => Ok(x.clone()),
+                _ => eval::<E>(v, ctx),
+            } {
+                Ok(x) => RExpr::AffLiteral(crate::record::apply_affinity(x, aff), Some(aff), coll),
+                // It fails again wherever a term reads it.
+                Err(_) => v.clone(),
+            },
+        )
     });
     for (i, t) in terms.iter().enumerate() {
         let mut t2;
@@ -9807,13 +10402,35 @@ pub fn join_constants_hold<E>(
     Ok(true)
 }
 
+/// The AND terms of the WHERE clause `filter` and of each inner
+/// join's ON clause, which the pin moves there; beside a RIGHT JOIN,
+/// which keeps every ON clause out of its constant propagation, the
+/// WHERE clause's alone. Whether there is one.
+fn where_terms<'e>(
+    filter: Option<&'e RExpr>,
+    sources: &'e [SubSource],
+    terms: &mut AVec<&'e RExpr>,
+) -> bool {
+    if let Some(f) = filter {
+        and_terms(f, terms);
+    }
+    let right_join = sources.iter().any(|s| s.kind.pads_left());
+    if !right_join {
+        for s in sources {
+            if let Some(on) = &s.on
+                && !s.kind.pads_right()
+            {
+                and_terms(on, terms);
+            }
+        }
+    }
+    right_join
+}
+
 /// The columns the pin's `findConstInWhere` fixes among the AND
-/// terms `terms`, each standing in as `with(constant, affinity,
-/// collation)`.
-fn prop_binds(
-    terms: &[&RExpr],
-    with: &mut dyn FnMut(&RExpr, Affinity, Option<Coll>) -> RExpr,
-) -> AVec<ConstBind> {
+/// terms `terms`, each standing in as `with(key, constant,
+/// affinity, collation)` (None: not fixed).
+fn prop_binds(terms: &[&RExpr], with: &mut Fix<'_>) -> AVec<ConstBind> {
     let mut binds: AVec<ConstBind> = AVec::new();
     if terms.len() > 1 {
         for (i, t) in terms.iter().enumerate().rev() {
@@ -9826,8 +10443,9 @@ fn prop_binds(
                     && !matches!(v, RExpr::AffLiteral(..))
                     && factorable(v)
                     && (one || item_result_affinity(v).is_none())
+                    && let Some(w) = with(key, v, aff, coll)
                 {
-                    binds.push((key, i, with(v, aff, coll), aff));
+                    binds.push((key, i, w, aff));
                 }
             }
         }
@@ -9835,17 +10453,104 @@ fn prop_binds(
     binds
 }
 
+/// Constant `v`'s value while a statement is prepared: None if it
+/// fails to compute, or calls an application's function, which does not
+/// run then.
+#[cfg(feature = "sql")]
+fn plan_const<E>(v: &RExpr, env: &Env) -> Option<OwnedValue> {
+    #[cfg(feature = "functions")]
+    if any_scalar(v, &|f| matches!(f, ScalarFn::User(_))) {
+        return None;
+    }
+    eval::<E>(v, &Ctx::of(&RowData::empty()).with(env)).ok()
+}
+
+/// Stands the constants a SELECT core's AND terms give its computed
+/// subquery columns (`Affinity::None`) in for those columns, as the
+/// pin's `propagateConstants` does (v0.17, #112). Over `s.m = 2` the
+/// comparison `s.m = t.f` reads the term's 2, not the 2.0 the
+/// subquery returned: a TEXT `f` of '2' matches and '2.0' does not.
+/// A column of any other affinity compares the same as its constant,
+/// so its terms stay as written. A subquery the pin merged first has
+/// no columns left to fix (`Merge`): `cur` is the core's own scope,
+/// which aggregates or is DISTINCT when `folds`.
+#[cfg(feature = "sql")]
+#[inline(never)]
+pub(crate) fn fix_constants<E>(
+    filter: Option<&mut RExpr>,
+    sources: &mut [SubSource],
+    cur: &ScopeGroup,
+    enclosing: &[ScopeGroup],
+    folds: bool,
+    env: &Env,
+) {
+    let mut terms: AVec<&RExpr> = AVec::new();
+    let right_join = where_terms(filter.as_deref(), sources, &mut terms);
+    let binds = prop_binds(terms.as_slice(), &mut |slot, v, aff, coll| {
+        if aff != Affinity::None
+            || merged_slot(cur, slot, folds, true)
+            || enclosing.iter().any(|g| merged_slot(g, slot, false, false))
+        {
+            return None;
+        }
+        // (A constant that fails to compute fails in its own term.)
+        let x = plan_const::<E>(v, env)?;
+        Some(RExpr::AffLiteral(x, Some(aff), coll))
+    });
+    if binds.is_empty() {
+        return;
+    }
+    let mut i = 0;
+    if let Some(f) = filter {
+        fix_terms(f, binds.as_slice(), &mut i);
+    }
+    for s in sources {
+        if let Some(on) = &mut s.on
+            && !right_join
+            && !s.kind.pads_right()
+        {
+            fix_terms(on, binds.as_slice(), &mut i);
+        }
+    }
+}
+
+/// Whether column `slot` is one of a FROM subquery of `g` the pin
+/// merged into its reader (one hipp merged too has no slot left).
+/// `own`: the core's own scope.
+#[cfg(feature = "sql")]
+fn merged_slot(g: &ScopeGroup, slot: usize, folds: bool, own: bool) -> bool {
+    g.sources.iter().zip(g.offsets.iter()).any(|(d, o)| {
+        slot.checked_sub(*o).is_some_and(|i| i < d.columns.len())
+            && match d.merge {
+                Merge::Never => false,
+                Merge::Arms => !folds,
+                Merge::Inner => own,
+                Merge::Always => true,
+            }
+    })
+}
+
+/// `propagate` over each AND term of `e`; `i` counts them.
+#[cfg(feature = "sql")]
+fn fix_terms(e: &mut RExpr, binds: &[ConstBind], i: &mut usize) {
+    if let RExpr::Binary(BinOp::And, l, r) = e {
+        fix_terms(l, binds, i);
+        fix_terms(r, binds, i);
+    } else {
+        propagate(e, binds, *i, false);
+        *i += 1;
+    }
+}
+
 /// The columns the pin's constant propagation fixes over the AND terms
 /// `terms` (v0.17, `planner`), for `prop_value`.
 #[cfg(feature = "planner")]
-pub(crate) fn prop_columns(terms: &[&RExpr]) -> AVec<ConstBind> {
-    prop_binds(terms, &mut |v, aff, coll| match v {
-        RExpr::Literal(x) => RExpr::AffLiteral(
-            crate::record::apply_affinity(x.clone(), aff),
-            Some(aff),
-            coll,
-        ),
-        _ => RExpr::Raise(SchemaKind::UnknownColumn),
+pub(crate) fn prop_columns<E>(terms: &[&RExpr], env: &Env) -> AVec<ConstBind> {
+    prop_binds(terms, &mut |_, v, aff, coll| {
+        Some(match plan_const::<E>(v, env) {
+            Some(x) => RExpr::AffLiteral(crate::record::apply_affinity(x, aff), Some(aff), coll),
+            None => RExpr::Raise(SchemaKind::UnknownColumn),
+        })
     })
 }
 
@@ -9854,15 +10559,16 @@ pub(crate) fn prop_columns(terms: &[&RExpr]) -> AVec<ConstBind> {
 pub(crate) type FixedCol<'b> = (&'b OwnedValue, Affinity, Option<Coll>);
 
 /// What stands for column `e` in term `i` of the terms `binds` came
-/// from: its constant with its affinity (`EP_FixedCol`); `Err` when
-/// the term is not to be rewritten here (a constant other than a
-/// literal; a BLOB affinity column, which the pin fixes only as some
-/// operands: `propagateConstantExprRewrite`).
+/// from: its constant with its affinity (`EP_FixedCol`). A BLOB or
+/// computed column is fixed only as an `operand` the pin rewrites
+/// (`propagateConstantExprRewrite`, see `propagate`). `Err` when the
+/// term is not to be rewritten here (a constant not computed).
 #[cfg(feature = "planner")]
 pub(crate) fn prop_value<'b>(
     binds: &'b [ConstBind],
     i: usize,
     e: &RExpr,
+    operand: bool,
 ) -> core::result::Result<Option<FixedCol<'b>>, ()> {
     let Some((key, ..)) = prop_key(e) else {
         return Ok(None);
@@ -9871,7 +10577,8 @@ pub(crate) fn prop_value<'b>(
         return Ok(None);
     };
     match with {
-        RExpr::AffLiteral(v, _, c) if *aff != Affinity::Blob => Ok(Some((v, *aff, *c))),
+        _ if aff.untyped() && !operand => Ok(None),
+        RExpr::AffLiteral(v, _, c) => Ok(Some((v, *aff, *c))),
         _ => Err(()),
     }
 }
@@ -9915,7 +10622,7 @@ fn propagate(e: &mut RExpr, binds: &[ConstBind], i: usize, operand: bool) {
         | RExpr::Not(a)
         | RExpr::IsNull(a, _)
         | RExpr::Cast(a, _)
-        | RExpr::Collate(a, _) => kids.push((a, false)),
+        | RExpr::Collate(a, ..) => kids.push((a, false)),
         RExpr::InList(x, l, ..) => {
             kids.push((x, one));
             for v in l.as_mut_slice() {

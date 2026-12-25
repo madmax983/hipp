@@ -48,6 +48,11 @@ pub(super) struct IdxExt {
     pub exprs: AVec<Option<RExpr>>,
     /// The partial index's WHERE.
     pub pred: Option<RExpr>,
+    /// `exprs` and `pred` as a row's key is computed, where a
+    /// generated column passes on a JSON subtype.
+    #[cfg(feature = "json")]
+    #[allow(clippy::type_complexity)]
+    pub keyed: Option<Box<(AVec<Option<RExpr>>, Option<RExpr>)>>,
     /// The table's column affinities (the row the expressions read
     /// forces REAL columns, as a scan does).
     pub affs: AVec<crate::record::Affinity>,
@@ -186,14 +191,32 @@ impl<S: Storage> Connection<S> {
             let cur = scope(b"", false);
             let mut r = resolve_scoped::<S::Error>(&e, arena, &cur, &[], &mut refuse)?;
             check(&e, &r, "index expressions")?;
-            if let RExpr::Collate(inner, _) = r {
+            if let RExpr::Collate(inner, ..) = r {
                 r = *inner;
             }
             out.push(Some(r));
         }
+        #[cfg(feature = "json")]
+        let keyed = {
+            let rules = if t.has_generated() {
+                self.table_rules(arena, t)?
+            } else {
+                None
+            };
+            let cols = write_gens(rules.as_deref());
+            (!cols.is_empty()).then(|| {
+                let (mut out, mut pred) = (out.clone(), pred.clone());
+                for e in out.as_mut_slice().iter_mut().flatten().chain(&mut pred) {
+                    crate::jsub::place_in(e, &cols, false);
+                }
+                Box::new((out, pred))
+            })
+        };
         Ok(IdxExt {
             exprs: out,
             pred,
+            #[cfg(feature = "json")]
+            keyed,
             affs,
             rowid_alias: t.rowid_alias,
         })
@@ -252,14 +275,17 @@ pub(super) fn ext_key<E>(
         );
         e
     };
-    if let Some(p) = &x.pred
+    let (exprs, pred) = (&x.exprs, &x.pred);
+    #[cfg(feature = "json")]
+    let (exprs, pred) = x.keyed.as_ref().map_or((exprs, pred), |k| (&k.0, &k.1));
+    if let Some(p) = pred
         && !crate::query::cond::<E>(p, &ctx).map_err(note)?
     {
         return Ok(None);
     }
     let mut key = AVec::new();
     for (i, c) in cols.iter().enumerate() {
-        key.push(match x.exprs.as_slice().get(i) {
+        key.push(match exprs.as_slice().get(i) {
             Some(Some(e)) => crate::query::eval::<E>(e, &ctx).map_err(note)?,
             _ => match c.col {
                 Some(i) if Some(i) != x.rowid_alias => {
@@ -1643,6 +1669,13 @@ impl<S: Storage> Connection<S> {
         if let Some(f) = filter {
             conjuncts(f, &mut wconj);
         }
+        #[cfg(feature = "functions")]
+        for f in filter
+            .into_iter()
+            .chain(sources.iter().filter_map(|s| s.on.as_ref()))
+        {
+            crate::query::commuted_colls::<S::Error>(f)?;
+        }
         for (i, sp) in sources.iter().enumerate() {
             if sp.hint == crate::query::Hint::Any {
                 continue;
@@ -2278,6 +2311,8 @@ impl<S: Storage> Connection<S> {
             None if wr || forced => &always,
             None => return Ok(None),
         };
+        #[cfg(feature = "functions")]
+        crate::query::commuted_colls::<S::Error>(f)?;
         let ca = &self.catalog_arena;
         let _ = ca;
         let s = Src {

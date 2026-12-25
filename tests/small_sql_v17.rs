@@ -22,6 +22,12 @@
 //!   subqueries.
 //! - `view_from`, `trig_values`: UPDATE ... FROM a view, NEW / OLD
 //!   columns' names out of a trigger's VALUES.
+//! - `write_agg`: aggregates in an INSERT, UPDATE, DELETE or trigger, and
+//!   UPDATE ... FROM whose values aggregate (leaf `nested_from`).
+//! - `rowid_collate`: an unknown collation on the rowid's seek (leaf
+//!   `planner`).
+//! - `alter_names`: ALTER TABLE over views and triggers whose aggregates
+//!   would fail when they run.
 //!
 //! Rows and success must agree; `hipp-cli/tests/cli_v17_small_sql.rs`
 //! compares the column names too.
@@ -219,10 +225,96 @@ fn update_from_writes_a_view_through_its_trigger() {
     check("view_from");
 }
 
+#[test]
+fn a_write_knows_its_target_by_its_alias() {
+    check("target_alias");
+}
+
+#[cfg(all(
+    feature = "triggers",
+    feature = "rtree",
+    feature = "fts5",
+    feature = "attach"
+))]
+#[test]
+fn views_and_virtual_tables_take_a_target_alias() {
+    check("target_alias_objects");
+}
+
 #[cfg(feature = "triggers")]
 #[test]
 fn trigger_values_keep_new_and_old_names() {
     check("trig_values");
+}
+
+#[cfg(all(feature = "nested_from", feature = "planner", feature = "triggers"))]
+#[test]
+fn writes_aggregate_where_the_pin_does() {
+    check("write_agg");
+}
+
+#[cfg(feature = "planner")]
+#[test]
+fn a_rowid_seek_looks_no_collation_up() {
+    check("rowid_collate");
+}
+
+#[cfg(feature = "triggers")]
+#[test]
+fn alter_table_reads_names_past_misused_aggregates() {
+    check("alter_names");
+}
+
+/// The error of a script's last statement, whose others must run.
+fn error_of(script: &str) -> hipp::Error<hipp::storage::MemError> {
+    block_on(async {
+        let mut db = Connection::open(MemStorage::new(), Config::default())
+            .await
+            .expect("open");
+        let mut all = split(script);
+        let last = all.pop().expect("a statement");
+        for s in all {
+            assert!(rows(&mut db, &s, &mut Vec::new()).await, "{s}");
+        }
+        match db.prepare(&last).await {
+            Ok(_) => panic!("{last} is planned"),
+            Err(e) => e,
+        }
+    })
+}
+
+/// An aggregate no rows are collected for is misused, in every profile,
+/// and never "not supported".
+#[test]
+fn aggregates_in_writes_are_misused() {
+    use hipp::error::SchemaKind;
+    for sql in [
+        "INSERT INTO u VALUES (max(1), 2)",
+        "INSERT INTO u VALUES (1, 2) RETURNING max(c)",
+        "INSERT INTO u VALUES (1, 2) ON CONFLICT (c) DO UPDATE SET d = max(d)",
+        "INSERT INTO u VALUES (1, 2) ON CONFLICT (c) DO UPDATE SET d = 1 WHERE max(d)",
+        "UPDATE u SET d = max(c)",
+        "UPDATE u SET d = (SELECT max(u.c) FROM v)",
+        "UPDATE u SET d = 1 WHERE max(c) = 1",
+        "UPDATE u SET d = max(v.a) FROM v WHERE max(v.a) > 1",
+        "DELETE FROM u WHERE count(*) = 1",
+        "DELETE FROM u WHERE d = (SELECT sum(u.c) FROM v)",
+        "SELECT * FROM u JOIN t ON max(t.a) = 1",
+        "SELECT * FROM u LIMIT max(1)",
+    ] {
+        let e = error_of(&format!(
+            "CREATE TABLE t(a);CREATE TABLE u(c UNIQUE, d);CREATE VIEW v AS SELECT a FROM t;{sql}"
+        ));
+        assert!(
+            matches!(
+                e,
+                hipp::Error::Schema {
+                    kind: SchemaKind::MisusedAggregate
+                }
+            ),
+            "{sql}: {e:?}"
+        );
+    }
 }
 
 #[cfg(feature = "nested_from")]

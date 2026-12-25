@@ -570,6 +570,8 @@ fn placeholder(id: usize) -> SubPlan {
         #[cfg(feature = "planner")]
         backwards: false,
         result_names: AVec::new(),
+        #[cfg(feature = "json")]
+        gen_slots: AVec::new(),
         result_affs: AVec::new(),
         result_named: AVec::new(),
         id,

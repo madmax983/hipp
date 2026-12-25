@@ -19,10 +19,13 @@ use crate::record::Coll;
 
 #[cfg(feature = "sql")]
 use super::ast::CompoundOp;
+#[cfg(feature = "alter_constraints")]
+use super::ast::ConstraintOp;
 #[cfg(feature = "sql")]
 use super::ast::IndexHint;
 #[cfg(feature = "query")]
 use super::ast::SortOrder;
+use super::ast::StarAt;
 #[cfg(feature = "sql")]
 use super::ast::UpsertAction;
 use super::ast::{
@@ -433,7 +436,7 @@ fn mark_ctx(e: &mut Expr, h: usize) {
             | Expr::Not(a)
             | Expr::IsNull(a, _)
             | Expr::Cast(a, _)
-            | Expr::Collate(a, _)
+            | Expr::Collate(a, ..)
             | Expr::BitNot(a)
             | Expr::RowItem(a, ..) => todo.push(a),
             Expr::Vector(l) => {
@@ -507,7 +510,7 @@ fn ordinal_term(e: &mut Expr, word: bool) {
     #[cfg_attr(not(feature = "sql"), allow(unused_mut))]
     let mut t = e;
     #[cfg(feature = "sql")]
-    while let Expr::Collate(inner, _) = t {
+    while let Expr::Collate(inner, ..) = t {
         t = inner;
     }
     let mut neg = false;
@@ -625,6 +628,8 @@ pub fn parse_params_lexed<E>(
         #[cfg(not(feature = "sql"))]
         Ast::CreateTable { .. } => true,
         Ast::AlterAddColumn { .. } | Ast::CreateView { .. } => true,
+        #[cfg(feature = "alter_constraints")]
+        Ast::AlterConstraint { .. } => true,
         // "parameters prohibited in index expressions / partial
         // index WHERE clauses" (v0.16, `expr_index`).
         #[cfg(feature = "indexes")]
@@ -674,6 +679,8 @@ impl Parser<'_> {
                     "index expressions"
                 }
             }
+            #[cfg(feature = "alter_constraints")]
+            Ast::AlterConstraint { .. } => "CHECK constraints",
             Ast::CreateTable { .. } | Ast::AlterAddColumn { .. } => {
                 // The clause: the keyword before the parentheses at
                 // the definitions' level around the parameter.
@@ -1208,6 +1215,18 @@ impl<'a> Parser<'a> {
         self.arena.say(crate::error::Key::parse(kind), at, text);
     }
 
+    /// The place of the `*` just read.
+    #[cfg_attr(not(feature = "error_text"), allow(clippy::unused_self))]
+    fn star_at(&self) -> StarAt {
+        StarAt {
+            #[cfg(feature = "error_text")]
+            at: self
+                .pos
+                .checked_sub(1)
+                .and_then(|i| self.arena.handle_of(self.written(i))),
+        }
+    }
+
     /// `sql[a..b]`, or nothing when the range is not inside it.
     fn span(&self, a: usize, b: usize) -> &'a [u8] {
         self.sql.get(a..b.min(self.sql.len())).unwrap_or(&[])
@@ -1307,6 +1326,15 @@ impl<'a> Parser<'a> {
     /// clause, as before v0.16).
     #[cfg(any(feature = "query", feature = "indexes"))]
     fn coll_at<E>(&self, i: usize) -> Result<Coll, E> {
+        self.coll_named::<E>(i, false)
+    }
+
+    /// `coll_at`. With `functions` an unknown name in a stored schema, or
+    /// one that a COLLATE operator writes (`op`), is a collation that
+    /// nothing may compare by (`Coll::unknown`).
+    #[cfg(any(feature = "query", feature = "indexes"))]
+    #[cfg_attr(not(feature = "functions"), allow(unused_variables), inline(always))]
+    fn coll_named<E>(&self, i: usize, op: bool) -> Result<Coll, E> {
         let t = self
             .toks
             .as_slice()
@@ -1321,6 +1349,13 @@ impl<'a> Parser<'a> {
                 let kind = crate::error::SchemaKind::UnknownCollation;
                 #[cfg(any(feature = "functions", feature = "error_text"))]
                 if c.is_none() {
+                    #[cfg(feature = "functions")]
+                    if let Some(n) = self.arena.functions()
+                        && (op || !n.in_text(name))
+                        && let Some(c) = n.collations.missing(name)
+                    {
+                        return Ok(Coll::User(c));
+                    }
                     self.arena
                         .note(kind, &[b"no such collation sequence: ", name]);
                 }
@@ -1328,6 +1363,25 @@ impl<'a> Parser<'a> {
             }
             _ => Err(perr(self.cur().offset, ParseKind::UnexpectedToken)),
         }
+    }
+
+    /// Whether the text parsed is the application's own statement, not a
+    /// stored schema's.
+    #[cfg(all(feature = "sql", feature = "expr_index"))]
+    fn user_text(&self) -> bool {
+        #[cfg(feature = "functions")]
+        if let Some(n) = self.arena.functions() {
+            let tok = |t: &crate::sql::parser::Token| match t.tok {
+                Tok::Ident(h, _) => Some(h),
+                _ => None,
+            };
+            return self
+                .toks
+                .iter()
+                .find_map(tok)
+                .is_some_and(|h| n.in_text(handle_bytes(self.arena, h)));
+        }
+        true
     }
 
     /// A table/column name: any identifier token (quoted or not).
@@ -1593,6 +1647,17 @@ impl<'a> Parser<'a> {
                     Err(perr(self.cur().offset, ParseKind::UnsupportedStatement))
                 }
             } else {
+                // (`CREATE TEMP`, of a statement that has it, is cut
+                // before it comes here.)
+                #[cfg(feature = "error_text")]
+                {
+                    self.pos += 1;
+                    if self.cur_is_kw(b"TEMP") || self.cur_is_kw(b"TEMPORARY") {
+                        self.pos += 1;
+                    }
+                    Err(perr(self.cur().offset, ParseKind::UnexpectedToken))
+                }
+                #[cfg(not(feature = "error_text"))]
                 Err(perr(self.cur().offset, ParseKind::UnsupportedStatement))
             }
         } else if self.cur_is_kw(b"DROP") {
@@ -2052,12 +2117,16 @@ impl<'a> Parser<'a> {
             let (inner, coll) = match &e {
                 // (An index key's collation is always looked up.)
                 #[cfg(feature = "sql")]
-                Expr::Collate(_, Coll::Unknown) => {
+                Expr::Collate(_, c, _)
+                    if c.unknown()
+                        && (cfg!(not(feature = "functions")) || self.user_text())
+                        && c.refused() =>
+                {
                     return Err(Error::Schema {
                         kind: crate::error::SchemaKind::UnknownCollation,
                     });
                 }
-                Expr::Collate(x, c) => (x.as_ref(), Some(*c)),
+                Expr::Collate(x, c, _) => (x.as_ref(), Some(*c)),
                 x => (x, None),
             };
             let col = match inner {
@@ -2713,8 +2782,12 @@ impl<'a> Parser<'a> {
             Tok::Blob(h) => Literal::Blob(h),
             Tok::Ident(h, false) => {
                 let b = handle_bytes(self.arena, h);
+                // (`true.x` is a column of a table named so.)
+                let table = toks.get(j + 1).is_some_and(|t| t.tok == Tok::Dot);
                 if eq_ci(b, b"NULL") {
                     Literal::Null
+                } else if table && cfg!(feature = "query") {
+                    return None;
                 } else if eq_ci(b, b"TRUE") {
                     Literal::truth(true)
                 } else if eq_ci(b, b"FALSE") {
@@ -3071,7 +3144,7 @@ impl<'a> Parser<'a> {
             loop {
                 let e = self.item::<E>(INS_BASE + 9 + held)?;
                 let (inner, coll) = match e {
-                    Expr::Collate(x, c) => (*x, Some(c)),
+                    Expr::Collate(x, c, _) => (*x, Some(c)),
                     x => (x, None),
                 };
                 match inner {
@@ -3169,7 +3242,7 @@ impl<'a> Parser<'a> {
         }
         loop {
             if self.eat(Tok::Star) {
-                items.push(SelectItem::Star);
+                items.push(SelectItem::Star(self.star_at()));
             } else if let Some(h) = self.table_star_at() {
                 self.pos += 3;
                 items.push(SelectItem::TableStar(h));
@@ -3251,7 +3324,7 @@ impl<'a> Parser<'a> {
         self.expect_kw::<E>(b"SELECT")?;
         let mut items = AVec::new();
         if self.eat(Tok::Star) {
-            items.push(SelectItem::Star);
+            items.push(SelectItem::Star(self.star_at()));
         } else {
             loop {
                 let n = self.name::<E>()?;
@@ -3331,6 +3404,8 @@ impl<'a> Parser<'a> {
             group_by: AVec::new(),
             having: None,
             order_by: AVec::new(),
+            #[cfg(feature = "error_text")]
+            ordinals: AVec::new(),
             limit: None,
             offset: None,
             compound: AVec::new(),
@@ -3821,7 +3896,7 @@ impl<'a> Parser<'a> {
             self.pos += 1;
             // (An unknown name is looked up only where the pin uses
             // it: `Coll::Unknown`, v0.17.)
-            let c = match self.coll_at::<E>(self.pos) {
+            let c = match self.coll_named::<E>(self.pos, true) {
                 Err(Error::Schema {
                     kind: crate::error::SchemaKind::UnknownCollation,
                 }) => Coll::Unknown,
@@ -3832,7 +3907,7 @@ impl<'a> Parser<'a> {
             self.need::<E>(3)?;
             self.node::<E>(0, EK_CONST)?;
             self.ek |= EK_COLLATE;
-            return Ok(Expr::Collate(Box::new(l), c));
+            return Ok(Expr::Collate(Box::new(l), c, crate::record::Implicit::NO));
         }
         // `expr -> expr` / `expr ->> expr` (v0.16, `json`): the pin
         // parses them as calls of its functions `->` / `->>`.
@@ -4685,8 +4760,9 @@ impl<'a> Parser<'a> {
             }
             self.pos += 1;
         }
-        let end = self.cur().offset;
-        let ty = self.arena.alloc_copy_handle(trim(self.span(start, end)))?;
+        let last = self.toks.as_slice()[self.pos.saturating_sub(1)];
+        let end = lexer::token_end(self.sql, &last);
+        let ty = self.arena.alloc_copy_handle(self.span(start, end))?;
         self.expect::<E>(Tok::RParen)?;
         // `typename [LP signed [COMMA signed] RP]` peaks above
         // `CAST LP expr AS`.
@@ -4774,7 +4850,12 @@ impl<'a> Parser<'a> {
         // `idj LP distinct exprlist ORDER BY sortlist`.
         let order_by = if !star && self.eat_kw(b"ORDER") {
             self.expect_kw::<E>(b"BY")?;
-            let terms = self.order_terms::<E>(self.held + 6, false)?;
+            let terms = self.order_terms::<E>(
+                self.held + 6,
+                false,
+                #[cfg(feature = "error_text")]
+                &mut AVec::new(),
+            )?;
             if no_args { AVec::new() } else { terms }
         } else {
             AVec::new()
@@ -4929,7 +5010,12 @@ impl<'a> Parser<'a> {
         }
         let order_by = if self.eat_kw(b"ORDER") {
             self.expect_kw::<E>(b"BY")?;
-            self.order_terms::<E>(held + 3, false)?
+            self.order_terms::<E>(
+                held + 3,
+                false,
+                #[cfg(feature = "error_text")]
+                &mut AVec::new(),
+            )?
         } else {
             AVec::new()
         };
@@ -5345,7 +5431,7 @@ impl<'a> Parser<'a> {
         fn aff(e: &Expr) -> bool {
             match e {
                 Expr::Cast(..) => true,
-                Expr::Collate(x, _) => aff(x),
+                Expr::Collate(x, ..) => aff(x),
                 Expr::ScalarSubquery(q) => {
                     match (q.values.as_slice().first(), q.items.as_slice().first()) {
                         (Some(r), _) => r.as_slice().first().is_some_and(aff),
@@ -5443,6 +5529,8 @@ impl<'a> Parser<'a> {
             group_by: AVec::new(),
             having: None,
             order_by: AVec::new(),
+            #[cfg(feature = "error_text")]
+            ordinals: AVec::new(),
             limit: None,
             offset: None,
             compound: AVec::new(),
@@ -5478,7 +5566,7 @@ impl<'a> Parser<'a> {
     #[cfg(feature = "sql")]
     fn chain_wrap(&self, chain: SelectStmt) -> SelectStmt {
         let mut s = self.values_select(AVec::new());
-        s.items.push(SelectItem::Star);
+        s.items.push(SelectItem::Star(StarAt::default()));
         s.from.push(FromSource {
             table: ABytes::EMPTY,
             alias: None,
@@ -5519,7 +5607,7 @@ impl<'a> Parser<'a> {
         let mut core_h = 1usize;
         loop {
             if self.eat(Tok::Star) {
-                items.push(SelectItem::Star);
+                items.push(SelectItem::Star(self.star_at()));
             } else if let Some(h) = self.table_star_at() {
                 self.pos += 3;
                 items.push(SelectItem::TableStar(h));
@@ -5579,12 +5667,19 @@ impl<'a> Parser<'a> {
         #[cfg(not(feature = "sql"))]
         let _ = wh;
         let mut group_by = AVec::new();
+        #[cfg(feature = "error_text")]
+        let mut ordinals = AVec::new();
         if self.eat_kw(b"GROUP") {
             self.expect_kw::<E>(b"BY")?;
             loop {
                 // `... where_opt GROUP BY [nexprlist COMMA] expr`.
                 let at = if group_by.is_empty() { 7 } else { 9 };
-                group_by.push(self.sort_item::<E>(base + at)?);
+                #[cfg(feature = "error_text")]
+                let from = self.pos;
+                let term = self.sort_item::<E>(base + at)?;
+                #[cfg(feature = "error_text")]
+                self.ordinal(&term, from, (true, group_by.len()), &mut ordinals);
+                group_by.push(term);
                 if self.eat(Tok::Comma) {
                     continue;
                 }
@@ -5615,6 +5710,8 @@ impl<'a> Parser<'a> {
             group_by,
             having,
             order_by: AVec::new(),
+            #[cfg(feature = "error_text")]
+            ordinals,
             limit: None,
             offset: None,
             compound: AVec::new(),
@@ -5669,12 +5766,22 @@ impl<'a> Parser<'a> {
     /// (`sortlist COMMA` two more below the others); a statement's
     /// terms are resolved on their own (`resolve`), an aggregate's
     /// are part of its call.
-    fn order_terms<E>(&mut self, held: usize, resolve: bool) -> Result<AVec<(Expr, SortOrder)>, E> {
+    fn order_terms<E>(
+        &mut self,
+        held: usize,
+        resolve: bool,
+        #[cfg(feature = "error_text")] ordinals: &mut AVec<(bool, usize, ABytes)>,
+    ) -> Result<AVec<(Expr, SortOrder)>, E> {
         let mut order_by = AVec::new();
         loop {
             let at = if order_by.is_empty() { held } else { held + 2 };
             let e = if resolve {
-                self.sort_item::<E>(at)?
+                #[cfg(feature = "error_text")]
+                let from = self.pos;
+                let e = self.sort_item::<E>(at)?;
+                #[cfg(feature = "error_text")]
+                self.ordinal(&e, from, (false, order_by.len()), ordinals);
+                e
             } else {
                 let h0 = self.held;
                 self.held = at;
@@ -5729,6 +5836,31 @@ impl<'a> Parser<'a> {
         Ok(order_by)
     }
 
+    /// Keep where term `which` of a GROUP BY or ORDER BY, read from token
+    /// `from` on, has its number, when it is one (`SelectStmt::ordinals`).
+    #[cfg(feature = "error_text")]
+    fn ordinal(
+        &self,
+        mut e: &Expr,
+        from: usize,
+        which: (bool, usize),
+        out: &mut AVec<(bool, usize, ABytes)>,
+    ) {
+        while let Expr::Collate(x, ..) = e {
+            e = x;
+        }
+        if !matches!(e, Expr::Literal(Literal::Integer(_))) {
+            return;
+        }
+        let toks = self.toks.as_slice().get(from..self.pos).unwrap_or(&[]);
+        let sign = |t: &Token| matches!(t.tok, Tok::LParen | Tok::Plus | Tok::Minus);
+        let at = toks.iter().position(|t| !sign(t));
+        let at = at.and_then(|i| self.arena.handle_of(self.written(from + i)));
+        if let Some(h) = at {
+            out.push((which.0, which.1, h));
+        }
+    }
+
     /// The trailing ORDER BY / LIMIT of a select statement,
     /// parsed into `head` after its core(s) (v0.9 split: cores
     /// carry none of their own). `base` is the last core's.
@@ -5738,7 +5870,12 @@ impl<'a> Parser<'a> {
         if self.eat_kw(b"ORDER") {
             self.expect_kw::<E>(b"BY")?;
             // `... having_opt ORDER BY sortlist`.
-            order_by = self.order_terms::<E>(base + 9, true)?;
+            order_by = self.order_terms::<E>(
+                base + 9,
+                true,
+                #[cfg(feature = "error_text")]
+                &mut head.ordinals,
+            )?;
         }
         let mut limit = None;
         let mut offset = None;
@@ -5826,7 +5963,7 @@ impl<'a> Parser<'a> {
     #[cfg(feature = "sql")]
     fn table_select(&self, table: ABytes, qualified: bool, in_temp: bool) -> SelectStmt {
         let mut items = AVec::new();
-        items.push(SelectItem::Star);
+        items.push(SelectItem::Star(StarAt::default()));
         let mut from = AVec::new();
         from.push(FromSource {
             table,
@@ -5860,6 +5997,8 @@ impl<'a> Parser<'a> {
             group_by: AVec::new(),
             having: None,
             order_by: AVec::new(),
+            #[cfg(feature = "error_text")]
+            ordinals: AVec::new(),
             limit: None,
             offset: None,
             compound: AVec::new(),
@@ -6322,6 +6461,10 @@ impl<'a> Parser<'a> {
                 quoted,
             });
         }
+        #[cfg(feature = "alter_constraints")]
+        if let Some(op) = self.alter_constraint::<E>()? {
+            return Ok(Ast::AlterConstraint { table, op });
+        }
         #[cfg(feature = "sql")]
         if self.eat_kw(b"DROP") {
             let _ = self.eat_kw(b"COLUMN");
@@ -6382,6 +6525,85 @@ impl<'a> Parser<'a> {
             text,
             checks,
         })
+    }
+
+    /// The rest of an ALTER TABLE that adds or drops a constraint
+    /// (`None`: it does something else, and nothing is consumed).
+    #[cfg(feature = "alter_constraints")]
+    fn alter_constraint<E>(&mut self) -> Result<Option<ConstraintOp>, E> {
+        let i = self.pos;
+        if self.eat_kw(b"ALTER") {
+            let _ = self.eat_kw(b"COLUMN");
+            let (column, _) = self.nm_tok::<E>()?;
+            if self.eat_kw(b"DROP") {
+                self.expect_kw::<E>(b"NOT")?;
+                self.expect_kw::<E>(b"NULL")?;
+                return Ok(Some(ConstraintOp::DropNotNull { column }));
+            }
+            self.expect_kw::<E>(b"SET")?;
+            let from = self.pos;
+            self.expect_kw::<E>(b"NOT")?;
+            self.expect_kw::<E>(b"NULL")?;
+            let text = self.constraint_text::<E>(from)?;
+            return Ok(Some(ConstraintOp::SetNotNull { column, text }));
+        }
+        // (CONSTRAINT and CHECK are reserved: no column's name.)
+        let named = self.is_kw(i + 1, b"CONSTRAINT");
+        if self.is_kw(i, b"DROP") && named {
+            self.pos = i + 2;
+            let (name, _) = self.nm_tok::<E>()?;
+            return Ok(Some(ConstraintOp::Drop { name }));
+        }
+        if !self.is_kw(i, b"ADD") || !(named || self.is_kw(i + 1, b"CHECK")) {
+            return Ok(None);
+        }
+        self.pos = i + 1;
+        let name = if named {
+            self.pos += 1;
+            Some(self.nm_tok::<E>()?.0)
+        } else {
+            None
+        };
+        self.expect_kw::<E>(b"CHECK")?;
+        let (close, expr) = self.paren_text::<E>(self.pos, self.limit)?;
+        self.pos = close + 1;
+        let text = self.constraint_text::<E>(i + 1)?;
+        Ok(Some(ConstraintOp::AddCheck { name, expr, text }))
+    }
+
+    /// The text of a constraint that ALTER TABLE adds, from token
+    /// `from`; an `ON CONFLICT` clause may follow at the cursor. The pin
+    /// keeps everything up to the statement's end but the blanks and
+    /// `--` comments there (`alterRtrimConstraint`).
+    #[cfg(feature = "alter_constraints")]
+    fn constraint_text<E>(&mut self, from: usize) -> Result<ABytes, E> {
+        self.pos = self.onconf::<E>(self.pos, self.limit, false)?.0;
+        let toks = self.toks.as_slice();
+        let at = |i: usize| toks.get(i).map_or(self.sql.len(), |t| t.offset);
+        let last = toks
+            .get(self.pos.saturating_sub(1))
+            .map_or(0, |t| lexer::token_end(self.sql, t));
+        let tail = self.span(last, at(self.pos));
+        let (mut end, mut i) = (0, 0);
+        while let Some(&b) = tail.get(i) {
+            let rest = tail.get(i..).unwrap_or_default();
+            if rest.starts_with(b"/*") {
+                let n = rest.get(2..).unwrap_or_default();
+                i += n
+                    .windows(2)
+                    .position(|w| w == b"*/")
+                    .map_or(rest.len(), |p| p + 4);
+                end = i;
+            } else if rest.starts_with(b"--") {
+                i += rest.iter().position(|b| *b == b'\n').unwrap_or(rest.len());
+            } else if b.is_ascii_whitespace() || b == 0x0b {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        let text = self.span(at(from), last + end);
+        Ok(self.arena.alloc_copy_handle(text)?)
     }
 
     // ---------- CREATE / DROP VIEW ----------
@@ -7188,7 +7410,10 @@ UPDATE USING VALUES WHEN WHERE",
                         (i + 1, next)
                     };
                     let start = self.toks.as_slice().get(a).map_or(0, |t| t.offset);
-                    let end = self.item_end_offset(b);
+                    let end = match self.toks.as_slice().get(b.saturating_sub(1)) {
+                        Some(t) if !paren => lexer::token_end(self.sql, t),
+                        _ => self.item_end_offset(b),
+                    };
                     let text = trim(self.sql.get(start..end).unwrap_or_default());
                     dflt_text = Some(self.arena.alloc_copy_handle(text)?);
                 }
@@ -7395,8 +7620,8 @@ UPDATE USING VALUES WHEN WHERE",
         let pk = pk_count == 1;
         let decl = if decl_end_tok > from + 1 {
             let start_off = self.toks.as_slice()[from + 1].offset;
-            let end_off = self.item_end_offset(decl_end_tok);
-            let text = trim(self.span(start_off, end_off));
+            let last = self.toks.as_slice()[decl_end_tok - 1];
+            let text = self.span(start_off, lexer::token_end(self.sql, &last));
             self.arena.alloc_copy_handle(text)?
         } else {
             ABytes::EMPTY
@@ -7490,6 +7715,7 @@ fn is_ctime_kw(b: &[u8]) -> bool {
     eq_ci(b, b"CURRENT_TIME") || eq_ci(b, b"CURRENT_DATE") || eq_ci(b, b"CURRENT_TIMESTAMP")
 }
 
+#[cfg(feature = "query")]
 fn trim(b: &[u8]) -> &[u8] {
     let mut s = 0;
     let mut e = b.len();
@@ -7653,6 +7879,10 @@ impl<'a> Parser<'a> {
         // The alias is optional, but `SET` must not be eaten as
         // one (it is not in the clause-keyword stop list), nor
         // (v0.16) the `INDEXED` of `INDEXED BY`.
+        // (The pin wants the `AS`: `sql`.)
+        #[cfg(feature = "sql")]
+        let alias = self.target_alias::<E>()?;
+        #[cfg(not(feature = "sql"))]
         let alias = if self.cur_is_kw(b"SET") || self.at_index_hint() {
             None
         } else {
@@ -7707,6 +7937,16 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// The optional `AS name` of an UPDATE's or DELETE's target (v0.17,
+    /// `sql`; the pin's `xfullname`).
+    #[cfg(feature = "sql")]
+    fn target_alias<E>(&mut self) -> Result<Option<ABytes>, E> {
+        if !self.eat_kw(b"AS") {
+            return Ok(None);
+        }
+        Ok(Some(self.nm_tok::<E>()?.0))
+    }
+
     /// An optional `INDEXED BY name` / `NOT INDEXED` (v0.16, `sql`;
     /// the pin's `indexed_opt`: the name is a plain `nm`).
     #[cfg(feature = "sql")]
@@ -7739,6 +7979,8 @@ impl<'a> Parser<'a> {
         self.expect_kw::<E>(b"FROM")?;
         let table = self.name::<E>()?;
         #[cfg(feature = "sql")]
+        let alias = self.target_alias::<E>()?;
+        #[cfg(feature = "sql")]
         let indexed = self.index_hint::<E>()?;
         // `with DELETE FROM xfullname indexed_opt WHERE expr`.
         let filter = if self.eat_kw(b"WHERE") {
@@ -7752,6 +7994,8 @@ impl<'a> Parser<'a> {
         let returning: AVec<SelectItem> = AVec::new();
         Ok(Ast::Delete {
             table,
+            #[cfg(feature = "sql")]
+            alias,
             filter,
             returning,
             #[cfg(feature = "sql")]
@@ -7791,7 +8035,7 @@ fn offset_is_constant(e: &Expr) -> bool {
         | Expr::BitNot(x)
         | Expr::IsNull(x, _)
         | Expr::Cast(x, _)
-        | Expr::Collate(x, _) => offset_is_constant(x),
+        | Expr::Collate(x, ..) => offset_is_constant(x),
         Expr::Binary(_, a, b) | Expr::Like(a, b, _) => {
             offset_is_constant(a) && offset_is_constant(b)
         }
@@ -8253,6 +8497,7 @@ pub fn alias_at(t: &[Token], i: usize, arena: &Arena) -> bool {
     feature = "triggers",
     feature = "rtree",
     feature = "fts5",
+    feature = "nested_from",
     feature = "planner"
 ))]
 pub fn star_select(
@@ -8608,7 +8853,9 @@ mod tests {
         let Expr::Binary(BinOp::Concat, _, r) = e else {
             panic!("concat on top");
         };
-        assert!(matches!(*r, Expr::Collate(ref x, Coll::NoCase) if matches!(**x, Expr::Neg(_))));
+        assert!(
+            matches!(*r, Expr::Collate(ref x, Coll::NoCase, crate::record::Implicit::NO) if matches!(**x, Expr::Neg(_)))
+        );
         let e = parse_expr_text::<()>(b"x NOT GLOB 'a*'", &arena, Limits::PIN).expect("parses");
         let Expr::Not(call) = e else {
             panic!("NOT GLOB negates the call");

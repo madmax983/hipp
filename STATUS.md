@@ -51,6 +51,180 @@ before; 13 plans differ, all the join planner's choice.
   and shows `UPDATE main.t` as `t`.
 - `DELETE FROM t AS x` is a syntax error in hipp (the pin takes the alias).
 
+### Merge: thirteen follow-up units in one (2026-12-25)
+
+PRs #130 and #132 to #143, each by its own merge commit. Their entries below
+stand; this one records only what the combination needed.
+
+**Where two units met.**
+
+- *Subqueries beside a RIGHT / FULL JOIN (#137 with #142):* the terms of an
+  EXISTS made a join belong to the WHERE clause, so they are pushed down and
+  take part in constant propagation where an inner join's ON does not. A
+  merged column keeps its implicit collation under the NULL-row guard.
+- *A RENAME of a virtual table (#136 with #139)* checks the views and triggers
+  in the schema's order, as other ALTERs do.
+- *A CTE's scope (#138)* also holds for the names a TEMP text gives to virtual
+  tables (#136).
+- *Aliases of a DELETE (#141)* reach virtual tables of every database (#136).
+- *A table that lacks its collation (#130)* can be read from C (#133) too: the
+  callback is asked only when the statement compares by it.
+
+**Size.** Against main: tiny +140 B, full +3,752 B, max +12,632 B, xl
++65,120 B (1,473,944 to 1,539,064; budget 1.5 MiB). Justification for xl: the
+leaves `vtab_db`, `fts5_options` and `vtab_alter` (22,172 B),
+`alter_constraints` (10,960 B), the RIGHT / FULL join planner (9,944 B), and
+ungated wrong answers, each justified in its own entry.
+
+The units took max to 1,055,220 B, 6,644 B past its budget, so two things
+were made smaller without changing an answer. FTS5's Unicode tables are
+packed (-3,928 B): every code point gives the same category and folding as
+before. `Clone` of `Expr`, `SelectStmt`, `FromSource`, `RExpr`, `SubPlan` and
+`SubSource` is written out (-3,504 B in max): a derived one is `#[inline]`,
+and the library and the program each had a copy.
+
+**Honest gap.** max has 788 B left. The next ungated fix there has to save
+its own size first.
+
+### SQLite's C interface: shared files (2026-12-24, issue #67, fourth part)
+
+**Built** (ADR 0013; the engine's half is ADR 0012). `hipp-capi`'s storage
+hands the engine the file's locks, so connections share files with each other
+and with other processes. The busy handler or timeout is given to the engine
+when it is set and each time it opens. `sqlite3_serialize()` reads under one
+read transaction. The rule of one writer per process stays only where the
+system's locks are unknown. In the core:
+`Connection::in_read_transaction()`.
+
+**Evidence.** `hipp-capi/probes/locks.c` prints the same on the pin and on
+hipp: two connections in rollback, exclusive and WAL mode, handlers and what
+they are asked, a lock given up while the handler waits, two readers that
+both write, attached files, a schema changed by the other connection, old
+snapshots, checkpoints and closing. `tests/api.rs`: a commit waited for, and
+four threads that add to one row through their own connections. By hand:
+valgrind finds no memory error in the probe, and Python 3.12's `sqlite3`
+tests go from 390 to 401 passing of 466 (60 fail; ADR 0013 says on what),
+two of them thanks to the engine's `count_changes` and FTS4.
+
+**Size.** All four profiles +0: nothing in the core calls the new method.
+
+**Honest gaps.** A query part-way through gives its read lock up when another
+statement of its connection runs. (Closed by #134, merged beside this:
+`SQLITE_BUSY_SNAPSHOT` was plain `SQLITE_BUSY`, and `PRAGMA busy_timeout` was
+refused on a file locked exclusively.)
+
+### SQLite's C interface: collations (2026-12-24, issue #67, third part)
+
+**Built** (ADR 0013; the engine's half is ADR 0014).
+`hipp-capi/src/collation.rs`: the connection keeps each definition by name
+and encoding and gives the engine the preferred one, turned to UTF-16 at each
+call if that is what it takes. With `sqlite3_collation_needed()`, a prepare
+asks the application for the unknown names of its text first, and once more
+for those of the schemas if a table turns out to lack one.
+
+**Evidence.** `hipp-capi/probes/collations.c` prints the same on the pin and
+on hipp (119 lines): order, comparison, indexes, integrity check, replacing
+and removing, busy statements, misuse, each encoding's bytes, destructors,
+and collations defined when asked for. `tests/api.rs`: calls back into the
+connection from a comparison, BINARY, and a table that lacks its collation.
+By hand: valgrind finds no memory error in the probe, and Python 3.12's
+`sqlite3` tests go from 384 to 390 passing of 466 (71 fail; ADR 0013 says on
+what).
+
+**Size.** No change outside `hipp-capi`.
+
+**Honest gaps.** As ADR 0013 lists: UTF-8 is preferred whatever the
+database's encoding, BINARY cannot be replaced, and more names may be asked
+for than SQLite does. (Closed by #130, merged beside this: a table that lacks
+its collation could not be read.)
+
+### Parity: tables whose collation is not defined (2026-12-24, issue #67)
+
+**Built** (in the `functions` leaf; ADR 0014, decision 3). A stored schema's
+unknown collation is `Coll::User` on a slot marked missing, no longer a table
+without columns (`TableDef::foreign_coll`, kept without `functions`).
+`Coll::refused` is asked wherever the pin looks a collation up, and the error
+names it (`Collations::blamed`). An index it orders is `opaque`.
+
+**Evidence.** The `missing` sections of `fixtures/collations/cases.txt`
+replay the pin's answers: reads, every kind of comparison, writes with and
+without an index on the column, keys, foreign keys, triggers, views, ALTER,
+PRAGMA, REINDEX, ANALYZE, VACUUM, TEMP and attached tables, and with the
+merged units: outer joins, terms pushed into a compound's arms, the INSERT
+... SELECT copy and TEMP triggers of other databases.
+
+**Size.** tiny +0, full +16 B, max +40 B (layout), xl +2,888 B.
+
+**Honest gaps.**
+- `DELETE FROM t` without WHERE is refused when an index needs the collation,
+  and for a WITHOUT ROWID table; the pin empties both without comparing.
+- A table with a generated column that compares by the collation is refused
+  as a whole; the pin fails only where that column is read.
+- Reading a WITHOUT ROWID table whose key needs it says "no such collation
+  sequence"; the pin mostly says "no query solution".
+- Rows where the pin refuses: a reader of `a UNION ALL b` that the pin
+  flattens although only a later arm's column has the collation, and an
+  `x IN (SELECT ..)` term it pushes into such an arm.
+- `PRAGMA collation_list` leaves out the names that only a schema uses.
+
+### Parity: a file locked since the open (2026-12-24, issue #67)
+
+Found by connecting the C interface to `locking`.
+
+- A connection whose file has been locked since the open runs what the pin
+  prepares without the schema: `BEGIN` and its kin, and the pragmas without
+  `PragFlg_NeedSchema` (`Connection::needs_no_look`). `PRAGMA busy_timeout`
+  used to fail as busy, just when it was needed.
+- `Error::BusySnapshot` (`SQLITE_BUSY_SNAPSHOT`, 517) for a write from an
+  outdated WAL snapshot. It used to be plain `DatabaseBusy`.
+- The shell's `.timeout` sets the busy timeout.
+- On Unix a closed connection unlocks its file itself (`OsLocks` and
+  `FileStorage` on drop). A process being started holds copies of every
+  handle until its `exec`, which kept the locks for that moment: with 16 test
+  threads `tests/wal_v16.rs` failed in 3 of 32 runs, now in 0 of 96, its
+  retry loop removed.
+
+**Evidence:** `tests/locking_v17.rs` `a_file_locked_since_the_open` (the pin
+in every seat, then hipp mixes) and `an_outdated_snapshot_is_told_apart`;
+`hipp-cli/tests/cli_v17_shell_parity.rs` `timeout_matches_the_pin`.
+
+**Size:** tiny, full and max +0, xl +584 B (1,474,528).
+
+**Gap:** `PRAGMA page_size` on such a file is busy; the pin answers its
+default.
+
+### Parity: ALTER TABLE constraints, comments after types (2026-12-22)
+
+**Built.** Leaf `alter_constraints` (`xl`; ADR 0004: it does not fit what
+`max` has left): `ALTER [COLUMN] c SET NOT NULL [ON CONFLICT x]`, `ALTER
+[COLUMN] c DROP NOT NULL`, `ADD [CONSTRAINT n] CHECK (...) [ON CONFLICT x]`
+and `DROP CONSTRAINT n` (`session/alter/cons.rs`). As in the pin's alter.c,
+a new constraint is checked by a query over the rows, the stored CREATE
+TABLE text is edited by tokens, and the schema is read again.
+
+**Fixed, in every profile.** The text of a column's type ran up to the
+next token, so it held a comment that follows. `id INTEGER /* key */
+PRIMARY KEY` was then no rowid alias: hipp read a NULL key from a file the
+pin wrote, and gave its own table an index the pin does not expect. `BLOB
+/* CHAR */` had TEXT affinity. A type and a DEFAULT now end with their last
+token (`lexer::token_end`). **A file in which an older hipp created such a
+table** holds that extra index, and the pin calls it malformed ("orphan
+index"). hipp now refuses it too (`CorruptRecord`) rather than read the
+rowid for the key. To keep the data, dump it with the older build and load
+the dump.
+
+**Pin facts.** A constraint's text goes on to the next word that may start
+one. The `NOT` of a foreign key's `NOT DEFERRABLE` is such a word, so DROP
+CONSTRAINT of that key fails, and DROP NOT NULL on its column removes `NOT
+DEFERRABLE`. DROP CONSTRAINT refuses PRIMARY KEY and UNIQUE only.
+
+**Evidence.** `tests/alter_constraints_v17.rs` against the live pin: written
+cases and 200 generated tables with odd constraint lists and comments.
+Outside the repository, 1,000 of 1,000 random scripts match.
+`examples/xl.rs` checks the documented output.
+
+**Size.** tiny +140 B, full +280 B, max +344 B (the fix), xl +10,960 B.
+
 ### Parity: index probes with a scalar subquery (2026-12-22)
 
 **Fixed, a silent wrong answer** (`expr_index`, so `max` and `xl`; lower
@@ -113,6 +287,160 @@ units: tiny +0, full +376 B (`x.*`), max +1,856 B, xl +1,952 B.
 - (closed, 2026-12-24) A pragma function read by a write of an attached
   or TEMP table is still refused.
 
+### Parity: whole-table copies between databases (2026-12-24)
+
+**Built** (ungated; `session::xfer`). `INSERT INTO d SELECT * FROM s` is
+SQLite's `xferOptimization` with `d` and `s` in different databases too:
+main, TEMP and attached, in every pairing. The rows keep the rowids of `s`
+where SQLite keeps them (an empty `d` with an index and no INTEGER PRIMARY
+KEY). hipp numbered them from 1, a silent wrong answer.
+
+- A statement that can read the source's pages (a write of main, or in `xl`
+  one lent the source, `attach_index`) copies records and index entries, so
+  the file is SQLite's byte for byte. Any other is handed the rows with
+  their rowids.
+- What rules a copy out is now SQLite's list: foreign keys of `d` itself
+  (with `foreign_keys` on), an INSERT trigger that fires, a WITH clause and
+  `PRAGMA count_changes`. An UPDATE or DELETE trigger on `d`, or a foreign
+  key that names `d`, does not.
+- A copy checks no foreign key. One that names `d` by columns with no unique
+  index is no error if `d` need not be empty, and a deferred violation is
+  not settled by the rows copied.
+
+**Evidence.** `tests/whole_copy_v17.rs` against the live pin, in `xl` and
+`max`: the 16 pairings of main, TEMP and two attached databases, tables of
+3,000 rows with and without rowids, the cases that go row by row, and eight
+foreign-key shapes in each kind of database. In `xl` every database file
+is compared byte for byte. `tests/file_layout_v17.rs` has three more WITHOUT
+ROWID shapes with an INTEGER PRIMARY KEY.
+
+**Size.** tiny 0 B, full +2,960 B, max +5,400 B, xl +5,528 B.
+
+**Honest gaps.**
+
+- In `max` a copy into an attached table, and in every profile one from main
+  into a TEMP table, is handed rows: its answers are SQLite's, but its index
+  pages are not packed. (For TEMP that shows in no file.)
+- `INSERT INTO temp.d SELECT * FROM main.s` with too many columns says
+  "number of values does not match number of columns", not the pin's "table
+  d has 2 columns but 3 values were supplied".
+
+### Parity: virtual tables in every database, FTS5 options, renames (2026-12-22)
+
+**Built.** Three `xl` leaves (ADR 0004 / 0006):
+- `vtab_db` (`session/vtab_db`): CREATE VIRTUAL TABLE in TEMP and attached
+  databases. The table lives in its own database's connection. A main
+  statement plans it as any virtual-table source (`VtSrc::db`), and
+  `vt_away` runs its filter there (MATCH handles and auxiliary functions
+  included); a write that reads one gets its rows fed (`feed_tabs`).
+  xSavepoint reaches every database's tables: `fts_spread` flushes the
+  pending terms of the others when one statement opens a statement journal,
+  and `Tally` carries the counters over. A schema reload forgets the FTS
+  connection state of every database (`fts_spread_reset`).
+- `fts5_options`: `locale=1` (the `l<n>` content columns, the locale value
+  with its per-connection header), `tokendata=1` (the ORDER BY rowid DESC
+  rule), `contentless_unindexed=1`, and the functions.
+- `vtab_alter`: RENAME of a virtual table edits views, triggers and foreign
+  keys through `alter::edit_row`, shared with ordinary tables, and TEMP
+  views and triggers through `alter::texts`. Its scratch connection now
+  declares virtual tables (`Texts::connect`): any ALTER TABLE failed with "no
+  such table" while a TEMP text read one.
+
+Ungated: R*Tree RETURNING and UPDATE ... FROM; xIntegrity of R*Tree and fts5
+in `PRAGMA integrity_check`; fts5's shadow writes in `total_changes()`
+(`Env::nested`) and the last rowid they leave; RETURNING subqueries over the
+written virtual table (`plan_subs_reading` took its empty derived plan for a
+subquery) with the statement's own pending terms (`ft_returning`); a write
+refused while a shadow table has an index; a rename beside a `USING dbstat`
+table; `nPendingRow` kept over a ROLLBACK of a transaction that did not write
+the table. hipp-cli seeds `Config::nonce_seed` from the system.
+
+**Evidence.** `tests/vtab_v17.rs` vs the live 3.54.1 pin: about 200 scripts
+in `tests/fixtures/vtab_v17/` (rows, errors, EXPLAIN QUERY PLAN details,
+shadow-table bytes), and 60 generated fts5 scripts over main, TEMP and an
+attached database comparing the three counters after every statement and the
+shadow tables at the end. While building it the generator ran 9,000 seeds
+clean. `examples/xl.rs` checks the documented output.
+
+**Size.** tiny +0, full -16 B, max +3,464 B (9,956 B left), xl +22,172 B
+(76,748 B left). In
+max the integrity checks are most of it: a damaged R*Tree or fts5 index was
+reported as `ok`, a wrong answer, so they are not gated (ADR 0001).
+
+**Honest gaps.**
+- CREATE INDEX on a shadow table is refused; the pin allows it, but these
+  writes would not maintain the index.
+- A damaged fts5 index is reported as "malformed inverted index" where the
+  pin names the blob it could not read, and the pin reads some damaged
+  detail=none doclists (its secure-delete can write one) that hipp refuses.
+- After a rolled-back fts5 setting, a 'rebuild' writes the config cookie the
+  pin still caches; hipp writes the file's.
+- An fts5 'delete' of values that were never indexed fails as corrupt in
+  both. Inside a transaction the pin keeps what it had subtracted by then.
+- Library builds draw `fts5_locale()`'s header from `Config::nonce_seed`.
+
+### Parity: aggregates in writes, target aliases, COLLATE on a rowid, ALTER past misuse (2026-12-24)
+
+**Built.** The three leftovers of the small SQL gaps. `resolve_plain` is
+the one resolver of a place that takes no aggregate (INSERT values, SET,
+a write's WHERE, upsert, RETURNING, ATTACH, VACUUM INTO, table-valued
+arguments): the pin's "misuse of aggregate", which was `Unsupported`; ON
+and LIMIT keep the check of their own (`Connection::coded`), and with
+`error_text` each names the function and its place. A DEFAULT's aggregate is an
+unknown function. `plan_instead` reports it for an INSTEAD OF UPDATE
+without a FROM clause, which ran once over an aggregated view: a silent
+wrong answer, fixed ungated.
+
+`session::update_agg` (`nested_from`): the pin collects an UPDATE ...
+FROM's rows with a SELECT of the target's key and the SET values
+(`updateFromSelect`), so values that aggregate, or call a window function,
+make it that kind of SELECT. hipp plans it as the one FROM subquery of an
+UPDATE that finds its row by the key; EXPLAIN QUERY PLAN shows the SELECT.
+
+`resolve_where` (`planner`): a WHERE term that is the rowid's seek (`=`,
+`IS`, `<`, `>`, BETWEEN against a constant; the first of each bound) looks
+no collation up. In a SELECT an `=` beside other terms still does
+(`propagateConstants`).
+
+ALTER TABLE only resolves names in views and trigger bodies, so an ordinal
+that names an aggregate or nothing, and a misused aggregate, pass
+(`Connection::uncoded`, the pin's `IN_RENAME_OBJECT`).
+
+A target's alias (`Parser::target_alias`, the pin's `xfullname`): DELETE takes
+one, both want its AS, and RETURNING sees the table's name alone. A view's
+alias hides its name and qualifies nothing (`plan_instead`). ALTER TABLE does
+not see it in a trigger body, as on the pin, where `y.a` of a `DELETE FROM m
+AS y` step fails every ALTER TABLE; a statement refused, not misread.
+
+**Evidence.** Ten more messages in `tests/fixtures/error_text_v17.tsv`, and
+242 more statements in `tests/fixtures/small_sql_v17.txt`
+(groups `write_agg`, `rowid_collate`, `alter_names`, `target_alias`,
+`target_alias_objects`, and nine plans)
+against 3.54.1; `aggregates_in_writes_are_misused` pins the error's kind in
+every profile. A scratch fuzzer ran about 41,000 random UPDATE ... FROM
+statements with aggregates: 99.3% agree. Those looked at differ in the order
+rows are read beside a RIGHT / FULL JOIN (#60) or of two equal maxima.
+
+**Size.** tiny +0, full +256 B, max +680 B, xl +5,984 B.
+
+**Honest gaps.**
+- An unknown collation on a rowid's seek still fails, where the pin runs,
+  in an ON clause, against a scalar subquery, in a row value, and through a
+  FROM subquery's column. It runs, where the pin fails, when the pin reads
+  another index (`INDEXED BY`, or an ORDER BY an index gives).
+- ALTER TABLE fails, where the pin passes, over a view or trigger with a
+  misused window function or an aggregate inside an aggregate; it passes,
+  where the pin fails, over a view that reads another view whose GROUP BY
+  number is wrong.
+- A misused aggregate in an upsert's DO UPDATE on a table with no unique
+  constraint is an error; the pin never reads that clause.
+- `RETURNING x.k.a` of an attached database's table runs; it is "no such
+  column" on the pin. EXPLAIN QUERY PLAN lists a subquery in the WHERE clause
+  of a write to a view once, the pin twice (both existed before).
+- `SELECT t.id, row_number() OVER () FROM t, u` joins in another order than
+  the pin when an index covers `t`, so the numbers go to other rows
+  (existed before; an UPDATE ... FROM with such a value shows it too).
+
 ### Merge: thirteen parity units in one (2026-12-24)
 
 PRs #109, #110, #113 to #118, #120, #121 and #123 to #125 changed the same
@@ -148,6 +476,45 @@ Justification for xl: eight new leaves, each justified in its own entry:
 main's tables without their indexes, so without an ORDER BY its rows may be
 taken in another order than the pin's.
 
+### Parity: error messages of the merged features (2026-12-24, issue #54)
+
+The features merged beside `error_text` were written without it, so their
+errors were probed against the pin: 540 statements, then 170 around each
+difference found.
+
+**Built** (`error_text`, xl). `ambiguous column name: main.t.a` for a column
+that `*` or `t.*` stands for, at the `*` (`StarAt`); the place of a number
+out of range in ORDER BY and GROUP BY (`SelectStmt::ordinals`); refusals to
+write, drop, alter, index or give a trigger to a table with no schema row
+(`json_each`, `pragma_table_info`, `generate_series`, `dbstat`; `DROP TABLE
+IF EXISTS json_each` succeeded); a shadow table `may not be altered`;
+`sqlite_temp_master` by that name; `highlight()` and `snippet()` named when
+their argument count is wrong; the token after CREATE or EXPLAIN that is no
+statement's; a missing table in an attached database's view as `x.t`.
+
+ALTER TABLE beside TEMP views and triggers: a missing table is named as the
+text writes it, `after rename` is said where the pin says it, and the altered
+database's own texts are checked first.
+
+**Fixed in other profiles too.** After an ALTER TABLE the first broken view
+or trigger *in the schema's order* is named (views came first). `true.x` and
+`false.x` are columns of tables so named, not syntax errors (full and up). A
+lone `@`, `$`, `:` or `#` is an `unrecognized token`; `?0`, `?99999`, `#1` and
+an unsupported window frame have no offset (`params`, `window`).
+
+**Evidence.** `tests/fixtures/error_text_v17.tsv` has 229 more statements,
+with the message and offset of the 3.54.1 amalgamation called through its C
+interface; both engines run each. One old line had a wrong offset (a trigger
+name in use) and is corrected.
+
+**Size.** tiny +0 B, full +264 B, max +120 B, xl +5,332 B.
+
+**Honest gaps.** `x.*` of a joined group with a repeated name says the column
+is ambiguous (the pin: `no such table: x`). `CREATE INDEX temp.i ON
+sqlite_schema(a)` is refused without the pin's text. A trigger with both a
+missing table and a syntax error in its body reports the syntax error. An
+index on a shadow table is refused (the pin makes it).
+
 ### Parity: the rest of the error messages (2026-12-22, issue #54)
 
 **Built** (new `xl` leaf `error_text`, implies `sql`; ADR 0008's
@@ -177,7 +544,7 @@ profile).
 **Evidence.** Of 896 probed statements (435 of them the main list, where
 277 differed on main), 70 still differ in message, offset or in whether
 they fail, most of them probes that lack a set-up statement in one of the
-two engines. `tests/fixtures/error_text_v17.tsv` holds the 759 statements
+two engines. `tests/fixtures/error_text_v17.tsv` holds the 759 statements (988 since 2026-12-24)
 that agree, with the 3.54.1 amalgamation's message and offset (through
 apsw 3.54.1.0); `tests/error_text_v17.rs` runs each on hipp, and each on
 the pin's shell. Also there: a note never outlives its error, routed
@@ -197,9 +564,8 @@ that parsed with an error type of `()` had added a second copy of the
 parser (24 KB); they use the caller's now.
 
 **Honest gaps.**
-- Offsets: an out-of-range ORDER BY term has none; a cross-database name
-  in a trigger body has one the pin lacks; statements with a TEMP keyword
-  have none. `full` and `max` also place a name in JOIN ON, which the pin
+- Offsets: a cross-database name in a trigger body has one the pin lacks;
+  statements with a TEMP keyword have none, syntax errors excepted. `full` and `max` also place a name in JOIN ON, which the pin
   does not, and name a CHECK that starts with a quoted name by its whole
   text (`"a"<>7`, the pin: `a`).
 - Another text: dropping the last ordinary column beside generated ones
@@ -207,10 +573,10 @@ parser (24 KB); they use the caller's now.
 - Another text: `CREATE INDEX i ON x.t(a)` and `main.x.*` (the token named
   in the syntax error), `unknown function: f()` in an added CHECK (a
   generated column that calls it is refused, the pin adds it),
-  `highlight(1, 2) FILTER (...)`, an aggregate in VACUUM INTO / ATTACH / DEFAULT, the hint for a
+  `highlight(1, 2) FILTER (...)`, the hint for a
   name holding a quote (`"it""s"`), `CREATE VIEW` reading a database that
   does not exist, `CREATE INDEX temp.i`, `CREATE TRIGGER ... ON temp.t`,
-  writes to dbstat, `pragma_foreign_key_check()`, `PRAGMA
+  `pragma_foreign_key_check()`, `PRAGMA
   x.integrity_check(t)` for a table of another database, and the order of
   two errors in one CREATE TABLE.
 - Accepted where the pin refuses: `UNIQUE(a,(a))`, `ON CONFLICT DO UPDATE
@@ -244,9 +610,7 @@ at all.
 **Size.** tiny +0, full +48 B, max +112 B (layout), xl +7,064 B.
 
 **Honest gaps.**
-- A table whose collation is not defined cannot be used at all, and its
-  error leaves out the name; the pin still scans it, and fails only where it
-  compares.
+- A table whose collation is not defined: the next unit up.
 - `PRAGMA collation_list` lists the application's collations first (the
   pin's order is its hash table's).
 - BINARY cannot be replaced.
@@ -321,9 +685,6 @@ of the audit's multi-page files differed, 10 in page count.
 - An auto-vacuum file: CREATE TABLE in a transaction that already changed
   the page its root displaces leaves the changed bytes in the new root's
   unused part, where the pin re-reads the page from disk.
-- `INSERT INTO aux.d SELECT * FROM main.s` (two databases) takes the
-  row-by-row path, so its index pages are not packed and its rowids are
-  numbered afresh.
 - tiny keeps the pin's cells on the pin's pages, not its bytes within them.
 - Not compared: WAL file frames, 65536-byte pages, FTS5 beyond small tables.
 
@@ -375,10 +736,6 @@ with the application's functions among them.
 - On an fts3 (not fts4) table, `merge=` / `automerge=` creating `%_stat`
   inside a savepoint that is then rolled back makes the pin's COMMIT fail
   ("SQL logic error"); hipp commits.
-- `CREATE TEMP TABLE` in a transaction flushes pending terms in the pin,
-  not in hipp: the segments differ, the answers do not.
-- FTS tables in TEMP or attached databases are `Unsupported`, as every
-  virtual table is.
 - `fts3_tokenizer()` answers as the pin does by default (one argument:
   NULL or "unknown tokenizer"; two: "fts3tokenize disabled"). There is no
   API to register a tokenizer.
@@ -425,10 +782,8 @@ after. `examples/max.rs` and `examples/xl.rs` check the documented output.
 left under its hard budget.
 
 **Honest gaps.**
-- A virtual generated column whose expression returns JSON (`b AS
-  (json(a))`) keeps its subtype on the pin when read (`json_array(b)` is
-  `[[1]]`), as does a value being inserted, in a CHECK constraint; hipp
-  gives `["[1]"]`.
+- A generated column that returns JSON, and a value being inserted: built
+  2026-12-24 (next unit).
 - Lost where the pin keeps it: EXCEPT / INTERSECT whose left side is not
   always JSON (`max(value)`), an ordered compound scalar subquery whose
   arms have no FROM, and GROUP BY on the rowid of a table inside a
@@ -442,6 +797,50 @@ left under its hard budget.
   index loses the subtype.
 - Found, not fixed here: `GROUP BY` over `A UNION B UNION ALL C` in FROM
   splits equal groups.
+
+### Parity: JSON in generated columns and writes (2026-12-24)
+
+**Built.** The gaps left by the unit above; ungated wrong answers.
+- *Generated columns.* A VIRTUAL column is computed by its reader on the
+  pin, so one that returns JSON keeps the subtype. `Op::Gen` pairs the
+  column with its expression as a template (`jsub::gen_cols`, `place`);
+  the core planner places it after `drop_subtypes`, except where the
+  chosen index holds the column (`Connection::index_has`).
+- *Writes.* The pin inserts from registers, which keep the subtype.
+  `query::Subs` (a column set; nothing without `json`) goes with the row
+  being written (`RowData::subs`, `RowRef::subs`): a lone VALUES row, SET
+  values without FROM, defaults, generated columns. CHECK, STORED columns,
+  RETURNING, `excluded.x`, NEW and OLD read it, in main, TEMP,
+  cross-database and INSTEAD OF triggers.
+- *Indexes* on an expression or WHERE over such a column are keyed with it
+  (`IdxExt::keyed`), as in the pin's files.
+- *GROUP BY.* Only a whole result, HAVING or ORDER BY expression reads the
+  sorter's copy of an equal term; the pin computes one inside another
+  expression again, from the stored columns.
+
+**Evidence.** `tests/json_parity_v17.rs` has 358 more scripts against the
+live pin, on xl and on max. The generator of the unit above still finds
+about 6 to 13 differences in 14,300 queries, all of the kinds below.
+`examples/max.rs` checks the documented output.
+
+**Size.** tiny +0, full +32 B, max +6,816 B (6,604 B left under its hard
+budget), xl +8,216 B (90,704 B left); all under `justify_over`.
+
+**Honest gaps.**
+- *Kept on purpose:* with an index on `json_array(a)`, the pin files
+  `INSERT INTO t VALUES (json('[1]'))` under `[[1]]`, while the stored row
+  gives `["[1]"]`; its own `integrity_check` then says "row 1 missing from
+  index". hipp files the row under what a later read computes.
+- A query that uses an index on `json(a)` reads a generated column `AS
+  (json(a))` from it on the pin, without the subtype; hipp keeps it.
+- EXCEPT / INTERSECT whose left side is not always JSON, or is followed by
+  UNION / UNION ALL, and ordered compound scalar subqueries, lose the
+  subtype; `X UNION X' UNION ALL ...` with equal rows that differ only in it
+  keeps it.
+- Where hipp does not flatten what the pin does, the subtype follows
+  hipp's plan: a subquery with `json_each` in it under a GROUP BY, a LEFT
+  JOIN of a two-source subquery that a WHERE term makes an inner join, a
+  subquery around a LIMIT around a join.
 
 ### Parity: small SQL gaps (2026-12-22, the audit's group 3)
 
@@ -489,9 +888,6 @@ leaf is most).
 **Honest gaps.**
 - `last_insert_rowid()` in an INSERT ... SELECT with GROUP BY reads one
   value (the pin's moves between groups).
-- `WHERE rowid = 1 COLLATE bogus` (and `IN (1 COLLATE bogus)` over an
-  INTEGER PRIMARY KEY) fails with "no such collation sequence"; the pin
-  seeks and never looks it up.
 - Bare columns beside a min() / max() whose FILTER rejects a row, with an
   unfiltered min() / max() before it and no GROUP BY, read another row
   than the pin's: `SELECT max(b), max(b) FILTER (WHERE 0), a FROM t`
@@ -724,6 +1120,61 @@ says on what).
 one definition per encoding are as ADR 0013 lists.
 `SQLITE_LIMIT_FUNCTION_ARG` is stored and not enforced.
 
+### Parity: RIGHT and FULL joins in the planner (2026-12-24)
+
+**Built (`planner`: xl).**
+- The sources of a RIGHT / FULL join go through the join planner: a
+  source left of one, or its right side, is searched by its own ON terms
+  only; no automatic index, OR loop or expression-index scan on the right
+  side; constant propagation leaves every ON term alone and `IS` makes no
+  equivalence.
+- The right side's unmatched rows are read in a loop of their own through
+  the WHERE clause's best path (`join::lone_access`,
+  `SubSource::unmatched`). A matched row is known by its rowid, or its
+  values without one (`JoinState::keys`), as neither loop need read the
+  whole table.
+- Outer joins are simplified per source, interleaved with flattening, as
+  `sqlite3Select` does (`simplify_at`, `flatten_core`): RIGHT to inner,
+  FULL to LEFT, RIGHT or inner. FROM subqueries beside a RIGHT / FULL
+  join are merged under restrictions 3, 26 and 27, and take pushed terms
+  where the pin pushes them.
+- EXPLAIN QUERY PLAN names the right side's table on the `RIGHT-JOIN`
+  line and shows the loop's path and subqueries below it.
+- The FROM clause of an UPDATE with a RIGHT / FULL join is joined on its
+  own, not with the target, so the WHERE cannot drop its unmatched rows.
+- Found on the way, for other joins: probes on columns fixed to a
+  constant, Bloom filters on lookups left of a full scan costed first,
+  WITHOUT ROWID tables' loops, and the last loop read in ORDER BY
+  direction when no order is delivered.
+
+**Evidence.** `hipp-cli/tests/cli_v17_right_join.rs` (rows and plans
+byte-for-byte the pin's), `tests/eqp_v16.rs` (a former documented
+difference now matches), `tests/query_shape_v16.rs` (UPDATE ... FROM) and
+`examples/xl.rs`. A random comparison outside the repository (67,200
+queries over RIGHT / FULL joins with indexes, subqueries and WITHOUT
+ROWID tables) finds no difference in the set of rows; about 10 differ in
+the order of tied rows and about 1% in the plan (85% before). 4,500
+random UPDATE ... FROM statements change the same rows as the pin; 61
+take another of several matching rows' values, as before.
+
+**Size.** tiny, full and max +0 B, xl +9,944 B.
+
+**Honest gaps** (plans and tied rows' order only).
+- A WITHOUT ROWID table's secondary index is not probed on the PRIMARY
+  KEY columns it ends with, nor a rowid range after an index's equalities.
+- Join orders of equal cost can differ.
+- The unmatched rows' path does not use transitive equalities.
+- A Bloom filter on some rowid lookups, and `AUTOMATIC PARTIAL` against
+  `AUTOMATIC` with fixed columns, can differ.
+- A CTE or view read twice, whose right side the WHERE makes an inner
+  join, stays materialized. So does a subquery beside a virtual table; a
+  virtual table beside a RIGHT / FULL join keeps FROM
+  order.
+- UPDATE ... FROM with a RIGHT / FULL join reads its tables whole and
+  shows no `MATERIALIZE` line.
+- Builds below `xl` read these joins' tables whole.
+- The frozen `vm` feature falls back when the right side has a path.
+
 ### Fix: automatic index names of WITHOUT ROWID tables (2026-12-22)
 
 **Built** (`without_rowid`: max, xl). The pin makes the index of a
@@ -788,19 +1239,15 @@ The workspace tests ran against the pin's own shell, built locally.
 **Honest gaps** (plans only; rows agree).
 - `x INTERSECT SELECT .. FROM (a UNION ALL b)` keeps the subquery.
 - A flattened body with its own ORDER BY over a UNION ALL stays as
-  written, and so do arms whose collations differ, and a UNION ALL on the
-  right of a LEFT JOIN that the WHERE makes an inner join.
+  written, and so does a UNION ALL on the right of a LEFT JOIN that the
+  WHERE makes an inner join.
 - A compound the pin turns into a subquery for an ORDER BY with COLLATE is
   not merged into a reader around it.
 - A DISTINCT or GROUP BY term equal to a constant that needs an affinity
   conversion is taken as fixed; the pin sorts by it.
 - `REUSE LIST SUBQUERY` is not shown for an IN subquery repeated across
   arms.
-- A pushed term whose constant is not a literal, or whose fixed column has
-  BLOB affinity, is not pushed.
 - Correlated subqueries of UPDATE and DELETE are planned as if run once.
-- The terms of an EXISTS that became a join are not pushed into a
-  UNION ALL subquery (rows can differ with mixed affinities: #111).
 - The frozen `vm` feature falls back for these plan shapes.
 
 ### SQLite's C interface (2026-12-22, issue #67, first part)
@@ -960,6 +1407,59 @@ kinds are matched). About 2.7% of xl's code, inside its 1.25 MiB budget.
   When a statement fails, a running aggregate is dropped, not finished.
 - The rest of #67 is separate (custom collations: the next unit up).
 
+### Parity: rows of compared subquery columns (2026-12-24, issues #108, #111, #112)
+
+**Built.** Three wrong answers left over from #89.
+
+- *Collation* (#108, `planner`). `Expr::Collate` and `RExpr::Collate`
+  carry a flag for an implicit collation (`record::Implicit`), the pin's
+  `TK_COLLATE` with `EP_Collate` cleared (`substExpr`). It is a column's
+  collation to a comparison: `has_explicit_coll` and `xplan::has_collate`
+  do not count it. `flatten::splice` wraps every expression that is no
+  column in the item's own collation, BINARY for none; the WHERE push-down,
+  which wrapped in an explicit COLLATE and so lost rows, wraps in an
+  implicit one. A body with a top-level COLLATE item merges, and so does a
+  UNION ALL whose arms' collations differ (each takes the first arm's).
+- *Constants* (#112, `sql`). `query::fix_constants` rewrites a SELECT
+  core's WHERE and inner ON terms, and an UPDATE ... FROM's, as the pin's
+  `propagateConstants` does, for computed subquery columns
+  (`Affinity::None`) only: a column of any other affinity compares the
+  same as its constant. The pin fixes columns only, after its flattener
+  ran, so a subquery it merges is left alone (`query::Merge` on
+  `SourceDesc`), also when a nested query reads it. The push-down fixes
+  BLOB and computed columns by the pin's operand rule
+  (`propagateConstantExprRewrite`), and constants that are no literals.
+- *EXISTS* (#111, `planner`). The pin makes an EXISTS over one table a join
+  before it pushes terms down, so the EXISTS's terms over one FROM
+  subquery go into its arms: `flatten::exists_bodies` gives them to
+  `push_down`.
+
+**Evidence.** `tests/sub_affinity_v17.rs` (`COLL_CASES`, `FIXED_CASES`,
+`PLANNER_CASES`, rows from the 3.54.1 library, checked against the shell
+too). Random queries against the 3.54.1 library, over NOCASE columns,
+COLLATE items, `column = constant` terms and EXISTS: 45,600 on the last
+two builds, 2 mismatches on the first of them, both fixed, none in the
+14,400 on the second. The plans of 12 queries over UNION ALL arms of different
+collations are the pin's.
+
+**Size.** tiny +0, full +1,296 B, max +1,240 B, xl +3,080 B.
+
+**Honest gaps.**
+- Without `planner` there is no flattener model: a subquery that is no
+  compound, aggregate or DISTINCT counts as merged, so one the pin keeps
+  for another reason (a LIMIT) still compares the column's own value. Nor
+  are an EXISTS's terms pushed down there (#111's rows stay).
+- A term `column = f(2)` over an application-defined `f` fixes nothing:
+  the constant is computed at prepare, where no such function may run.
+- The pin turns a RIGHT or FULL JOIN into an inner one where the WHERE
+  clause rejects its NULL rows; hipp does so for a LEFT JOIN only. The
+  plans differ, and with them the order of rows without an ORDER BY.
+- A chain of 1,000 views of `a + 1` takes 19 s to plan in a release
+  build (15 s before, 0.6 s in the pin): each merge adds the implicit
+  COLLATE node. Most of the time, before and after, goes to the column
+  names, which plan every view of the chain again; 120 views take 5%
+  longer.
+
 ### Parity: affinity of computed subquery columns (2026-12-22, issue #89)
 
 **Built** (ungated, ADR 0001). `record::Affinity::None` (`sql`) is the
@@ -981,13 +1481,9 @@ like, compared as an expression (`Op::each_affinity`: BLOB, the hidden
 with and without indexes). Random joins, LEFT JOINs, EXISTS and
 correlated subqueries over computed subqueries, views, CTEs, compounds
 and `json_each`, against the 3.54.1 library: 13,200 queries, 805
-mismatches on main, 7 here, all of them #108.
+mismatches on main, 7 here, all of them #108 (fixed above).
 
 **Size.** tiny +0, full +12 B, max +208 B, xl +64 B.
-
-**Honest gaps.**
-- A flattened subquery's computed column loses its implicit BINARY
-  collation against a NOCASE column on the right (#108, on main too).
 
 ### Parity: constant ON beside a RIGHT / FULL JOIN (2026-12-22)
 
@@ -1074,8 +1570,8 @@ join 735 / 700 / 31 ms. `FileStorage` now uses `pread` / `pwrite` on Unix.
 
 **Still open:**
 
-- An old snapshot that wants to write gets plain `SQLITE_BUSY`, not the
-  extended `SQLITE_BUSY_SNAPSHOT` (517).
+- A connection whose file has been locked since the open refuses
+  `PRAGMA page_size` as busy; the pin answers its default.
 - `PRAGMA journal_mode` reads the file. The pin may answer the mode it last
   saw.
 - An attached database's schema changed between `prepare` and the first
@@ -1087,6 +1583,30 @@ join 735 / 700 / 31 ms. `FileStorage` now uses `pread` / `pwrite` on Unix.
   macOS is compiled from the same calls and has not been run.
 - Shared-cache mode, `sqlite3_unlock_notify` and `sqlite3_snapshot_*` are
   not provided.
+
+### Parity: the order of `A UNION B UNION ALL C` in FROM (2026-12-22)
+
+**Built** (ungated, ADR 0001: silent wrong answers). A compound's rows
+follow its last operator, and two places asked about any operator:
+
+- `sub_spec` (what a FROM subquery delivers) took the merge key for the
+  order of the whole compound, so a reader's GROUP BY / ORDER BY skipped its
+  sort. The pin's `multiSelectOrderBy` adds the columns only when the last
+  operator is not UNION ALL.
+- The omitted FROM-subquery ORDER BY (`cte.rs`, `select_body`) dropped that
+  of every core. The cores a trailing UNION ALL adds run after the merge,
+  with no ORDER BY of their own, and keep it.
+
+**Evidence.** `compound_merge_v17::a_trailing_union_all_is_not_sorted`, also
+run against the live pin. Random readers over compounds ending in UNION ALL,
+against the 3.54.1 shell: 25,368 of 160,800 differed on main (9,823 in
+their row sets), 591 of 159,600 after (76).
+Size: full +40 B, max +8 B, xl -8 B, tiny unchanged.
+
+**Honest gaps.** Nearly all of the rest are joins with a compound, where the
+pin nests the loops the other way and equal keys come in another order (#60).
+Outside joins 23 of 109,400 differ: ties, and the direction of a GROUP BY's
+groups when the WHERE clause fixes a column of the subquery's own ORDER BY.
 
 ### Parity: TEMP triggers on main tables (2026-12-14, issue #57, first part)
 

@@ -16,9 +16,9 @@
 //! - A plain subquery the reader merges is unfolded where it is
 //!   written only if the reader could be unfolded itself: the pin
 //!   merges it first and meets the UNION ALL as the reader's own.
-//! - Each column's affinity must agree over the arms (17h), and in
-//!   hipp its collation (the pin keeps the leftmost arm's in the
-//!   substituted expressions, which hipp's cannot carry).
+//! - Each column's affinity must agree over the arms (17h). Its
+//!   collation is the leftmost arm's, which an arm with another takes
+//!   as an implicit one.
 //! - An ORDER BY of the reader must name result columns (18): the
 //!   rewritten compound fails to plan otherwise, and the statement is
 //!   planned as it was written.
@@ -28,6 +28,7 @@
 //!   (the pin codes them as a compound inside the member's place).
 
 use super::*;
+use crate::record::Coll;
 use crate::sql::{CompoundOp, CteUse, Expr, FromSource, JoinKind, Literal, RecMark, SelectItem};
 
 /// The FROM subquery `f` reads, unless it is a recursive CTE's body
@@ -178,9 +179,11 @@ fn may(c: &SelectStmt, i: usize, compound: bool, lim: bool, arena: &Arena) -> bo
     !c.distinct
         && !cte::core_is_agg(c, arena)
         && !cte::core_win(c)
-        && c.from
+        && !c
+            .from
             .iter()
-            .all(|f| !matches!(f.kind, JoinKind::Right | JoinKind::Full))
+            .skip(i)
+            .any(|f| matches!(f.kind, JoinKind::Right | JoinKind::Full))
         && c.from
             .as_slice()
             .get(i)
@@ -443,7 +446,7 @@ impl<S: Storage> Connection<S> {
             if sub_lim && (lim || compound) {
                 continue;
             }
-            let Some(names) = self.uniform(f, arena, enclosing) else {
+            let Some((names, colls)) = self.uniform(f, arena, enclosing) else {
                 continue;
             };
             let Some(body) = f.derived.take() else {
@@ -458,7 +461,13 @@ impl<S: Storage> Connection<S> {
             let nest = core::mem::take(&mut body.nest);
             body.with = None;
             arms.push(body);
-            for (_, t) in tails {
+            for ((_, mut t), own) in tails.into_iter().zip(colls.iter()) {
+                for (it, c) in t.items.as_mut_slice().iter_mut().zip(own.iter()) {
+                    if let (SelectItem::Expr(e, ..), Some(c)) = (it, c) {
+                        let x = core::mem::replace(e, Expr::Literal(Literal::Null));
+                        *e = Expr::Collate(Box::new(x), *c, crate::record::Implicit::YES);
+                    }
+                }
                 arms.push(t);
             }
             let u = f.cte.get_or_insert_with(|| {
@@ -540,7 +549,7 @@ impl<S: Storage> Connection<S> {
     ) -> OrderBy {
         for (e, _) in order.as_mut_slice() {
             let mut e = e;
-            while let Expr::Collate(x, _) = e {
+            while let Expr::Collate(x, ..) = e {
                 e = x;
             }
             if let Some(i) = self.order_col(e, head, tails, arena)
@@ -655,7 +664,7 @@ impl<S: Storage> Connection<S> {
                     });
                     continue;
                 }
-                SelectItem::Star => None,
+                SelectItem::Star(_) => None,
                 SelectItem::TableStar(t) => Some(handle_bytes(arena, *t)),
                 #[cfg(feature = "nested_from")]
                 SelectItem::Nested => return None,
@@ -731,13 +740,17 @@ impl<S: Storage> Connection<S> {
     }
 
     /// The column names of UNION ALL subquery `f`, when its arms' result
-    /// columns agree in affinity (17h) and collation.
+    /// columns agree in affinity (17h), and per arm after the first the
+    /// collation each column takes from the first arm's, where its own
+    /// is another (None for an arm written `*`: its columns would have
+    /// to be spelled out).
+    #[allow(clippy::type_complexity)]
     fn uniform(
         &self,
         f: &FromSource,
         arena: &Arena,
         enclosing: &[crate::query::ScopeGroup],
-    ) -> Option<AVec<crate::arena::ABytes>> {
+    ) -> Option<(AVec<crate::arena::ABytes>, AVec<AVec<Option<Coll>>>)> {
         let (desc, sp) = self.body_shape(f, arena, enclosing)?;
         let p = sp.derived.as_deref()?;
         let coll = |p: &crate::query::SubPlan, c: usize| {
@@ -746,18 +759,27 @@ impl<S: Storage> Connection<S> {
                 .get(c)
                 .map(|e| crate::query::expr_coll(e).unwrap_or_default())
         };
-        for (_, t) in p.compound.iter() {
+        let mut colls = AVec::new();
+        for ((_, t), (_, w)) in p.compound.iter().zip(f.derived.as_deref()?.compound.iter()) {
+            let mut own = AVec::new();
             for (c, a) in p.result_affs.iter().enumerate() {
-                if t.result_affs.as_slice().get(c) != Some(a) || coll(t, c) != coll(p, c) {
+                if t.result_affs.as_slice().get(c) != Some(a) {
                     return None;
                 }
+                own.push(coll(p, c).filter(|k| coll(t, c) != Some(*k)));
             }
+            if own.iter().any(Option::is_some)
+                && !w.items.iter().all(|it| matches!(it, SelectItem::Expr(..)))
+            {
+                return None;
+            }
+            colls.push(own);
         }
         let mut names = AVec::new();
         for (n, _) in desc.columns.iter() {
             names.push(arena.alloc_copy_handle(n.as_slice()).ok()?);
         }
-        Some(names)
+        Some((names, colls))
     }
 
     /// The plan of FROM subquery `f` as written, to look at: what the

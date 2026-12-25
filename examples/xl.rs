@@ -17,7 +17,8 @@
 //!   and which ALTER TABLE rewrites.
 //! - `json_constraints`: `FROM json_each WHERE json = ...`, the call's
 //!   arguments given by constraints on its hidden columns.
-//! - `nested_from`: parenthesised joins in a FROM clause.
+//! - `nested_from`: parenthesised joins in a FROM clause, and UPDATE ...
+//!   FROM whose values aggregate.
 //! - `pragma_tables`: the `pragma_*` functions as table sources, joined
 //!   to other tables.
 //! - `pragma_settings`: `trusted_schema`, `count_changes`,
@@ -29,6 +30,8 @@
 //!   aggregate and window ones, the REGEXP operator, collations.
 //! - `locking`: several connections on one database at once, held
 //!   apart by SQLite's own file locks.
+//! - `alter_constraints`: ALTER TABLE adding and dropping NOT NULL and
+//!   CHECK constraints.
 //!
 //! The planner changes how fast a query runs, never what it returns:
 //! a `max` build answers every query here identically, in FROM order.
@@ -61,6 +64,7 @@ fn main() {
             .expect("open");
         setup(&mut db).await;
         join_order(&mut db).await;
+        right_join(&mut db).await;
         automatic_index(&mut db).await;
         values_join(&mut db).await;
         subquery_join(&mut db).await;
@@ -72,6 +76,8 @@ fn main() {
         nested_joins(&mut db).await;
         fts5_delete(&mut db).await;
         fts4(&mut db).await;
+        fts5_options(&mut db).await;
+        vtab_databases(&mut db).await;
         temp_triggers(&mut db).await;
         json_constraints(&mut db).await;
         pragmas(&mut db).await;
@@ -79,6 +85,7 @@ fn main() {
         error_text(&mut db).await;
         functions(&mut db).await;
         several_connections().await;
+        alter_constraints(&mut db).await;
     });
     println!("\nxl: ok");
 }
@@ -145,6 +152,42 @@ async fn join_order(db: &mut Db) {
         db,
         "SELECT count(*) FROM product p JOIN orders o ON o.product = p.id WHERE p.price > 480",
         &["80"],
+    )
+    .await;
+}
+
+async fn right_join(db: &mut Db) {
+    section("RIGHT and FULL joins");
+    // The matched rows come through customer's rowid; the customers no
+    // order matched come last, through the WHERE clause's index.
+    plan(
+        db,
+        "SELECT c.name, o.id FROM orders o RIGHT JOIN customer c
+         ON o.customer = c.id AND o.qty > 4 WHERE c.country = 'no'",
+        &[
+            "SCAN o",
+            "SEARCH c USING INTEGER PRIMARY KEY (rowid=?)",
+            "RIGHT-JOIN customer",
+            "SEARCH c USING INDEX customer_country (country=?)",
+        ],
+    )
+    .await;
+    check(
+        db,
+        "SELECT count(*), count(o.id) FROM orders o RIGHT JOIN customer c
+         ON o.customer = c.id AND o.qty > 4 WHERE c.country = 'no'",
+        &["140|100"],
+    )
+    .await;
+    // The WHERE rejects the rows without an order: an inner join.
+    plan(
+        db,
+        "SELECT o.id, c.name FROM orders o RIGHT JOIN customer c
+         ON o.customer = c.id WHERE o.day = '2026-01-05'",
+        &[
+            "SEARCH o USING INDEX orders_day (day=?)",
+            "SEARCH c USING INTEGER PRIMARY KEY (rowid=?)",
+        ],
     )
     .await;
 }
@@ -578,6 +621,153 @@ async fn nested_joins(db: &mut Db) {
         &["399|rail|399|200|50|5|2026-01-08"],
     )
     .await;
+    // UPDATE ... FROM whose value aggregates the joined rows: one row,
+    // the maximum's.
+    exec_all(
+        db,
+        &["UPDATE shipment SET carrier = 'latest, ' || max(o.id) FROM orders o WHERE o.id = order_id"],
+    )
+    .await;
+    check(
+        db,
+        "SELECT * FROM shipment",
+        &["1|post", "199|post", "399|latest, 399"],
+    )
+    .await;
+}
+
+async fn alter_constraints(db: &mut Db) {
+    section("Adding and dropping constraints (feature `alter_constraints`)");
+    exec_all(
+        db,
+        &[
+            "CREATE TABLE stock (item TEXT, n INT)",
+            "INSERT INTO stock VALUES ('pen', 3), ('ink', 0)",
+            "ALTER TABLE stock ALTER COLUMN item SET NOT NULL",
+            "ALTER TABLE stock ADD CONSTRAINT has_n CHECK (n >= 0)",
+        ],
+    )
+    .await;
+    fails_as(
+        db,
+        "INSERT INTO stock VALUES ('map', -1)",
+        275,
+        "CHECK constraint failed: has_n",
+    )
+    .await;
+    // A row breaks the new constraint.
+    fails_as(
+        db,
+        "ALTER TABLE stock ADD CHECK (n > 0)",
+        19,
+        "constraint failed",
+    )
+    .await;
+    exec(db, "ALTER TABLE stock DROP CONSTRAINT has_n").await;
+    check(
+        db,
+        "SELECT sql FROM sqlite_schema WHERE name = 'stock'",
+        &["CREATE TABLE stock (item TEXT NOT NULL, n INT)"],
+    )
+    .await;
+}
+
+async fn fts5_options(db: &mut Db) {
+    section("FTS5 options (features `fts5_options`, `vtab_alter`)");
+    // Each value may carry the locale its tokenizer is to use.
+    exec_all(
+        db,
+        &[
+            "CREATE VIRTUAL TABLE pages USING fts5(title, locale=1)",
+            "INSERT INTO pages VALUES (fts5_locale('en_US', 'hello world')), ('bonjour')",
+        ],
+    )
+    .await;
+    check(
+        db,
+        "SELECT title, fts5_get_locale(pages, 0) FROM pages WHERE pages MATCH 'hello'",
+        &["hello world|en_US"],
+    )
+    .await;
+    // A contentless table that keeps its UNINDEXED columns.
+    exec_all(
+        db,
+        &[
+            "CREATE VIRTUAL TABLE feed USING fts5(body, url UNINDEXED, content='', contentless_unindexed=1)",
+            "INSERT INTO feed (rowid, body, url) VALUES (1, 'new release', 'https://example.org/1')",
+        ],
+    )
+    .await;
+    check(
+        db,
+        "SELECT url, body IS NULL FROM feed WHERE feed MATCH 'release'",
+        &["https://example.org/1|1"],
+    )
+    .await;
+    // A rename rewrites the views that name the table.
+    exec_all(
+        db,
+        &[
+            "CREATE VIEW titles AS SELECT title FROM pages",
+            "ALTER TABLE pages RENAME TO articles",
+        ],
+    )
+    .await;
+    check(
+        db,
+        "SELECT sql FROM sqlite_schema WHERE name = 'titles'",
+        &["CREATE VIEW titles AS SELECT title FROM \"articles\""],
+    )
+    .await;
+}
+
+async fn vtab_databases(db: &mut Db) {
+    section("Virtual tables in TEMP and attached databases (feature `vtab_db`)");
+    db.set_attach_hook(|_| Some(MemStorage::memory_db()));
+    exec_all(
+        db,
+        &[
+            "ATTACH DATABASE ':memory:' AS shelf",
+            "CREATE VIRTUAL TABLE shelf.memos USING fts5(body)",
+            "INSERT INTO shelf.memos VALUES ('buy milk'), ('call mum')",
+            "CREATE VIRTUAL TABLE temp.spots USING rtree(id, x0, x1)",
+            "INSERT INTO temp.spots VALUES (1, 0, 5), (2, 6, 9)",
+        ],
+    )
+    .await;
+    check(
+        db,
+        "SELECT body FROM shelf.memos WHERE memos MATCH 'milk'",
+        &["buy milk"],
+    )
+    .await;
+    check(
+        db,
+        "SELECT m.body FROM spots s JOIN shelf.memos m ON m.rowid = s.id WHERE s.x1 >= 6",
+        &["call mum"],
+    )
+    .await;
+    // fts5vocab in TEMP reads another database's table.
+    exec(
+        db,
+        "CREATE VIRTUAL TABLE temp.words USING fts5vocab(shelf, memos, row)",
+    )
+    .await;
+    check(
+        db,
+        "SELECT term, doc FROM words WHERE term < 'd'",
+        &["buy|1", "call|1"],
+    )
+    .await;
+    exec_all(
+        db,
+        &[
+            "DROP TABLE temp.words",
+            "DROP TABLE temp.spots",
+            "DETACH shelf",
+        ],
+    )
+    .await;
 }
 
 async fn temp_triggers(db: &mut Db) {
@@ -884,6 +1074,10 @@ async fn functions(db: &mut Db) {
         &["v10", "v100"],
     )
     .await;
+    // Without it the table can still be read, but not compared by it.
+    db.remove_collation("by_number").expect("remove by_number");
+    check(db, "SELECT tag FROM release", &["v10", "v9", "v100"]).await;
+    fails(db, "SELECT tag FROM release ORDER BY tag").await;
 }
 
 async fn pragmas(db: &mut Db) {

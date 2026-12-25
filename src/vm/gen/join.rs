@@ -115,7 +115,7 @@ pub(super) fn evaluable_w(e: &RExpr, width: usize, nsrc: usize, agg: bool, win: 
     | RExpr::Not(a)
     | RExpr::IsNull(a, _)
     | RExpr::Cast(a, _)
-    | RExpr::Collate(a, _) = e
+    | RExpr::Collate(a, ..) = e
     {
         e = a;
     }
@@ -144,7 +144,7 @@ pub(super) fn evaluable_w(e: &RExpr, width: usize, nsrc: usize, agg: bool, win: 
         | RExpr::Not(a)
         | RExpr::IsNull(a, _)
         | RExpr::Cast(a, _)
-        | RExpr::Collate(a, _) => f(a),
+        | RExpr::Collate(a, ..) => f(a),
         RExpr::InList(x, l, ..) => f(x) && l.iter().all(f),
         RExpr::Between(x, a, b, _) => f(x) && f(a) && f(b),
         RExpr::Case {
@@ -721,6 +721,12 @@ fn kind_of<'p>(
     gx: Gx<'_>,
 ) -> Option<Kind<'p>> {
     let _ = (d, width, nsrc, b, gx);
+    // (A RIGHT / FULL JOIN's right side with an access path, in the join
+    // or in its no-match loop, is today's executor's.)
+    #[cfg(feature = "planner")]
+    if sp.kind.pads_left() && (sp.access.is_some() || sp.unmatched.is_some()) {
+        return None;
+    }
     #[cfg(feature = "sql")]
     if let Some(k) = host_kind(sp, d, gx, width, nsrc) {
         // (A folded aggregate's placeholder the driver's readers would

@@ -263,6 +263,21 @@ impl Prag {
         )
     }
 
+    /// The pin prepares it without reading the schema (v0.17,
+    /// `locking`).
+    #[cfg(feature = "locking")]
+    pub(super) fn needs_no_schema(self) -> bool {
+        (self.connection_wide() && self != Prag::Encoding)
+            || matches!(
+                self,
+                Prag::DatabaseList
+                    | Prag::JournalSizeLimit
+                    | Prag::LockingMode
+                    | Prag::MmapSize
+                    | Prag::SecureDelete
+            )
+    }
+
     /// A setting of the connection, not of one database: a
     /// `temp.` (or `main.`) qualifier is ignored, as on the pin.
     pub(super) fn connection_wide(self) -> bool {
@@ -1170,12 +1185,18 @@ impl<S: Storage> Connection<S> {
                 .find_readable(&self.catalog_arena, a.as_slice())
                 .is_none()
         {
-            return Err(crate::error::says!(
-                arena,
-                UnknownTable,
-                "no such table: {}",
-                crate::error::Qn(schema.map(|h| handle_bytes(arena, h)), a.as_slice())
-            ));
+            #[cfg(feature = "vtab")]
+            let vtab = self.catalog.find_vtab(&self.catalog_arena, a.as_slice());
+            #[cfg(not(feature = "vtab"))]
+            let vtab: Option<()> = None;
+            if vtab.is_none() {
+                return Err(crate::error::says!(
+                    arena,
+                    UnknownTable,
+                    "no such table: {}",
+                    crate::error::Qn(schema.map(|h| handle_bytes(arena, h)), a.as_slice())
+                ));
+            }
         }
         // `foreign_key_check(t)` must name a table (the pin's "no such
         // table").
@@ -1192,6 +1213,17 @@ impl<S: Storage> Connection<S> {
                 "no such table: {}",
                 crate::error::Qn(schema.map(|h| handle_bytes(arena, h)), a.as_slice())
             ));
+        }
+        // A view's columns are named here on the pin, so what is wrong with
+        // the view is `prepare`'s error.
+        if let (Some(p @ (Prag::TableInfo | Prag::TableXinfo)), Some(a)) = (prag, &arg)
+            && !own
+            && self
+                .catalog
+                .find_view(&self.catalog_arena, a.as_slice())
+                .is_some()
+        {
+            self.table_info_rows(arena, a.as_slice(), p == Prag::TableXinfo)?;
         }
         Ok(Plan::Pragma(alloc::rc::Rc::new(PragmaPlan {
             prag,
@@ -1823,7 +1855,7 @@ impl<S: Storage> Connection<S> {
     /// rowid's `INTEGER`.
     fn ztype(&self, plan: &crate::query::SubPlan, e: &RExpr) -> Option<AVec<u8>> {
         match e {
-            RExpr::Collate(x, _) => self.ztype(plan, x),
+            RExpr::Collate(x, ..) => self.ztype(plan, x),
             RExpr::Rowid(_) => Some(copy_vec(b"INTEGER")),
             RExpr::Column(slot, ..) => {
                 let mut base = 0usize;
@@ -1956,7 +1988,7 @@ impl<S: Storage> Connection<S> {
         let Some(ix) = ix else {
             return Ok(rows);
         };
-        if ix.opaque {
+        if ix.opaque && !ix.coll_missing() {
             // An expression / partial index hipp cannot describe.
             return Err(Error::Unsupported);
         }
@@ -2486,7 +2518,7 @@ fn sql_has_where<E>(sql: &[u8]) -> bool {
 /// derived source's comparison affinity says BLOB.
 fn item_aff(plan: &crate::query::SubPlan, e: &RExpr) -> Option<Affinity> {
     match e {
-        RExpr::Collate(x, _) => item_aff(plan, x),
+        RExpr::Collate(x, ..) => item_aff(plan, x),
         RExpr::Column(slot, ..) => {
             let mut base = 0usize;
             for sp in plan.sources.iter() {
@@ -3253,10 +3285,9 @@ impl<S: Storage> Statement<'_, S> {
         };
         // The tables (with their indexes) in hash order.
         let mut tables: AVec<CheckedTable> = AVec::new();
-        // The fts3 / fts4 tables, each with the count of tables before
-        // it (its module's xIntegrity; leaf `fts4`).
-        #[cfg(feature = "fts4")]
-        let mut fts3: AVec<(usize, AVec<u8>)> = AVec::new();
+        // The virtual tables whose module has an xIntegrity.
+        #[cfg(any(feature = "rtree", feature = "fts5"))]
+        let mut vtabs: AVec<AVec<u8>> = AVec::new();
         {
             let ca = &self.conn.catalog_arena;
             for o in self.conn.hash_order().iter() {
@@ -3264,14 +3295,16 @@ impl<S: Storage> Statement<'_, S> {
                     Obj::Table(t) => (handle_bytes(ca, t.name), t.root),
                     Obj::Schema => (b"sqlite_master", 1),
                     Obj::View(_) => continue,
-                    #[cfg(feature = "fts4")]
+                    #[cfg(any(feature = "rtree", feature = "fts5"))]
                     Obj::Vtab(v)
-                        if v.tab.as_ref().is_ok_and(|t| t.fts3.is_some())
+                        if v.tab
+                            .as_ref()
+                            .is_ok_and(|t| crate::vtab::Vtab::writable(&t.module))
                             && only
                                 .as_ref()
                                 .is_none_or(|o| eq_ci(o.as_slice(), handle_bytes(ca, v.name))) =>
                     {
-                        fts3.push((tables.len(), copy_vec(handle_bytes(ca, v.name))));
+                        vtabs.push(copy_vec(handle_bytes(ca, v.name)));
                         continue;
                     }
                     #[cfg(feature = "vtab")]
@@ -3296,8 +3329,8 @@ impl<S: Storage> Statement<'_, S> {
                     // partial index, so it refuses before reporting
                     // anything (v0.16 fix: it printed a false
                     // "wrong # of entries" or "ok", then failed).
-                    if ix.opaque && !quick {
-                        return Err(Error::Unsupported);
+                    if ix.opaque && (!quick || ix.coll_missing()) {
+                        return Err(ix.unusable());
                     }
                     let partial = ix
                         .sql
@@ -3367,16 +3400,7 @@ impl<S: Storage> Statement<'_, S> {
             }
         }
         // 3. Row checks.
-        #[cfg(feature = "fts4")]
-        let mut at = 0;
-        // (`enumerate` would grow the builds without `fts4`.)
-        #[cfg_attr(feature = "fts4", allow(clippy::explicit_counter_loop))]
         for (tname, root, _) in tables.iter() {
-            #[cfg(feature = "fts4")]
-            {
-                self.ft3_checks(&fts3, at, &mut out).await?;
-                at += 1;
-            }
             if out.stop || *root == 1 {
                 continue;
             }
@@ -3385,29 +3409,64 @@ impl<S: Storage> Statement<'_, S> {
                 break;
             }
         }
-        #[cfg(feature = "fts4")]
+        // 4. The virtual tables' own checks.
+        #[cfg(any(feature = "rtree", feature = "fts5"))]
         if self.deferred.is_none() {
-            self.ft3_checks(&fts3, tables.len(), &mut out).await?;
+            for n in vtabs.iter() {
+                if out.stop {
+                    break;
+                }
+                match self.vtab_check(n.as_slice()).await {
+                    Ok(Some(m)) => {
+                        out.emit(m);
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        self.deferred = Some(e);
+                        break;
+                    }
+                }
+            }
         }
         Ok(out.finish(self.deferred.is_some()))
     }
 
-    /// The findings of the fts3 / fts4 tables of `v` at place `at`.
-    #[cfg(feature = "fts4")]
-    async fn ft3_checks(
-        &mut self,
-        v: &AVec<(usize, AVec<u8>)>,
-        at: usize,
-        out: &mut Out,
-    ) -> Result<(), S::Error> {
-        for (_, n) in v.iter().filter(|x| x.0 == at) {
-            if !out.stop
-                && let Some(m) = self.ft3_check(n.as_slice()).await?
-            {
-                out.emit(m);
-            }
+    /// Virtual table `name`'s xIntegrity: what it finds wrong.
+    #[cfg(any(feature = "rtree", feature = "fts5"))]
+    async fn vtab_check(&mut self, name: &[u8]) -> Result<Option<AVec<u8>>, S::Error> {
+        let Some(vt) = self.conn.vtab_named(name) else {
+            return Ok(None);
+        };
+        let tab = vt?.0;
+        #[cfg(feature = "fts4")]
+        if tab.fts3.is_some() {
+            return self.ft3_check(name).await;
         }
-        Ok(())
+        #[cfg(feature = "attach")]
+        let mut full = copy_vec(self.conn.schema_label());
+        #[cfg(not(feature = "attach"))]
+        let mut full = copy_vec(b"main");
+        full.push(b'.');
+        full.extend_from_slice(name);
+        #[cfg(feature = "fts5")]
+        if let Some(cfg) = tab.fts.as_deref() {
+            return Ok(if Box::pin(self.fts5_intact(name, cfg)).await? {
+                None
+            } else {
+                let mut m = copy_vec(b"malformed inverted index for FTS5 table ");
+                m.extend_from_slice(full.as_slice());
+                Some(m)
+            });
+        }
+        #[cfg(feature = "rtree")]
+        if let Some(r) = Box::pin(self.rtree_report(name, &tab)).await? {
+            let mut m = copy_vec(b"In RTree ");
+            m.extend_from_slice(full.as_slice());
+            m.extend_from_slice(b":\n");
+            m.extend_from_slice(r.as_slice());
+            return Ok(Some(m));
+        }
+        Ok(None)
     }
 
     /// Check one table's rows: NOT NULL, STRICT types, CHECK
@@ -3535,8 +3594,12 @@ impl<S: Storage> Statement<'_, S> {
         let indexes = if quick {
             AVec::new()
         } else {
-            self.conn
-                .write_index_plans(&scratch().with_functions(&self.conn.env.notes), tname)?
+            self.conn.write_index_plans(
+                &scratch().with_functions(&self.conn.env.notes),
+                tname,
+                #[cfg(feature = "functions")]
+                None,
+            )?
         };
         #[cfg(feature = "indexes")]
         let inames: AVec<AVec<u8>> = {

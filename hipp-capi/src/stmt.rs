@@ -15,7 +15,8 @@ use hipp::storage::block_on;
 use hipp::{OwnedValue, Step, Value};
 
 use crate::abi::*;
-use crate::db::{Db, Fail, Trace, reap, sqlite3, with};
+use crate::collation;
+use crate::db::{Db, Fail, Trace, reap, sqlite3, sqlite3_extended_errcode, with};
 use crate::printf::{bounded, log};
 use crate::text::{Kind, first_statement, token, top_words};
 use crate::value::*;
@@ -443,7 +444,41 @@ unsafe fn prepare_utf8(
             }
             d.done(r.map(|p| out.write(p)))
         };
-        guard(SQLITE_ERROR, || with(db, run))
+        guard(SQLITE_ERROR, || {
+            asking(db, || sql_text(sql, n).to_vec(), || with(db, run))
+        })
+    }
+}
+
+/// Prepares with `run`, and lets the application define the collations
+/// that turn out to be missing.
+///
+/// # Safety
+///
+/// `db` is null or a live connection.
+unsafe fn asking(
+    db: *mut sqlite3,
+    text: impl FnOnce() -> Vec<u8>,
+    run: impl Fn() -> c_int,
+) -> c_int {
+    // SAFETY: the caller's promise.
+    unsafe {
+        if !collation::asks(db) {
+            return run();
+        }
+        let text = text();
+        let all =
+            first_statement(&text).is_none_or(|(start, end)| collation::ask(db, &text[start..end]));
+        let rc = run();
+        // (A table the statement uses may name another.)
+        if all
+            && rc & 0xff == SQLITE_ERROR
+            && sqlite3_extended_errcode(db) == SQLITE_ERROR_MISSING_COLLSEQ
+            && collation::ask_for_schema(db)
+        {
+            return run();
+        }
+        rc
     }
 }
 
@@ -466,22 +501,31 @@ unsafe fn prepare_utf16(
             return SQLITE_MISUSE;
         }
         let run = |d: &mut Db| {
-            let z = sql.cast::<u8>();
-            let mut len = 0;
-            while (n < 0 || len < n as usize)
-                && (z.add(len).read() != 0 || z.add(len + 1).read() != 0)
-            {
-                len += 2;
-            }
-            let text = from_utf16(core::slice::from_raw_parts(z, len), NATIVE, false);
+            let text = wide_text(sql, n);
             let (r, end) = prepare(d, db, &text, legacy, flags);
             if !tail.is_null() {
                 let used = to_utf16(&text[..end], NATIVE).len();
-                tail.write(z.add(used.min(len)).cast());
+                tail.write(sql.byte_add(used));
             }
             d.done(r.map(|p| out.write(p)))
         };
-        guard(SQLITE_ERROR, || with(db, run))
+        guard(SQLITE_ERROR, || {
+            asking(db, || wide_text(sql, n), || with(db, run))
+        })
+    }
+}
+
+/// The UTF-16 text of `n` bytes at `sql`, or up to its NUL, in UTF-8.
+unsafe fn wide_text(sql: *const c_void, n: c_int) -> Vec<u8> {
+    // SAFETY: the callers' promise.
+    unsafe {
+        let z = sql.cast::<u8>();
+        let mut len = 0;
+        while (n < 0 || len < n as usize) && (z.add(len).read() != 0 || z.add(len + 1).read() != 0)
+        {
+            len += 2;
+        }
+        from_utf16(core::slice::from_raw_parts(z, len), NATIVE, false)
     }
 }
 

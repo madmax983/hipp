@@ -2,8 +2,8 @@
 //! planning itself is `crate::xjoin`).
 //!
 //! A SELECT core whose FROM clause holds two or more plain tables
-//! (rowid or WITHOUT ROWID, of the main database; no RIGHT / FULL
-//! join, no window or merge key to deliver) is planned as one join:
+//! (rowid or WITHOUT ROWID, of the main database; no window or merge
+//! key to deliver) is planned as one join:
 //! `plan_join` builds each source's model and terms, asks
 //! `xjoin::plan` for the loops in the pin's order, and then lays the
 //! core out in that order — the sources permuted, every expression
@@ -14,7 +14,9 @@
 //! latest of them, else with the WHERE clause); a LEFT JOIN keeps its
 //! ON clause, and a LEFT JOIN the WHERE clause makes inner (the
 //! pin's `sqlite3ExprImpliesNonNullRow` simplification) becomes an
-//! inner join. Each source then gets its loop's access path: an
+//! inner join. Beside a RIGHT / FULL JOIN a table takes only its own ON
+//! terms, and the rows of its right side that matched nothing are read
+//! through a path of their own (`lone_access`). Each source then gets its loop's access path: an
 //! index or rowid loop as `xplan` lowers it, or an automatic index
 //! (`xplan::AutoIdx`), which the executors build once per statement
 //! by sorting the table's rows on the index key (`auto_rows`) and
@@ -370,8 +372,13 @@ fn const_lit(e: &RExpr) -> Option<OwnedValue> {
 /// planner reads the copies: the executors evaluate the clauses as
 /// written. A LEFT JOIN's ON terms (`excl`) neither fix nor are
 /// rewritten; a term under a COLLATE / likely() wrapper (`nofix`)
-/// fixes nothing.
-fn propagate(conj: &[&RExpr], excl: &[bool], nofix: &[bool], srcs: &[Src]) -> AVec<RExpr> {
+/// fixes nothing. The fixed columns' nodes come second.
+fn propagate(
+    conj: &[&RExpr],
+    excl: &[bool],
+    nofix: &[bool],
+    srcs: &[Src],
+) -> (AVec<RExpr>, AVec<usize>) {
     let mut fixed: AVec<Fixed> = AVec::new();
     // (Only a WHERE clause of two or more AND terms, ON clauses
     // included: `p->pWhere->op==TK_AND`.)
@@ -423,7 +430,36 @@ fn propagate(conj: &[&RExpr], excl: &[bool], nofix: &[bool], srcs: &[Src]) -> AV
         }
         out.push(e);
     }
-    out
+    (out, fixed.iter().map(|f| f.slot).collect())
+}
+
+/// Term `was`, whose left operand constant propagation made a constant
+/// in `now`, with that operand a column again: the pin marks the column
+/// (`EP_FixedCol`), so it no longer counts as a table the term reads,
+/// but the term still probes an index on it (v0.17 fix).
+fn left_kept(was: &RExpr, now: &RExpr) -> Option<RExpr> {
+    fn bare(e: &RExpr) -> &RExpr {
+        match e {
+            RExpr::Collate(x, ..) => bare(x),
+            _ => e,
+        }
+    }
+    let kept = |a: &RExpr, b: &RExpr| {
+        matches!(bare(a), RExpr::Column(..) | RExpr::Rowid(_))
+            && matches!(bare(b), RExpr::AffLiteral(..))
+    };
+    let mut e = now.clone();
+    match (was, &mut e) {
+        (RExpr::Binary(_, a, _), RExpr::Binary(_, b, _))
+        | (RExpr::InList(a, ..), RExpr::InList(b, ..))
+        | (RExpr::IsNull(a, _), RExpr::IsNull(b, _))
+            if kept(a, b) =>
+        {
+            **b = (**a).clone();
+            Some(e)
+        }
+        _ => None,
+    }
 }
 
 /// `propagateConstantExprRewriteOne`: `e` becomes its constant when it
@@ -495,7 +531,7 @@ fn rewrite(
         | RExpr::Not(a)
         | RExpr::IsNull(a, _)
         | RExpr::Cast(a, _)
-        | RExpr::Collate(a, _) => kids.push(a),
+        | RExpr::Collate(a, ..) => kids.push(a),
         RExpr::InList(x, l, ..) => {
             kids.push(x);
             for i in l.as_mut_slice() {
@@ -583,29 +619,37 @@ fn node_out(e: &RExpr, srcs: &[Src], outer: (usize, usize)) -> Option<usize> {
 }
 
 /// The `x = y` terms between two columns that make them equivalent
-/// (`termIsEquivalence`): `=` or `IS`, no LEFT JOIN ON term, no
-/// explicit COLLATE, the same affinity (or both numeric) and
-/// collation. Each as `(node x, node y, x's expression, y's)`; one of
+/// (`termIsEquivalence`): `=` or `IS`, no outer join's ON term, no
+/// `IS` beside a RIGHT JOIN, no explicit COLLATE, the same affinity (or
+/// both numeric) and collation, and no `y` that constant propagation
+/// fixed (`fixed`). Each as `(node x, node y, x's expression, y's)`; one of
 /// the two may be an enclosing query's column.
 fn equivalences(
     conj: &[&RExpr],
-    on_of: &[Option<usize>],
+    outer_on: &[bool],
+    right_join: bool,
     srcs: &[Src],
     outer: (usize, usize),
+    fixed: &[usize],
 ) -> AVec<(usize, usize, RExpr, RExpr)> {
     use crate::record::Affinity;
     let mut out = AVec::new();
     for (ci, c) in conj.iter().enumerate() {
-        if on_of.get(ci).copied().flatten().is_some() {
+        if outer_on.get(ci).copied().unwrap_or(false) {
             continue;
         }
-        let RExpr::Binary(crate::sql::BinOp::Eq | crate::sql::BinOp::Is, l, r) = c else {
+        let RExpr::Binary(op @ (crate::sql::BinOp::Eq | crate::sql::BinOp::Is), l, r) = c else {
             continue;
         };
+        if right_join && *op == crate::sql::BinOp::Is {
+            continue;
+        }
         let (Some(a), Some(b)) = (node_out(l, srcs, outer), node_out(r, srcs, outer)) else {
             continue;
         };
-        if a == b || (node(l, srcs).is_none() && node(r, srcs).is_none()) {
+        // (A right operand constant propagation fixed makes no commuted
+        // copy, so ties nothing: `EP_FixedCol`.)
+        if a == b || fixed.contains(&b) || (node(l, srcs).is_none() && node(r, srcs).is_none()) {
             continue;
         }
         // (A FROM subquery's column without affinity is the pin's
@@ -630,8 +674,8 @@ fn equivalences(
 }
 
 /// Node `x`'s equivalence chain (the pin keeps at most 11), `x`
-/// first.
-fn chain(eq: &[(usize, usize, RExpr, RExpr)], x: usize) -> AVec<usize> {
+/// first. It leads to no node of `fixed`.
+fn chain(eq: &[(usize, usize, RExpr, RExpr)], x: usize, fixed: &[usize]) -> AVec<usize> {
     let mut out: AVec<usize> = AVec::new();
     out.push(x);
     let mut k = 0usize;
@@ -645,7 +689,7 @@ fn chain(eq: &[(usize, usize, RExpr, RExpr)], x: usize) -> AVec<usize> {
             } else {
                 continue;
             };
-            if !out.iter().any(|o| *o == other) && out.len() < 11 {
+            if !fixed.contains(&other) && !out.iter().any(|o| *o == other) && out.len() < 11 {
                 out.push(other);
             }
         }
@@ -667,34 +711,49 @@ fn equiv_key(eq: &[(usize, usize, RExpr, RExpr)], x: usize) -> Option<RExpr> {
     None
 }
 
-/// A LEFT JOIN the WHERE clause rejects the NULL row of is an inner
-/// join (the pin's simplification, in FROM order, over the WHERE
-/// clause with every ON clause appended,
-/// `sqlite3ExprImpliesNonNullRow`): the ON clause of a LEFT JOIN not
-/// (yet) simplified proves nothing. Sources `sources` sit at
-/// `offsets`, the first one's rowid source is `first_src`.
+/// The pin's outer join strength reduction, in FROM order: a source
+/// whose NULL row the WHERE clause (every ON clause appended) rejects
+/// (`sqlite3ExprImpliesNonNullRow`) makes its LEFT JOIN an inner join
+/// (a FULL JOIN a RIGHT one), and each RIGHT JOIN after it an inner
+/// join (a FULL JOIN a LEFT one). The ON clause of an outer join not
+/// (yet) simplified proves nothing, nor does an inner join's for a
+/// source left of a RIGHT JOIN. Sources `sources` sit at `offsets`, the
+/// first one's rowid source is `first_src`.
 pub(super) fn simplify_left(
     sources: &mut [SourcePlan],
     offsets: &[usize],
     first_src: usize,
     filter: Option<&RExpr>,
 ) {
-    let n = sources.len();
-    // (A RIGHT / FULL join's sources stay as written: the pin's
-    // `JT_LTORJ` exclusion, and their ON clauses join no row away.)
-    if sources.iter().any(|s| s.kind.pads_left()) {
+    for i in 0..sources.len() {
+        simplify_at(sources, offsets, first_src, filter, i, false);
+    }
+}
+
+/// `simplify_left`'s step for source `i`. `front`: the WHERE clause of
+/// a subquery merged before it stands before the other terms (it proves
+/// nothing, but a last `x IS NOT NULL` after other terms proves nothing
+/// either).
+pub(super) fn simplify_at(
+    sources: &mut [SourcePlan],
+    offsets: &[usize],
+    first_src: usize,
+    filter: Option<&RExpr>,
+    i: usize,
+    front: bool,
+) {
+    use crate::sql::JoinKind;
+    let Some(&base) = offsets.get(i) else {
+        return;
+    };
+    let left_of_right = ltorj(sources, i);
+    let Some(sp) = sources.get(i) else {
+        return;
+    };
+    if !sp.kind.pads_right() && !left_of_right {
         return;
     }
-    for i in 1..n {
-        let Some(&base) = offsets.get(i) else {
-            break;
-        };
-        let Some(sp) = sources.get(i) else {
-            break;
-        };
-        if sp.kind != crate::sql::JoinKind::Left {
-            continue;
-        }
+    {
         let s = Src {
             base,
             ncols: sp.ncols,
@@ -704,10 +763,7 @@ pub(super) fn simplify_left(
         let mut tree: Option<RExpr> = filter.cloned();
         for x in sources.iter() {
             let Some(on) = &x.on else { continue };
-            let chunk = if matches!(
-                x.kind,
-                crate::sql::JoinKind::Inner | crate::sql::JoinKind::Cross
-            ) {
+            let chunk = if matches!(x.kind, JoinKind::Inner | JoinKind::Cross) && !left_of_right {
                 on.clone()
             } else {
                 RExpr::Literal(OwnedValue::Null)
@@ -717,12 +773,150 @@ pub(super) fn simplify_left(
                 Some(t) => and_expr(Some(t), chunk),
             });
         }
-        if tree.as_ref().is_some_and(|t| s.null_rejects(t))
-            && let Some(sp) = sources.get_mut(i)
-        {
-            sp.kind = crate::sql::JoinKind::Inner;
+        if front {
+            tree = tree.map(|t| and_expr(Some(RExpr::Literal(OwnedValue::Null)), t));
+        }
+        if !tree.as_ref().is_some_and(|t| s.null_rejects(t)) {
+            return;
+        }
+        for (j, sp) in sources.iter_mut().enumerate().skip(i) {
+            sp.kind = match sp.kind {
+                JoinKind::Left if j == i => JoinKind::Inner,
+                JoinKind::Full if j == i => JoinKind::Right,
+                JoinKind::Right if j > i => JoinKind::Inner,
+                JoinKind::Full if j > i => JoinKind::Left,
+                k => k,
+            };
         }
     }
+}
+
+/// The access path of a RIGHT JOIN's no-match loop over its right side
+/// `js` (the pin's `sqlite3WhereRightJoinLoop`): a loop over that table
+/// alone, every other source's value given, under the WHERE clause's
+/// terms `conj` (of truth probabilities `truth`). It takes no automatic
+/// index and delivers no order, and an expression index is never
+/// covering (the pin's loop has no SELECT to check). `None`: a scan.
+fn lone_access(
+    (width, models): (i32, AVec<crate::xplan::IdxModel>),
+    js: &JSrc<'_>,
+    ncols_out: usize,
+    conj: &[&RExpr],
+    truth: &[i32],
+) -> Option<crate::xplan::IdxAccess> {
+    let me = RefRange {
+        w: (js.s.base, js.s.base + js.s.ncols),
+        s: (js.s.src, js.s.src + 1),
+    };
+    let avail = |e: &RExpr| -> Option<bool> {
+        let given = !expr_refs_range(e, &me)
+            && !crate::query::any_scalar(e, &crate::query::ScalarFn::nondeterministic);
+        given.then_some(false)
+    };
+    let key = |e: &RExpr| crate::xmulti::expr_indexed(models.as_slice(), e);
+    let srcs = [js.s];
+    // (No IN term for an OR the pin does not rewrite.)
+    let ts: AVec<Term> = crate::xplan::terms(conj, truth, &js.s, &avail)
+        .iter()
+        .filter(|t| {
+            !crate::xmulti::or_in_term(t, conj)
+                || conj
+                    .get(t.parent)
+                    .is_some_and(|c| crate::xmulti::in_kept(t, c, &srcs, &|_, e| key(e)))
+        })
+        .cloned()
+        .collect();
+    let mut needed: AVec<bool> = AVec::new();
+    for u in js.used.iter() {
+        needed.push(*u);
+    }
+    let q = crate::xplan::Query {
+        conj,
+        truth,
+        order: &[],
+        group: false,
+        group_by: false,
+        obgrp: false,
+        ncols_out,
+        needed: Some(needed.as_slice()),
+        // (A WITHOUT ROWID table's index is covering only for its scan's
+        // cost: the pin's loop has no SELECT to check.)
+        cover_scan: !js.tab.wr,
+        limit: None,
+        distinct: false,
+        #[cfg(feature = "explain")]
+        dset: &[],
+        jm: None,
+        start: 0,
+    };
+    let tab = Table {
+        width,
+        indexes: models.as_slice(),
+        ..js.tab
+    };
+    let mut a = match crate::xplan::short_cut(&js.s, &tab, ts.as_slice()) {
+        Some((ix, picked)) => {
+            let one = Table {
+                indexes: ix
+                    .and_then(|i| models.as_slice().get(i..=i))
+                    .unwrap_or_default(),
+                ..tab
+            };
+            crate::xplan::choose(&q, &js.s, &one, picked.as_slice())
+        }
+        None => {
+            let ors = crate::xmulti::or_infos(
+                conj,
+                truth,
+                &js.s,
+                &|_| true,
+                &avail,
+                &|_| 0,
+                &|_| 0,
+                &key,
+            );
+            crate::xmulti::choose(
+                &q,
+                &js.s,
+                &tab,
+                ts.as_slice(),
+                ors.as_slice(),
+                false,
+                &avail,
+            )
+        }
+    }?;
+    if a.root != 0
+        && let Some(m) = models.iter().find(|m| m.root == a.root && !m.covers_all)
+    {
+        #[cfg(feature = "explain")]
+        {
+            a.eqp.1 = !js.tab.wr && m.covers(needed.as_slice());
+        }
+        if !js.tab.wr && m.covers_plain(needed.as_slice()) {
+            a.cover = Some(cover_map(m));
+        }
+    }
+    Some(a)
+}
+
+/// Where a covering index's entries hold the table's columns
+/// (`IdxAccess::cover`).
+fn cover_map(m: &crate::xplan::IdxModel) -> AVec<Option<usize>> {
+    let mut map: AVec<Option<usize>> = AVec::new();
+    for k in m.keys.iter() {
+        map.push(match k {
+            crate::xplan::IdxKey::Col(c) => Some(*c),
+            _ => None,
+        });
+    }
+    map
+}
+
+/// Whether source `i` is left of a RIGHT / FULL JOIN (the pin's
+/// `JT_LTORJ`).
+pub(super) fn ltorj(sources: &[SourcePlan], i: usize) -> bool {
+    sources.iter().skip(i + 1).any(|s| s.kind.pads_left())
 }
 
 /// The sources `e` reads, as a mask over the core's sources.
@@ -800,9 +994,9 @@ fn term_mask(t: &Term, bands: &[RefRange]) -> u64 {
 
 /// Whether FROM source `sp` is one the join planner orders: a table
 /// of the main database, a virtual table, or a JSON table-valued
-/// function (v0.17); no RIGHT / FULL join.
+/// function (v0.17).
 pub(super) fn join_source_ok(sp: &SourcePlan) -> bool {
-    if sp.kind.pads_left() || sp.rec != 0 {
+    if sp.rec != 0 {
         return false;
     }
     // (A table of another database read in place, v0.17 `attach`:
@@ -994,7 +1188,11 @@ fn virtual_source(sp: &SourcePlan) -> bool {
 /// Whether the join planner takes core `sources` (two or more, each
 /// `join_source_ok`).
 pub(super) fn join_eligible(sources: &[SourcePlan]) -> bool {
-    (2..=64).contains(&sources.len()) && sources.iter().all(join_source_ok)
+    (2..=64).contains(&sources.len())
+        && sources.iter().all(join_source_ok)
+        // (A virtual table beside a RIGHT / FULL JOIN is read in FROM
+        // order, by the plan its module gave it.)
+        && !(sources.iter().any(|s| s.kind.pads_left()) && sources.iter().any(virtual_source))
 }
 
 impl<S: Storage> Connection<S> {
@@ -1371,8 +1569,8 @@ impl<S: Storage> Connection<S> {
         // The sources whose columns may be NULL whatever their table
         // says (`EP_CanBeNull`: a LEFT JOIN's right side, as written).
         let mut can_null: AVec<bool> = AVec::new();
-        for sp in sources.iter() {
-            can_null.push(sp.kind == crate::sql::JoinKind::Left);
+        for (i, sp) in sources.iter().enumerate() {
+            can_null.push(sp.nullable || sp.kind.pads_right() || ltorj(sources.as_slice(), i));
         }
         // INDEXED BY a partial index the terms do not imply.
         self.hint_checks(
@@ -1410,6 +1608,16 @@ impl<S: Storage> Connection<S> {
         // The WHERE clause's terms: the WHERE, then the ON clauses.
         let mut conj: AVec<&RExpr> = AVec::new();
         let mut on_of: AVec<Option<usize>> = AVec::new();
+        // ... and whether it is an outer join's (`EP_OuterON`).
+        let mut outer_on: AVec<bool> = AVec::new();
+        // The sources that take only their own ON clause's terms
+        // (`JSrc::own_only`).
+        let right_join = sources.iter().any(|s| s.kind.pads_left());
+        let mut own_only: AVec<bool> = AVec::new();
+        for (i, sp) in sources.iter().enumerate() {
+            own_only
+                .push(sp.kind.pads_right() || sp.kind.pads_left() || ltorj(sources.as_slice(), i));
+        }
         // Per term: its truth probability, and whether a COLLATE /
         // likely() wrapper was removed above it.
         let mut meta: AVec<(i32, bool)> = AVec::new();
@@ -1420,31 +1628,35 @@ impl<S: Storage> Connection<S> {
             crate::xplan::conjuncts_as(f, &mut conj, false);
             crate::xplan::conjuncts_meta(f, &mut meta);
         }
-        while on_of.len() < conj.len() {
+        let nwhere = conj.len();
+        while on_of.len() < nwhere {
             on_of.push(None);
+            outer_on.push(false);
         }
         for (i, sp) in sources.iter().enumerate() {
             if let Some(on) = &sp.on {
-                let left = sp.kind == crate::sql::JoinKind::Left;
+                let own = own_only.as_slice().get(i).copied().unwrap_or(false);
                 crate::xplan::conjuncts_as(on, &mut conj, false);
                 crate::xplan::conjuncts_meta(on, &mut meta);
                 while on_of.len() < conj.len() {
-                    on_of.push(if left { Some(i) } else { None });
+                    on_of.push(own.then_some(i));
+                    outer_on.push(sp.kind.pads_right() || sp.kind.pads_left());
                 }
             }
         }
         // The planner reads the terms after the pin's constant
-        // propagation.
+        // propagation (which leaves an outer join's ON clause alone, and
+        // beside a RIGHT JOIN every ON clause: `mExcludeOn`).
         let mut excl: AVec<bool> = AVec::new();
         let mut nofix: AVec<bool> = AVec::new();
         let mut truth: AVec<i32> = AVec::new();
-        for (ci, o) in on_of.iter().enumerate() {
-            excl.push(o.is_some());
+        for (ci, o) in outer_on.iter().enumerate() {
+            excl.push(*o || (right_join && ci >= nwhere));
             let (tp, w) = meta.as_slice().get(ci).copied().unwrap_or((1, false));
             nofix.push(w);
             truth.push(tp);
         }
-        let prop = propagate(
+        let (prop, fixed) = propagate(
             conj.as_slice(),
             excl.as_slice(),
             nofix.as_slice(),
@@ -1455,9 +1667,24 @@ impl<S: Storage> Connection<S> {
         // `sqlite3ExprCanBeNull`), unless the column is of a LEFT
         // JOIN's right side.
         let mut prop = prop;
+        // The terms whose fixed left operand an index is still probed on.
+        let mut lefts: AVec<(usize, RExpr)> = AVec::new();
+        for (ci, (was, now)) in conj.iter().zip(prop.iter()).enumerate() {
+            if let Some(e) = left_kept(was, now) {
+                lefts.push((ci, e));
+            }
+        }
+        let mut before: AVec<RExpr> = AVec::new();
+        for e in conj.iter() {
+            before.push((*e).clone());
+        }
+        let mut written: AVec<&RExpr> = AVec::new();
+        for e in before.iter() {
+            written.push(e);
+        }
         // Then each term is simplified (`sqlite3ExprSimplifiedAndOr`;
-        // a LEFT JOIN's ON terms keep their literals).
-        for (e, x) in prop.as_mut_slice().iter_mut().zip(excl.iter()) {
+        // an outer join's ON terms keep their literals).
+        for (e, x) in prop.as_mut_slice().iter_mut().zip(outer_on.iter()) {
             if !*x {
                 *e = crate::xplan::and_or_simplified(e).clone();
             }
@@ -1506,7 +1733,7 @@ impl<S: Storage> Connection<S> {
         let mut cmask: AVec<u64> = AVec::new();
         let mut pure: AVec<bool> = AVec::new();
         for (ci, c) in conj.iter().enumerate() {
-            // (A LEFT JOIN's ON term needs its right side, constant or
+            // (An outer join's ON term needs its right side, constant or
             // not: the pin's `prereqAll |= getMask(iJoin)`, v0.17
             // review fix — `LEFT JOIN e ON 0` lowers e's row estimate.)
             let own = on_of
@@ -1514,9 +1741,24 @@ impl<S: Storage> Connection<S> {
                 .get(ci)
                 .copied()
                 .flatten()
+                .filter(|_| outer_on.as_slice().get(ci).copied().unwrap_or(false))
                 .map_or(0, |i| 1u64 << i);
             cmask.push(src_mask(c, bands.as_slice()) | own);
             pure.push(!expr_refs_range(c, &enclosing) && !crate::query::has_sub(c) && !nondet(c));
+        }
+        // The terms that compare two columns of one table.
+        let mut same: AVec<bool> = AVec::new();
+        for e in written.iter() {
+            let col =
+                |e: &RExpr| matches!(crate::xplan::strip(e), RExpr::Column(..) | RExpr::Rowid(_));
+            same.push(match crate::xplan::strip(e) {
+                RExpr::Binary(_, l, r) => {
+                    col(l)
+                        && col(r)
+                        && src_mask(l, bands.as_slice()) & src_mask(r, bands.as_slice()) != 0
+                }
+                _ => false,
+            });
         }
         // The order the join may deliver.
         let mut order: AVec<(RExpr, crate::sql::SortOrder)> = AVec::new();
@@ -1710,7 +1952,9 @@ impl<S: Storage> Connection<S> {
                     nocoll: AVec::new(),
                     used: none.clone(),
                     good: none,
-                    left: sp.kind == crate::sql::JoinKind::Left,
+                    left: sp.kind.pads_right(),
+                    right: false,
+                    ltorj: false,
                     cross: sp.kind == crate::sql::JoinKind::Cross,
                     after: 0,
                     semi: sp.exists,
@@ -1735,18 +1979,36 @@ impl<S: Storage> Connection<S> {
                 }
                 Some(src_mask(e, bands.as_slice()) != 0)
             };
-            let left = sp.kind == crate::sql::JoinKind::Left;
-            let mut ts: AVec<Term> = AVec::new();
-            for t in terms(conj.as_slice(), truth.as_slice(), &s, &avail).iter() {
-                let owner = on_of.as_slice().get(t.parent).copied().flatten();
-                let ok = if left {
+            let right = sp.kind.pads_left();
+            let own = own_only.as_slice().get(i).copied().unwrap_or(false);
+            // Whether term `ci` may constrain the source.
+            let may = |ci: usize| {
+                let owner = on_of.as_slice().get(ci).copied().flatten();
+                if own {
                     owner == Some(i)
                 } else {
-                    owner.is_none()
-                };
+                    !outer_on.as_slice().get(ci).copied().unwrap_or(false)
+                }
+            };
+            let mut ts: AVec<Term> = AVec::new();
+            let mut all = terms(conj.as_slice(), truth.as_slice(), &s, &avail);
+            for (ci, e) in lefts.iter() {
+                let tp = [truth.as_slice().get(*ci).copied().unwrap_or(1)];
+                for mut t in terms(&[e], &tp, &s, &avail) {
+                    if !t.virt {
+                        t.parent = *ci;
+                        all.push(t);
+                    }
+                }
+            }
+            for t in all.iter() {
+                // (No `x > NULL` for an outer join's ON term.)
+                if t.vnull && outer_on.as_slice().get(t.parent) == Some(&true) {
+                    continue;
+                }
                 // (No IN term for an OR the pin does not rewrite: v0.17,
                 // `planner`.)
-                let ok = ok
+                let ok = may(t.parent)
                     && (!crate::xmulti::or_in_term(t, conj.as_slice())
                         || conj.as_slice().get(t.parent).is_some_and(|c| {
                             crate::xmulti::in_kept(t, c, srcs_s.as_slice(), &|j, e| {
@@ -1781,21 +2043,15 @@ impl<S: Storage> Connection<S> {
             }
             direct.push((ts.clone(), tmask.clone()));
             // Its OR terms (v0.17, `planner`), owned as its terms
-            // are.
-            let ors = {
-                let ok = |ci: usize| {
-                    let owner = on_of.as_slice().get(ci).copied().flatten();
-                    if left {
-                        owner == Some(i)
-                    } else {
-                        owner.is_none()
-                    }
-                };
+            // are; none for a RIGHT JOIN's right side.
+            let ors = if right {
+                AVec::new()
+            } else {
                 crate::xmulti::or_infos(
                     conj.as_slice(),
                     truth.as_slice(),
                     &s,
-                    &ok,
+                    &may,
                     &avail,
                     &|e: &RExpr| src_mask(e, bands.as_slice()),
                     &|t: &Term| term_mask(t, bands.as_slice()),
@@ -1840,12 +2096,16 @@ impl<S: Storage> Connection<S> {
                 nocoll: AVec::new(),
                 used,
                 good,
-                left,
+                left: sp.kind.pads_right(),
+                right,
+                ltorj: ltorj(sources.as_slice(), i),
                 cross: sp.kind == crate::sql::JoinKind::Cross,
                 after: 0,
                 semi: sp.exists,
-                // (Not over a correlated subquery: `isCorrelated`.)
-                auto_ok: sp.hint == crate::query::Hint::Any
+                // (Not over a correlated subquery: `isCorrelated`; nor for
+                // a RIGHT JOIN's right side.)
+                auto_ok: !right
+                    && sp.hint == crate::query::Hint::Any
                     && self.auto_index_on()
                     && sp.derived.as_deref().is_none_or(|d| d.uncorrelated),
                 // (Each subquery is a table of its own to the star-query
@@ -1879,7 +2139,14 @@ impl<S: Storage> Connection<S> {
         }
         // Terms on columns a `x = y` term makes equivalent (the pin's
         // `whereScan` equivalence classes): `y op value` probes `x`.
-        let equiv = equivalences(conj.as_slice(), on_of.as_slice(), srcs_s.as_slice(), outer);
+        let equiv = equivalences(
+            written.as_slice(),
+            outer_on.as_slice(),
+            right_join,
+            srcs_s.as_slice(),
+            outer,
+            fixed.as_slice(),
+        );
         for (i, js) in jsrcs.as_mut_slice().iter_mut().enumerate() {
             for _ in js.ts.iter() {
                 js.derived.push(false);
@@ -1889,7 +2156,13 @@ impl<S: Storage> Connection<S> {
                 continue;
             }
             let me = 1u64 << i;
-            let left = js.left;
+            // Whether a term reached through an equivalence may probe the
+            // source: never an outer join's ON term.
+            let own = js.own_only();
+            let reach = |ci: usize| {
+                !outer_on.as_slice().get(ci).copied().unwrap_or(false)
+                    && (!own || on_of.as_slice().get(ci).copied().flatten() == Some(i))
+            };
             let mut xs: AVec<usize> = AVec::new();
             for c in 0..js.s.ncols {
                 if js.s.rowid_alias != Some(c) {
@@ -1900,7 +2173,7 @@ impl<S: Storage> Connection<S> {
             let ss = srcs_s.as_slice();
             for x in xs.iter() {
                 let x = *x;
-                for y in chain(equiv.as_slice(), x).iter().skip(1) {
+                for y in chain(equiv.as_slice(), x, fixed.as_slice()).iter().skip(1) {
                     let owner_of = |nd: usize| {
                         if nd >= ROWID_NODE {
                             ss.iter().position(|s| s.src == nd - ROWID_NODE)
@@ -1914,11 +2187,10 @@ impl<S: Storage> Connection<S> {
                         // y` of the core, commuted, probes `x` with `z`.
                         for (j, (dts, dmask)) in direct.iter().enumerate() {
                             for (t, m) in dts.iter().zip(dmask.iter()) {
-                                if left
+                                if !reach(t.parent)
                                     || j == i
                                     || *m != 0
                                     || !matches!(t.op, TOp::Eq | TOp::Is)
-                                    || on_of.as_slice().get(t.parent).copied().flatten().is_some()
                                     || node_out(&t.val, ss, outer) != Some(*y)
                                 {
                                     continue;
@@ -1949,15 +2221,15 @@ impl<S: Storage> Connection<S> {
                         if node(&t.key, ss) != Some(*y) || m & me != 0 {
                             continue;
                         }
-                        // (Not the equivalence back to `x`.)
-                        if matches!(t.op, TOp::Eq | TOp::Is) && node(&t.val, ss) == Some(x) {
+                        // (Not the equivalence back to `x`, as written:
+                        // `x` may be fixed.)
+                        if matches!(t.op, TOp::Eq | TOp::Is)
+                            && let Some(RExpr::Binary(_, l, r)) = written.as_slice().get(t.parent)
+                            && [l, r].iter().any(|e| node(e, ss) == Some(x))
+                        {
                             continue;
                         }
-                        // (A LEFT JOIN's ON terms never come through an
-                        // equivalence, and a LEFT JOIN probes with those
-                        // only.)
-                        let owner = on_of.as_slice().get(t.parent).copied().flatten();
-                        if left || owner.is_some() {
+                        if !reach(t.parent) {
                             continue;
                         }
                         let mut d = t.clone();
@@ -1973,6 +2245,8 @@ impl<S: Storage> Connection<S> {
         }
         let jq = JQuery {
             conj: conj.as_slice(),
+            written: written.as_slice(),
+            same: same.as_slice(),
             truth: truth.as_slice(),
             cmask: cmask.as_slice(),
             pure: pure.as_slice(),
@@ -1982,6 +2256,7 @@ impl<S: Storage> Connection<S> {
             group_by: group_by_o,
             obgrp,
             distinct_by,
+            inner: false,
             distinct,
             ncols_out: items.len(),
             limit: lim,
@@ -1989,9 +2264,17 @@ impl<S: Storage> Connection<S> {
             oconst: oconst.as_slice(),
             start: self.qloop.get().start(),
         };
-        let Some(plan) = crate::xjoin::plan(jsrcs.as_slice(), &jq) else {
+        let Some(mut plan) = crate::xjoin::plan(jsrcs.as_slice(), &jq) else {
             return Ok(false);
         };
+        // (A RIGHT JOIN's no-match rows come last: the join delivers no
+        // order, `nOBSat = 0` and `WHERE_DISTINCT_UNORDERED`.)
+        if right_join {
+            plan.ob_sat = 0;
+            plan.ob_od = 0;
+            plan.ob_grp = false;
+            plan.distinct_ordered = false;
+        }
         // (A lone source without an automatic index is
         // `plan_accesses`'s.)
         if n == 1 && !plan.loops.iter().any(|l| l.auto) {
@@ -2041,7 +2324,7 @@ impl<S: Storage> Connection<S> {
                     let Some(js) = jsrcs.as_slice().get(i) else {
                         continue;
                     };
-                    if !js.left || !(distinct || crate::xjoin::one_row(js, jl)) {
+                    if !js.left || js.right || !(distinct || crate::xjoin::one_row(js, jl)) {
                         continue;
                     }
                     let me = 1u64 << i;
@@ -2116,11 +2399,10 @@ impl<S: Storage> Connection<S> {
                     Some(m != 0)
                 };
                 let w_ok = |ci: usize| {
-                    let owner = on_of.as_slice().get(ci).copied().flatten();
-                    let own = if js.left {
-                        owner == Some(i)
+                    let own = if js.own_only() {
+                        on_of.as_slice().get(ci).copied().flatten() == Some(i)
                     } else {
-                        owner.is_none()
+                        !outer_on.as_slice().get(ci).copied().unwrap_or(false)
                     };
                     own && cmask.as_slice().get(ci).copied().unwrap_or(0) & !(ready | me) == 0
                 };
@@ -2197,11 +2479,17 @@ impl<S: Storage> Connection<S> {
                 // the groups are emitted as they come; v0.17 review
                 // fix.)
                 let groups = pos == 0 && group_by_o && plan.ob_sat >= order.len();
+                // (A FROM subquery read backwards says so in its plan,
+                // `SubPlan::backwards`.)
+                let sub = sources
+                    .as_slice()
+                    .get(i)
+                    .is_some_and(|s| s.derived.is_some());
                 if natural
                     && jl.l.eq.is_empty()
                     && jl.l.lo.is_none()
                     && jl.l.hi.is_none()
-                    && !reverse
+                    && (!reverse || sub)
                     && !groups
                 {
                     None
@@ -2215,19 +2503,14 @@ impl<S: Storage> Connection<S> {
                         }
                         #[cfg(feature = "explain")]
                         {
-                            a.eqp.1 = !m.covers_all && m.covers(needed.as_slice());
+                            // (A RIGHT JOIN reads its right side's table
+                            // too: IDX_ONLY is cleared.)
+                            a.eqp.1 = !js.right && !m.covers_all && m.covers(needed.as_slice());
                         }
                         if js.tab.wr {
                             // (A WITHOUT ROWID table's rows come whole.)
                         } else if m.covers_plain(needed.as_slice()) {
-                            let mut map: AVec<Option<usize>> = AVec::new();
-                            for k in m.keys.iter() {
-                                map.push(match k {
-                                    crate::xplan::IdxKey::Col(c) => Some(*c),
-                                    _ => None,
-                                });
-                            }
-                            a.cover = Some(map);
+                            a.cover = Some(cover_map(m));
                         }
                         if jl.l.eq.len() < a.desc.len() {
                             a.bignull = None;
@@ -2297,9 +2580,40 @@ impl<S: Storage> Connection<S> {
             }
             ready |= 1u64 << i;
         }
+        // The paths the RIGHT JOINs' no-match rows are read through.
+        let mut unmatched: AVec<Option<Box<crate::xplan::IdxAccess>>> = AVec::new();
+        for (i, js) in jsrcs.iter().enumerate() {
+            let table = tabs.as_slice().get(i).copied().flatten();
+            unmatched.push(match table {
+                Some((o, t)) if js.right => {
+                    // The WHERE clause's own terms on it and the sources
+                    // before it; none left of another RIGHT JOIN.
+                    let later = !0u64 << i << 1;
+                    let mut wc: AVec<&RExpr> = AVec::new();
+                    let mut wt: AVec<i32> = AVec::new();
+                    for (ci, c) in conj.iter().enumerate().take(nwhere) {
+                        if !js.ltorj && cmask.as_slice().get(ci).copied().unwrap_or(0) & later == 0
+                        {
+                            wc.push(*c);
+                            wt.push(truth.as_slice().get(ci).copied().unwrap_or(1));
+                        }
+                    }
+                    lone_access(
+                        o.table_models(arena, t, &js.s),
+                        js,
+                        items.len(),
+                        wc.as_slice(),
+                        wt.as_slice(),
+                    )
+                    .map(Box::new)
+                }
+                _ => None,
+            });
+        }
         // The ON terms of inner joins move to the latest source they
         // read in the new order (or to the WHERE clause when that is a
-        // LEFT JOIN's right side).
+        // LEFT JOIN's right side); an outer join's, and one left of a
+        // RIGHT JOIN, stay.
         let mut posn: AVec<usize> = AVec::new();
         for _ in 0..n {
             posn.push(0);
@@ -2310,16 +2624,12 @@ impl<S: Storage> Connection<S> {
             }
         }
         let mut new_on: AVec<Option<RExpr>> = AVec::new();
-        for sp in sources.iter() {
-            new_on.push(if sp.kind == crate::sql::JoinKind::Left {
-                sp.on.clone()
-            } else {
-                None
-            });
+        for (sp, own) in sources.iter().zip(own_only.iter()) {
+            new_on.push(if *own { sp.on.clone() } else { None });
         }
         let mut to_where: Option<RExpr> = None;
-        for (i, sp) in sources.iter().enumerate() {
-            if sp.kind == crate::sql::JoinKind::Left {
+        for ((i, sp), own) in sources.iter().enumerate().zip(own_only.iter()) {
+            if *own {
                 continue;
             }
             let Some(on) = &sp.on else { continue };
@@ -2334,11 +2644,8 @@ impl<S: Storage> Connection<S> {
                         target = j;
                     }
                 }
-                let left = sources
-                    .as_slice()
-                    .get(target)
-                    .is_some_and(|s| s.kind == crate::sql::JoinKind::Left);
-                if left || crate::query::has_sub(c) {
+                let own = own_only.as_slice().get(target).copied().unwrap_or(false);
+                if own || crate::query::has_sub(c) {
                     to_where = Some(and_expr(to_where, (*c).clone()));
                 } else if let Some(slot) = new_on.as_mut_slice().get_mut(target) {
                     *slot = Some(and_expr(slot.take(), (*c).clone()));
@@ -2480,7 +2787,8 @@ impl<S: Storage> Connection<S> {
             if acc.is_some() || sp.derived.is_none() {
                 sp.access = acc;
             }
-            if let Some(a) = sp.access.as_mut() {
+            sp.unmatched = unmatched.as_mut_slice().get_mut(*i).and_then(Option::take);
+            for a in sp.access.iter_mut().chain(sp.unmatched.iter_mut()) {
                 remap_access(a, &map);
             }
             let nb = map(offsets.as_slice().get(*i).copied().unwrap_or(0), false);

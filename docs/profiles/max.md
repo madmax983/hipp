@@ -4,7 +4,7 @@
 hipp = { git = "https://github.com/madmax983/hipp", default-features = false, features = ["max"] }
 ```
 
-**Budget:** 1 MiB of code on thumbv7em (ratchet 1,035,156 B). `no_std`.
+**Budget:** 1 MiB of code on thumbv7em (ratchet 1,047,788 B). `no_std`.
 **Example:** [`examples/max.rs`](../../examples/max.rs).
 
 ```bash
@@ -203,6 +203,11 @@ sqlite> SELECT hex(jsonb('[1,"a"]')), json(jsonb('[1,"a"]'))
 4B13311761|[1,"a"]
 sqlite> SELECT json_array(max(v)), subtype(max(v)), subtype('[1]') FROM (SELECT value v FROM json_each('[[1],[2]]'))
 [[2]]|74|0
+sqlite> CREATE TABLE notes (id INTEGER PRIMARY KEY, raw TEXT, doc AS (json(raw)))
+sqlite> INSERT INTO notes (raw) VALUES (json('[1]')) RETURNING json_array(raw, doc)
+[[1],[1]]
+sqlite> SELECT json_array(raw, doc) FROM notes
+["[1]",[1]]
 ```
 
 The functions are `json`, `jsonb`, `json_array`, `json_object`,
@@ -304,7 +309,12 @@ The modules are `generate_series` (eponymous) and `dbstat` (eponymous, or
 `CREATE VIRTUAL TABLE ... USING dbstat(schema)`). A file holding a virtual
 table of a module hipp lacks still opens. Only statements touching that
 table are refused ("no such module"). `Config::max_vtab_rows` bounds how many
-rows a statement may hold in memory.
+rows a statement may hold in memory. Virtual tables in TEMP or attached
+databases are in [xl](xl.md#virtual-tables-in-temp-and-attached-databases-vtab_db).
+
+`PRAGMA integrity_check` runs each virtual table's own check. An index on a
+shadow table (SQLite can make one, hipp refuses to) blocks writes to its
+virtual table, because hipp would not keep it up to date.
 
 ## R*Tree (`rtree`)
 
@@ -324,8 +334,8 @@ ok
 `rtree` and `rtree_i32` tables take 1 to 5 dimensions and auxiliary
 `+columns`. The shadow tables are byte-compatible with SQLite's (same node
 layout, split algorithm and float32 rounding), and `rtreecheck()`,
-`rtreenode()` and `rtreedepth()` are provided. Geometry callbacks (`MATCH`)
-are refused.
+`rtreenode()` and `rtreedepth()` are provided. `INSERT ... RETURNING` and
+`UPDATE ... FROM` work. Geometry callbacks (`MATCH`) are refused.
 
 ## FTS5 full-text search (`fts5`)
 
@@ -417,7 +427,21 @@ BEGIN;
 DELETE FROM archive.old_sales WHERE region = 'east';
 UPDATE sales SET amount = 0 WHERE region = 'east';
 COMMIT;
-DETACH archive;
+```
+
+`INSERT INTO d SELECT * FROM s` with no more to it copies a whole table,
+between two databases too, and the rows keep their rowids (see
+[full](full.md)):
+
+```text
+sqlite> CREATE TABLE stock (item UNIQUE, n)
+sqlite> INSERT INTO stock VALUES ('nut', 5), ('bolt', 7), ('cog', 9)
+sqlite> DELETE FROM stock WHERE item = 'nut'
+sqlite> CREATE TABLE archive.stock (item UNIQUE, n)
+sqlite> INSERT INTO archive.stock SELECT * FROM main.stock
+sqlite> SELECT rowid, item FROM archive.stock ORDER BY rowid
+2|bolt
+3|cog
 ```
 
 The attached file is a database of its own:

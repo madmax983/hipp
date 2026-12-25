@@ -94,6 +94,9 @@ pub(super) struct FkState {
     /// DROP TABLE's DELETE is about to load its triggers: it fires
     /// none (the pin's `disableTriggers`).
     pub silent: bool,
+    /// The INSERT the TEMP database is fed copies a whole table without a
+    /// check of its foreign keys (`xfer::Rowwise::Free`).
+    pub free: bool,
     /// The pin's `isSetNullAction` quirk (see `Sim`): the keys the
     /// top-level write does not look up for its new rows.
     top: Skip,
@@ -319,6 +322,19 @@ fn modified(cols: &[usize], assigned: &[bool], rowid_set: bool, alias: Option<us
         .any(|c| assigned.get(*c).copied().unwrap_or(false) || (rowid_set && Some(*c) == alias))
 }
 
+/// A parent key is looked up in its index, which a collation that is
+/// not defined does not order (v0.17, `functions`).
+#[inline(always)]
+fn key_colls<E>(index: Option<&(u32, AVec<KeyOrder>)>) -> Result<(), E> {
+    if cfg!(feature = "functions") && index.is_some_and(|(_, d)| d.iter().any(|o| o.coll.refused()))
+    {
+        return Err(Error::Schema {
+            kind: SchemaKind::UnknownCollation,
+        });
+    }
+    Ok(())
+}
+
 impl<S: Storage> Connection<S> {
     /// The nesting depth of programs (the trigger depth limit).
     fn program_depth(&self) -> usize {
@@ -395,6 +411,13 @@ impl<S: Storage> Connection<S> {
         }
     }
 
+    /// Whether `t` has foreign keys of its own (one whose text hipp cannot
+    /// read counts).
+    pub(super) fn has_fkeys(&self, t: &crate::schema::TableDef) -> bool {
+        let sc = Arena::new(Scope::Statement, 0, 1 << 20).with_functions(&self.env.notes);
+        self.fk_clauses(t, &sc).map_or(true, |f| !f.is_empty())
+    }
+
     /// The pin's `sqlite3FkLocateIndex`: the parent key of `f`
     /// (child `c`, parent `p`) as (index or rowid, child column and
     /// parent column per key position); `None`: a mismatch.
@@ -435,7 +458,7 @@ impl<S: Storage> Connection<S> {
         let pk = p.auto_sets.iter().find(|s| s.primary_key);
         let pname_b = handle_bytes(ca, p.name);
         'idx: for ix in self.catalog.indexes_for(ca, pname_b) {
-            if !ix.unique || !ix.plain() || ix.columns.len() != n {
+            if !ix.unique || !(ix.plain() || ix.coll_missing()) || ix.columns.len() != n {
                 continue;
             }
             let mut cc = AVec::new();
@@ -604,6 +627,7 @@ impl<S: Storage> Connection<S> {
                 }
                 return Err(mismatch(&self.env, handle_bytes(ca, t.name), ptab));
             };
+            key_colls::<S::Error>(index.as_ref())?;
             out.child.push(Fk {
                 id: (t.root, fi),
                 deferred: f.deferred,
@@ -937,6 +961,7 @@ impl<S: Storage> Connection<S> {
                         let (index, ccols, pcols) = self
                             .fk_locate(t, p, f, &sc)
                             .ok_or_else(|| mismatch(&self.env, name.as_slice(), ptab))?;
+                        key_colls::<S::Error>(index.as_ref())?;
                         keys.push((
                             parent,
                             ccols,
@@ -1251,7 +1276,14 @@ impl<S: Storage> Connection<S> {
                     || insert_plan_multi(plan)
                     || self.in_program()
                     || self.upsert_multi(plan, name.as_slice(), arena);
-                self.fk_target(name.as_slice(), Event::Insert, multi, false, arena)?;
+                // (A copy of a whole table that need not find this one
+                // empty checks no key, so an unusable one is no error.)
+                let free = !trig
+                    && (self.fk_free(plan)
+                        || self.copy_plan(body, plan, arena).is_some_and(|x| !x.empty));
+                if !free {
+                    self.fk_target(name.as_slice(), Event::Insert, multi, false, arena)?;
+                }
                 if insert_replaces(plan) {
                     todo.push((name, None));
                 }
@@ -1755,9 +1787,11 @@ impl<S: Storage> Connection<S> {
         for _ in names.iter() {
             nulls.push(OwnedValue::Null);
         }
+        let subs = crate::query::Subs::default();
         let row = crate::sql::trig::RowRef {
             vals: nulls.as_slice(),
             rowid: 0,
+            subs: &subs,
         };
         let bind = crate::sql::trig::Binding {
             names: names.as_slice(),
@@ -2065,9 +2099,9 @@ fn trig_value<E>(v: &OwnedValue, ipk: bool, coll: Coll, arena: &Arena) -> Result
         OwnedValue::Blob(t) => Literal::Blob(arena.alloc_copy_handle(t.as_slice())?),
     };
     Ok(if ipk {
-        Expr::TrigValue(lit, Some(Affinity::Integer), None, None)
+        Expr::TrigValue(lit, Some(Affinity::Integer), None, None, false)
     } else {
-        Expr::TrigValue(lit, None, Some(coll), None)
+        Expr::TrigValue(lit, None, Some(coll), None, false)
     })
 }
 
@@ -2602,6 +2636,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         if act == CASCADE && new.is_none() {
             return Ok(Ast::Delete {
                 table,
+                alias: None,
                 filter,
                 returning: AVec::new(),
                 indexed: None,

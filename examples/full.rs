@@ -280,6 +280,12 @@ async fn queries(db: &mut Db) {
         &["1", "2"],
     )
     .await;
+    check(
+        db,
+        "SELECT x, count(*) FROM (SELECT 1 AS x UNION SELECT 5 UNION ALL SELECT 1) GROUP BY x",
+        &["1|2", "5|1"],
+    )
+    .await;
 
     check(
         db,
@@ -479,7 +485,7 @@ async fn writes(db: &mut Db) {
     .await;
     check(
         db,
-        "DELETE FROM emp WHERE dept IS NULL RETURNING id, name",
+        "DELETE FROM emp AS e WHERE e.dept IS NULL RETURNING id, name",
         &["6|finn"],
     )
     .await;

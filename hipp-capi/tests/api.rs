@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicI32, Ordering::SeqCst};
 
 use hipp_sqlite3::abi::*;
+use hipp_sqlite3::collation::*;
 use hipp_sqlite3::db::*;
 use hipp_sqlite3::exec::*;
 use hipp_sqlite3::function::*;
@@ -105,11 +106,7 @@ fn what_the_engine_lacks_is_refused_with_a_message() {
     let some = destroyed as *mut c_void;
     // SAFETY: valid pointers; the callbacks are never called.
     unsafe {
-        let calls: [(c_int, &str); 7] = [
-            (
-                sqlite3_create_collation(db.0, n, 1, null, some),
-                "collations",
-            ),
+        let calls: [(c_int, &str); 5] = [
             (sqlite3_create_module(db.0, n, ptr::null(), null), "modules"),
             (sqlite3_set_authorizer(db.0, some, null), "authorizers"),
             (sqlite3_enable_load_extension(db.0, 1), "extensions"),
@@ -117,7 +114,6 @@ fn what_the_engine_lacks_is_refused_with_a_message() {
                 sqlite3_rtree_geometry_callback(db.0, n, some, null),
                 "R*Tree",
             ),
-            (sqlite3_collation_needed(db.0, null, some), "collations"),
             (
                 sqlite3_autovacuum_pages(db.0, some, null, None),
                 "autovacuum_pages",
@@ -126,7 +122,7 @@ fn what_the_engine_lacks_is_refused_with_a_message() {
         for (rc, _) in calls {
             assert_eq!(rc, SQLITE_ERROR);
         }
-        assert!(db.message().contains(calls[6].1), "{}", db.message());
+        assert!(db.message().contains(calls[4].1), "{}", db.message());
 
         let mut blob = some;
         let rc = sqlite3_blob_open(db.0, n, n, n, 1, 0, &raw mut blob);
@@ -137,17 +133,13 @@ fn what_the_engine_lacks_is_refused_with_a_message() {
         // Null turns a callback off, and there is none.
         assert_eq!(sqlite3_set_authorizer(db.0, null, null), SQLITE_OK);
         assert_eq!(sqlite3_enable_load_extension(db.0, 0), SQLITE_OK);
-        assert_eq!(sqlite3_collation_needed(db.0, null, null), SQLITE_OK);
         assert_eq!(sqlite3_blob_close(null), SQLITE_OK);
         assert_eq!(sqlite3_backup_finish(null), SQLITE_OK);
         assert!(sqlite3_vfs_find(ptr::null()).is_null());
 
-        // The destructor runs when a module is refused, and
-        // not for a collation, as `sqlite3.h` says.
+        // The destructor runs when a module is refused.
         let del = Some(destroyed as unsafe extern "C" fn(*mut c_void));
         sqlite3_create_module_v2(db.0, n, ptr::null(), null, del);
-        assert_eq!(DESTROYED.load(SeqCst), 1);
-        sqlite3_create_collation_v2(db.0, n, 1, null, some, del);
         assert_eq!(DESTROYED.load(SeqCst), 1);
     }
     assert_eq!(db.int("SELECT 1"), 1);
@@ -180,7 +172,7 @@ unsafe extern "C" fn thrice(_: *mut c_void, n: c_int) -> c_int {
 }
 
 #[test]
-fn a_file_another_connection_writes_is_busy() {
+fn a_locked_file_is_waited_for() {
     let f = File::new("busy.db");
     let a = Db::open(f.name());
     assert_eq!(
@@ -188,6 +180,8 @@ fn a_file_another_connection_writes_is_busy() {
         SQLITE_OK
     );
     let b = Db::open(f.name());
+    assert_eq!(b.int("SELECT a FROM t"), 7);
+    assert_eq!(a.exec("BEGIN EXCLUSIVE; UPDATE t SET a = 8"), SQLITE_OK);
     assert_eq!(b.exec("SELECT * FROM t"), SQLITE_BUSY);
     assert_eq!(b.message(), "database is locked");
     // The handler is asked until it gives up.
@@ -195,20 +189,46 @@ fn a_file_another_connection_writes_is_busy() {
     unsafe { sqlite3_busy_handler(b.0, Some(thrice), ptr::null_mut()) };
     assert_eq!(b.exec("SELECT * FROM t"), SQLITE_BUSY);
     assert_eq!(ASKED.load(SeqCst), 3);
-    // A timeout waits for the other connection to close.
+    // A timeout waits for the other connection's commit.
+    // SAFETY: as above.
     unsafe { sqlite3_busy_timeout(b.0, 20_000) };
     let wait = std::thread::spawn({
         let a = SendDb(a);
         move || {
             std::thread::sleep(std::time::Duration::from_millis(60));
-            drop(a);
+            let a = a;
+            assert_eq!(a.0.exec("COMMIT"), SQLITE_OK);
         }
     });
-    assert_eq!(b.int("SELECT a FROM t"), 7);
+    assert_eq!(b.int("SELECT a FROM t"), 8);
     wait.join().unwrap();
 }
 
-struct SendDb(#[allow(dead_code)] Db);
+#[test]
+fn threads_add_to_one_file_through_their_own_connections() {
+    const EACH: i64 = 25;
+    let f = File::new("adders.db");
+    let db = Db::open(f.name());
+    assert_eq!(
+        db.exec("CREATE TABLE t(n); INSERT INTO t VALUES(0)"),
+        SQLITE_OK
+    );
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                let db = Db::open(f.name());
+                // SAFETY: a live connection.
+                unsafe { sqlite3_busy_timeout(db.0, 60_000) };
+                for _ in 0..EACH {
+                    assert_eq!(db.exec("UPDATE t SET n = n + 1"), SQLITE_OK);
+                }
+            });
+        }
+    });
+    assert_eq!(db.int("SELECT n FROM t"), 4 * EACH);
+}
+
+struct SendDb(Db);
 // SAFETY: a connection may be used from any thread.
 unsafe impl Send for SendDb {}
 
@@ -554,5 +574,82 @@ fn functions_outlive_the_database_they_were_registered_on() {
         let rc = sqlite3_create_function(db.0, bad, 0, 1, null, Some(seven), None, None);
         assert_eq!(rc, SQLITE_ERROR);
         assert_eq!(db.message(), "the name is not valid UTF-8");
+    }
+}
+
+/// What `backwards` got from using its connection.
+static MEDDLED: AtomicI32 = AtomicI32::new(-1);
+
+/// Compares in reverse, and runs SQL on its connection (its data).
+unsafe extern "C" fn backwards(
+    db: *mut c_void,
+    na: c_int,
+    a: *const c_void,
+    nb: c_int,
+    b: *const c_void,
+) -> c_int {
+    let null = ptr::null_mut();
+    // SAFETY: called by the engine with the lengths of the strings.
+    unsafe {
+        let text = |p: *const c_void, n| {
+            core::slice::from_raw_parts(p.cast::<u8>(), usize::try_from(n).unwrap())
+        };
+        let rc = sqlite3_exec(db.cast(), c"SELECT 1".as_ptr(), None, null, ptr::null_mut());
+        MEDDLED.store(rc, SeqCst);
+        text(b, nb).cmp(text(a, na)) as c_int
+    }
+}
+
+#[test]
+fn a_collation_cannot_run_sql_on_its_connection() {
+    let db = Db::open(":memory:");
+    // SAFETY: valid pointers.
+    unsafe {
+        let name = c"backwards".as_ptr();
+        let rc = sqlite3_create_collation(db.0, name, 1, db.0.cast(), Some(backwards));
+        assert_eq!(rc, SQLITE_OK);
+        assert_eq!(db.int("SELECT 'a' > 'b' COLLATE backwards"), 1);
+        assert_eq!(MEDDLED.load(SeqCst), SQLITE_MISUSE);
+        assert_eq!(db.int("SELECT 5"), 5);
+
+        // BINARY stays the engine's.
+        let rc = sqlite3_create_collation(db.0, c"binary".as_ptr(), 1, ptr::null_mut(), None);
+        assert_eq!(rc, SQLITE_ERROR);
+        let m = CStr::from_ptr(sqlite3_errmsg(db.0)).to_string_lossy();
+        assert!(m.contains("BINARY"), "{m}");
+    }
+}
+
+/// Defines whatever is asked for, and counts.
+unsafe extern "C" fn supply(asked: *mut c_void, db: *mut sqlite3, enc: c_int, name: *const c_char) {
+    // SAFETY: the test's counter, and what the library passes.
+    unsafe {
+        (*asked.cast::<AtomicI32>()).fetch_add(1, SeqCst);
+        sqlite3_create_collation(db, name, enc, db.cast(), Some(backwards));
+    }
+}
+
+#[test]
+fn a_table_that_lacks_its_collation_asks_for_it() {
+    let file = File::new("lacks-collation");
+    let asked = AtomicI32::new(0);
+    let supplier = ptr::from_ref(&asked).cast_mut().cast();
+    // SAFETY: valid pointers; `asked` outlives the connections.
+    unsafe {
+        let db = Db::open(file.name());
+        sqlite3_collation_needed(db.0, supplier, Some(supply));
+        let sql = "CREATE TABLE t(a COLLATE mine); INSERT INTO t VALUES('a'), ('b')";
+        assert_eq!(db.exec(sql), SQLITE_OK);
+        assert_eq!(asked.load(SeqCst), 1);
+        drop(db);
+
+        let db = Db::open(file.name());
+        // Only a comparison needs it.
+        assert_eq!(db.exec("SELECT * FROM t"), SQLITE_OK);
+        assert_eq!(db.exec("SELECT * FROM t ORDER BY a"), SQLITE_ERROR);
+        assert_eq!(sqlite3_extended_errcode(db.0), SQLITE_ERROR_MISSING_COLLSEQ);
+        sqlite3_collation_needed(db.0, supplier, Some(supply));
+        assert_eq!(db.int("SELECT a = 'b' FROM t ORDER BY a LIMIT 1"), 1);
+        assert_eq!(asked.load(SeqCst), 2);
     }
 }

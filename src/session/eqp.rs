@@ -50,6 +50,17 @@ pub(super) type EqpRows = AVec<(i64, i64, AVec<u8>)>;
 /// as it is.
 const COUNT_MARK: u8 = 0;
 
+/// Whether `word` is one a statement starts with.
+#[cfg(feature = "error_text")]
+fn starts_statement(word: &[u8]) -> bool {
+    const WORDS: &str = " SELECT VALUES WITH INSERT REPLACE UPDATE DELETE CREATE DROP ALTER \
+        BEGIN COMMIT END ROLLBACK SAVEPOINT RELEASE PRAGMA ATTACH DETACH VACUUM REINDEX ANALYZE ";
+    !word.is_empty()
+        && WORDS
+            .split_ascii_whitespace()
+            .any(|w| w.as_bytes().eq_ignore_ascii_case(word))
+}
+
 /// Where the statement after a leading `EXPLAIN QUERY PLAN` starts,
 /// if `sql` has one; plain `EXPLAIN` is refused
 /// (`ParseKind::ExplainBytecode`).
@@ -87,6 +98,12 @@ pub(super) fn query_plan_prefix<E>(sql: &[u8]) -> Result<Option<usize>, E> {
         if !word.eq_ignore_ascii_case(w) {
             return match k {
                 0 => Ok(None),
+                // (Of nothing the grammar has, a syntax error.)
+                #[cfg(feature = "error_text")]
+                1 if !starts_statement(word) => Err(Error::Parse {
+                    offset: start,
+                    kind: crate::error::ParseKind::UnexpectedToken,
+                }),
                 // `EXPLAIN <statement>`: the pin's bytecode listing.
                 1 => Err(Error::Parse {
                     offset: words[0],
@@ -108,7 +125,12 @@ pub(super) fn query_plan_prefix<E>(sql: &[u8]) -> Result<Option<usize>, E> {
 /// A FROM source's EXPLAIN QUERY PLAN names (`SubSource::eqp`).
 pub(super) fn source_names(s: &crate::sql::FromSource, arena: &Arena) -> (AVec<u8>, AVec<u8>) {
     let name = handle_bytes(arena, s.table);
-    let alias = s.alias.map(|a| copy_vec(handle_bytes(arena, a)));
+    // (Not the name `Connection::plan_instead` hides a view's by.)
+    let alias = s
+        .alias
+        .map(|a| handle_bytes(arena, a))
+        .filter(|a| a.first() != Some(&0))
+        .map(copy_vec);
     if s.derived.is_some() {
         let own = if s.cte.is_some() {
             copy_vec(name)
@@ -412,7 +434,7 @@ fn subs<'x>(e: &'x RExpr, out: &mut AVec<&'x RExpr>) {
         | RExpr::Not(a)
         | RExpr::IsNull(a, _)
         | RExpr::Cast(a, _)
-        | RExpr::Collate(a, _) => subs(a, out),
+        | RExpr::Collate(a, ..) => subs(a, out),
         RExpr::InList(x, l, ..) => {
             subs(x, out);
             for i in l.iter() {
@@ -514,7 +536,7 @@ fn children<'x>(e: &'x RExpr, out: &mut AVec<&'x RExpr>) {
         | RExpr::Not(a)
         | RExpr::IsNull(a, _)
         | RExpr::Cast(a, _)
-        | RExpr::Collate(a, _)
+        | RExpr::Collate(a, ..)
         | RExpr::InSub(a, ..) => out.push(a),
         RExpr::InList(x, l, ..) => {
             out.push(x);
@@ -644,6 +666,10 @@ pub(super) struct Walk<'a> {
     /// its own table's loop, runs them again (`planner`).
     #[cfg(feature = "planner")]
     again: AVec<usize>,
+    /// The terms being shown are a RIGHT JOIN's no-match loop's, which
+    /// runs a correlated subquery again too (`planner`).
+    #[cfg(feature = "planner")]
+    no_match: bool,
     /// Where the compound just shown left the pin's explain stack, when
     /// not at its caller's node (`compound`).
     leak: Option<i64>,
@@ -684,6 +710,8 @@ impl<'a> Walk<'a> {
             seen: AVec::new(),
             #[cfg(feature = "planner")]
             again: AVec::new(),
+            #[cfg(feature = "planner")]
+            no_match: false,
             leak: None,
             mats: AVec::new(),
             update_from: false,
@@ -1591,6 +1619,7 @@ impl<'a> Walk<'a> {
                 self.again = AVec::new();
             }
         }
+        #[cfg(not(feature = "planner"))]
         for (i, sp) in c.sources.iter().enumerate() {
             if i > 0 && sp.kind.pads_left() {
                 let mut name = AVec::new();
@@ -1633,6 +1662,8 @@ impl<'a> Walk<'a> {
             if !grouped {
                 self.add(parent, &[b"USE TEMP B-TREE FOR GROUP BY"]);
             }
+            #[cfg(feature = "planner")]
+            self.right_loops(c, parent, wterms.as_slice());
         }
         if let Some(h) = c.having {
             self.exprs(core::slice::from_ref(h), parent, &[]);
@@ -1640,6 +1671,13 @@ impl<'a> Walk<'a> {
         self.exprs(c.items, parent, &[]);
         if !c.group_by.is_empty() {
             self.agg_lines(aggs, parent);
+        }
+        #[cfg(feature = "planner")]
+        if c.group_by.is_empty() && c.sources.iter().any(|s| s.kind.pads_left()) {
+            if own_order && !c.has_agg {
+                self.order_exprs(c, parent);
+            }
+            self.right_loops(c, parent, wterms.as_slice());
         }
         // The pin turns a DISTINCT whose ORDER BY is its result list
         // (any directions, default NULLS placements: `ob_grp`) into a
@@ -1807,6 +1845,68 @@ impl<'a> Walk<'a> {
         match sp.derived.as_deref() {
             Some(d) => self.sub_name(out, sp.eqp.scan.as_slice(), d),
             None => out.extend_from_slice(sp.eqp.scan.as_slice()),
+        }
+    }
+
+    /// Each RIGHT / FULL JOIN's no-match loop, coded where the pin ends
+    /// the join's loops (`sqlite3WhereEnd`): a loop over its right side
+    /// alone, which tests the WHERE clause's terms (`wterms`, each with
+    /// the last source it reads) again, unless it is left of another.
+    #[cfg(feature = "planner")]
+    fn right_loops(&mut self, c: &Core<'_>, parent: i64, wterms: &[(&RExpr, usize)]) {
+        for (i, sp) in c.sources.iter().enumerate() {
+            if i == 0 || !sp.kind.pads_left() {
+                continue;
+            }
+            let mut name = AVec::new();
+            self.own_name(sp, &mut name);
+            let r = self.add(parent, &[b"RIGHT-JOIN ", name.as_slice()]);
+            let mut line = AVec::new();
+            let mut lone = sp.clone();
+            lone.access = lone.unmatched.take();
+            let mut probes: AVec<usize> = AVec::new();
+            self.loop_line(&lone, &mut line, &mut probes);
+            let id = self.add(r, &[line.as_slice()]);
+            self.again = self.seen.clone();
+            self.no_match = true;
+            if let Some(a) = lone.access.as_deref() {
+                if let Some(o) = a.or.as_deref() {
+                    self.or_branches(&lone, o, id, false);
+                }
+                self.probe_subs(a, r);
+            }
+            let last = !c.sources.iter().skip(i + 1).any(|s| s.kind.pads_left());
+            for (p, at) in wterms.iter() {
+                if last && *at <= i {
+                    self.exprs(core::slice::from_ref(*p), r, probes.as_slice());
+                }
+            }
+            self.no_match = false;
+            self.again = AVec::new();
+        }
+    }
+
+    /// The name a RIGHT JOIN's no-match loop gives its right side: the
+    /// table's, view's or CTE's own, whatever its alias (v0.17,
+    /// `planner`; smaller builds print the alias).
+    #[cfg(feature = "planner")]
+    fn own_name(&mut self, sp: &SubSource, out: &mut AVec<u8>) {
+        #[cfg(feature = "attach")]
+        let was = self.enter(sp);
+        match sp.derived.as_deref() {
+            Some(d) if sp.eqp.mat.as_slice() != b"\0" => {
+                self.sub_name(out, sp.eqp.mat.as_slice(), d);
+            }
+            _ => match self.cat.tables.iter().find(|t| t.root == sp.root) {
+                Some(t) if sp.derived.is_none() && sp.root > 1 => {
+                    out.extend_from_slice(handle_bytes(self.ca, t.name));
+                }
+                _ => self.scan_name(sp, out),
+            },
+        }
+        #[cfg(feature = "attach")]
+        {
+            (self.cat, self.ca) = was;
         }
     }
 
@@ -2262,7 +2362,9 @@ impl<'a> Walk<'a> {
                 _ => continue,
             };
             #[cfg(feature = "planner")]
-            let again = p.id != 0 && p.uncorrelated && self.again.iter().any(|x| *x == p.id);
+            let again = p.id != 0
+                && (p.uncorrelated || self.no_match)
+                && self.again.iter().any(|x| *x == p.id);
             #[cfg(not(feature = "planner"))]
             let again = false;
             if !again
@@ -2451,6 +2553,10 @@ fn placeholder(name: &[u8]) -> SubSource {
         exists: false,
         #[cfg(feature = "planner")]
         vclause: false,
+        #[cfg(feature = "planner")]
+        unmatched: None,
+        #[cfg(feature = "planner")]
+        nullable: false,
     }
 }
 
@@ -2580,8 +2686,22 @@ pub(super) fn describe<S: Storage>(
             returning,
             #[cfg(feature = "planner")]
             from_join,
+            #[cfg(feature = "nested_from")]
+            agg_from,
             ..
         } => {
+            // An aggregate UPDATE ... FROM: its SELECT's loops.
+            #[cfg(feature = "nested_from")]
+            if *agg_from
+                && let Some(d) = from_sources
+                    .as_slice()
+                    .first()
+                    .and_then(|s| s.derived.as_deref())
+            {
+                w.select_sub(d, 0);
+                w.exprs(returning.as_slice(), 0, &[]);
+                return;
+            }
             // An UPDATE ... FROM the join planner ordered (v0.17
             // review fix): its loops as a SELECT's.
             #[cfg(feature = "planner")]
@@ -2678,9 +2798,13 @@ pub(super) fn describe<S: Storage>(
                 a.eqp.1 &= !a.one_pass;
                 a
             });
+            let alias = match ast {
+                Ast::Delete { alias, .. } => *alias,
+                _ => None,
+            };
             w.write(
                 table(*root),
-                target(*root, None).as_slice(),
+                target(*root, alias).as_slice(),
                 #[cfg(feature = "expr_index")]
                 access.as_ref(),
                 filter.as_ref(),
@@ -2750,7 +2874,9 @@ pub(super) fn describe<S: Storage>(
         #[cfg(feature = "triggers")]
         Plan::Instead(ip) => {
             let (name, insert) = match ast {
-                Ast::Update { table, .. } | Ast::Delete { table, .. } => (*table, false),
+                Ast::Update { table, alias, .. } | Ast::Delete { table, alias, .. } => {
+                    (alias.unwrap_or(*table), false)
+                }
                 Ast::Insert { table, .. } => (*table, true),
                 _ => (crate::arena::ABytes::EMPTY, true),
             };
@@ -2936,7 +3062,7 @@ fn fk_child_lines<S: Storage>(
             let val = if *ipk {
                 reg
             } else {
-                RExpr::Collate(Box::new(reg), *pcoll)
+                RExpr::Collate(Box::new(reg), *pcoll, crate::record::Implicit::NO)
             };
             filter = Some(super::and_expr(
                 filter,
@@ -3032,7 +3158,7 @@ impl<S: Storage> Statement<'_, S> {
             // is explained there (v0.17, #96).
             #[cfg(feature = "temp_triggers")]
             if self.conn.att_crosses(db, p.sql.as_slice()).0 {
-                let mut lent = self.conn.lend_names(p.ext.as_slice())?;
+                let mut lent = self.conn.lend_names(p.ext.as_slice(), false).await?;
                 let g = super::trigger::xdb::RotIn::new(self.conn, db);
                 let fut: core::pin::Pin<
                     Box<dyn core::future::Future<Output = Result<EqpRows, S::Error>> + '_>,
@@ -3041,7 +3167,7 @@ impl<S: Storage> Statement<'_, S> {
             }
             #[cfg(feature = "temp_triggers")]
             if db == super::attach::TEMP_DB && self.conn.temp_main_fn(p.sql.as_slice()) {
-                let mut lent = self.conn.lend_beside(p.ext.as_slice()).await?;
+                let mut lent = self.conn.lend_beside(p.ext.as_slice(), false).await?;
                 let link = lent.link();
                 let fut: core::pin::Pin<Box<dyn core::future::Future<Output = _> + '_>> =
                     Box::pin(super::trigger::xdb::on_temp(self.conn, link, |c| {

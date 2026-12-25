@@ -288,8 +288,9 @@ db.create_collation("by_number", move |a, b| number(a).cmp(&number(b)).then(a.cm
 
 The comparison gets UTF-8 and must be a total order that never changes,
 because an index keeps its rows in that order in the file. Define it again
-each time you open a file that uses it. Until then its tables are refused with
-"no such collation sequence".
+each time you open a file that uses it. Until then its tables can be read, but
+whatever compares by the collation, or writes an index that it orders, fails
+with "no such collation sequence".
 
 ## 5. Bound parameters
 
@@ -398,7 +399,8 @@ db.set_busy_timeout(5_000);   // or: PRAGMA busy_timeout = 5000
 - `set_busy_timeout(ms)` waits first. `set_busy_handler(|tries| ...)` asks you
   each time whether to go on. Each replaces the other.
 - A transaction that began with a read and then writes may find that another
-  connection got there first. Waiting cannot help, so it fails at once: roll
+  connection got there first. Waiting cannot help, so it fails at once (in WAL
+  mode with `Error::BusySnapshot`, if the other one has committed): roll
   back and start over, or begin with `BEGIN IMMEDIATE`.
 - A statement holds its read lock until it is `Done`, reset or dropped. In
   rollback mode that keeps writers from committing, so do not leave one

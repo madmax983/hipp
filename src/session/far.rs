@@ -307,15 +307,36 @@ impl Lent {
     }
 }
 
+impl<S: Storage> Connection<S> {
+    /// The tables `reqs` as sources, those main computes
+    /// (`vtab_db`) with their rows when `rows`.
+    #[cfg_attr(
+        not(feature = "vtab_db"),
+        allow(clippy::unused_async, unused_mut, unused_variables)
+    )]
+    async fn all_tabs(&mut self, reqs: &[ExtReq], rows: bool) -> Result<AVec<ExtTab>, S::Error> {
+        let mut tabs = self.ext_tabs(reqs)?;
+        #[cfg(feature = "vtab_db")]
+        if reqs.iter().any(ExtReq::is_fed) {
+            Box::pin(self.feed_tabs(reqs, rows, &mut tabs)).await?;
+        }
+        Ok(tabs)
+    }
+}
+
 #[cfg(feature = "temp_triggers")]
 impl<S: Storage> Connection<S> {
     /// What a statement of the TEMP database run beside main gets of
     /// the tables `reqs` (see the module docs).
-    pub(super) async fn lend_beside(&mut self, reqs: &[ExtReq]) -> Result<Lent, S::Error> {
+    pub(super) async fn lend_beside(
+        &mut self,
+        reqs: &[ExtReq],
+        rows: bool,
+    ) -> Result<Lent, S::Error> {
         #[cfg(feature = "attach_index")]
-        return self.lend_tabs(reqs, false).await;
+        return self.lend_tabs(reqs, rows).await;
         #[cfg(not(feature = "attach_index"))]
-        self.lend_names(reqs)
+        self.lend_names(reqs, rows).await
     }
 
     /// Answer the request `want` of `link` (on main, the TEMP
@@ -368,12 +389,9 @@ impl<S: Storage> Connection<S> {
         link: &Link,
     ) -> Result<(), MemError> {
         let mut reqs = AVec::new();
-        for e in t.ext.borrow().iter() {
-            reqs.push(ExtReq {
-                schema: e.schema.clone(),
-                name: e.name.clone(),
-                db: e.db,
-            });
+        // (What came with its rows is not read there.)
+        for e in t.ext.borrow().iter().filter(|e| e.rows.is_none()) {
+            reqs.push(ExtReq::of(e));
         }
         for f in t.far.as_mut_slice().iter_mut() {
             let reqs = reqs.as_slice();
@@ -390,10 +408,15 @@ impl<S: Storage> Connection<S> {
 
     /// What a routed statement whose triggers reach other databases
     /// gets when it can read them itself: the names of the tables
-    /// `reqs`.
-    pub(super) fn lend_names(&self, reqs: &[ExtReq]) -> Result<Lent, S::Error> {
+    /// `reqs`, and a virtual table's rows (`vtab_db`) with `rows`.
+    #[cfg_attr(not(feature = "vtab_db"), allow(clippy::unused_async))]
+    pub(super) async fn lend_names(
+        &mut self,
+        reqs: &[ExtReq],
+        rows: bool,
+    ) -> Result<Lent, S::Error> {
         Ok(Lent {
-            tabs: self.ext_tabs(reqs)?,
+            tabs: self.all_tabs(reqs, rows).await?,
             #[cfg(feature = "attach_index")]
             far: AVec::new(),
             #[cfg(feature = "attach_index")]
@@ -411,9 +434,9 @@ impl<S: Storage> Connection<S> {
         reqs: &[ExtReq],
         rows: bool,
     ) -> Result<Lent, S::Error> {
-        let mut tabs = self.ext_tabs(reqs)?;
+        let mut tabs = self.all_tabs(reqs, rows).await?;
         if rows {
-            for t in tabs.as_mut_slice().iter_mut() {
+            for t in tabs.as_mut_slice().iter_mut().filter(|t| t.rows.is_none()) {
                 t.rows = Some(self.ext_rows(t.db, t.name.as_slice()).await?);
             }
         }
@@ -438,12 +461,16 @@ impl<S: Storage> Connection<S> {
     pub(super) async fn lend_tabs(
         &mut self,
         reqs: &[ExtReq],
-        _rows: bool,
+        rows: bool,
     ) -> Result<Lent, S::Error> {
-        let tabs = self.ext_tabs(reqs)?;
+        let tabs = self.all_tabs(reqs, rows).await?;
         let link = Rc::new(FarLink::default());
         let mut far: AVec<Far> = AVec::new();
         for r in reqs {
+            #[cfg(feature = "vtab_db")]
+            if r.is_fed() {
+                continue;
+            }
             if far.iter().any(|f| f.db == r.db) {
                 continue;
             }

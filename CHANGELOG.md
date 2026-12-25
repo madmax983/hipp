@@ -22,6 +22,20 @@ All notable changes to hipp. Versions follow the milestones in
 - `EXPLAIN QUERY PLAN` shows `UPDATE main.t` as `main.t`, and names the
   right table in a `count(*)` of another database's.
 
+### Shared files from C (issue #67, ADR 0013)
+
+- `hipp-capi`: connections share a file with each other and with other
+  processes, through SQLite's own locks (ADR 0012). `sqlite3_busy_timeout()`
+  and `sqlite3_busy_handler()` wait for a lock, `sqlite3_serialize()` reads
+  one state of a file that others write, and `sqlite3_txn_state()` reports
+  the read transaction of an open `BEGIN`.
+- For Rust callers: `Connection::in_read_transaction()` (`locking`).
+
+### Collations from C (issue #67, ADR 0013)
+
+- `hipp-capi`: `sqlite3_create_collation()`, `_v2()` and `16()`, and
+  `sqlite3_collation_needed()` and `16()` work. BINARY cannot be replaced.
+
 ### Index lookups with a scalar subquery
 
 - **Fixed a wrong answer** (`max`, `xl`): `WHERE a = (SELECT i FROM m ...)`
@@ -52,6 +66,77 @@ All notable changes to hipp. Versions follow the milestones in
 - `SELECT x.*` tells a subquery or CTE from a table of the same name.
 - `VACUUM temp` and `VACUUM temp INTO 'file'` do nothing, as in SQLite
   (the second was refused).
+### Whole-table copies between databases
+
+- **Fixed, wrong rowids:** `INSERT INTO d SELECT * FROM s` keeps the rowids
+  of `s` when the two tables are in different databases (main, TEMP or
+  attached), as SQLite does. hipp numbered the rows from 1. It applies, as
+  within one database, when `d` is empty, has an index and has no INTEGER
+  PRIMARY KEY.
+- Such a copy into an attached file leaves that file byte for byte as SQLite
+  does (`xl`).
+- **Fixed:** an UPDATE or DELETE trigger on `d`, or another table's foreign
+  key that names `d`, no longer makes the copy renumber its rows.
+  `PRAGMA count_changes` does, as in SQLite.
+- **Fixed:** SQLite checks no foreign key in such a copy, and hipp now
+  agrees: a key that names `d` by columns without a unique index is an error
+  only if the copy needs `d` to be empty, and the copied rows do not settle
+  a deferred violation.
+### Virtual tables: TEMP and attached databases, FTS5 options, renames
+
+- New leaf feature `vtab_db` (in `xl`): `CREATE VIRTUAL TABLE` in the TEMP
+  database and in attached ones, for every module (R*Tree, FTS5, FTS3 / FTS4,
+  `dbstat`, `fts5vocab`, `fts4aux`). Statements join them with tables of any
+  database, and a TEMP vocabulary table can name another database's table.
+- New leaf feature `fts5_options` (in `xl`): the FTS5 table options `locale`,
+  `tokendata` and `contentless_unindexed`, and `fts5_locale()`,
+  `fts5_get_locale()`, `fts5_insttoken()` and `fts5_source_id()`.
+- New leaf feature `vtab_alter` (in `xl`): `ALTER TABLE ... RENAME TO` of a
+  virtual table rewrites the views, triggers and foreign keys that name it,
+  TEMP ones included.
+  It used to be refused while the schema had a view or trigger.
+- R*Tree: `INSERT ... RETURNING` and `UPDATE ... FROM` work.
+- `PRAGMA integrity_check` and `quick_check` check R*Tree and FTS5 tables, and
+  accept a virtual table's name. Damage in one was reported as `ok`.
+- Fixed: writing an FTS table whose shadow table has an index (SQLite can make
+  one) left that index out of date. Such a write is now refused.
+- Fixed: after a write to an FTS5 table, `total_changes()` left out the
+  shadow-table rows SQLite counts, and `last_insert_rowid()` could differ
+  after a DELETE, an UPDATE or CREATE.
+- Fixed: a `RETURNING` subquery that reads the virtual table being written
+  gave the first row's answer for every row, and its MATCH missed the rows
+  just inserted.
+- Fixed: `INSERT OR IGNORE` into a contentless FTS5 table is an error on a
+  duplicate, as in SQLite. After an unknown FTS5 command fails in a
+  transaction, the terms it flushed stay flushed.
+- Fixed: `ALTER TABLE ... RENAME` was refused when the schema held a virtual
+  table made without arguments (`USING dbstat`).
+- Fixed: `ALTER TABLE` of any table failed with "no such table" while a TEMP
+  view or trigger read a virtual table.
+- Shell: `random()` and `randomblob()` differ from run to run. Every run gave
+  the same values.
+### Aggregates in writes, target aliases, COLLATE on a rowid, ALTER TABLE over a broken view
+
+- An aggregate where a write may have none (`UPDATE t SET a = max(b)`,
+  `DELETE FROM t WHERE a = (SELECT max(t.b) FROM v)`, INSERT values, upserts,
+  RETURNING, an ON clause, LIMIT, ATTACH, a table-valued function's
+  arguments, trigger bodies) is "misuse of aggregate", as in SQLite. It was
+  "not supported by this build". In a column's DEFAULT it is an unknown
+  function.
+- `UPDATE view SET a = max(b)` through an INSTEAD OF trigger is the same
+  error. It ran the trigger once, a wrong answer.
+- `UPDATE t SET a = max(s.b) FROM s ...` runs, and changes the one row SQLite
+  changes; window functions work there too (`nested_from`, in `xl`).
+- `WHERE rowid = 1 COLLATE bogus` runs: a condition the rowid is searched by
+  never looks its collation up (`planner`, in `xl`).
+- ALTER TABLE works beside a view or trigger that only fails when it runs: a
+  GROUP BY or ORDER BY number that names an aggregate or no column, or a
+  misused aggregate.
+- `DELETE FROM t AS q WHERE q.a = 1` works; it was a syntax error. As in
+  SQLite the alias needs its `AS` (`UPDATE t q SET ...` ran before), and hides
+  the table's own name in the WHERE clause and SET, but not in RETURNING,
+  where only the table's name qualifies a column.
+- `PRAGMA table_info` of a view that cannot run fails when it is prepared.
 
 ### hipp writes the same file as SQLite, byte for byte (ADR 0011)
 
@@ -110,6 +195,15 @@ All notable changes to hipp. Versions follow the milestones in
   (`json_array((SELECT json('[1]') UNION ALL SELECT 'x'))` is `[[1]]`). It
   becomes a string where SQLite loses it: after a GROUP BY that sorts, and
   in a query with window functions.
+- The same for a generated column that returns JSON (`b AS (json(a))`:
+  `json_array(b)` is `[[1]]`, not `["[1]"]`), unless the query reads it from
+  an index, and for a JSON value being written, which CHECK constraints,
+  STORED generated columns, RETURNING, `excluded.x` and triggers' `NEW.x`
+  now see as JSON. As on SQLite, that holds for a single VALUES row, an
+  UPDATE without FROM and a column default, not for `INSERT ... SELECT`.
+- An index on such an expression (`CREATE INDEX i ON t(json_array(b))`, or
+  a partial index's WHERE) has the keys SQLite gives it, so both can use the
+  same file. Run `REINDEX` on one an earlier hipp 0.17 build wrote.
 - NATURAL JOIN no longer matches the hidden columns of a table-valued
   function or virtual table.
 - New function `subtype(X)`.
@@ -244,6 +338,20 @@ Statements that were refused and now run:
   argument count; hipp said "not supported" (every profile with aggregates).
 - Changed (`error_text`): CREATE TABLE / INDEX / VIEW of a name in use fails
   in `prepare`, as in SQLite, rather than in the first `step`.
+- The same for the features added beside it: ambiguous columns of `*` over
+  joins (`ambiguous column name: main.t.a`), writes to `json_each` or a
+  `pragma_*` function (`table json_each may not be modified`), ALTER TABLE
+  beside TEMP views and triggers, and the place of an out-of-range ORDER BY
+  or GROUP BY number.
+- Fixed: `DROP TABLE IF EXISTS json_each` succeeded and did nothing; it is an
+  error, as in SQLite (`error_text`).
+- Fixed: a column of a table named `true` or `false` can be written `true.x`
+  (full, max and xl).
+- Fixed: when an ALTER TABLE breaks several views and triggers, the error
+  names the one SQLite names, the first in the schema (max, xl).
+- A lone `@`, `$`, `:` or `#` is an `unrecognized token`, and an
+  out-of-range `?NNN` has no error offset, as in SQLite (every profile with
+  parameters).
 
 ### The shell: the rest of the pin's commands, options and modes (issue #65)
 
@@ -289,6 +397,21 @@ Statements that were refused and now run:
   failed the statement. SQLite does not look at it there, and neither does
   hipp now.
 
+### RIGHT and FULL joins use indexes and SQLite's join order
+
+- The tables of a RIGHT or FULL join are searched through their indexes
+  and put in SQLite's order. Before, each was read whole, in FROM order.
+- The rows of the right side that matched nothing are read through the
+  WHERE clause's own index, as SQLite reads them.
+- A WHERE term that rejects a join's NULL rows turns RIGHT into an inner
+  join, and FULL into a LEFT, RIGHT or inner one.
+- A FROM subquery or view beside a RIGHT or FULL join is merged into the
+  query where SQLite merges it.
+- Several plans of other joins now match SQLite too: joins on a column the
+  WHERE fixes to a constant, Bloom filters on rowid lookups, joins of
+  WITHOUT ROWID tables, and the order of equal rows under ORDER BY ...
+  DESC. In `xl` (`planner`).
+
 ### Fixed: files SQLite called malformed
 
 - A WITHOUT ROWID table with a single INTEGER PRIMARY KEY column and
@@ -329,8 +452,8 @@ Statements that were refused and now run:
   `sqlite3_deserialize()`, checkpoints, `sqlite3_mprintf()` and the rest of
   the interface that the engine can serve. This supersedes decision D3
   ("no C ABI, ever").
-- What the engine lacks returns an error: custom collations,
-  online backup, incremental blob I/O, virtual tables in C, extensions and
+- What the engine lacks returns an error: online
+  backup, incremental blob I/O, virtual tables in C, extensions and
   authorizers. The four commit, rollback, update and WAL hooks cannot return
   one, so they are not exported.
 - `cargo xtask capi` compiles C programs against the pinned SQLite and
@@ -363,6 +486,13 @@ Statements that were refused and now run:
   order.
 - New `ResultCode::from_raw`.
 
+### Tables whose collation is not defined (issue #67)
+
+- With `functions`, a table that names a collation the application has not
+  defined can be read and written, as in SQLite. A statement fails with "no
+  such collation sequence: name" only when it compares by that collation, or
+  writes an index ordered by it. Queries do not use such an index.
+
 ### Application-defined collations (issue #67, ADR 0014)
 
 - With `functions`: `Connection::create_collation` defines a collating
@@ -371,10 +501,36 @@ Statements that were refused and now run:
   GROUP BY, DISTINCT, compounds, `REINDEX name` and `PRAGMA collation_list`
   use it as SQLite does, in main, TEMP and attached databases.
 - A file whose tables name an application's collation can now be read and
-  written once the collation is defined. Without it such a table is still
-  refused.
+  written once the collation is defined. Without it, see the entry above.
 - With `functions`, "no such collation sequence" names the collation where
   the statement does.
+
+### Fixed: a subquery column a WHERE term fixes to a constant (issue #112)
+
+- With `s.n = 2` in the WHERE clause (or an inner join's ON), SQLite reads
+  the constant in place of a subquery's computed column `n` in the other
+  terms. Over a REAL 2.0, `SELECT * FROM (SELECT min(r) n FROM t) s, w
+  WHERE s.n = w.f AND s.n = 2` with `f TEXT` now returns the row holding
+  '2', as SQLite does, not the one holding '2.0'. UPDATE ... FROM too.
+
+### Fixed: EXISTS over a UNION ALL subquery (issue #111)
+
+- `xl`: a term inside `EXISTS (SELECT 1 FROM t WHERE ...)` that reads only
+  a FROM subquery's columns compares them with the type affinity of each
+  UNION ALL arm, as in SQLite, and an arm's index can serve it.
+
+### Fixed: wrong rows from the collation of a subquery column (issue #108)
+
+- `xl` (the profile that merges subqueries into their reader): a computed
+  column of a FROM subquery or view keeps its BINARY collation when the
+  subquery is merged. `SELECT s.m FROM (SELECT x||'' m FROM t) s, w WHERE
+  s.m = w.k` with a NOCASE `k` also returned rows equal only under NOCASE.
+- A WHERE term pushed down into a subquery compares with its columns'
+  own collations: `SELECT * FROM (SELECT DISTINCT x a, y||'' b FROM t)
+  WHERE a = b` with a NOCASE `x` lost rows.
+- A subquery with a `COLLATE` result column, and a UNION ALL subquery whose
+  arms have different collations, are now merged as in SQLite, so their
+  query plans match too.
 
 ### Fixed: wrong rows comparing a computed subquery column (issue #89)
 
@@ -405,7 +561,15 @@ Statements that were refused and now run:
   file.
 - `Connection::set_busy_timeout` and `Connection::set_busy_handler`.
   `PRAGMA busy_timeout` now waits. A lock held elsewhere fails with
-  `Error::DatabaseBusy`.
+  `Error::DatabaseBusy`. A write from an outdated WAL snapshot fails with
+  `Error::BusySnapshot` (`ResultCode::BUSY_SNAPSHOT`, 517), as waiting
+  cannot help it.
+- A connection opened while another has the file to itself can run
+  `PRAGMA busy_timeout`, the other settings that need no schema, and `BEGIN`.
+- The shell's `.timeout MS` waits for locks. It used to do nothing.
+- On Unix, a connection's locks go the moment it closes. They could outlive
+  it briefly while the program was starting another process, so the next
+  open or close saw the file as busy.
 - `ATTACH` of a file that is already attached, or of the main file, works.
 - `PRAGMA data_version` counts other connections' commits.
   `PRAGMA wal_checkpoint` reports busy, and without a schema name covers
@@ -428,6 +592,22 @@ Statements that were refused and now run:
   leaves split every few rows, `examples/bolt_overflow` (new) runs 6.4% to
   12.8% fewer instructions at 500 to 2,000 rows and makes 59% fewer
   allocations. File bytes are unchanged.
+
+### ALTER TABLE adds and drops NOT NULL and CHECK constraints
+
+- New leaf feature `alter_constraints` (in `xl`, the default profile):
+  `ALTER [COLUMN] c SET NOT NULL`, `ALTER [COLUMN] c DROP NOT NULL`,
+  `ADD [CONSTRAINT n] CHECK (...)` and `DROP CONSTRAINT n`, as in SQLite
+  3.54. They were syntax errors, and still are without the feature. New
+  `SchemaKind`s: `ConstraintFailed`, `UnknownConstraint`,
+  `DuplicateConstraint`, `CannotDropConstraint`.
+- Fix, in every profile: a comment after a column's type is no longer part
+  of the type. The key of `CREATE TABLE t(id INTEGER /* key */ PRIMARY
+  KEY)` was not taken for the rowid, so it read as NULL, also in files that
+  SQLite wrote. Such a comment could also change a column's affinity
+  (`BLOB /* CHAR */`), and showed in `PRAGMA table_info`. If an older hipp
+  created such a table, SQLite calls the file malformed, and hipp now
+  refuses it too: dump it with the older version and load the dump.
 
 ### Joins: a constant-false ON before a RIGHT / FULL JOIN keeps its rows
 
@@ -463,6 +643,15 @@ Statements that were refused and now run:
   has a table `t` too, a main query may read attached tables beside such a
   view, and a TEMP write that fails on a deferred foreign key returns its
   `RETURNING` rows first.
+
+### GROUP BY and ORDER BY over `A UNION B UNION ALL C` in FROM
+
+- A FROM subquery, view or CTE whose UNION, INTERSECT or EXCEPT is followed
+  by a UNION ALL was taken to be sorted. `GROUP BY` over it returned the same
+  group twice, and `ORDER BY` returned rows out of order (and the wrong ones
+  under a LIMIT). It is sorted now, as in SQLite.
+- In such a compound, a SELECT after the last UNION, INTERSECT or EXCEPT
+  keeps the ORDER BY of its own FROM subquery, as in SQLite.
 
 ### TEMP triggers on main tables (issue #57, first part)
 

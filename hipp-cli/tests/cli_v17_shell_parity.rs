@@ -175,6 +175,67 @@ fn same_scripts(tag: &str, scripts: &[&str]) {
     same(tag, &cases);
 }
 
+/// `.timeout MS`: the number it reads, and the wait for a lock another
+/// process holds.
+#[test]
+fn timeout_matches_the_pin() {
+    let scripts: Vec<String> = [
+        ".timeout 50",
+        ".timeout",
+        ".timeout abc",
+        ".timeout 1 2",
+        ".timeout -4",
+        ".timeout 0x10",
+        ".timeout 2147483647",
+        ".timeout 4294967301",
+        ".timeout 50\n.timeout",
+        ".timeout 50\n.open other.db",
+        "PRAGMA busy_timeout = 9;\n.timeout 8",
+    ]
+    .iter()
+    .map(|s| format!("{s}\nPRAGMA busy_timeout;\n"))
+    .collect();
+    let scripts: Vec<&str> = scripts.iter().map(String::as_str).collect();
+    same_scripts("timeout", &scripts);
+
+    let dir = temp_dir("timeout-wait");
+    let write = |ms: &str| {
+        let text = format!(".timeout {ms}\nINSERT INTO t VALUES(1);\n");
+        run_in(&hipp_bin(), &dir, &["w.db"], text.as_bytes())
+    };
+    run_in(&oracle(), &dir, &["w.db"], b"CREATE TABLE t(a);\n");
+    let mut holder = Command::new(oracle())
+        .current_dir(&dir)
+        .arg("w.db")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("holder");
+    {
+        use std::io::{BufRead, BufReader, Write};
+        let w = holder.stdin.as_mut().expect("stdin");
+        w.write_all(b"BEGIN IMMEDIATE;\n.print held\n")
+            .expect("lock");
+        w.flush().expect("flush");
+        let mut l = String::new();
+        BufReader::new(holder.stdout.as_mut().expect("stdout"))
+            .read_line(&mut l)
+            .expect("held");
+        assert_eq!(l, "held\n");
+    }
+    let o = write("0");
+    assert!(String::from_utf8_lossy(&o.stderr).contains("database is locked"));
+    let done = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        drop(holder.stdin.take());
+        holder.wait().expect("holder ends")
+    });
+    let o = write("30000");
+    assert_eq!(String::from_utf8_lossy(&o.stderr), "");
+    assert_eq!(o.status.code(), Some(0));
+    done.join().expect("holder");
+}
+
 /// `.import`: CSV and separated text, a table made from the first row or
 /// already there, rows of the wrong width, every option and message.
 #[test]

@@ -32,6 +32,8 @@ impl ResultCode {
     pub const ERROR: Self = Self(1);
     /// `SQLITE_BUSY`: another connection holds the database.
     pub const BUSY: Self = Self(5);
+    /// `SQLITE_BUSY_SNAPSHOT`: a write from an outdated WAL snapshot.
+    pub const BUSY_SNAPSHOT: Self = Self(5 | (2 << 8));
     /// `SQLITE_LOCKED`: a conflict within the same connection.
     pub const LOCKED: Self = Self(6);
     /// `SQLITE_NOMEM`: an allocation (here: an arena or the cache) failed.
@@ -122,6 +124,8 @@ impl ResultCode {
             25 => "SQLITE_RANGE",
             26 => "SQLITE_NOTADB",
             257 => "SQLITE_ERROR_MISSING_COLLSEQ",
+            #[cfg(feature = "locking")]
+            517 => "SQLITE_BUSY_SNAPSHOT",
             267 => "SQLITE_CORRUPT_VTAB",
             275 => "SQLITE_CONSTRAINT_CHECK",
             787 => "SQLITE_CONSTRAINT_FOREIGNKEY",
@@ -396,6 +400,14 @@ impl SchemaKind {
             Self::RowidAliasName => (C::ERROR, "cannot rename to rowid alias"),
             #[cfg(feature = "sql")]
             Self::CannotDropColumn => (C::ERROR, "cannot drop column"),
+            #[cfg(feature = "alter_constraints")]
+            Self::ConstraintFailed => (C::CONSTRAINT, "constraint failed"),
+            #[cfg(feature = "alter_constraints")]
+            Self::UnknownConstraint => (C::ERROR, "no such constraint"),
+            #[cfg(feature = "alter_constraints")]
+            Self::DuplicateConstraint => (C::ERROR, "constraint already exists"),
+            #[cfg(feature = "alter_constraints")]
+            Self::CannotDropConstraint => (C::ERROR, "constraint may not be dropped"),
             #[cfg(feature = "sql")]
             Self::DatabaseFull => (C::FULL, "database or disk is full"),
             #[cfg(feature = "sql")]
@@ -647,6 +659,8 @@ impl<E> Error<E> {
             Error::ResetRequired => C::MISUSE,
             #[cfg(feature = "wal")]
             Error::DatabaseBusy => C::BUSY,
+            #[cfg(feature = "locking")]
+            Error::BusySnapshot => C::BUSY_SNAPSHOT,
             Error::Storage(_) => C::IOERR,
             Error::UnsupportedEncoding
             | Error::WalUnsupported
@@ -703,6 +717,8 @@ impl<E> Error<E> {
             Error::ResetRequired => "bad parameter or other API misuse",
             #[cfg(feature = "wal")]
             Error::DatabaseBusy => "database is locked",
+            #[cfg(feature = "locking")]
+            Error::BusySnapshot => "database is locked",
             #[cfg(feature = "vm")]
             Error::VmFallback => "statement not covered by the bytecode VM",
             Error::Storage(_) => "disk I/O error",
@@ -726,10 +742,27 @@ impl<E> Error<E> {
     /// error has no position (or, for `incomplete input`, as the pin).
     #[must_use]
     pub fn error_offset(&self, sql: &str) -> Option<usize> {
-        let Error::Parse { offset, .. } = self else {
+        let Error::Parse { offset, kind } = self else {
             return None;
         };
         let at = skip_blanks(sql.as_bytes(), *offset);
+        // (Of a token the pin's parser actions refuse, it has no place.)
+        #[cfg(feature = "params")]
+        if matches!(
+            kind,
+            ParseKind::VariableNumber | ParseKind::TooManyVariables
+        ) || sql
+            .as_bytes()
+            .get(at..at + 2)
+            .is_some_and(|t| t[0] == b'#' && t[1].is_ascii_digit())
+        {
+            return None;
+        }
+        #[cfg(feature = "window")]
+        if *kind == ParseKind::UnsupportedFrame {
+            return None;
+        }
+        let _ = kind;
         (at < sql.len()).then_some(at)
     }
 }
@@ -906,8 +939,20 @@ fn token_len(s: &[u8]) -> usize {
         }
         b'?' => 1 + s[1..].iter().take_while(|b| b.is_ascii_digit()).count(),
         b':' | b'@' | b'$' | b'#' => {
-            let n = s[1..].iter().take_while(|&&b| id_char(b)).count();
-            if n == 0 { 1 } else { 1 + n }
+            let word = |s: &[u8]| s.iter().take_while(|&&b| id_char(b)).count();
+            let mut n = 1 + word(&s[1..]);
+            // The TCL forms: `$a::b`, `$a(b)`, and the latter unclosed.
+            if cfg!(feature = "error_text") {
+                while at(n) == b':' && at(n + 1) == b':' {
+                    n += 2 + word(&s[n + 2..]);
+                }
+                if n > 1 && at(n) == b'(' {
+                    let end = |b: &u8| *b == b')' || b.is_ascii_whitespace();
+                    n += s[n..].iter().take_while(|b| !end(b)).count();
+                    n += usize::from(at(n) == b')');
+                }
+            }
+            n
         }
         b'x' | b'X' if at(1) == b'\'' => {
             let mut i = 2;
@@ -1083,7 +1128,8 @@ mod tests {
     #[test]
     fn token_len_is_total() {
         for s in [
-            "", "'", "\"", "[", "x'", "0x", "1e+", "?", ":", "-", "/*", "é",
+            "", "'", "\"", "[", "x'", "0x", "1e+", "?", ":", "-", "/*", "é", "$a(", "$a::", "@a:",
+            "$a(b c",
         ] {
             let n = token_len(s.as_bytes());
             assert!(n <= s.len(), "{s:?}");

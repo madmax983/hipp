@@ -137,31 +137,35 @@ impl Order {
 #[derive(Debug)]
 pub(in crate::session) struct Nested {
     tg: Rc<Target>,
-    new: Option<(AVec<OwnedValue>, i64)>,
-    old: Option<(AVec<OwnedValue>, i64)>,
+    new: Option<Kept>,
+    old: Option<Kept>,
 }
 
+/// `RowRef`, owned.
+type Kept = (AVec<OwnedValue>, i64, crate::query::Subs);
+
 impl Nested {
-    pub(super) fn new(tg: &Rc<Target>, old: Row<'_>, new: Row<'_>) -> Rc<Nested> {
-        let own = |r: Row<'_>| {
-            r.map(|(v, id)| {
+    pub(super) fn new(tg: &Rc<Target>, bind: &crate::sql::trig::Binding<'_>) -> Rc<Nested> {
+        let own = |r: Option<crate::sql::trig::RowRef<'_>>| {
+            r.map(|r| {
                 let mut o = AVec::new();
-                o.extend_from_slice(v);
-                (o, id)
+                o.extend_from_slice(r.vals);
+                (o, r.rowid, r.subs.clone())
             })
         };
         Rc::new(Nested {
             tg: Rc::clone(tg),
-            new: own(new),
-            old: own(old),
+            new: own(bind.new),
+            old: own(bind.old),
         })
     }
 
     fn binding(&self) -> crate::sql::trig::Binding<'_> {
-        fn row(r: &Option<(AVec<OwnedValue>, i64)>) -> Option<crate::sql::trig::RowRef<'_>> {
-            r.as_ref().map(|(v, id)| crate::sql::trig::RowRef {
+        fn row(r: &Option<Kept>) -> Option<crate::sql::trig::RowRef<'_>> {
+            r.as_ref().map(|(v, id, subs)| crate::sql::trig::RowRef {
                 vals: v.as_slice(),
                 rowid: *id,
+                subs,
             })
         }
         crate::sql::trig::Binding {
@@ -345,7 +349,7 @@ type FnRows<S> = Result<
 /// Main's answer to it.
 enum Answer<E> {
     Step(HostDone, Result<Option<OwnedValue>, E>),
-    Read(Result<super::super::attach::Rows, E>),
+    Read(Result<super::super::temp::Rows, E>),
     #[cfg(feature = "vtab")]
     Func(Result<super::super::vtab::VRows, E>, Option<Error<E>>),
 }
@@ -630,7 +634,7 @@ pub(in crate::session) async fn routed<S: Storage>(
 ) -> Result<Routed<super::super::attach::Ran, S::Error>, S::Error> {
     use super::super::attach::{TEMP_DB, run_routed};
     if db == TEMP_DB && (main.temp_crosses(sql.as_bytes()) || main.temp_main_fn(sql.as_bytes())) {
-        let mut lent = main.lend_beside(reqs).await?;
+        let mut lent = main.lend_beside(reqs, true).await?;
         let link = lent.link();
         let t = alloc::string::String::from(sql);
         let f: Boxed<'_, _> = Box::pin(temp_run(main, sql.as_bytes(), link, move |c| {
@@ -642,7 +646,7 @@ pub(in crate::session) async fn routed<S: Storage>(
     }
     let (cross, write) = main.att_crosses(db, sql.as_bytes());
     let mut lent = if cross {
-        main.lend_names(reqs)?
+        main.lend_names(reqs, true).await?
     } else {
         main.lend_tabs(reqs, true).await?
     };
@@ -1356,7 +1360,7 @@ impl<S: Storage> Connection<S> {
         &mut self,
         db: u8,
         name: AVec<u8>,
-    ) -> Result<super::super::attach::Rows, S::Error> {
+    ) -> Result<super::super::temp::Rows, S::Error> {
         if self.host.is_some() {
             return match self.host_temp(Ask::Read(db, name)).await? {
                 Answer::Read(r) => r,
@@ -1709,12 +1713,23 @@ impl<S: Storage> Connection<S> {
         for _ in tg.names.iter() {
             nulls.push(OwnedValue::Null);
         }
-        let row = (nulls.as_slice(), 0i64);
+        let subs = crate::query::Subs::default();
+        let row = crate::sql::trig::RowRef {
+            vals: nulls.as_slice(),
+            rowid: 0,
+            subs: &subs,
+        };
         for t in trigs.iter() {
             let nested = Nested::new(
                 &tg,
-                (t.event != TrigEvent::Insert).then_some(row),
-                (t.event != TrigEvent::Delete).then_some(row),
+                &crate::sql::trig::Binding {
+                    names: &[],
+                    colls: &[],
+                    alias: None,
+                    view: false,
+                    new: (t.event != TrigEvent::Delete).then_some(row),
+                    old: (t.event != TrigEvent::Insert).then_some(row),
+                },
             );
             for (when, a, b) in spans(t.when, t.steps.as_slice()).iter() {
                 let text = step_text(t.sql.as_slice(), *when, *a, *b);

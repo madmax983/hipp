@@ -120,11 +120,18 @@ fn all_same(cases: &[(&str, &[&str])]) {
 }
 
 /// A WITHOUT ROWID table is written in its key's turn among its indexes,
-/// newest first.
+/// newest first. An INTEGER PRIMARY KEY counts as the newest, after every
+/// UNIQUE set, wherever it is declared.
 #[test]
 fn without_rowid_keys_among_other_indexes() {
     let create = [
+        ("wrkey1", "a INTEGER PRIMARY KEY, b UNIQUE, c"),
         ("wrkey2", "a INTEGER, b UNIQUE, c, PRIMARY KEY(a)"),
+        (
+            "wrkey3",
+            "a INTEGER, b, c, PRIMARY KEY(a), UNIQUE(b), UNIQUE(c,b)",
+        ),
+        ("wrkey4", "a INTEGER PRIMARY KEY UNIQUE, b UNIQUE, c UNIQUE"),
         ("wrkey5", "a INT PRIMARY KEY, b UNIQUE, c"),
         ("wrkey6", "a INT, b UNIQUE, c, PRIMARY KEY(a)"),
         (

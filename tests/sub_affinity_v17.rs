@@ -1,10 +1,18 @@
-//! v0.17 (#89): the comparison affinity of a FROM subquery's column.
+//! v0.17 (#89): the comparison affinity and collation (#108) of a FROM
+//! subquery's column.
 //!
 //! A computed column (`count(*)`, `a + 0`, a literal) of a FROM
 //! subquery, view or CTE has no affinity (the pin's `SQLITE_AFF_NONE`),
 //! so a comparison with a TEXT column is a TEXT one, as the bare
 //! expression's is. hipp took it for a typeless table column (BLOB),
 //! which converts nothing, and returned the wrong rows.
+//!
+//! Its collation likewise is the column's, implicit, when the pin
+//! substitutes its expression into the reader (#108).
+//!
+//! A column the reader does keep is fixed by a `col = constant` term to
+//! that constant (the pin's `propagateConstants`, #112). The terms of an
+//! EXISTS that becomes a join are pushed into its arms (#111).
 //!
 //! The rows below are SQLite 3.54.1's (its library, through apsw), the
 //! same with and without the indexes. With the pin as `HIPP_ORACLE`
@@ -24,6 +32,13 @@ const SCHEMA: &[&str] = &[
     "INSERT INTO w VALUES ('2', '2', 2), ('x', 1, 1)",
     "CREATE TABLE n(k TEXT COLLATE NOCASE)",
     "INSERT INTO n VALUES ('A')",
+    "CREATE TABLE c(x TEXT COLLATE NOCASE, y TEXT)",
+    "INSERT INTO c VALUES ('a', 'a'), ('A', 'A'), ('b', 'B')",
+    "CREATE TABLE d(k TEXT COLLATE NOCASE, b TEXT)",
+    "INSERT INTO d VALUES ('A', 'A')",
+    "CREATE TABLE e(r, s TEXT)",
+    "INSERT INTO e VALUES (2.0, '2.0'), (2, '2')",
+    "CREATE VIEW cv AS SELECT y || '' AS m FROM c",
     "CREATE VIEW v AS SELECT count(*) AS n, a + 0 AS m FROM t GROUP BY x",
 ];
 
@@ -32,6 +47,8 @@ const INDEXES: &[&str] = &[
     "CREATE INDEX wf ON w(f)",
     "CREATE INDEX wg ON w(g)",
     "CREATE INDEX tx ON t(x)",
+    "CREATE INDEX dk ON d(k)",
+    "CREATE INDEX cx ON c(x)",
 ];
 
 /// `(query, the pin's rows, sorted)`.
@@ -161,6 +178,228 @@ const CASES: &[(&str, &[&str])] = &[
 ];
 
 /// `(query, the pin's rows, sorted)`.
+const COLL_CASES: &[(&str, &[&str])] = &[
+    // #108: a merged subquery's expression keeps the column's implicit collation, BINARY for an expression with none.
+    (
+        "SELECT s.m FROM (SELECT y || '' m FROM c) s, d WHERE s.m = d.k",
+        &["A"],
+    ),
+    (
+        "SELECT s.m FROM (SELECT y || '' m FROM c) s, d WHERE d.k = s.m",
+        &["A", "a"],
+    ),
+    ("SELECT s.m FROM cv s, d WHERE s.m = d.k", &["A"]),
+    (
+        "SELECT d.b, s.m FROM d LEFT JOIN (SELECT y || '' m FROM c) s ON s.m = d.k",
+        &["A|A"],
+    ),
+    (
+        "SELECT s.m FROM (SELECT y || '' m FROM c) s, d WHERE s.m <> d.k",
+        &["B", "a"],
+    ),
+    (
+        "SELECT s.m FROM (SELECT y || '' m FROM c) s WHERE EXISTS (SELECT 1 FROM d WHERE s.m = d.k)",
+        &["A"],
+    ),
+    // A COLLATE of the subquery's own is implicit to the reader: it loses to a column on the left, wins from the left.
+    (
+        "SELECT s.m FROM (SELECT y COLLATE NOCASE m FROM c) s, d WHERE d.b = s.m",
+        &["A"],
+    ),
+    (
+        "SELECT s.m FROM (SELECT y COLLATE NOCASE m FROM c) s, d WHERE s.m = d.b",
+        &["A", "a"],
+    ),
+    (
+        "SELECT s.m FROM (SELECT y COLLATE NOCASE || '' m FROM c) s, d WHERE d.b = s.m",
+        &["A"],
+    ),
+    (
+        "SELECT s.m FROM (SELECT x COLLATE BINARY m FROM c) s, d WHERE d.k = s.m",
+        &["A", "a"],
+    ),
+    (
+        "SELECT s.m FROM (SELECT x COLLATE BINARY m FROM c) s, d WHERE s.m = d.k",
+        &["A"],
+    ),
+    // A term pushed down into a kept subquery.
+    (
+        "SELECT a, b FROM (SELECT x a, y || '' b FROM c GROUP BY 1, 2) WHERE a = b",
+        &["A|A", "a|a", "b|B"],
+    ),
+    (
+        "SELECT a, b FROM (SELECT DISTINCT x a, y || '' b FROM c) WHERE a = b",
+        &["A|A", "a|a", "b|B"],
+    ),
+    (
+        "SELECT a, b FROM (SELECT DISTINCT x a, y || '' b FROM c) WHERE b = a",
+        &["A|A", "a|a"],
+    ),
+    (
+        "SELECT a, b FROM (SELECT x a, y || '' b FROM c UNION ALL SELECT x, y FROM c) WHERE a = b",
+        &["A|A", "A|A", "a|a", "a|a", "b|B", "b|B"],
+    ),
+];
+
+/// `(query, the pin's rows, sorted)`.
+const FIXED_CASES: &[(&str, &[&str])] = &[
+    // #112: `col = constant` stands the constant in for a computed subquery column, so TEXT comparisons read 2, not 2.0.
+    (
+        "SELECT m.n, e.s FROM (SELECT min(r) n FROM e WHERE s = '2.0') m, e WHERE m.n = e.s AND m.n = 2",
+        &["2.0|2"],
+    ),
+    (
+        "SELECT m.n, e.s FROM (SELECT min(r) n FROM e WHERE s = '2.0') m, e WHERE 2 = m.n AND m.n <= e.s",
+        &["2.0|2", "2.0|2.0"],
+    ),
+    (
+        "SELECT m.n, e.s FROM (SELECT min(r) n FROM e WHERE s = '2.0') m, e WHERE m.n IS e.s AND m.n = abs(-2)",
+        &["2.0|2"],
+    ),
+    (
+        "SELECT m.n, e.s FROM (SELECT min(r) n FROM e WHERE s = '2.0') m, e WHERE m.n IN (2) AND m.n = e.s",
+        &["2.0|2"],
+    ),
+    (
+        "SELECT m.n, e.s FROM (SELECT min(r) n FROM e WHERE s = '2.0') m, e WHERE (m.n = e.s OR m.n = 7) AND m.n = 2",
+        &["2.0|2"],
+    ),
+    (
+        "SELECT m.n, e.s FROM (SELECT min(r) n FROM e WHERE s = '2.0') m JOIN e ON m.n = e.s WHERE m.n = 2",
+        &["2.0|2"],
+    ),
+    (
+        "SELECT m.n, e.s FROM (SELECT min(r) n FROM e WHERE s = '2.0') m, e WHERE m.n = e.s AND m.n = 2 AND m.n = 2.0",
+        &["2.0|2.0"],
+    ),
+    // Not the right operand of a TEXT column, BETWEEN, `<>`, a longer IN list, nor an outer join's ON.
+    (
+        "SELECT m.n, e.s FROM (SELECT min(r) n FROM e WHERE s = '2.0') m, e WHERE e.s = m.n AND m.n = 2",
+        &["2.0|2.0"],
+    ),
+    (
+        "SELECT m.n, e.s FROM (SELECT min(r) n FROM e WHERE s = '2.0') m, e WHERE m.n BETWEEN e.s AND e.s AND m.n = 2",
+        &["2.0|2.0"],
+    ),
+    (
+        "SELECT m.n, e.s FROM (SELECT min(r) n FROM e WHERE s = '2.0') m, e WHERE NOT (m.n <> e.s) AND m.n = 2",
+        &["2.0|2.0"],
+    ),
+    (
+        "SELECT m.n, e.s FROM (SELECT min(r) n FROM e WHERE s = '2.0') m, e WHERE m.n IN (e.s, 9) AND m.n = 2",
+        &[],
+    ),
+    (
+        "SELECT m.n, e.s FROM (SELECT min(r) n FROM e WHERE s = '2.0') m LEFT JOIN e ON m.n = e.s WHERE m.n = 2",
+        &["2.0|2.0"],
+    ),
+    // A constant with an affinity fixes nothing, nor does a term of a typeless table column.
+    (
+        "SELECT m.n, e.s FROM (SELECT min(r) n FROM e WHERE s = '2.0') m, e WHERE m.n = e.s AND m.n = CAST(2 AS INT)",
+        &["2.0|2.0"],
+    ),
+    (
+        "SELECT a.r, e.s FROM e a, e WHERE a.r = e.s AND a.r = 2",
+        &[],
+    ),
+    // A merged subquery has no column left to fix, in its reader or a query nested there.
+    (
+        "SELECT m.n, e.s FROM (SELECT r + 0 n FROM e) m, e WHERE m.n = e.s AND m.n = 2.0",
+        &["2.0|2.0", "2|2"],
+    ),
+    (
+        "SELECT m.n, e.s FROM (SELECT r + 0 n FROM e UNION ALL SELECT r * 1 FROM e) m, e WHERE m.n = e.s AND m.n = 2.0",
+        &["2.0|2.0", "2.0|2.0", "2|2", "2|2"],
+    ),
+    (
+        "SELECT m.n, (SELECT group_concat(s) FROM e WHERE m.n = 2.0 AND m.n = s) FROM (SELECT r + 0 n FROM e) m",
+        &["2.0|2.0", "2|2"],
+    ),
+    (
+        "SELECT m.n, (SELECT group_concat(s) FROM e WHERE m.n = 2.0 AND m.n = s) FROM (SELECT DISTINCT r + 0 n FROM e) m",
+        &["2.0|2.0"],
+    ),
+    (
+        "SELECT m.n, e.s FROM (SELECT r + 0 n FROM e UNION SELECT r * 1 FROM e) m, e WHERE m.n = e.s AND m.n = 2.0",
+        &["2.0|2.0"],
+    ),
+];
+
+/// `(query, the pin's rows, sorted)`.
+#[cfg(feature = "planner")]
+const PLANNER_CASES: &[(&str, &[&str])] = &[
+    // #111: a term of an EXISTS that becomes a join is pushed into each arm of a UNION ALL, compared with that arm's affinity.
+    (
+        "SELECT s.n, s.m FROM (SELECT DISTINCT 7 n, 7 m FROM t UNION ALL SELECT s, s || '' FROM e UNION ALL SELECT s n, i m FROM e, t WHERE i = 2) s WHERE EXISTS (SELECT 1 FROM w WHERE s.m BETWEEN w.rowid AND 2.0 AND s.m <> s.n)",
+        &[],
+    ),
+    (
+        "SELECT s.n, s.m FROM (SELECT i n, i m FROM t WHERE i > 1 UNION SELECT 2 n, '2' m) s WHERE EXISTS (SELECT 1 FROM w WHERE s.m = '2' AND s.n = s.m)",
+        &[],
+    ),
+    (
+        "SELECT s.n FROM (SELECT DISTINCT 2 n FROM t UNION ALL SELECT x FROM t) s WHERE EXISTS (SELECT 1 FROM w WHERE n = 2 AND g = 1)",
+        &["2"],
+    ),
+    (
+        "SELECT s.n FROM (SELECT DISTINCT 2 n FROM t UNION ALL SELECT f FROM w) s WHERE EXISTS (SELECT 1 FROM w WHERE f = s.n)",
+        &["2", "x"],
+    ),
+    // A constant that is no literal is pushed down too.
+    (
+        "SELECT s.n FROM (SELECT DISTINCT 2 n FROM t UNION ALL SELECT i FROM t) s, w WHERE s.n <> w.f AND w.f = 1 + 1",
+        &["1"],
+    ),
+    // A BLOB or computed column is fixed only as an operand: not beside a TEXT left one.
+    (
+        "SELECT s.n, s.m FROM (SELECT DISTINCT r + 0 n, s m FROM e UNION ALL SELECT r, s FROM e) s WHERE s.n = 2 AND s.m >= s.n",
+        &["2.0|2.0", "2.0|2.0", "2|2", "2|2"],
+    ),
+    (
+        "SELECT s.n, s.m FROM (SELECT DISTINCT r + 0 n, s m FROM e) s WHERE s.n = 2 AND s.n >= s.m",
+        &["2|2"],
+    ),
+    (
+        "SELECT s.n, s.m FROM (SELECT DISTINCT r + 0 n, s m FROM e) s WHERE s.n IN (2) AND s.n IN (s.m)",
+        &[],
+    ),
+    // UNION ALL arms of different collations are merged: the first arm's is every arm's, implicitly.
+    (
+        "SELECT s.k, d.b FROM (SELECT y k FROM c UNION ALL SELECT x FROM c) s, d WHERE s.k = d.k",
+        &["A|A", "A|A"],
+    ),
+    (
+        "SELECT s.k, d.b FROM (SELECT y k FROM c UNION ALL SELECT x FROM c) s, d WHERE d.k = s.k",
+        &["A|A", "A|A", "a|A", "a|A"],
+    ),
+    (
+        "SELECT s.k, d.b FROM (SELECT x k FROM c UNION ALL SELECT y FROM c) s, d WHERE s.k = d.b",
+        &["A|A", "A|A", "a|A", "a|A"],
+    ),
+    (
+        "SELECT s.k, d.b FROM (SELECT x k FROM c UNION ALL SELECT y || '' FROM c) s, d WHERE d.b = s.k",
+        &["A|A", "A|A"],
+    ),
+    (
+        "SELECT s.k FROM (SELECT x k FROM c UNION ALL SELECT y FROM c) s WHERE s.k = 'A'",
+        &["A", "A", "a", "a"],
+    ),
+    (
+        "SELECT s.k FROM (SELECT * FROM (SELECT x k FROM c) UNION ALL SELECT y FROM c) s WHERE s.k = 'A'",
+        &["A", "A", "a", "a"],
+    ),
+    (
+        "SELECT s.k FROM (SELECT x k FROM c UNION ALL SELECT * FROM (SELECT y FROM c)) s WHERE s.k = 'A'",
+        &["A", "A", "a", "a"],
+    ),
+    // A FULL JOIN the WHERE makes an inner one merges its subquery.
+    (
+        "SELECT s.m, e.s FROM e FULL JOIN (SELECT r + 0 m FROM e) s ON 1 WHERE s.m = 2.0 AND s.m = e.s",
+        &["2.0|2.0", "2|2"],
+    ),
+];
+
+/// `(query, the pin's rows, sorted)`.
 #[cfg(feature = "json")]
 const JSON_CASES: &[(&str, &[&str])] = &[
     // A `json_each` column is a table column: BINARY and typeless (BLOB),
@@ -214,10 +453,35 @@ const JSON_CASES: &[(&str, &[&str])] = &[
 /// Every case of this build.
 fn cases() -> Vec<(&'static str, &'static [&'static str])> {
     #[allow(unused_mut)]
-    let mut out = CASES.to_vec();
+    let mut out = [CASES, COLL_CASES, FIXED_CASES].concat();
+    #[cfg(feature = "planner")]
+    out.extend_from_slice(PLANNER_CASES);
     #[cfg(feature = "json")]
     out.extend_from_slice(JSON_CASES);
     out
+}
+
+/// UPDATE ... FROM fixes a subquery's column too (#112).
+#[test]
+fn update_from_reads_the_fixed_constant() {
+    block_on(async {
+        let mut db = Connection::open(MemStorage::new(), Config::default())
+            .await
+            .expect("open");
+        for s in SCHEMA {
+            rows(&mut db, s).await;
+        }
+        rows(
+            &mut db,
+            "UPDATE e SET r = 'hit' FROM (SELECT min(r) n FROM e WHERE s = '2.0') m \
+             WHERE m.n = e.s AND m.n = 2",
+        )
+        .await;
+        assert_eq!(
+            rows(&mut db, "SELECT r, s FROM e").await,
+            ["2.0|2.0", "hit|2"]
+        );
+    });
 }
 
 /// `sql`'s rows in the shell's list rendering, sorted.
@@ -229,6 +493,7 @@ async fn rows(db: &mut Connection<MemStorage>, sql: &str) -> Vec<String> {
         for i in 0..q.column_count() {
             row.push(match q.column_value(i) {
                 Some(Value::Integer(v)) => v.to_string(),
+                Some(Value::Real(v)) => format!("{v:?}"),
                 Some(Value::Text(b)) => core::str::from_utf8(b).expect("utf8").to_string(),
                 Some(Value::Null) | None => String::new(),
                 Some(v) => panic!("{sql}: unexpected {v:?}"),

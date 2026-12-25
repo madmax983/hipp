@@ -200,7 +200,7 @@ pub enum BinOp {
 /// A scalar SQL expression (v0.4). Column references are by
 /// (optional qualifier, name); resolution to FROM-source slots is
 /// a plan-time step (see session/query).
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum Expr {
     Literal(Literal),
     Column {
@@ -270,7 +270,7 @@ pub enum Expr {
     /// explicit collating sequence, which wins every comparison
     /// it takes part in (the pin's `EP_Collate` rules).
     #[cfg(feature = "sql")]
-    Collate(Box<Expr>, Coll),
+    Collate(Box<Expr>, Coll, crate::record::Implicit),
     /// A bound parameter (v0.16, feature `params`): its 1-based
     /// index and its token text (`?`, `?2`, `:name`, ...). It
     /// never reaches the planner from a prepared statement: each
@@ -316,17 +316,96 @@ pub enum Expr {
     /// produced by the parser.
     /// Also the `OLD.` / `NEW.` values of a foreign-key action
     /// program (`foreign_keys`), and a column constant propagation
-    /// fixed in a term pushed into a FROM subquery (`planner`). The last field
-    /// is the column's name as
+    /// fixed in a term pushed into a FROM subquery (`planner`). Then
+    /// the column's name as
     /// written, which names a FROM subquery's or VALUES column that is
-    /// the reference alone (v0.17 fix; boxed, to keep `Expr` small).
+    /// the reference alone (v0.17 fix; boxed, to keep `Expr` small), and
+    /// whether the value has the JSON subtype (`query::Subs`).
     #[cfg(any(feature = "triggers", feature = "foreign_keys", feature = "planner"))]
     TrigValue(
         Literal,
         Option<crate::record::Affinity>,
         Option<Coll>,
         Option<Box<ABytes>>,
+        bool,
     ),
+}
+
+/// Written out, not derived: a derived `clone` is `#[inline]`, so the
+/// library and each crate that uses it got a copy of its own (v0.17 size
+/// pass).
+#[allow(clippy::clone_on_copy)]
+impl Clone for Expr {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Literal(a) => Self::Literal(a.clone()),
+            Self::Column {
+                table,
+                name,
+                #[cfg(feature = "sql")]
+                schema,
+            } => Self::Column {
+                table: table.clone(),
+                name: name.clone(),
+                #[cfg(feature = "sql")]
+                schema: schema.clone(),
+            },
+            Self::Binary(a, b, c) => Self::Binary(a.clone(), b.clone(), c.clone()),
+            Self::Neg(a) => Self::Neg(a.clone()),
+            Self::Pos(a) => Self::Pos(a.clone()),
+            Self::Not(a) => Self::Not(a.clone()),
+            Self::IsNull(a, b) => Self::IsNull(a.clone(), b.clone()),
+            Self::InList(a, b, c) => Self::InList(a.clone(), b.clone(), c.clone()),
+            Self::InSubquery(a, b, c) => Self::InSubquery(a.clone(), b.clone(), c.clone()),
+            Self::ScalarSubquery(a) => Self::ScalarSubquery(a.clone()),
+            Self::ExistsSubquery(a) => Self::ExistsSubquery(a.clone()),
+            Self::Between(a, b, c, d) => Self::Between(a.clone(), b.clone(), c.clone(), d.clone()),
+            Self::Like(a, b, c) => Self::Like(a.clone(), b.clone(), c.clone()),
+            Self::Case {
+                base,
+                whens,
+                otherwise,
+            } => Self::Case {
+                base: base.clone(),
+                whens: whens.clone(),
+                otherwise: otherwise.clone(),
+            },
+            Self::Func {
+                name,
+                distinct,
+                star,
+                args,
+                #[cfg(feature = "sql")]
+                clause,
+            } => Self::Func {
+                name: name.clone(),
+                distinct: distinct.clone(),
+                star: star.clone(),
+                args: args.clone(),
+                #[cfg(feature = "sql")]
+                clause: clause.clone(),
+            },
+            Self::Cast(a, b) => Self::Cast(a.clone(), b.clone()),
+            #[cfg(feature = "query")]
+            Self::HexTooBig(a) => Self::HexTooBig(a.clone()),
+            #[cfg(feature = "sql")]
+            Self::Collate(a, b, c) => Self::Collate(a.clone(), b.clone(), c.clone()),
+            #[cfg(feature = "params")]
+            Self::Param(a, b) => Self::Param(a.clone(), b.clone()),
+            #[cfg(feature = "sql")]
+            Self::BitNot(a) => Self::BitNot(a.clone()),
+            #[cfg(feature = "sql")]
+            Self::Vector(a) => Self::Vector(a.clone()),
+            #[cfg(feature = "sql")]
+            Self::RowItem(a, b, c) => Self::RowItem(a.clone(), b.clone(), c.clone()),
+            #[cfg(feature = "triggers")]
+            Self::Raise(a, b, c) => Self::Raise(a.clone(), b.clone(), c.clone()),
+            #[cfg(any(feature = "triggers", feature = "foreign_keys", feature = "planner"))]
+            Self::TrigValue(a, b, c, d, e) => {
+                Self::TrigValue(a.clone(), b.clone(), c.clone(), d.clone(), e.clone())
+            }
+        }
+    }
 }
 
 /// What `RAISE(...)` does (v0.16, `triggers`), as on the pin:
@@ -396,10 +475,18 @@ pub struct CreateTrigger {
     pub end: usize,
 }
 
+/// Where a `*` result column was written: a build with `error_text`
+/// places the errors of its columns there.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StarAt {
+    #[cfg(feature = "error_text")]
+    pub at: Option<ABytes>,
+}
+
 /// One SELECT result item (v0.4).
 #[derive(Debug, Clone)]
 pub enum SelectItem {
-    Star,
+    Star(StarAt),
     /// A parenthesised join's `*` (v0.17, `nested_from`): the one item
     /// of the subquery `FROM (a JOIN b)` stands for (`crate::nested`).
     #[cfg(feature = "nested_from")]
@@ -650,7 +737,7 @@ pub struct SortOrder {
 /// the subquery and `table` is empty. (The pinned oracle accepts
 /// no column-name list after a derived alias: `... AS s (y)` is
 /// a syntax error there, so none is parsed here either.)
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct FromSource {
     pub table: ABytes,
     pub alias: Option<ABytes>,
@@ -726,6 +813,46 @@ pub struct FromSource {
     /// (`jsub::mark_derived`). False from the parser.
     #[cfg(feature = "json")]
     pub merged: bool,
+}
+
+/// Written out, not derived: a derived `clone` is `#[inline]`, so the
+/// library and each crate that uses it got a copy of its own (v0.17 size
+/// pass).
+#[allow(clippy::clone_on_copy)]
+impl Clone for FromSource {
+    fn clone(&self) -> Self {
+        Self {
+            table: self.table.clone(),
+            alias: self.alias.clone(),
+            kind: self.kind.clone(),
+            on: self.on.clone(),
+            derived: self.derived.clone(),
+            #[cfg(feature = "query")]
+            natural: self.natural.clone(),
+            #[cfg(feature = "query")]
+            using: self.using.clone(),
+            #[cfg(feature = "sql")]
+            args: self.args.clone(),
+            #[cfg(feature = "sql")]
+            qualified: self.qualified.clone(),
+            #[cfg(feature = "sql")]
+            in_temp: self.in_temp.clone(),
+            #[cfg(feature = "attach")]
+            schema: self.schema.clone(),
+            #[cfg(feature = "sql")]
+            cte: self.cte.clone(),
+            #[cfg(feature = "sql")]
+            indexed: self.indexed.clone(),
+            #[cfg(feature = "planner")]
+            flat: self.flat.clone(),
+            #[cfg(feature = "planner")]
+            vflat: self.vflat.clone(),
+            #[cfg(feature = "planner")]
+            uflat: self.uflat.clone(),
+            #[cfg(feature = "json")]
+            merged: self.merged.clone(),
+        }
+    }
 }
 
 /// A FROM source's (or an UPDATE / DELETE target's) index clause
@@ -859,7 +986,7 @@ pub enum CompoundOp {
 
 /// A full SELECT statement (v0.4 shape; the pre-v0.4 grammar
 /// produces the single-source, simple-items special case).
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct SelectStmt {
     /// `SELECT DISTINCT` (v0.4): duplicate output rows removed.
     pub distinct: bool,
@@ -871,6 +998,10 @@ pub struct SelectStmt {
     /// (expression, direction) pairs (v0.16: the direction
     /// carries the NULLS FIRST / LAST placement).
     pub order_by: AVec<(Expr, SortOrder)>,
+    /// Where the GROUP BY (`true`) and ORDER BY terms that are a number
+    /// have it, by their index in the clause.
+    #[cfg(feature = "error_text")]
+    pub ordinals: AVec<(bool, usize, ABytes)>,
     /// `LIMIT` expression (v0.16: a general expression under
     /// the `sql` feature; an integer literal before it).
     pub limit: Option<Box<Expr>>,
@@ -958,6 +1089,50 @@ pub struct SelectStmt {
     /// never reads, once that is known (`session::flatten`'s `prune`).
     #[cfg(feature = "planner")]
     pub unread: AVec<usize>,
+}
+
+/// Written out, not derived: a derived `clone` is `#[inline]`, so the
+/// library and each crate that uses it got a copy of its own (v0.17 size
+/// pass).
+#[allow(clippy::clone_on_copy)]
+impl Clone for SelectStmt {
+    fn clone(&self) -> Self {
+        Self {
+            distinct: self.distinct.clone(),
+            items: self.items.clone(),
+            from: self.from.clone(),
+            filter: self.filter.clone(),
+            group_by: self.group_by.clone(),
+            having: self.having.clone(),
+            order_by: self.order_by.clone(),
+            #[cfg(feature = "error_text")]
+            ordinals: self.ordinals.clone(),
+            limit: self.limit.clone(),
+            offset: self.offset.clone(),
+            compound: self.compound.clone(),
+            values: self.values.clone(),
+            #[cfg(feature = "sql")]
+            with: self.with.clone(),
+            #[cfg(feature = "sql")]
+            rctx: self.rctx.clone(),
+            #[cfg(feature = "sql")]
+            rdepth: self.rdepth.clone(),
+            #[cfg(feature = "window")]
+            windows: self.windows.clone(),
+            #[cfg(feature = "explain")]
+            sel: self.sel.clone(),
+            #[cfg(feature = "expr_index")]
+            first_row: self.first_row.clone(),
+            #[cfg(feature = "sql")]
+            vchain: self.vchain.clone(),
+            #[cfg(feature = "planner")]
+            nest: self.nest.clone(),
+            #[cfg(feature = "planner")]
+            was_union: self.was_union.clone(),
+            #[cfg(feature = "planner")]
+            unread: self.unread.clone(),
+        }
+    }
 }
 
 /// A statement conflict-resolution clause (v0.7): the `OR ...`
@@ -1093,6 +1268,26 @@ pub enum UpsertAction {
     },
 }
 
+/// What an `Ast::AlterConstraint` does. `text` is a new constraint as
+/// written, without the blanks and `--` comments after it.
+#[cfg(feature = "alter_constraints")]
+#[derive(Debug, Clone, Copy)]
+pub enum ConstraintOp {
+    /// `ALTER [COLUMN] <c> SET NOT NULL [ON CONFLICT ...]`.
+    SetNotNull { column: ABytes, text: ABytes },
+    /// `ALTER [COLUMN] <c> DROP NOT NULL`.
+    DropNotNull { column: ABytes },
+    /// `ADD [CONSTRAINT <name>] CHECK (<expr>) [ON CONFLICT ...]`;
+    /// `expr` is the expression's text.
+    AddCheck {
+        name: Option<ABytes>,
+        expr: ABytes,
+        text: ABytes,
+    },
+    /// `DROP CONSTRAINT <name>`.
+    Drop { name: ABytes },
+}
+
 #[derive(Debug, Clone)]
 pub enum Ast {
     CreateTable {
@@ -1197,10 +1392,13 @@ pub enum Ast {
         #[cfg(feature = "sql")]
         indexed: Option<IndexHint>,
     },
-    /// `DELETE FROM <t> [WHERE <expr>] [RETURNING ...]` (v0.5;
-    /// RETURNING is v0.7).
+    /// `DELETE FROM <t> [AS <alias>] [WHERE <expr>] [RETURNING ...]`
+    /// (v0.5; RETURNING is v0.7).
     Delete {
         table: ABytes,
+        /// The name the WHERE clause knows the target by (v0.17, `sql`).
+        #[cfg(feature = "sql")]
+        alias: Option<ABytes>,
         filter: Option<Expr>,
         returning: AVec<SelectItem>,
         /// The target's `INDEXED BY` / `NOT INDEXED` (v0.16, `sql`).
@@ -1260,6 +1458,13 @@ pub enum Ast {
     AlterDropColumn {
         table: ABytes,
         column: ABytes,
+    },
+    /// `ALTER TABLE <t>` adding or dropping a NOT NULL or CHECK
+    /// constraint (v0.17, `alter_constraints`).
+    #[cfg(feature = "alter_constraints")]
+    AlterConstraint {
+        table: ABytes,
+        op: ConstraintOp,
     },
     /// `CREATE VIEW` (v0.4): stored SQL, inert — the SELECT is
     /// parsed and validated at plan time but never executed;

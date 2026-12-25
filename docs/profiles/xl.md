@@ -6,7 +6,7 @@ hipp = { git = "https://github.com/madmax983/hipp" }   # default features: std +
 hipp = { git = "https://github.com/madmax983/hipp", default-features = false, features = ["xl"] }
 ```
 
-**Budget:** 1.5 MiB of code on thumbv7em (ratchet 1,488,312 B). `no_std`.
+**Budget:** 1.5 MiB of code on thumbv7em (ratchet 1,539,064 B). `no_std`.
 It is the default profile.
 **Example:** [`examples/xl.rs`](../../examples/xl.rs).
 
@@ -21,16 +21,20 @@ xl is [max](max.md) plus the leaves that do not fit max's 1 MiB
 |---|---|
 | `planner` | SQLite's query planner past single-table access paths: cost-based join order (`wherePathSolver`), automatic indexes and Bloom filters, `sqlite_stat1` estimates, MULTI-INDEX OR, the min() / max() lookup, skip-scans, the IN operator's statistics rules, the subquery flattener, WHERE push-down, unused-column removal, EXISTS-to-join |
 | `fts5_delete` | FTS5 deletes on `contentless_delete=1` tables (tombstone pages) and `secure-delete` |
+| `fts5_options` | FTS5's `locale`, `tokendata` and `contentless_unindexed` table options, `fts5_locale()`, `fts5_get_locale()`, `fts5_insttoken()` |
 | `fts4` | FTS3 and FTS4 full-text search, with SQLite's shadow tables, plus the `fts4aux` and `fts3tokenize` modules |
 | `temp_triggers` | TEMP triggers on tables and views of any database: bodies that write main, TEMP and attached tables, undone together, committed through one super-journal; `ALTER TABLE` rewrites TEMP triggers and views |
 | `attach_index` | index and rowid access into other databases from a write of an attached or TEMP table |
 | `pragma_tables` | the `pragma_*` functions as table sources: joined to other tables, `arg` and `schema` as hidden columns, `pragma_foreign_key_check` and `temp.pragma_*` |
 | `pragma_settings` | the settings pragmas max refuses: `trusted_schema`, `count_changes`, `reverse_unordered_selects`, `automatic_index`, `legacy_alter_table`, `full_column_names` / `short_column_names`, `default_cache_size` and the stored-only ones |
-| `nested_from` | parenthesised joins in a FROM clause: `a LEFT JOIN (b JOIN c USING (id)) ON ...`, `(a, b)`, `(t) AS x`, nested to any depth |
+| `nested_from` | parenthesised joins in a FROM clause: `a LEFT JOIN (b JOIN c USING (id)) ON ...`, `(a, b)`, `(t) AS x`, nested to any depth; aggregates and window calls in `UPDATE ... FROM` values |
 | `json_constraints` | `FROM json_each WHERE json = X`: the JSON table-valued functions take their arguments from constraints on their hidden columns |
 | `error_text` | SQLite's full error messages and error offsets, for every error (max names only missing and duplicate objects and failed constraints) |
 | `functions` | SQL functions the application defines: scalar, aggregate and window ones, in place of a built-in one if it likes, the REGEXP operator, and collating sequences |
 | `locking` | several connections on one database file at once, in one process or many, SQLite's included: its file locks, its shared `-shm` wal-index, busy timeout and handler |
+| `alter_constraints` | `ALTER TABLE` adding and dropping NOT NULL and CHECK constraints |
+| `vtab_db` | virtual tables (R*Tree, FTS, dbstat, vocabularies) in the TEMP database and in attached ones |
+| `vtab_alter` | renaming a virtual table that views or triggers name |
 
 **The planner changes speed, never results.** Without it (in full and max)
 joins run in FROM order, each table read by its own best access path. OR
@@ -86,6 +90,33 @@ sqlite> SELECT count(*) FROM product p JOIN orders o ON o.product = p.id WHERE p
 LEFT JOINs that cannot produce NULL rows are simplified to inner joins.
 Virtual tables and JSON table-valued functions join by their `xBestIndex`
 costs.
+
+## RIGHT and FULL joins
+
+Their tables are ordered and indexed too, under SQLite's rules: a table
+left of the join, or on its right side, is searched by its own ON terms.
+The rows of the right side that matched nothing are read last, in a loop
+of their own that uses the WHERE clause's index:
+
+```text
+sqlite> EXPLAIN QUERY PLAN SELECT c.name, o.id FROM orders o RIGHT JOIN customer c ON o.customer = c.id AND o.qty > 4 WHERE c.country = 'no'
+`--SCAN o
+`--SEARCH c USING INTEGER PRIMARY KEY (rowid=?)
+`--RIGHT-JOIN customer
+   `--SEARCH c USING INDEX customer_country (country=?)
+```
+
+A WHERE term that rejects the NULL rows makes the join an inner one (a
+FULL JOIN a LEFT, RIGHT or inner one), which frees its order:
+
+```text
+sqlite> EXPLAIN QUERY PLAN SELECT o.id, c.name FROM orders o RIGHT JOIN customer c ON o.customer = c.id WHERE o.day = '2026-01-05'
+`--SEARCH o USING INDEX orders_day (day=?)
+`--SEARCH c USING INTEGER PRIMARY KEY (rowid=?)
+```
+
+A FROM subquery or view left of the join, or after it, is merged as below;
+one that is the right side is materialized.
 
 ## Automatic indexes and Bloom filters
 
@@ -336,6 +367,72 @@ ok
 
 Without `fts5_delete`, those writes are refused.
 
+## FTS5 options (`fts5_options`)
+
+With `locale=1`, a value may carry the locale its tokenizer is to use
+(SQLite's own tokenizers ignore it, but it is stored and read back). A
+contentless table with `contentless_unindexed=1` keeps the values of its
+UNINDEXED columns:
+
+```sql
+CREATE VIRTUAL TABLE pages USING fts5(title, locale=1);
+INSERT INTO pages VALUES (fts5_locale('en_US', 'hello world')), ('bonjour');
+CREATE VIRTUAL TABLE feed USING fts5(body, url UNINDEXED, content='', contentless_unindexed=1);
+INSERT INTO feed (rowid, body, url) VALUES (1, 'new release', 'https://example.org/1');
+```
+
+```text
+sqlite> SELECT title, fts5_get_locale(pages, 0) FROM pages WHERE pages MATCH 'hello'
+hello world|en_US
+sqlite> SELECT url, body IS NULL FROM feed WHERE feed MATCH 'release'
+https://example.org/1|1
+```
+
+`tokendata=1` and `fts5_insttoken()` are accepted too, for files and
+queries that use them. Without `fts5_options`, such a table's options are
+refused.
+
+## Renaming virtual tables (`vtab_alter`)
+
+`ALTER TABLE ... RENAME TO` on an R*Tree or FTS table rewrites the views,
+triggers and foreign keys that name it, as for an ordinary table:
+
+```sql
+CREATE VIEW titles AS SELECT title FROM pages;
+ALTER TABLE pages RENAME TO articles;
+```
+
+```text
+sqlite> SELECT sql FROM sqlite_schema WHERE name = 'titles'
+CREATE VIEW titles AS SELECT title FROM "articles"
+```
+
+Without `vtab_alter` (in max), the rename is refused while the schema has
+any view or trigger. TEMP views and triggers are rewritten too.
+
+## Virtual tables in TEMP and attached databases (`vtab_db`)
+
+Every module works in every database, and one statement may join them:
+
+```sql
+ATTACH DATABASE ':memory:' AS shelf;
+CREATE VIRTUAL TABLE shelf.memos USING fts5(body);
+INSERT INTO shelf.memos VALUES ('buy milk'), ('call mum');
+CREATE VIRTUAL TABLE temp.spots USING rtree(id, x0, x1);
+INSERT INTO temp.spots VALUES (1, 0, 5), (2, 6, 9);
+```
+
+```text
+sqlite> SELECT body FROM shelf.memos WHERE memos MATCH 'milk'
+buy milk
+sqlite> SELECT m.body FROM spots s JOIN shelf.memos m ON m.rowid = s.id WHERE s.x1 >= 6
+call mum
+```
+
+A TEMP `fts5vocab` or `fts4aux` table can name a table of another database
+(`fts5vocab(shelf, memos, row)`). Without `vtab_db`, `CREATE VIRTUAL TABLE`
+outside main is refused.
+
 ## FTS3 and FTS4 full-text search (`fts4`)
 
 The older full-text modules, for files that already use them (new tables
@@ -383,9 +480,7 @@ text|5|9
 
 The shadow tables are byte-compatible with SQLite's, so either engine can
 write the same file in turn. Not built: the `icu` tokenizer (the pinned
-SQLite lacks it too), custom tokenizers registered from C, and FTS tables
-in TEMP or attached databases (`Error::Unsupported`, as for every virtual
-table). Without `fts4`, a file holding such a table opens, and statements
+SQLite lacks it too) and custom tokenizers registered from C. Without `fts4`, a file holding such a table opens, and statements
 that touch the table are refused ("no such module").
 
 ## TEMP triggers across databases (`temp_triggers`)
@@ -515,6 +610,22 @@ alias after the parentheses when there is one (`q.carrier`, though not
 `q.*`, which SQLite refuses too). `*` shows their columns, and a USING or NATURAL column once, as without the
 parentheses. Without `nested_from` (in max) a parenthesis in a FROM clause
 may hold only a SELECT, VALUES or WITH; a join in one is a parse error.
+
+The same feature lets the values of an `UPDATE ... FROM` aggregate. The
+joined rows then make one row, as in a SELECT without GROUP BY, so one row
+of the table changes: the one the maximum (or minimum) came from, or the
+last one read for the other aggregates:
+
+```text
+sqlite> UPDATE shipment SET carrier = 'latest, ' || max(o.id) FROM orders o WHERE o.id = order_id
+sqlite> SELECT * FROM shipment
+1|post
+199|post
+399|latest, 399
+```
+
+Without `nested_from` that is "misuse of aggregate", as it is in every
+profile without a FROM clause.
 
 ## Pragma functions as tables (`pragma_tables`)
 
@@ -690,6 +801,18 @@ v10
 v100
 ```
 
+Without `by_number` (another program opens the file, say) the table can still
+be read. Only what compares by the collation fails:
+
+```text
+sqlite> SELECT tag FROM release
+v10
+v9
+v100
+sqlite> SELECT tag FROM release ORDER BY tag
+Error: no such collation sequence: by_number
+```
+
 Lookup, argument counts, flags and error messages follow SQLite. Without
 `functions` (in max) only the built-in functions exist, and REGEXP is a
 syntax error.
@@ -778,13 +901,43 @@ Error: error in view pairs after drop column: no such column: a (1 SQLITE_ERROR)
 Without the feature the same errors have the same kind and result code, and
 a shorter message that names nothing (`ORDER BY term out of range`).
 
+## Adding and dropping constraints (`alter_constraints`)
+
+`ALTER TABLE` adds or drops a NOT NULL or CHECK constraint of an existing
+table:
+
+```sql
+CREATE TABLE stock (item TEXT, n INT);
+INSERT INTO stock VALUES ('pen', 3), ('ink', 0);
+ALTER TABLE stock ALTER COLUMN item SET NOT NULL;
+ALTER TABLE stock ADD CONSTRAINT has_n CHECK (n >= 0);
+```
+
+```text
+sqlite> INSERT INTO stock VALUES ('map', -1)
+Error: CHECK constraint failed: has_n (275 SQLITE_CONSTRAINT_CHECK)
+sqlite> ALTER TABLE stock ADD CHECK (n > 0)
+Error: constraint failed (19 SQLITE_CONSTRAINT)
+sqlite> ALTER TABLE stock DROP CONSTRAINT has_n
+sqlite> SELECT sql FROM sqlite_schema WHERE name = 'stock'
+CREATE TABLE stock (item TEXT NOT NULL, n INT)
+```
+
+- `ALTER [COLUMN] c SET NOT NULL` and `ALTER [COLUMN] c DROP NOT NULL`
+  work on one column.
+- `ADD [CONSTRAINT name] CHECK (...)` adds a table constraint. A row that
+  breaks a new constraint makes the statement fail.
+- `DROP CONSTRAINT name` drops a CHECK, NOT NULL or foreign key
+  constraint. A PRIMARY KEY or UNIQUE constraint may not be dropped.
+
+Only the stored `CREATE TABLE` text changes, as in SQLite, so no row is
+rewritten. Without `alter_constraints` (in max) these are syntax errors.
+
 ## Known differences
 
 With `locking`, `PRAGMA journal_mode` reads the file, so it answers the mode
 another connection has just set, where SQLite may answer the one it last saw.
-A read transaction that cannot become a write one because its snapshot is old
-fails with plain `DatabaseBusy` (`SQLITE_BUSY`, not the extended
-`SQLITE_BUSY_SNAPSHOT`). If another connection changes an *attached*
+If another connection changes an *attached*
 database's schema between `prepare` and the first `step`, the step fails with
 `Schema { kind: SchemaChanged }` and the statement must be prepared again.
 SQLite prepares it again by itself, as hipp does for main.

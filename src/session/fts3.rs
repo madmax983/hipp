@@ -353,6 +353,17 @@ impl<S: Storage> Connection<S> {
         }
     }
 
+    /// An empty transaction state of table `t`.
+    fn ft3_blank(&self, t: &Tab3) -> FtState {
+        let sp = self.pager.sp_depth();
+        FtState::new(
+            t.name.clone(),
+            crate::fts5::Detail::Full,
+            sp,
+            self.pager.txn_gen,
+        )
+    }
+
     /// Take table `t`'s transaction state (`ft_take`).
     fn ft3_take(&mut self, t: &Tab3, sp: usize) -> FtState {
         let mut st = self.ft_take(t.name.as_slice(), crate::fts5::Detail::Full, sp);
@@ -368,15 +379,12 @@ impl<S: Storage> Connection<S> {
     /// `REPLACE INTO` the rowid table at `root`: like any INSERT it
     /// sets `last_insert_rowid()`.
     async fn ft3_put(&mut self, root: u32, k: i64, vals: &[Value<'_>]) -> Result<(), S::Error> {
-        self.env.nested(1);
         self.env.last_rowid.set(k);
         self.ft_put(root, k, vals).await
     }
 
     async fn ft3_del(&mut self, root: u32, k: i64) -> Result<(), S::Error> {
-        let hit = btree::btree_delete(&mut self.pager, root, k).await?;
-        self.env.nested(i64::from(hit));
-        Ok(())
+        self.ft_rm(root, k).await
     }
 
     /// Delete every row of a table or index (`OP_Clear`).
@@ -491,7 +499,6 @@ impl<S: Storage> Connection<S> {
 
     /// Write `%_segdir` row `r` in the table alone.
     async fn ft3_row_put(&mut self, d: Dir, r: &SegRow) -> Result<(), S::Error> {
-        self.env.nested(1);
         let v = [
             Value::Integer(r.level),
             Value::Integer(r.idx),
@@ -2102,7 +2109,15 @@ impl<S: Storage> Statement<'_, S> {
                     _ => -1,
                 };
                 rd.rowids.push(Some(r));
-                let v = self.eval_returning(ret, &rd).await?;
+                // (The row handle's column.)
+                rd.vals.push(OwnedValue::Null);
+                let mut s = self.conn.ft3_blank(t);
+                s.three = Some(Box::new(core::mem::replace(st, Ft3::new(t.cfg.nindex()))));
+                let v = self.ft_returning(&mut s, ret, &rd).await;
+                if let Some(three) = s.three {
+                    *st = *three;
+                }
+                let v = v?;
                 self.ret_rows.push(v);
                 self.ret_rowids.push(Some(r));
             }
@@ -2535,7 +2550,8 @@ impl<S: Storage> Statement<'_, S> {
         need: Option<usize>,
     ) -> Fut<'x, Result<VRows, S::Error>> {
         Box::pin(async move {
-            let d = self.conn.ft3_dir(vt.tab.schema.as_slice())?;
+            let name = vt.tab.vocab.as_deref().map_or(&[][..], |v| v.0.as_slice());
+            let d = self.conn.ft3_dir(name)?;
             let eq = vt.idx_num & 1 != 0;
             let (ge, le) = (vt.idx_num & 2 != 0, vt.idx_num & 4 != 0);
             let nterm = usize::from(eq) + usize::from(ge) + usize::from(le);

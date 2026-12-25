@@ -1297,3 +1297,49 @@ ALTER TABLE cc RENAME COLUMN a TO aa
 SELECT sql FROM sqlite_schema
 = 'CREATE TABLE q(b)'
 = 'CREATE TABLE "cc"(aa, z, d DEFAULT (f(1)))'
+# virtual tables of other databases beside functions
+ATTACH ':memory:' AS aux
++ i zip 1 -
++ i unzip 1 -
++ s match 2 D
++ s snippet -1 -
+CREATE VIRTUAL TABLE temp.z USING fts4(a, compress=zip, uncompress=unzip)
+CREATE VIRTUAL TABLE aux.y USING fts4(a, compress=zip, uncompress=unzip)
+CREATE VIRTUAL TABLE aux.f5 USING fts5(a)
+INSERT INTO z VALUES('one two'), ('two three')
+INSERT INTO y SELECT a FROM z
+INSERT INTO f5 SELECT a FROM y
+SELECT docid, snippet(z), snippet('a') FROM z WHERE z MATCH 'one'
+= 1|'<b>one</b> two'|'snippet-1('a')'
+SELECT docid, snippet(y) FROM y WHERE y MATCH 'three'
+= 2|'two <b>three</b>'
+SELECT rowid, snippet(f5, 0, '<', '>', '', 5) FROM f5 WHERE f5 MATCH 'three'
+= 2|'two <three>'
+SELECT z.a, y.a FROM z, y WHERE y MATCH 'one' AND z MATCH 'three'
+= 'two three'|'one two'
+UPDATE y SET a = 'zero' WHERE docid = 1
+DELETE FROM z WHERE docid = 2
+SELECT a FROM y UNION ALL SELECT a FROM z
+= 'zero'
+= 'two three'
+= 'one two'
+- zip 1
+INSERT INTO y VALUES('x')
+! 1 SQL logic error
+INSERT INTO z VALUES('x')
+! 1 SQL logic error
+SELECT count(*) FROM y
+= 2
+# renaming a virtual table that views with functions read
++ s u 1 D
+CREATE VIRTUAL TABLE r USING rtree(id, a, b)
+CREATE TABLE t(x)
+CREATE VIEW v AS SELECT u(id) AS k FROM r WHERE u(id) IS NOT NULL
+CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO r VALUES(new.x, length(u(new.x)), 9); END
+ALTER TABLE r RENAME TO r2
+SELECT sql FROM sqlite_schema WHERE name IN ('v', 'tr')
+= 'CREATE VIEW v AS SELECT u(id) AS k FROM "r2" WHERE u(id) IS NOT NULL'
+= 'CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO "r2" VALUES(new.x, length(u(new.x)), 9); END'
+INSERT INTO t VALUES(4)
+SELECT k FROM v
+= 'u1(4)'
