@@ -15,7 +15,9 @@
 //! (`Renamed::back`).
 
 use super::super::attach::{ident, schema_tok};
-use super::super::temp::{Kind, ast_names, is_temp_schema_name, mem_err, run_temp, tok_index};
+use super::super::temp::{
+    Kind, ast_names, is_cte, is_temp_schema_name, mem_err, run_temp, tok_index,
+};
 use super::super::trigger::xdb::{Left, Nest, XDB_TEMP, spans, step_text, xdb_enter, xdb_leave};
 use super::super::*;
 use super::{
@@ -289,10 +291,10 @@ impl Env {
         let mut all = |ast: &Ast, toks: &[Token], shift: isize| {
             let (mut names, mut ctes) = (AVec::new(), AVec::new());
             ast_names(ast, &mut names, &mut ctes);
-            for (h, kind) in names.iter() {
+            for (k, (h, kind)) in names.iter().enumerate() {
                 let n = handle_bytes(arena, *h);
                 let cte = tok_index(toks, *h).is_some_and(|i| schema_tok(toks, i).is_none())
-                    && ctes.iter().any(|c| eq_ci(handle_bytes(arena, *c), n));
+                    && is_cte(ctes.as_slice(), k, n, arena);
                 if *kind == Kind::Object && !cte {
                     one(*h, toks, shift);
                 }

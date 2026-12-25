@@ -2293,6 +2293,33 @@ pub(crate) fn remap_plan(p: &mut SubPlan, m: &dyn Fn(usize, bool) -> usize) {
     }
 }
 
+/// Whether source `si` is a main table, or a subquery or CTE, whose
+/// name no other such source with a column `n` shares: another
+/// database's table of its name is told apart from it (v0.17 fix).
+fn told_apart(cur: &ScopeGroup, si: usize, n: &[u8]) -> bool {
+    #[cfg(feature = "sql")]
+    {
+        let srcs = cur.sources.as_slice();
+        srcs.get(si).is_some_and(|src| {
+            src.db == 0
+                && srcs
+                    .iter()
+                    .filter(|s| {
+                        s.db == 0
+                            && s.named(src.qualifier.as_slice())
+                            && s.column_index(n).is_some()
+                    })
+                    .count()
+                    < 2
+        })
+    }
+    #[cfg(not(feature = "sql"))]
+    {
+        let _ = (cur, si, n);
+        false
+    }
+}
+
 /// Source `si`'s column `ci` as `*` names it. With `several` sources
 /// the pin expands `*` to `q.col` references, looked up like any other
 /// (v0.16 fix, ungated): two sources of one name that share a column
@@ -2316,6 +2343,7 @@ pub(crate) fn own_column<E>(
     if several
         && !src.qualifier.is_empty()
         && let Some((n, _)) = src.columns.as_slice().get(ci)
+        && !told_apart(cur, si, n.as_slice())
     {
         let q = Some(src.qualifier.as_slice());
         #[cfg(feature = "sql")]
@@ -7062,6 +7090,12 @@ fn cmp_class(e: &RExpr) -> CmpClass {
         // A rowid reference behaves as an INTEGER-affinity
         // column (oracle-probed: `rowid = '1'` matches rowid 1).
         RExpr::Rowid(_) => CmpClass::Numeric,
+        // A subquery compares as its result column (v0.17 fix: planned
+        // as having no affinity, `a = (SELECT i ...)` probed an index
+        // on `a` with the wrong conversion). Evaluation meets it as
+        // an `AffLiteral`.
+        #[cfg(feature = "expr_index")]
+        RExpr::SubScalar(p) => result_affinity(p).map_or(CmpClass::None, class_of_affinity),
         #[cfg(feature = "json")]
         RExpr::Scalar(ScalarFn::Json(f), a) if f.op.is_wrapper() => {
             a.as_slice().first().map_or(CmpClass::None, cmp_class)

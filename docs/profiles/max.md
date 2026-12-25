@@ -430,7 +430,23 @@ south
 
 SQLite's limit of 10 attached databases applies, as does its name lookup
 order (temp, main, then attached in attach order). Schema-qualified names
-work everywhere SQLite takes them. A query of main uses the indexes of the
+work everywhere SQLite takes them, and a statement can read any
+database's views, `CREATE TABLE archive.t AS SELECT` included:
+
+```sql
+CREATE VIEW big_sales AS SELECT id, amount FROM sales WHERE amount > 90;
+CREATE TABLE archive.big AS SELECT * FROM big_sales;
+```
+
+```text
+sqlite> SELECT id, amount FROM archive.big ORDER BY id
+1|105
+2|150
+3|120
+6|200
+```
+
+A query of main uses the indexes of the
 attached tables it reads. A write of an attached or TEMP table reads the
 other databases' tables whole first; the [xl](xl.md) leaf `attach_index`
 uses their indexes. Under `std`, `FileStorage` opens attached

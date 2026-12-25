@@ -915,7 +915,7 @@ impl<S: Storage> Connection<S> {
     /// Whether the program of TEMP trigger `t` names anything outside
     /// the TEMP database, or a TEMP view (which may).
     fn crosses(&self, t: &crate::schema::TriggerDef) -> bool {
-        use super::super::temp::{Kind, ast_names, eponymous, qualifier, tok_index};
+        use super::super::temp::{Kind, ast_names, eponymous, is_cte, qualifier, tok_index};
         let arena = Arena::new(Scope::Statement, self.cfg.stmt_init, self.cfg.stmt_max)
             .with_functions(&self.env.notes);
         let sql = handle_bytes(&self.catalog_arena, t.sql);
@@ -931,7 +931,7 @@ impl<S: Storage> Connection<S> {
             };
             let (mut names, mut ctes) = (AVec::new(), AVec::new());
             ast_names(&ast, &mut names, &mut ctes);
-            for (h, kind) in names.iter() {
+            for (k, (h, kind)) in names.iter().enumerate() {
                 let n = handle_bytes(&arena, *h);
                 let at = tok_index(toks.as_slice(), *h);
                 let own = match kind {
@@ -949,7 +949,7 @@ impl<S: Storage> Connection<S> {
                         }
                         None => {
                             self.catalog.find(&self.catalog_arena, n).is_some()
-                                || ctes.iter().any(|c| eq_ci(handle_bytes(&arena, *c), n))
+                                || is_cte(ctes.as_slice(), k, n, &arena)
                         }
                     },
                     Kind::Func => {

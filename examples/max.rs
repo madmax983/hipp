@@ -515,6 +515,22 @@ async fn attach(db: &mut Db) {
         &["north|105|105", "south|80|80", "east|15|15"],
     )
     .await;
+    // A table of one database made from a view of another.
+    exec_all(
+        db,
+        &[
+            "CREATE VIEW big_sales AS SELECT id, amount FROM sales WHERE amount > 90",
+            "CREATE TABLE archive.big AS SELECT * FROM big_sales",
+        ],
+    )
+    .await;
+    check(
+        db,
+        "SELECT id, amount FROM archive.big ORDER BY id",
+        &["1|105", "2|150", "3|120", "6|200"],
+    )
+    .await;
+    exec_all(db, &["DROP VIEW big_sales"]).await;
     // One transaction across both files: committed atomically
     // through a super-journal.
     exec_all(

@@ -18,6 +18,36 @@ All notable changes to hipp. Versions follow the milestones in
 
 - `hipp-capi`: `sqlite3_create_collation()`, `_v2()` and `16()`, and
   `sqlite3_collation_needed()` and `16()` work. BINARY cannot be replaced.
+### Index lookups with a scalar subquery
+
+- **Fixed a wrong answer** (`max`, `xl`): `WHERE a = (SELECT i FROM m ...)`
+  could lose or add rows when `a` had an index and the types of the two
+  columns differ (`a` untyped and `i` INTEGER, or `a` TEXT and `i`
+  untyped). The index was probed with a value converted the wrong way.
+- `UPDATE` and `DELETE` with `WHERE col = (SELECT ...)` (also `<`, `>`,
+  `BETWEEN`) look the rows up by an index on `col` or by rowid, as SQLite
+  does; they scanned the whole table.
+- `changes()` is 0 after an `EXPLAIN QUERY PLAN` of an INSERT, UPDATE or
+  DELETE, as in SQLite; it kept the count of the statement before.
+- `EXPLAIN QUERY PLAN DELETE FROM t` with no WHERE prints no plan, as in
+  SQLite, which clears the table whole, unless a trigger, RETURNING or a
+  foreign key needs the rows.
+
+### Views and CTEs across databases
+
+- `CREATE TABLE aux.c AS SELECT ...` reads views of main and of other
+  attached databases (it was refused).
+- A CTE may have the name of a view or table of another database that the
+  statement reads (it was refused for a view).
+- **Fixed wrong answers:** beside a CTE of the same name, `aux.t` and
+  `temp.t` read the CTE instead of the table, and an unqualified write
+  target (`WITH t AS (...) DELETE FROM t`) skipped the TEMP table of that
+  name for main's.
+- A TEMP view is read by statements that also read attached tables, or
+  that write a main or attached table.
+- `SELECT x.*` tells a subquery or CTE from a table of the same name.
+- `VACUUM temp` and `VACUUM temp INTO 'file'` do nothing, as in SQLite
+  (the second was refused).
 
 ### hipp writes the same file as SQLite, byte for byte (ADR 0011)
 

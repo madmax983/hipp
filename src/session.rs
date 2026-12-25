@@ -2422,6 +2422,21 @@ impl<S: Storage> Connection<S> {
                 &st.arena,
             );
         }
+        // (A routed statement's own kind, for `step_explain`.)
+        let routed = matches!(st.plan, Plan::Temp { .. });
+        #[cfg(feature = "attach")]
+        let routed = routed || matches!(st.plan, Plan::Att(_));
+        if routed {
+            #[cfg(feature = "params")]
+            let ast =
+                crate::sql::parse_params::<S::Error>(rest.as_bytes(), &st.arena, st.conn.lim())
+                    .map(|a| a.0);
+            #[cfg(not(feature = "params"))]
+            let ast = crate::sql::parse::<S::Error>(rest.as_bytes(), &st.arena, st.conn.lim());
+            if let Ok(ast) = ast {
+                st.ast = ast;
+            }
+        }
         st.plan = Plan::Explain(rows);
         #[cfg(feature = "params")]
         {

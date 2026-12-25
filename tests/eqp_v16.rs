@@ -408,8 +408,6 @@ fn writes_match_pin() {
 fn documented_differences() {
     let path = db("eqp-diff", SCHEMA);
     let cases: &[(&str, &str)] = &[
-        // DELETE without WHERE deletes row by row.
-        ("DELETE FROM u", "`--SCAN u\n"),
         // count(DISTINCT x) dedups in a temp B-tree even over x's index.
         (
             "SELECT count(DISTINCT c) FROM t",
@@ -430,6 +428,8 @@ fn documented_differences() {
             "SELECT * FROM u FULL JOIN t ON u.x=t.b",
             "SELECT * FROM t WHERE b = 1 OR c = 2",
             "SELECT max(b) FROM t",
+            // (No loop: the pin clears the table whole.)
+            "DELETE FROM u",
             // (v0.17 review: the IN operator reads a UNIQUE index in
             // place of the subquery's list.)
             "SELECT * FROM t WHERE b IN (SELECT x FROM u)",

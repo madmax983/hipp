@@ -8363,6 +8363,22 @@ pub fn parse_trigger_step_tokens<E>(
     Ok((ast, p.toks))
 }
 
+/// Whether an alias starts at token `i` of `t` (v0.17, `attach`).
+#[cfg(feature = "attach")]
+pub fn alias_at(t: &[Token], i: usize, arena: &Arena) -> bool {
+    let mut toks = AVec::new();
+    for x in t.iter().skip(i).take(2) {
+        toks.push(*x);
+    }
+    toks.push(Token {
+        tok: Tok::Eof,
+        offset: 0,
+    });
+    Parser::new(toks, arena, &[], Limits::PIN)
+        .opt_alias()
+        .is_some()
+}
+
 /// `SELECT *[, extra ...] FROM table [AS alias] [WHERE filter]` as an
 /// AST (v0.16, `triggers`): the rows an UPDATE / DELETE of a view
 /// hands its INSTEAD OF triggers.

@@ -57,7 +57,11 @@
 //! - v0.17: a write of an attached or TEMP table reading another
 //!   database's view gets the view written in as a common table
 //!   expression, its names bound to its own database
-//!   (`Connection::expand_views`), and is routed again; a WITHOUT ROWID
+//!   (`Connection::expand_views`), and is routed again; so does
+//!   CREATE TABLE ... AS, and a statement reading TEMP views beside
+//!   attached tables. A CTE of the statement hides only unqualified
+//!   names in its scope (`temp::Cte`); a view of its name is written
+//!   in under another one (`cte_name`, `read_cte`). A WITHOUT ROWID
 //!   table of another database is planned and read like a rowid one.
 //! - BEGIN / COMMIT / ROLLBACK / SAVEPOINT / RELEASE / ROLLBACK TO
 //!   apply to every database (a database attached inside a
@@ -68,7 +72,7 @@
 #[cfg(feature = "attach_index")]
 use super::far::FAR;
 use super::far::{Lent, Target};
-use super::temp::{Kind, apply_cuts, ast_names, tok_index};
+use super::temp::{Cte, Kind, apply_cuts, ast_names, is_cte, names_cte, tok_index};
 use super::*;
 use crate::error::{Nm, Qn, says};
 use crate::record::{Affinity, Coll};
@@ -155,9 +159,68 @@ pub(super) enum AttRoute {
     Nothing,
 }
 
-/// The views `expand_views` writes in: database, name, CTE text, in
-/// the order they are written.
-type Views = AVec<(Loc, AVec<u8>, AVec<u8>)>;
+/// The views `expand_views` writes in.
+struct Views<'a> {
+    /// Database, name and CTE text, in the order they are written.
+    list: AVec<(Loc, AVec<u8>, AVec<u8>)>,
+    /// The statement's own CTEs.
+    user: &'a [Cte],
+    /// Each CTE is named apart (`cte_name`), and read by that name
+    /// under the view's as its alias: a view's own name means
+    /// something else somewhere in the statement.
+    apart: bool,
+    /// Found while `apart` is off: it is needed.
+    clash: bool,
+}
+
+/// The CTE name of view `n` of database `loc`, quoted.
+fn cte_name(loc: Loc, n: &[u8], apart: bool) -> AVec<u8> {
+    let mut v = copy_vec(n);
+    if apart {
+        // (At most 10 databases are attached.)
+        let k = match loc {
+            Loc::Main => 0,
+            Loc::Temp => 1,
+            Loc::Att(j) => u8::try_from(j).unwrap_or(0).saturating_add(2),
+            Loc::Nowhere => b' ',
+        };
+        v.push(b'#');
+        v.push(k.saturating_add(b'0'));
+    }
+    super::alter::quoted(v.as_slice())
+}
+
+/// The edit of `src` that reads view `n` of `loc`, named by token `i`
+/// of `t` (its qualifier's token `sk`), through its CTE: its qualifier
+/// goes; named apart, the CTE's name takes its place, with the view's
+/// as its alias where it has none.
+fn read_cte(
+    src: &[u8],
+    t: &[Token],
+    (i, sk): (usize, Option<usize>),
+    (loc, n): (Loc, &[u8]),
+    apart: bool,
+    arena: &Arena,
+) -> Option<(usize, usize, AVec<u8>)> {
+    let at = t.get(i)?.offset;
+    let from = match sk {
+        Some(k) => t.get(k)?.offset,
+        None => at,
+    };
+    if !apart {
+        return Some((from, at, AVec::new()));
+    }
+    let mut w = cte_name(loc, n, true);
+    // (`x IN v` takes no alias.)
+    let before = sk.unwrap_or(i).checked_sub(1).and_then(|k| t.get(k));
+    let in_op = matches!(before.map(|x| x.tok), Some(Tok::Ident(h, false))
+        if eq_ci(handle_bytes(arena, h), b"IN"));
+    if !in_op && !crate::sql::parser::alias_at(t, i + 1, arena) {
+        w.extend_from_slice(b" AS ");
+        w.extend_from_slice(super::alter::quoted(n).as_slice());
+    }
+    Some((from, super::temp::token_end(src, at), w))
+}
 
 /// A planned statement of an attached database (`Plan::Att`).
 pub(super) struct AttPlan {
@@ -901,7 +964,7 @@ impl<S: Storage> Connection<S> {
         // The databases that answer its table-valued functions
         // (`fn_loc`).
         let mut fns: AVec<Loc> = AVec::new();
-        for (h, kind) in names.iter() {
+        for (at, (h, kind)) in names.iter().enumerate() {
             let n = handle_bytes(arena, *h);
             if *kind == Kind::Func {
                 fns.push(self.fn_loc(t, tok_index(t, *h), n, arena));
@@ -925,10 +988,7 @@ impl<S: Storage> Connection<S> {
             let sk = i.and_then(|i| schema_tok(t, i));
             let schema = sk.and_then(|k| ident(t, k, arena));
             // A CTE name never names the target.
-            if schema.is_none()
-                && i != target_tok
-                && ctes.iter().any(|c| eq_ci(handle_bytes(arena, *c), n))
-            {
+            if schema.is_none() && i != target_tok && is_cte(ctes.as_slice(), at, n, arena) {
                 continue;
             }
             // A table-valued pragma function (or dbstat) is answered as
@@ -1106,12 +1166,39 @@ impl<S: Storage> Connection<S> {
                     refs.as_slice(),
                     Loc::Nowhere,
                     ctes.as_slice(),
+                    (None, target_tok),
                     arena,
                     depth,
                 )?
                 && matches!(r, AttRoute::On(_) | AttRoute::Temp(_))
             {
                 return Ok(Some(r));
+            }
+            // A statement of main with CTEs of its own that reads a TEMP
+            // view: one may be named like the view, or like a table the
+            // view reads, which the TEMP router refuses (#99).
+            if !ctes.is_empty()
+                && created_loc != Some(Loc::Temp)
+                && !target_ref.is_some_and(|r| r.loc == Loc::Temp)
+                && matches!(
+                    body,
+                    Ast::Select(_)
+                        | Ast::Insert { .. }
+                        | Ast::Update { .. }
+                        | Ast::Delete { .. }
+                        | Ast::CreateTable { .. }
+                )
+            {
+                return self.expand_views(
+                    src,
+                    t,
+                    refs.as_slice(),
+                    Loc::Main,
+                    ctes.as_slice(),
+                    (created.map(|c| c.0), target_tok),
+                    arena,
+                    depth,
+                );
             }
             return Ok(None);
         }
@@ -1159,8 +1246,12 @@ impl<S: Storage> Connection<S> {
                 return Err(Error::Unsupported);
             }
             for r in refs.iter() {
+                // (Kept where a CTE has the name, which the name alone
+                // would read: v0.17 fix.)
                 if r.loc == own
                     && let Some(k) = r.schema_tok
+                    && (r.tok == target_tok
+                        || !names_cte(ctes.as_slice(), r.name.as_slice(), arena))
                 {
                     ks.push(k);
                 }
@@ -1241,29 +1332,21 @@ impl<S: Storage> Connection<S> {
                 if matches!(body, Ast::AlterConstraint { .. }) {
                     return Ok(None);
                 }
-                // A query, or a write of main, reading attached
-                // tables: main reads them (`ext_source`), with the TEMP
-                // views it reads written in.
-                if home == Loc::Main
-                    && matches!(
-                        body,
-                        Ast::Select(_)
-                            | Ast::Insert { .. }
-                            | Ast::Update { .. }
-                            | Ast::Delete { .. }
-                    )
-                    && let Some(r) = self.expand_views(
-                        src,
-                        t,
-                        refs.as_slice(),
-                        Loc::Main,
-                        ctes.as_slice(),
-                        arena,
-                        depth,
-                    )?
-                {
+                // (TEMP views it reads too are written in, #99.)
+                if let Some(r) = self.expand_views(
+                    src,
+                    t,
+                    refs.as_slice(),
+                    Loc::Main,
+                    ctes.as_slice(),
+                    (created.map(|c| c.0), target_tok),
+                    arena,
+                    depth,
+                )? {
                     return Ok(Some(r));
                 }
+                // A query, or a write of main, reading attached
+                // tables: main reads them (`ext_source`).
                 Ok(Some(AttRoute::Main))
             }
             Loc::Temp => {
@@ -1293,6 +1376,7 @@ impl<S: Storage> Connection<S> {
                             refs.as_slice(),
                             Loc::Temp,
                             ctes.as_slice(),
+                            (created.map(|c| c.0), target_tok),
                             arena,
                             depth,
                         )? {
@@ -1335,13 +1419,17 @@ impl<S: Storage> Connection<S> {
                     }
                     // v0.17: a write reading other databases' views gets
                     // them written in.
-                    Ast::Insert { .. } | Ast::Update { .. } | Ast::Delete { .. } => {
+                    Ast::Insert { .. }
+                    | Ast::Update { .. }
+                    | Ast::Delete { .. }
+                    | Ast::CreateTable { .. } => {
                         if let Some(r) = self.expand_views(
                             src,
                             t,
                             refs.as_slice(),
                             Loc::Att(i),
                             ctes.as_slice(),
+                            (created.map(|c| c.0), target_tok),
                             arena,
                             depth,
                         )? {
@@ -1355,21 +1443,22 @@ impl<S: Storage> Connection<S> {
         }
     }
 
-    /// A write of database `own` (an attached one or TEMP), or a
-    /// statement main runs over attached tables, whose text
-    /// `src` (tokens `t`, names `refs`, CTE names `ctes`) reads
-    /// another database's view (v0.17; the pin expands a view where it
-    /// is read): the statement again with each such view, and each view
-    /// it reads, written in as a common table expression of its name
-    /// first in the statement's WITH list (each after the ones it
-    /// reads), every reference's qualifier cut — then routed again, so
-    /// the tables the views read are handed over as external sources.
-    /// A view's table names are qualified with the database they bind
-    /// to: a main or attached view's own (the pin's `DbFixer`), a TEMP
-    /// view's by the pin's search order. `None` when the statement
-    /// reads no such view. Refused when a name would bind to the wrong
-    /// object: a CTE of the statement's own named like a view, or
-    /// another object of a view's name that it also reads.
+    /// A write of database `own` (an attached one or TEMP) whose text
+    /// `src` (tokens `t`, names `refs`, CTEs `ctes`; `made` the table a
+    /// CREATE TABLE ... AS SELECT makes) reads another database's view
+    /// (v0.17; the pin expands a view where it is read): the statement
+    /// again with each such view, and each view it reads, written in as
+    /// a common table expression first in the query's WITH list (each
+    /// after the ones it reads), every reference's qualifier cut — then
+    /// routed again, so the tables the views read are handed over as
+    /// external sources. A view's table names are qualified with the
+    /// database they bind to: a main or attached view's own (the pin's
+    /// `DbFixer`), a TEMP view's by the pin's search order. `None` when
+    /// the statement reads no such view. Where a view's name means
+    /// something else too (a CTE of the statement's own, another object
+    /// it also reads), the CTEs get names of their own (`Views::apart`,
+    /// #99). `own` Nowhere or Main: TEMP views only, for a write of TEMP
+    /// and for a statement of main, which runs there.
     #[allow(clippy::too_many_arguments)]
     fn expand_views(
         &self,
@@ -1377,27 +1466,24 @@ impl<S: Storage> Connection<S> {
         t: &[Token],
         refs: &[Ref],
         own: Loc,
-        ctes: &[crate::arena::ABytes],
+        ctes: &[Cte],
+        (made, target): (Option<crate::arena::ABytes>, Option<usize>),
         arena: &Arena,
         depth: usize,
     ) -> Result<Option<AttRoute>, S::Error> {
-        // (`own` Nowhere: TEMP views too; main expands an attached
-        // database's views itself.)
+        let temp_only = matches!(own, Loc::Nowhere | Loc::Main);
         let foreign = |r: &Ref| {
             r.loc != Loc::Nowhere
+                && (!temp_only || r.loc == Loc::Temp)
                 && self.is_view_in(r.loc, r.name.as_slice())
                 // (On the temp database too, a TEMP view over others.)
-                && (own != Loc::Main || r.loc == Loc::Temp)
                 && (r.loc != own
                     || (own == Loc::Temp
                         && self
                             .temp_view_reads_main(r.name.as_slice(), arena)
                             .unwrap_or(false)))
                 // (A written view is still the target once written in.)
-                && !(depth > 0
-                    && ctes
-                        .iter()
-                        .any(|c| eq_ci(handle_bytes(arena, *c), r.name.as_slice())))
+                && !(depth > 0 && names_cte(ctes, r.name.as_slice(), arena))
         };
         if !refs.iter().any(foreign) {
             return Ok(None);
@@ -1405,16 +1491,47 @@ impl<S: Storage> Connection<S> {
         if depth >= 4 {
             return Err(Error::Unsupported);
         }
+        let mut views = Views {
+            list: AVec::new(),
+            user: ctes,
+            apart: false,
+            clash: false,
+        };
         let mut cuts: AVec<(usize, usize, AVec<u8>)> = AVec::new();
-        let mut order: Views = AVec::new();
-        for r in refs.iter().filter(|r| foreign(r)) {
-            let Some(at) = r.tok.and_then(|i| t.get(i)).map(|x| x.offset) else {
-                return Err(Error::Unsupported);
-            };
-            if let Some(k) = r.schema_tok.and_then(|k| t.get(k)) {
-                cuts.push((k.offset, at, AVec::new()));
+        loop {
+            for r in refs.iter().filter(|r| foreign(r)) {
+                let n = r.name.as_slice();
+                // (The written view keeps its name: its rows are read
+                // by it.)
+                if views.apart && r.tok == target {
+                    return Err(Error::Unsupported);
+                }
+                let cut = r.tok.and_then(|i| {
+                    read_cte(src, t, (i, r.schema_tok), (r.loc, n), views.apart, arena)
+                });
+                let Some(cut) = cut else {
+                    return Err(Error::Unsupported);
+                };
+                cuts.push(cut);
+                self.view_cte(r.loc, n, arena, &mut views, 0)?;
             }
-            self.view_cte(r.loc, r.name.as_slice(), arena, &mut order, ctes, 0)?;
+            let list = &views.list;
+            let clash = views.clash
+                || list.iter().any(|(l, n, _)| {
+                    let n = n.as_slice();
+                    refs.iter()
+                        .any(|o| o.loc != *l && eq_ci(o.name.as_slice(), n))
+                        || names_cte(ctes, n, arena)
+                        || list
+                            .iter()
+                            .any(|(l2, n2, _)| l2 != l && eq_ci(n2.as_slice(), n))
+                });
+            if views.apart || !clash {
+                break;
+            }
+            views.apart = true;
+            views.list.clear();
+            cuts.clear();
         }
         // A three-part column name of such a view (`temp.v.k`) reads
         // its CTE (`v.k`).
@@ -1441,46 +1558,52 @@ impl<S: Storage> Connection<S> {
             }
         }
         let mut list = AVec::new();
-        for (l, n, cte) in order.iter() {
-            let n = n.as_slice();
-            if refs
-                .iter()
-                .any(|o| o.loc != *l && eq_ci(o.name.as_slice(), n))
-                || ctes.iter().any(|c| eq_ci(handle_bytes(arena, *c), n))
-                || order
-                    .iter()
-                    .any(|(l2, n2, _)| l2 != l && eq_ci(n2.as_slice(), n))
-            {
-                return Err(Error::Unsupported);
-            }
+        for (_, _, cte) in views.list.iter() {
             if !list.is_empty() {
                 list.extend_from_slice(b", ");
             }
             list.extend_from_slice(cte.as_slice());
         }
-        let word = |i: usize, w: &[u8]| matches!(t.get(i).map(|x| x.tok), Some(Tok::Ident(h, false)) if eq_ci(handle_bytes(arena, h), w));
-        if word(0, b"WITH") {
-            let k = if word(1, b"RECURSIVE") { 2 } else { 1 };
-            let Some(at) = t.get(k).map(|x| x.offset) else {
-                return Err(Error::Unsupported);
-            };
+        // The query starts the statement, or follows the AS of a
+        // CREATE TABLE ... AS SELECT.
+        let start = match made {
+            None => 0,
+            Some(h) => {
+                let at = super::temp::view_head(t, h, arena).map(|h| h.2);
+                let Some(k) = t.iter().position(|x| Some(x.offset) == at) else {
+                    return Err(Error::Unsupported);
+                };
+                k
+            }
+        };
+        let word = |i: usize, w: &[u8]| matches!(t.get(start + i).map(|x| x.tok), Some(Tok::Ident(h, false)) if eq_ci(handle_bytes(arena, h), w));
+        let with = word(0, b"WITH");
+        let k = match with {
+            true if word(1, b"RECURSIVE") => 2,
+            true => 1,
+            false => 0,
+        };
+        let Some(at) = t.get(start + k).map(|x| x.offset) else {
+            return Err(Error::Unsupported);
+        };
+        if with {
             list.extend_from_slice(b", ");
             cuts.push((at, at, list));
         } else {
             let mut w = copy_vec(b"WITH ");
             w.extend_from_slice(list.as_slice());
             w.push(b' ');
-            cuts.push((0, 0, w));
+            cuts.push((at, at, w));
         }
         let text = edit(src, &mut cuts);
+        if own == Loc::Main {
+            return Ok(Some(AttRoute::Temp(super::temp::Route::MainAs(text))));
+        }
         let toks = crate::sql::parser::tokens::<S::Error>(text.as_slice(), arena)?;
         match self.route_attach_at(text.as_slice(), Some(toks.as_slice()), arena, depth + 1)? {
             Some(r @ (AttRoute::On(_) | AttRoute::Temp(_))) => Ok(Some(r)),
             // (Only TEMP views over temp tables: the original runs.)
             _ if own == Loc::Nowhere => Ok(Some(AttRoute::Main)),
-            Some(AttRoute::Main) if own == Loc::Main => {
-                Ok(Some(AttRoute::Temp(super::temp::Route::MainAs(text))))
-            }
             _ => Err(Error::Unsupported),
         }
     }
@@ -1525,17 +1648,23 @@ impl<S: Storage> Connection<S> {
         if !self.temp_view_reads_main(name, arena)? {
             return Ok(None);
         }
-        let mut order: Views = AVec::new();
-        self.view_cte(Loc::Temp, name, arena, &mut order, &[], 0)?;
+        // (Named apart, no two of them clash.)
+        let mut views = Views {
+            list: AVec::new(),
+            user: &[],
+            apart: true,
+            clash: false,
+        };
+        self.view_cte(Loc::Temp, name, arena, &mut views, 0)?;
         let mut sql = copy_vec(b"WITH ");
-        for (i, (_, _, cte)) in order.iter().enumerate() {
+        for (i, (_, _, cte)) in views.list.iter().enumerate() {
             if i > 0 {
                 sql.extend_from_slice(b", ");
             }
             sql.extend_from_slice(cte.as_slice());
         }
         sql.extend_from_slice(b" SELECT * FROM ");
-        sql.extend_from_slice(super::alter::quoted(name).as_slice());
+        sql.extend_from_slice(cte_name(Loc::Temp, name, true).as_slice());
         let ast = crate::sql::parse::<S::Error>(sql.as_slice(), arena, self.lim())?;
         let expanded = self.expand_ast(arena, &ast)?;
         let Some(Ast::Select(s)) = expanded.as_ref().or(Some(&ast)) else {
@@ -1551,21 +1680,20 @@ impl<S: Storage> Connection<S> {
         Ok(Some(names))
     }
 
-    /// Add view `name` of database `loc` to `order` as a common table
+    /// Add view `name` of database `loc` to `views` as a common table
     /// expression, `"name"(columns) AS (body)`, after the views it
     /// reads (`expand_views`): its body's table names qualified, the
-    /// views it reads left to their CTEs. `user`: the statement's own
-    /// CTE names.
+    /// views it reads left to their CTEs.
     fn view_cte(
         &self,
         loc: Loc,
         name: &[u8],
         arena: &Arena,
-        order: &mut Views,
-        user: &[crate::arena::ABytes],
+        views: &mut Views<'_>,
         depth: usize,
     ) -> Result<(), S::Error> {
-        if order
+        if views
+            .list
             .iter()
             .any(|(l, n, _)| *l == loc && eq_ci(n.as_slice(), name))
         {
@@ -1614,7 +1742,7 @@ impl<S: Storage> Connection<S> {
         let mut ctes = AVec::new();
         let _ = ast_names(&ast, &mut names, &mut ctes);
         let mut quals: AVec<(usize, usize, AVec<u8>)> = AVec::new();
-        for (h, kind) in names.iter() {
+        for (k, (h, kind)) in names.iter().enumerate() {
             if matches!(kind, Kind::Qual | Kind::Func) {
                 continue;
             }
@@ -1626,7 +1754,7 @@ impl<S: Storage> Connection<S> {
                 return Err(Error::Unsupported);
             };
             let sk = schema_tok(t, i);
-            if sk.is_none() && ctes.iter().any(|c| eq_ci(handle_bytes(arena, *c), n)) {
+            if sk.is_none() && is_cte(ctes.as_slice(), k, n, arena) {
                 continue;
             }
             // A TEMP view's names bind as a statement's; another's to
@@ -1639,10 +1767,12 @@ impl<S: Storage> Connection<S> {
             };
             if !index && self.is_view_in(to, n) {
                 // Read through its own CTE: the qualifier goes.
-                self.view_cte(to, n, arena, order, user, depth + 1)?;
-                if let Some(k) = sk.and_then(|k| t.get(k)) {
-                    quals.push((k.offset, at, AVec::new()));
-                }
+                self.view_cte(to, n, arena, views, depth + 1)?;
+                views.clash |= names_cte(ctes.as_slice(), n, arena);
+                let Some(cut) = read_cte(sql, t, (i, sk), (to, n), views.apart, arena) else {
+                    return Err(Error::Unsupported);
+                };
+                quals.push(cut);
                 continue;
             }
             if sk.is_some() {
@@ -1653,7 +1783,7 @@ impl<S: Storage> Connection<S> {
             let viewed = |l: Loc| self.is_view_in(l, n);
             if !index
                 && self.locate(None, n, false) == Ok(to)
-                && !user.iter().any(|c| eq_ci(handle_bytes(arena, *c), n))
+                && !names_cte(views.user, n, arena)
                 && !(viewed(Loc::Main)
                     || viewed(Loc::Temp)
                     || (0..self.attached.len()).any(|j| viewed(Loc::Att(j))))
@@ -1666,7 +1796,7 @@ impl<S: Storage> Connection<S> {
                 quals.push((at, at, w));
             }
         }
-        let mut out = super::alter::quoted(name);
+        let mut out = cte_name(loc, name, views.apart);
         out.extend_from_slice(sql.get(cols_from..cols_to).unwrap_or_default());
         out.extend_from_slice(b"AS (");
         for q in quals.as_mut_slice().iter_mut() {
@@ -1676,7 +1806,7 @@ impl<S: Storage> Connection<S> {
         out.extend_from_slice(edit(sql.get(body..).unwrap_or_default(), &mut quals).as_slice());
         // (The body may end in a `--` comment.)
         out.extend_from_slice(b"\n)");
-        order.push((loc, copy_vec(name), out));
+        views.list.push((loc, copy_vec(name), out));
         Ok(())
     }
 
