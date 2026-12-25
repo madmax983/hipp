@@ -644,7 +644,9 @@ fn a_table_that_lacks_its_collation_asks_for_it() {
         drop(db);
 
         let db = Db::open(file.name());
-        assert_eq!(db.exec("SELECT * FROM t"), SQLITE_ERROR);
+        // Only a comparison needs it.
+        assert_eq!(db.exec("SELECT * FROM t"), SQLITE_OK);
+        assert_eq!(db.exec("SELECT * FROM t ORDER BY a"), SQLITE_ERROR);
         assert_eq!(sqlite3_extended_errcode(db.0), SQLITE_ERROR_MISSING_COLLSEQ);
         sqlite3_collation_needed(db.0, supplier, Some(supply));
         assert_eq!(db.int("SELECT a = 'b' FROM t ORDER BY a LIMIT 1"), 1);

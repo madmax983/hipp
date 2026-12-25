@@ -15,6 +15,41 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### Merge: thirteen follow-up units in one (2026-12-25)
+
+PRs #130 and #132 to #143, each by its own merge commit. Their entries below
+stand; this one records only what the combination needed.
+
+**Where two units met.**
+
+- *Subqueries beside a RIGHT / FULL JOIN (#137 with #142):* the terms of an
+  EXISTS made a join belong to the WHERE clause, so they are pushed down and
+  take part in constant propagation where an inner join's ON does not. A
+  merged column keeps its implicit collation under the NULL-row guard.
+- *A RENAME of a virtual table (#136 with #139)* checks the views and triggers
+  in the schema's order, as other ALTERs do.
+- *A CTE's scope (#138)* also holds for the names a TEMP text gives to virtual
+  tables (#136).
+- *Aliases of a DELETE (#141)* reach virtual tables of every database (#136).
+- *A table that lacks its collation (#130)* can be read from C (#133) too: the
+  callback is asked only when the statement compares by it.
+
+**Size.** Against main: tiny +140 B, full +3,752 B, max +12,632 B, xl
++65,120 B (1,473,944 to 1,539,064; budget 1.5 MiB). Justification for xl: the
+leaves `vtab_db`, `fts5_options` and `vtab_alter` (22,172 B),
+`alter_constraints` (10,960 B), the RIGHT / FULL join planner (9,944 B), and
+ungated wrong answers, each justified in its own entry.
+
+The units took max to 1,055,220 B, 6,644 B past its budget, so two things
+were made smaller without changing an answer. FTS5's Unicode tables are
+packed (-3,928 B): every code point gives the same category and folding as
+before. `Clone` of `Expr`, `SelectStmt`, `FromSource`, `RExpr`, `SubPlan` and
+`SubSource` is written out (-3,504 B in max): a derived one is `#[inline]`,
+and the library and the program each had a copy.
+
+**Honest gap.** max has 788 B left. The next ungated fix there has to save
+its own size first.
+
 ### SQLite's C interface: shared files (2026-12-24, issue #67, fourth part)
 
 **Built** (ADR 0013; the engine's half is ADR 0012). `hipp-capi`'s storage
@@ -38,9 +73,9 @@ two of them thanks to the engine's `count_changes` and FTS4.
 **Size.** All four profiles +0: nothing in the core calls the new method.
 
 **Honest gaps.** A query part-way through gives its read lock up when another
-statement of its connection runs. `SQLITE_BUSY_SNAPSHOT` is plain
-`SQLITE_BUSY`, and `PRAGMA busy_timeout` on a connection that has not read
-its file yet is itself refused while the file is locked exclusively.
+statement of its connection runs. (Closed by #134, merged beside this:
+`SQLITE_BUSY_SNAPSHOT` was plain `SQLITE_BUSY`, and `PRAGMA busy_timeout` was
+refused on a file locked exclusively.)
 
 ### SQLite's C interface: collations (2026-12-24, issue #67, third part)
 
@@ -63,8 +98,9 @@ what).
 **Size.** No change outside `hipp-capi`.
 
 **Honest gaps.** As ADR 0013 lists: UTF-8 is preferred whatever the
-database's encoding, BINARY cannot be replaced, a table that lacks its
-collation cannot be read, and more names may be asked for than SQLite does.
+database's encoding, BINARY cannot be replaced, and more names may be asked
+for than SQLite does. (Closed by #130, merged beside this: a table that lacks
+its collation could not be read.)
 
 ### Parity: tables whose collation is not defined (2026-12-24, issue #67)
 

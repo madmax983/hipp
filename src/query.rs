@@ -586,7 +586,7 @@ pub type WinBox = core::convert::Infallible;
 
 /// A resolved expression: column references are flat slot indices
 /// into `RowData::vals`; `Rowid(src)` reads `RowData::rowids[src]`.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum RExpr {
     Literal(OwnedValue),
     /// A computed subquery result value carrying the result
@@ -724,6 +724,71 @@ pub enum RExpr {
     /// before the result columns evaluate. Without `window` the
     /// variant cannot be built (`WinBox` is uninhabited).
     Win(WinBox, AVec<RExpr>),
+}
+
+/// Written out, not derived: a derived `clone` is `#[inline]`, so the
+/// library and each crate that uses it got a copy of its own (v0.17 size
+/// pass).
+#[allow(clippy::clone_on_copy)]
+impl Clone for RExpr {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Literal(a) => Self::Literal(a.clone()),
+            Self::AffLiteral(a, b, c) => Self::AffLiteral(a.clone(), b.clone(), c.clone()),
+            Self::Column(a, b, c) => Self::Column(a.clone(), b.clone(), c.clone()),
+            Self::Rowid(a) => Self::Rowid(a.clone()),
+            Self::Binary(a, b, c) => Self::Binary(a.clone(), b.clone(), c.clone()),
+            Self::Neg(a) => Self::Neg(a.clone()),
+            Self::Pos(a) => Self::Pos(a.clone()),
+            Self::Not(a) => Self::Not(a.clone()),
+            Self::IsNull(a, b) => Self::IsNull(a.clone(), b.clone()),
+            Self::InList(a, b, c, d) => Self::InList(a.clone(), b.clone(), c.clone(), d.clone()),
+            Self::SubScalar(a) => Self::SubScalar(a.clone()),
+            Self::SubExists(a) => Self::SubExists(a.clone()),
+            Self::InSub(a, b, c) => Self::InSub(a.clone(), b.clone(), c.clone()),
+            Self::Between(a, b, c, d) => Self::Between(a.clone(), b.clone(), c.clone(), d.clone()),
+            Self::Like(a, b, c) => Self::Like(a.clone(), b.clone(), c.clone()),
+            Self::Case {
+                base,
+                whens,
+                otherwise,
+            } => Self::Case {
+                base: base.clone(),
+                whens: whens.clone(),
+                otherwise: otherwise.clone(),
+            },
+            Self::Scalar(a, b) => Self::Scalar(a.clone(), b.clone()),
+            Self::Cast(a, b) => Self::Cast(a.clone(), b.clone()),
+            Self::Collate(a, b, c) => Self::Collate(a.clone(), b.clone(), c.clone()),
+            Self::Agg {
+                kind,
+                distinct,
+                star,
+                args,
+                lvl,
+                inert,
+                alias,
+                #[cfg(feature = "sql")]
+                ext,
+                #[cfg(feature = "sql")]
+                end,
+            } => Self::Agg {
+                kind: kind.clone(),
+                distinct: distinct.clone(),
+                star: star.clone(),
+                args: args.clone(),
+                lvl: lvl.clone(),
+                inert: inert.clone(),
+                alias: alias.clone(),
+                #[cfg(feature = "sql")]
+                ext: ext.clone(),
+                #[cfg(feature = "sql")]
+                end: end.clone(),
+            },
+            Self::Raise(a) => Self::Raise(a.clone()),
+            Self::Win(a, b) => Self::Win(a.clone(), b.clone()),
+        }
+    }
 }
 
 /// `SourceDesc::db` of a CHECK constraint's or partial index's
@@ -1257,7 +1322,7 @@ impl ScopeGroup {
 /// One FROM source of a planned subquery (v0.6): the executor's
 /// view (root page + read rules), mirroring the session's query
 /// `SourcePlan` but self-contained so a `SubPlan` can nest.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct SubSource {
     pub root: u32,
     pub kind: crate::sql::JoinKind,
@@ -1356,6 +1421,52 @@ pub struct SubSource {
     pub nullable: bool,
 }
 
+/// Written out, not derived: a derived `clone` is `#[inline]`, so the
+/// library and each crate that uses it got a copy of its own (v0.17 size
+/// pass).
+#[allow(clippy::clone_on_copy)]
+impl Clone for SubSource {
+    fn clone(&self) -> Self {
+        Self {
+            root: self.root.clone(),
+            kind: self.kind.clone(),
+            on: self.on.clone(),
+            rowid_alias: self.rowid_alias.clone(),
+            ncols: self.ncols.clone(),
+            affs: self.affs.clone(),
+            defaults: self.defaults.clone(),
+            derived: self.derived.clone(),
+            gcols: self.gcols.clone(),
+            #[cfg(feature = "sql")]
+            rec: self.rec.clone(),
+            #[cfg(any(feature = "json", feature = "vtab"))]
+            tvf: self.tvf.clone(),
+            #[cfg(any(feature = "json", feature = "vtab"))]
+            tvf_dead: self.tvf_dead.clone(),
+            #[cfg(feature = "vtab")]
+            vt: self.vt.clone(),
+            #[cfg(feature = "expr_index")]
+            access: self.access.clone(),
+            #[cfg(feature = "expr_index")]
+            hint: self.hint.clone(),
+            #[cfg(feature = "sql")]
+            temp: self.temp.clone(),
+            #[cfg(feature = "attach")]
+            ext: self.ext.clone(),
+            #[cfg(feature = "explain")]
+            eqp: self.eqp.clone(),
+            #[cfg(feature = "planner")]
+            exists: self.exists.clone(),
+            #[cfg(feature = "planner")]
+            vclause: self.vclause.clone(),
+            #[cfg(feature = "planner")]
+            unmatched: self.unmatched.clone(),
+            #[cfg(feature = "planner")]
+            nullable: self.nullable.clone(),
+        }
+    }
+}
+
 /// What EXPLAIN QUERY PLAN says of a FROM source (v0.16, `explain`;
 /// `SubSource::eqp`).
 #[cfg(feature = "explain")]
@@ -1452,7 +1563,7 @@ pub struct RecInfo {
 /// it for one outer row is: scan its own sources, join them onto
 /// the outer row, project. Nested subqueries nest as further
 /// `RExpr` subquery nodes inside these expressions.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct SubPlan {
     pub sources: AVec<SubSource>,
     pub items: AVec<RExpr>,
@@ -1614,6 +1725,72 @@ pub struct SubPlan {
     /// planner made none.
     #[cfg(feature = "planner")]
     pub nrow: i32,
+}
+
+/// Written out, not derived: a derived `clone` is `#[inline]`, so the
+/// library and each crate that uses it got a copy of its own (v0.17 size
+/// pass).
+#[allow(clippy::clone_on_copy)]
+impl Clone for SubPlan {
+    fn clone(&self) -> Self {
+        Self {
+            sources: self.sources.clone(),
+            items: self.items.clone(),
+            filter: self.filter.clone(),
+            group_by: self.group_by.clone(),
+            having: self.having.clone(),
+            order_by: self.order_by.clone(),
+            distinct: self.distinct.clone(),
+            limit: self.limit.clone(),
+            offset: self.offset.clone(),
+            has_agg: self.has_agg.clone(),
+            compound: self.compound.clone(),
+            values: self.values.clone(),
+            comp_order: self.comp_order.clone(),
+            #[cfg(feature = "sql")]
+            comp_sub: self.comp_sub.clone(),
+            #[cfg(feature = "planner")]
+            nest: self.nest.clone(),
+            #[cfg(feature = "planner")]
+            written: self.written.clone(),
+            #[cfg(feature = "planner")]
+            backwards: self.backwards.clone(),
+            result_names: self.result_names.clone(),
+            #[cfg(feature = "json")]
+            gen_slots: self.gen_slots.clone(),
+            result_affs: self.result_affs.clone(),
+            result_named: self.result_named.clone(),
+            id: self.id.clone(),
+            uncorrelated: self.uncorrelated.clone(),
+            scalar_col: self.scalar_col.clone(),
+            #[cfg(feature = "sql")]
+            rec: self.rec.clone(),
+            #[cfg(feature = "sql")]
+            mat: self.mat.clone(),
+            #[cfg(feature = "sql")]
+            real_cols: self.real_cols.clone(),
+            #[cfg(feature = "sql")]
+            vchain: self.vchain.clone(),
+            #[cfg(feature = "sql")]
+            ob_refs: self.ob_refs.clone(),
+            #[cfg(feature = "nested_from")]
+            cols_in: self.cols_in.clone(),
+            #[cfg(feature = "explain")]
+            sel: self.sel.clone(),
+            #[cfg(feature = "planner")]
+            view_names: self.view_names.clone(),
+            #[cfg(feature = "planner")]
+            is_cte: self.is_cte.clone(),
+            #[cfg(feature = "planner")]
+            lazy: self.lazy.clone(),
+            #[cfg(feature = "planner")]
+            grp: self.grp.clone(),
+            #[cfg(feature = "planner")]
+            in_loop: self.in_loop.clone(),
+            #[cfg(feature = "planner")]
+            nrow: self.nrow.clone(),
+        }
+    }
 }
 
 impl SubPlan {

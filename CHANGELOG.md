@@ -483,7 +483,7 @@ Statements that were refused and now run:
   GROUP BY, DISTINCT, compounds, `REINDEX name` and `PRAGMA collation_list`
   use it as SQLite does, in main, TEMP and attached databases.
 - A file whose tables name an application's collation can now be read and
-  written once the collation is defined. Without it, see the next entry.
+  written once the collation is defined. Without it, see the entry above.
 - With `functions`, "no such collation sequence" names the collation where
   the statement does.
 

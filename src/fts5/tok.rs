@@ -6,7 +6,7 @@
 //! bytes are code points, surrogates and U+FFFE / U+FFFF read as
 //! U+FFFD) and its Unicode tables (`unicode`).
 
-use super::unicode::{CAT_INDEX, CAT_RUNS, FOLD, RM1, RM2};
+use super::unicode::{CAT_INDEX, CAT_RUNS, FOLD, FOLD_HIGH, MARKED, UNMARKED};
 use crate::arena::AVec;
 
 /// A configured tokenizer.
@@ -49,12 +49,14 @@ pub fn category(c: u32) -> u8 {
         return 0;
     };
     let mut i = usize::from(off);
-    while i < CAT_RUNS.len() {
-        let cat = CAT_RUNS[i];
+    while let Some(run) = CAT_RUNS.get(i) {
+        let cat = run & 0x1F;
         i += 1;
-        let mut n = 0u32;
+        let mut n = u32::from(run >> 5);
         let mut sh = 0;
-        while let Some(b) = CAT_RUNS.get(i) {
+        while (n == 0 || sh > 0)
+            && let Some(b) = CAT_RUNS.get(i)
+        {
             i += 1;
             n |= u32::from(b & 0x7F) << sh;
             sh += 7;
@@ -90,24 +92,27 @@ pub fn fold(c: u32, rd: u8) -> u32 {
         return if (65..=90).contains(&c) { c + 32 } else { c };
     }
     let mut r = c;
-    let k = FOLD.partition_point(|e| e.0 <= c);
-    if k > 0 {
-        let (s, nb, d) = FOLD[k - 1];
-        let stride = if nb & 0x80 != 0 { 2 } else { 1 };
-        let n = u32::from(nb & 0x7F);
-        if c < s + n * stride && (c - s).is_multiple_of(stride) {
-            r = (c as i64 + i64::from(d)) as u32;
+    let (high, len, delta) = FOLD_HIGH;
+    if (high..high + len).contains(&c) {
+        r = c + delta;
+    } else if let Ok(c) = u16::try_from(c) {
+        let k = FOLD.partition_point(|e| e.0 <= c);
+        if k > 0 {
+            let (s, d, nb) = FOLD[k - 1];
+            let stride = if nb & 0x80 != 0 { 2 } else { 1 };
+            let n = u16::from(nb & 0x7F);
+            if c - s < n * stride && (c - s).is_multiple_of(stride) {
+                r = u32::from(c.wrapping_add(d));
+            }
         }
     }
     if rd > 0 && r < 0x1_0000 {
         let key = r as u16;
-        if rd == 2
-            && let Ok(i) = RM2.binary_search_by_key(&key, |e| e.0)
+        if let Ok(i) = MARKED.binary_search(&key)
+            && let Some(&to) = UNMARKED.get(i)
+            && (rd == 2 || to & 0x80 == 0)
         {
-            return u32::from(RM2[i].1);
-        }
-        if let Ok(i) = RM1.binary_search_by_key(&key, |e| e.0) {
-            return u32::from(RM1[i].1);
+            return u32::from(to & 0x7F);
         }
     }
     r

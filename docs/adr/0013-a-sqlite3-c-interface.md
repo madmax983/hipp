@@ -116,12 +116,9 @@ Smaller differences:
 - A collation defined for several encodings is always used in its UTF-8 form,
   then its UTF-16BE one; SQLite goes by the database's encoding. BINARY cannot
   be replaced.
-- A table whose collation is not defined cannot be read or written, where
-  SQLite fails only when it compares (ADR 0014). The message names the
-  collation only when the statement does.
 - The callback of `sqlite3_collation_needed()` is called for each unknown
-  collation that the statement names, then, if a table lacks one, for those
-  that any table names; SQLite calls it for the ones it comes to compare with.
+  collation that the statement names, then, if the statement needs one a table
+  lacks, for those that any table names; SQLite calls it for the ones it comes to compare with.
 - When clean-up runs (`xFinal` of a statement that failed, destructors) can
   differ. SQLite does not promise it.
 - SQL text that is not valid UTF-8 is refused.

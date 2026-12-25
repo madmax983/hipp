@@ -4,7 +4,7 @@
 hipp = { git = "https://github.com/madmax983/hipp", default-features = false }
 ```
 
-**Budget:** 128 KiB of code on thumbv7em (ratchet 77,324 B), 0 B of engine
+**Budget:** 128 KiB of code on thumbv7em (ratchet 77,464 B), 0 B of engine
 statics, and within 64 KiB of engine RAM under `Config::tiny()`.
 **Example:** [`examples/tiny.rs`](../../examples/tiny.rs).
 
