@@ -786,7 +786,10 @@ impl Clone for RExpr {
                 end: end.clone(),
             },
             Self::Raise(a) => Self::Raise(a.clone()),
+            #[cfg(feature = "window")]
             Self::Win(a, b) => Self::Win(a.clone(), b.clone()),
+            #[cfg(not(feature = "window"))]
+            Self::Win(a, _) => match *a {},
         }
     }
 }
