@@ -630,6 +630,8 @@ impl<S: Storage> Connection<S> {
                 s.nullable |= n;
             }
         }
+        // The sources that may be a NULL row when they are merged.
+        let mut pads: AVec<usize> = AVec::new();
         let mut front = false;
         let mut i = 0;
         while i < p.sources.len() {
@@ -649,6 +651,9 @@ impl<S: Storage> Connection<S> {
                     && (!aligned || joins_allow(p.sources.as_slice(), i, stmt.distinct, base));
                 *m = Some(ok);
                 if ok {
+                    if padded(p.sources.as_slice(), i) {
+                        pads.push(i);
+                    }
                     front |= f.derived.as_deref().is_some_and(|d| d.filter.is_some());
                     i = 0;
                     continue;
@@ -680,7 +685,8 @@ impl<S: Storage> Connection<S> {
                 self.replan_flat(arena, f, enclosing, &mut p, k)?;
             }
         }
-        self.push_down(arena, stmt, enclosing, &mut p, &flat)?;
+        let exprs = self.merged_exprs(arena, &p, &flat, pads.as_slice());
+        self.push_down(arena, stmt, enclosing, &mut p, &flat, exprs.as_slice())?;
         if (0..stmt.from.len()).any(flat) {
             names = self.col_names_of(
                 p.items.as_slice(),
@@ -880,7 +886,8 @@ impl<S: Storage> Connection<S> {
     /// or shared subquery, a UNION / INTERSECT / EXCEPT with a
     /// non-BINARY column, a VALUES body, or one left of a RIGHT / FULL
     /// join or its right side; the term stays in the reader too.
-    /// `flat`: whether the flattener merges a source.
+    /// `flat`: whether the flattener merges a source; `exprs`: see
+    /// `merged_exprs`.
     fn push_down(
         &self,
         arena: &Arena,
@@ -888,6 +895,7 @@ impl<S: Storage> Connection<S> {
         enclosing: &[crate::query::ScopeGroup],
         p: &mut Parts<'_>,
         flat: &dyn Fn(usize) -> bool,
+        exprs: &[(usize, Option<Expr>)],
     ) -> Result<(), S::Error> {
         use crate::sql::JoinKind;
         if p.sources.len() != stmt.from.len() {
@@ -1039,6 +1047,32 @@ impl<S: Storage> Connection<S> {
                 };
                 crate::query::resolve_scoped::<S::Error>(e, arena, cur, enclosing, &mut planner)
             };
+            // The pin merges before it pushes down: a merged subquery's
+            // constant column stands in the term as that constant (v0.17
+            // fix: `s2.x <= s1.x` over `(SELECT 1 x FROM b) s2` was not
+            // pushed, and compared with a TEXT arm's '0' as a number).
+            let mut subst: AVec<Option<Expr>> = AVec::new();
+            for (i, e) in cand.iter().enumerate() {
+                let mut x = (*e).clone();
+                let mut hit = false;
+                if !exprs.is_empty() {
+                    subst_cols(&mut x, Place::Other, &mut |c, _| {
+                        let Ok(RExpr::Column(slot, ..)) = resolve(i, c) else {
+                            return None;
+                        };
+                        let v = exprs.iter().find(|(s, _)| *s == slot)?;
+                        let v = v.1.clone()?;
+                        hit = true;
+                        Some(v)
+                    });
+                }
+                subst.push(hit.then_some(x));
+            }
+            for (e, x) in cand.as_mut_slice().iter_mut().zip(subst.iter()) {
+                if let Some(x) = x {
+                    *e = x;
+                }
+            }
             // Per arm: the terms for its WHERE and its HAVING.
             let mut adds: AVec<(AVec<Expr>, AVec<Expr>)> = AVec::new();
             for _ in arms.iter() {
@@ -1091,6 +1125,12 @@ impl<S: Storage> Connection<S> {
                             }
                         };
                         let r = resolve(i, e).ok()?;
+                        // (A merged expression is no column to fix.)
+                        if let RExpr::Column(slot, ..) = r
+                            && exprs.iter().any(|(s, _)| *s == slot)
+                        {
+                            return None;
+                        }
                         match crate::query::prop_value(binds.as_slice(), i, &r, operand) {
                             Ok(None) => None,
                             Ok(Some((v, aff, coll))) => {
@@ -1347,6 +1387,62 @@ impl<S: Storage> Connection<S> {
             }
         }
         Ok(())
+    }
+
+    /// The columns of the subqueries the flattener merges (`flat`) that
+    /// are expressions, no columns of a table: each one's slot, and if it
+    /// is constant its value with its affinity and (implicit) collation.
+    /// One an outer join pads (`pads`), that fails to compute or that
+    /// calls an application's function counts as not constant.
+    #[inline(never)]
+    fn merged_exprs(
+        &self,
+        arena: &Arena,
+        p: &Parts<'_>,
+        flat: &dyn Fn(usize) -> bool,
+        pads: &[usize],
+    ) -> AVec<(usize, Option<Expr>)> {
+        let everything = crate::query::RefRange {
+            w: (0, usize::MAX),
+            s: (0, usize::MAX),
+        };
+        let mut out = AVec::new();
+        for (k, (s, o)) in p.sources.iter().zip(p.cur.offsets.iter()).enumerate() {
+            let Some(d) = s.derived.as_deref().filter(|_| flat(k)) else {
+                continue;
+            };
+            if !d.compound.is_empty() || !d.values.is_empty() {
+                continue;
+            }
+            for (c, e) in d.items.iter().enumerate() {
+                if matches!(e, RExpr::Column(..) | RExpr::Rowid(_)) {
+                    continue;
+                }
+                let constant = !pads.contains(&k)
+                    && !crate::query::expr_refs_range(e, &everything)
+                    && !crate::query::has_sub(e)
+                    && !crate::query::has_agg(e)
+                    && !has_win(e)
+                    && !crate::query::any_scalar(e, &|f| f.nondeterministic());
+                let lit = constant
+                    .then(|| crate::query::plan_const::<S::Error>(e, &self.env))
+                    .flatten()
+                    .and_then(|v| literal(arena, &v));
+                let coll = crate::query::expr_coll(e).unwrap_or_default();
+                // (One without an affinity as it is, for constant
+                // propagation to take.)
+                let x = lit.map(|lit| match crate::query::item_result_affinity(e) {
+                    None => Expr::Collate(
+                        Box::new(Expr::Literal(lit)),
+                        coll,
+                        crate::record::Implicit::YES,
+                    ),
+                    aff => Expr::TrigValue(lit, aff, Some(coll), None, false),
+                });
+                out.push((o.saturating_add(c), x));
+            }
+        }
+        out
     }
 
     /// The WHERE clause of each EXISTS of `stmt`'s own that the pin
