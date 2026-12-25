@@ -2312,10 +2312,15 @@ impl<S: Storage> Connection<S> {
         // it is prepared, as on the pin (v0.17, #57).
         #[cfg(feature = "temp_triggers")]
         if !nested && self.main_db() {
+            #[cfg(feature = "pragma_tables")]
+            let place = self.env.notes.place();
             let v: core::pin::Pin<
                 Box<dyn core::future::Future<Output = Result<(), S::Error>> + '_>,
             > = Box::pin(self.validate_nest(&ast, &plan, &arena));
             kept!(v.await)?;
+            // (This statement's text is the one its names are in.)
+            #[cfg(feature = "pragma_tables")]
+            self.env.notes.set_place(place);
         }
         let row_ckpt = arena.checkpoint();
         Ok(Statement {
@@ -2494,6 +2499,26 @@ impl<S: Storage> Connection<S> {
         let c = self.temp_conn().await?;
         #[cfg(feature = "temp_triggers")]
         c.trig.create_on.set(on);
+        #[cfg(feature = "temp_triggers")]
+        if self.temp_main_fn(text.as_slice()) {
+            // (Beside main, which computes its table-valued functions.)
+            let own = alloc::string::String::from(t);
+            let link = far::Link::default();
+            let f: core::pin::Pin<Box<dyn core::future::Future<Output = _> + '_>> =
+                Box::pin(trigger::xdb::on_temp(self, link, |c| {
+                    Box::pin(async move { temp::width_of(c, &own, nest).await })
+                }));
+            let (width, lost) = f.await?;
+            let width = width.map_err(|e| lost.unwrap_or(temp::mem_err(e)))?;
+            return Ok(Plan::Temp {
+                sql: text,
+                width,
+                on,
+                feed: None,
+            });
+        }
+        #[cfg(feature = "temp_triggers")]
+        let c = self.temp_conn().await?;
         #[cfg(feature = "temp_triggers")]
         let e = nest.map(|n| trigger::xdb::xdb_enter(c, n, None));
         let prep: core::pin::Pin<
@@ -5814,6 +5839,10 @@ impl<S: Storage> Connection<S> {
         )?;
         if plans.len() != 1 {
             return Ok(None);
+        }
+        #[cfg(feature = "explain")]
+        if let (None, [sp]) = (alias, plans.as_mut_slice()) {
+            sp.eqp.scan = self.shown_target(arena, Some(*table), handle_bytes(arena, *table));
         }
         for sp in from.iter() {
             plans.push(sp.clone());

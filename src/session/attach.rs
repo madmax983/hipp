@@ -133,7 +133,7 @@ pub(super) struct ExtTab {
 /// statement (`OnRoute::ext`).
 #[derive(Clone)]
 pub(super) struct ExtReq {
-    schema: Option<AVec<u8>>,
+    pub(super) schema: Option<AVec<u8>>,
     pub(super) name: AVec<u8>,
     pub(super) db: u8,
     /// `ExtTab::keep`, `ExtTab::free`.
@@ -144,6 +144,23 @@ pub(super) struct ExtReq {
     /// rows, or a fed INSERT's); empty for a table read as it is.
     #[cfg(feature = "vtab_db")]
     pub(super) sql: AVec<u8>,
+}
+
+#[cfg(all(feature = "attach_index", feature = "temp_triggers"))]
+impl ExtReq {
+    /// The request of `e`, a table read as it is.
+    pub(super) fn of(e: &ExtTab) -> Self {
+        ExtReq {
+            schema: e.schema.clone(),
+            name: e.name.clone(),
+            db: e.db,
+            keep: e.keep,
+            #[cfg(feature = "foreign_keys")]
+            free: e.free,
+            #[cfg(feature = "vtab_db")]
+            sql: AVec::new(),
+        }
+    }
 }
 
 #[cfg(feature = "vtab_db")]
@@ -1215,6 +1232,13 @@ impl<S: Storage> Connection<S> {
         // UPDATE, DELETE, INSERT VALUES, and a WITH-prefixed, upsert
         // or RETURNING INSERT ... SELECT (review fix).
         let with = matches!(ast, Ast::With { .. });
+        // (Or a table-valued function that asks main for its rows.)
+        let main_fn = cfg!(feature = "temp_triggers")
+            && names.iter().any(|(h, _)| {
+                let n = handle_bytes(arena, *h);
+                use super::temp::{eponymous, ic_fn, prag_fn};
+                eponymous(n) || ic_fn(n) || prag_fn(n)
+            });
         let temp_reads = match body {
             Ast::Update { .. } | Ast::Delete { .. } | Ast::Insert { select: None, .. } => true,
             Ast::Insert {
@@ -1231,7 +1255,7 @@ impl<S: Storage> Connection<S> {
             }
             _ => false,
         } && target_ref.is_some_and(|r| r.loc == Loc::Temp)
-            && refs.iter().any(|r| r.loc == Loc::Main);
+            && (refs.iter().any(|r| r.loc == Loc::Main) || main_fn);
         if !any_att && !temp_reads {
             // v0.17: a TEMP write reading a TEMP view, which may read
             // other databases' tables: written in, and run on the temp
@@ -1329,7 +1353,10 @@ impl<S: Storage> Connection<S> {
         let ext_on = |db: usize, own: Loc, mut ks: AVec<usize>| {
             let mine = |r: &Ref| r.loc == own || r.loc == Loc::Nowhere;
             // A table-valued function another database answers is not
-            // handed over (v0.17 review fix: it read this one's).
+            // handed over (v0.17 review fix: it read this one's). With
+            // `temp_triggers` the statement asks main for its rows
+            // (`trigger::xdb::MainFn`).
+            #[cfg(not(feature = "temp_triggers"))]
             if fns.iter().any(|l| *l != own && *l != Loc::Nowhere) {
                 return Err(Error::Unsupported);
             }
@@ -1812,6 +1839,13 @@ impl<S: Storage> Connection<S> {
             Loc::Att(j) => self.attached.as_slice().get(j).map(|a| a.name.as_slice()),
             Loc::Nowhere => None,
         };
+        // (Written in, its text no longer reads as the schema's.)
+        #[cfg(feature = "pragma_settings")]
+        if loc != Loc::Temp
+            && let Some(q) = label(loc)
+        {
+            self.trust_view(q, name, arena)?;
+        }
         let of = |c: &crate::schema::Catalog, ca: &Arena| {
             c.find_view(ca, name)
                 .map(|v| copy_vec(handle_bytes(ca, v.sql)))
@@ -1912,6 +1946,27 @@ impl<S: Storage> Connection<S> {
         out.extend_from_slice(b"\n)");
         views.list.push((loc, copy_vec(name), out));
         Ok(())
+    }
+
+    /// Refuse view `db`.`name` when it, or a view it reads, uses a
+    /// function or virtual table the schema is not trusted with
+    /// (`trust`), which its expansion finds.
+    #[cfg(feature = "pragma_settings")]
+    fn trust_view(&self, db: &[u8], name: &[u8], arena: &Arena) -> Result<(), S::Error> {
+        let mut sql = copy_vec(b"SELECT * FROM ");
+        sql.extend_from_slice(super::alter::quoted(db).as_slice());
+        sql.push(b'.');
+        sql.extend_from_slice(super::alter::quoted(name).as_slice());
+        let ast = crate::sql::parse::<S::Error>(sql.as_slice(), arena, self.lim())?;
+        match self.expand_ast(arena, &ast) {
+            Err(
+                e @ Error::Schema {
+                    kind: SchemaKind::UnsafeFunction | SchemaKind::UnsafeVirtualTable,
+                },
+            ) => Err(e),
+            // (Any other error is the statement's to find.)
+            _ => Ok(()),
+        }
     }
 
     /// Route a CREATE TRIGGER that involves an attached database: one
@@ -2293,8 +2348,11 @@ impl<S: Storage> Connection<S> {
                     None
                 }
                 #[cfg(feature = "attach_index")]
-                match self.lent(e.db) {
-                    Some(c) => placed(c, n, w, s.indexed, arena).map_err(super::temp::mem_err)?,
+                match self.reach(e.db) {
+                    Some(super::xindex::Own::Temp(c)) => {
+                        placed(c, n, w, s.indexed, arena).map_err(super::temp::mem_err)?
+                    }
+                    Some(super::xindex::Own::Db(c)) => placed(c, n, w, s.indexed, arena)?,
                     None => None,
                 }
             };
@@ -2638,6 +2696,23 @@ impl<S: Storage> Connection<S> {
         for a in self.attached.iter() {
             a.conn.fk_commit_check()?;
         }
+        // What full-text tables hold goes into the same commit: after
+        // phase one their files would lose it.
+        #[cfg(feature = "fts5")]
+        {
+            self.fts_sync_all().await?;
+            #[cfg(feature = "vtab_db")]
+            let mut tally = super::vtab_db::Tally::new(&self.env);
+            for a in self.attached.as_mut_slice().iter_mut() {
+                #[cfg(feature = "vtab_db")]
+                tally.enter(&a.conn.env);
+                a.conn.fts_sync_all().await?;
+                #[cfg(feature = "vtab_db")]
+                tally.leave(&a.conn.env);
+            }
+            #[cfg(feature = "vtab_db")]
+            tally.apply(&self.env);
+        }
         // Every file is locked for the commit before any changes, so
         // that a reader in the way of one leaves all of them open.
         #[cfg(feature = "locking")]
@@ -2770,7 +2845,8 @@ impl<S: Storage> Connection<S> {
         };
         // A TEMP trigger's statement is prepared as one there too
         // (v0.17, #57), and a statement that fires TEMP triggers in
-        // main's place, where it finds them (#96).
+        // main's place, where it finds them (#96), or reads a
+        // table-valued function that answers from main.
         #[cfg(feature = "temp_triggers")]
         let nest = self.xdb_nest();
         #[cfg(feature = "temp_triggers")]
@@ -2807,6 +2883,26 @@ impl<S: Storage> Connection<S> {
                 db,
                 sql,
                 width: width?,
+                ext,
+                lock,
+                #[cfg(feature = "indexes")]
+                whole,
+            })));
+        }
+        // (Beside main, which computes its table-valued functions.)
+        #[cfg(feature = "temp_triggers")]
+        if db == TEMP_DB && self.temp_main_fn(sql.as_slice()) {
+            let mut lent = self.lend_beside(ext.as_slice(), false).await?;
+            let (link, t) = (lent.link(), alloc::string::String::from(text));
+            let f: Boxed<'_, _> = Box::pin(super::trigger::xdb::on_temp(self, link, |c| {
+                Box::pin(async move { nested!(c, width_on(c, &mut lent, &t).await) })
+            }));
+            let (width, lost) = f.await?;
+            let width = width.map_err(|e| lost.unwrap_or(super::temp::mem_err(e)))?;
+            return Ok(Plan::Att(Box::new(AttPlan {
+                db,
+                sql,
+                width,
                 ext,
                 lock,
                 #[cfg(feature = "indexes")]
@@ -3285,7 +3381,7 @@ impl<S: Storage> Statement<'_, S> {
             Some(v) => Some(value_text(v)),
         };
         let (arg, schema) = (txt(0), txt(1));
-        // A statement of another database cannot reach main's.
+        // Main's (`vtab_rows_of`) checks every database.
         if self.conn.alias.is_some() || self.conn.is_temp {
             return Err(Error::Unsupported);
         }
@@ -3438,7 +3534,11 @@ impl<S: Storage> Statement<'_, S> {
         let conn = &mut *self.conn;
         let routed = conn.alias.is_some() || conn.is_temp;
         #[cfg(feature = "attach_index")]
-        let lent = conn.lent(db).is_some();
+        let lent = conn.lent(db).is_some_and(|c| {
+            // (Not a virtual table, which main reads.)
+            let ca = &c.catalog_arena;
+            c.catalog.find_readable(ca, name.as_slice()).is_some()
+        });
         #[cfg(not(feature = "attach_index"))]
         let lent = false;
         let rows = if !routed || lent {
@@ -3497,7 +3597,7 @@ impl<S: Storage> Connection<S> {
         }
         match self.src_db(sp) {
             #[cfg(feature = "attach_index")]
-            d if d >= FAR => self.lent(d & !FAR).map(super::xindex::Own::Temp),
+            d if d >= FAR => self.reach(d & !FAR),
             1 => self.temp.as_deref().map(super::xindex::Own::Temp),
             d => self
                 .attached
@@ -3555,7 +3655,11 @@ impl<S: Storage> Connection<S> {
             0 => true,
             1 => self.temp.as_deref().is_some_and(|c| ok(&c.catalog)),
             #[cfg(feature = "attach_index")]
-            d if d >= FAR => self.lent(d & !FAR).is_some_and(|c| ok(&c.catalog)),
+            d if d >= FAR => match self.reach(d & !FAR) {
+                Some(super::xindex::Own::Db(c)) => ok(&c.catalog),
+                Some(super::xindex::Own::Temp(c)) => ok(&c.catalog),
+                None => false,
+            },
             d => self
                 .attached
                 .as_slice()
@@ -3584,10 +3688,7 @@ impl<S: Storage> Connection<S> {
                 None => Err(Error::Unsupported),
             },
             #[cfg(feature = "attach_index")]
-            d if d >= FAR => match self.lent_mut(d & !FAR) {
-                Some(c) => Ok(Pg::Temp(&mut c.pager)),
-                None => Err(Error::Unsupported),
-            },
+            d if d >= FAR => self.reach_pager(d & !FAR).ok_or(Error::Unsupported),
             d => match self
                 .attached
                 .as_mut_slice()

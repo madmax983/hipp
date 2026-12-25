@@ -6,7 +6,7 @@ hipp = { git = "https://github.com/madmax983/hipp" }   # default features: std +
 hipp = { git = "https://github.com/madmax983/hipp", default-features = false, features = ["xl"] }
 ```
 
-**Budget:** 1.5 MiB of code on thumbv7em (ratchet 1,539,064 B). `no_std`.
+**Budget:** 1.5 MiB of code on thumbv7em (ratchet 1,555,732 B). `no_std`.
 It is the default profile.
 **Example:** [`examples/xl.rs`](../../examples/xl.rs).
 
@@ -675,8 +675,24 @@ sqlite> SELECT "table", parent FROM pragma_foreign_key_check
 book|writer
 ```
 
+A write of an attached or TEMP table may read them too, and `dbstat` (leaf
+`temp_triggers`). They answer for the whole connection, not for the
+database written:
+
+```sql
+CREATE TEMP TABLE width (tab TEXT, n INT);
+INSERT INTO width (tab) VALUES ('writer'), ('book');
+UPDATE width SET n = (SELECT count(*) FROM pragma_table_info(width.tab));
+```
+
+```text
+sqlite> SELECT * FROM width
+writer|2
+book|3
+```
+
 Without `pragma_tables` (in max) a pragma function takes constant arguments
-only.
+only, and such a write refuses one that another database answers.
 
 ## Settings pragmas (`pragma_settings`)
 

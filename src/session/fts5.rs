@@ -1500,6 +1500,10 @@ impl<S: Storage> Statement<'_, S> {
         if self.conn.catalog.triggers_on(ca, name).next().is_some() {
             return true;
         }
+        #[cfg(feature = "temp_triggers")]
+        if self.conn.foreign_any(name, &|_, _| true) {
+            return true;
+        }
         let Some(t) = self.conn.catalog.find(ca, name) else {
             return false;
         };

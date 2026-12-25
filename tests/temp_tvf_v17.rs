@@ -18,15 +18,17 @@
 //! feeds the temp write) — but a pragma function whose lone argument
 //! names a temp object stays the temp database's (the pin looks in
 //! temp first). A temp UPDATE / DELETE (or INSERT VALUES) reading
-//! main stays refused (`Unsupported`, as for main tables:
-//! `refusals_stay_refusals`), never a wrong answer.
+//! main asks it for the rows (`temp_triggers`), and is refused
+//! (`Unsupported`) without that leaf, never a wrong answer.
 
 #![cfg(feature = "sql")]
 
 mod common;
 
+#[cfg(not(feature = "temp_triggers"))]
+use hipp::Error;
 use hipp::storage::block_on;
-use hipp::{Config, Connection, Error, FileStorage, Step};
+use hipp::{Config, Connection, FileStorage, Step};
 
 async fn open(path: &std::path::Path) -> Connection<FileStorage> {
     Connection::open(FileStorage::open(path).expect("fs open"), Config::default())
@@ -308,11 +310,35 @@ fn pragma_functions_with_temp_tables() {
     );
 }
 
-/// What stays refused, never a wrong answer: a temp UPDATE / DELETE /
-/// INSERT VALUES reading main through `dbstat` or a pragma function
-/// naming a main table (as for main tables; STATUS.md's v0.16 TEMP
-/// gaps). Each was a wrong error (`dbstat`) or read nothing (the
-/// pragma function).
+/// A temp UPDATE / DELETE / INSERT VALUES reading main through `dbstat`
+/// or a pragma function naming a main table (they were refused).
+#[cfg(feature = "temp_triggers")]
+#[test]
+fn temp_writes_ask_main() {
+    same(
+        "ask-main",
+        &lines(
+            "CREATE TABLE m(a, b);
+             INSERT INTO m VALUES (1, 2);
+             CREATE TEMP TABLE x(a);
+             INSERT INTO x VALUES((SELECT count(*) FROM pragma_table_info('m')));
+             INSERT INTO x VALUES(0), (1), (9);
+             SELECT * FROM x;
+             DELETE FROM x WHERE a IN (SELECT cid FROM pragma_table_info('m'));
+             SELECT * FROM x;
+             UPDATE x SET a = (SELECT count(*) FROM pragma_table_info('m')) WHERE a = 9;
+             SELECT * FROM x;
+             UPDATE x SET a = (SELECT count(*) FROM dbstat);
+             SELECT * FROM x;
+             DELETE FROM x WHERE a IN (SELECT pageno FROM dbstat);
+             SELECT * FROM x",
+        ),
+    );
+}
+
+/// The same writes without `temp_triggers`: refused, never a wrong
+/// answer.
+#[cfg(not(feature = "temp_triggers"))]
 #[test]
 fn refusals_stay_refusals() {
     let p = common::temp_db("v17tvf-refused");

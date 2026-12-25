@@ -1166,6 +1166,18 @@ async fn pragmas(db: &mut Db) {
         &["book|writer"],
     )
     .await;
+    // A write of another database reads them from main.
+    exec_all(
+        db,
+        &[
+            "CREATE TEMP TABLE width (tab TEXT, n INT)",
+            "INSERT INTO width (tab) VALUES ('writer'), ('book')",
+            "UPDATE width SET n = (SELECT count(*) FROM pragma_table_info(width.tab))",
+        ],
+    )
+    .await;
+    check(db, "SELECT * FROM width", &["writer|2", "book|3"]).await;
+    exec(db, "DROP TABLE width").await;
     section("Settings pragmas (feature `pragma_settings`)");
     exec(
         db,

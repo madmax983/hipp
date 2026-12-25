@@ -297,7 +297,8 @@ justify_over = 4096
 # DROP COLUMN rewrite in the stored schema (`Arena::note_string`).
 # (On main with the 13 follow-up PRs: +1,148 B, and -1,280 B from
 # `Ast::copy_run` and sharing the upsert's clauses. STATUS.md.)
-ratchet = 510652
+# Merged (#145, #146, #148): measured, not summed.
+ratchet = 510724
 budget = 524288
 statics_budget = 8192
 justify_over = 16384
@@ -608,7 +609,12 @@ justify_over = 16384
 # +16 B (v0.17, a BETWEEN that rejects NULL rows by its bounds, `xplan`).
 # -472 B (v0.17): `xplan::order_sat` rewritten after the pin's
 # `wherePathSatisfiesOrderBy`; index list order.
-ratchet = 1047572
+# +136 B (v0.17, #99, ungated correctness): a commit of several files
+# flushes the full-text tables of attached ones first (their index lost
+# it), and `count(*)` of another database's table named in EXPLAIN QUERY
+# PLAN.
+# Merged (#145, #146, #148): measured, not summed.
+ratchet = 1047156
 budget = 1048576
 statics_budget = 8192
 justify_over = 32768
@@ -917,7 +923,13 @@ justify_over = 32768
 # +3,592 B (v0.17): WITHOUT ROWID indexes searched on their PRIMARY KEY
 # columns, a lone table's equal columns (`join::LoneWhere`), redundant
 # DISTINCT and the pin's tie-breaks. STATUS.md.
-ratchet = 1538892
+# +15,808 B (v0.17, #99): writes of attached and TEMP tables that read
+# main's table-valued functions (`trigger::xdb::MainFn`, three more ways
+# to run beside main: prepare, explain, run), and the indexes of
+# other databases read under TEMP triggers (`far::reach`, `lend_again`:
+# the access paths over an attached database's pager from another's).
+# Merged (#145, #146, #148): measured, not summed.
+ratchet = 1555732
 # (1.5 MiB since 2026-12-23, 1.25 MiB before: ADR 0004.)
 budget = 1572864
 statics_budget = 8192

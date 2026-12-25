@@ -391,7 +391,9 @@ fts4 = ["fts5"]
 # together (RAISE(ABORT), a constraint error; OR FAIL keeps), and an
 # autocommit statement commits every file through one super-journal
 # (`session::trigger::xdb`). ALTER TABLE rewrites the TEMP triggers and
-# views that name the table (`session::alter::texts`). Without it a TEMP
+# views that name the table (`session::alter::texts`). A write of a TEMP
+# or attached table may read the table-valued functions main answers
+# (`pragma_*`, `dbstat`) the same way. Without it that is refused, a TEMP
 # trigger that is on, or writes, another database's table is refused
 # (`Unsupported`), and so is an ALTER TABLE of a main table that a TEMP
 # view reads. Implies `triggers` and `attach`.

@@ -15,6 +15,15 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### Merge: the last three parity units in one (2026-12-25)
+
+PRs #145 (index choices of one table, WITHOUT ROWID), #146 (double-quoted
+text) and #148 (writes that need main while they run), merged together. Only
+this file and `ci/size-ratchet.toml` conflicted. The sizes in the three units
+below are each on main alone; together they measure tiny 77,464 B, full
+510,724 B (13,564 left), max 1,047,156 B (1,420 left) and xl 1,555,732 B
+(17,132 left).
+
 ### Parity: index choices of one table and WITHOUT ROWID tables (2026-12-25)
 
 **Built (`planner`: xl, unless said).**
@@ -124,6 +133,60 @@ changed:
 - When several unparsed DEFAULTs of one INSERT hold oversized hex
   literals, the message quotes the first; the pin quotes the last.
 - CREATE TABLE AS names `"text" COLLATE c` differently.
+
+### Parity: writes that need main while they run (2026-12-24, #99)
+
+**Built** (leaf `temp_triggers`; the indexes with `attach_index`).
+- *Table-valued functions main answers* (`pragma_*`, `dbstat`): a write of
+  an attached or TEMP table that names one, or whose database has a view or
+  trigger that does, runs as one with TEMP triggers across databases
+  does (`trigger::xdb`: in main's place, or beside main), and asks main
+  for the function's rows at each filter (`MainFn`, `call_main`), so its
+  arguments may be the row's own columns. It was refused, or, through a
+  TEMP view, answered by the TEMP database: a silent wrong answer.
+- *A stored view written into such a write* (`expand_views`) is first
+  expanded where it is, which applies `trusted_schema` (`trust_view`).
+- *Indexes under TEMP triggers:* a statement in main's place plans and
+  reads the other databases in their own connections (`far::reach`). One on
+  the TEMP database is lent them (`lend_beside`), again after each
+  program statement (`lend_again`), and `on_temp` answers its page
+  requests. This closes the gap the merge below recorded.
+- *Virtual tables beside them* (`vtab_db`, #136). Fixed where the two met:
+  such a write that also read a virtual table of another database failed
+  with "no such table" when a trigger or a second function ran in between
+  (its rows are read again on main, `far_rows`; what each database's
+  running statement was lent is put aside, `Loan`); an UPDATE or DELETE
+  that reads a dbstat table of its own database asks main for it
+  (refused before); `changes()` and `total_changes()` after writes of
+  full-text tables by TEMP triggers.
+- *A damaged full-text index, in `max` and `xl`:* a commit of
+  two files or more flushed the full-text tables' pending terms after the
+  attached files' journals were done, so an attached FTS3/4 or FTS5 table
+  lost the index entries of that transaction. `commit_all` flushes first.
+- *EXPLAIN QUERY PLAN:* the written `main.` of an UPDATE's or DELETE's
+  target (with `error_text`, which can find it), and the table a `count(*)`
+  counts, looked up in its own database.
+
+**Evidence.** `hipp-cli/tests/cli_v17_beside_main.rs`: 47 scripts of
+functions in writes, views, triggers and transactions, and writes of an
+attached and a TEMP table whose triggers change the tables they read,
+against the live pin. Of 600 generated scripts (three databases, random
+indexes, WITHOUT ROWID tables, one to three TEMP triggers that write any
+of them) none gave other rows than the pin, where 36 of the first 300 did
+before; 13 plans differ, all the join planner's choice. 136 more scripts
+write TEMP, attached and full-text tables that read virtual tables of the
+others, with and without triggers, and the pin checks the integrity of
+every file they leave.
+
+**Size.** tiny +0, full +0, max +136 B (636 B left; most of it
+the full-text flush of `commit_all`), xl +15,808 B.
+
+**Honest gaps.**
+- `max` (no `temp_triggers`) still refuses these functions in such writes,
+  and shows `UPDATE main.t` as `t`.
+- `changes()` after a COMMIT that follows an UPDATE of a TEMP table with an
+  INSERT trigger, full-text terms pending in another database, is the
+  UPDATE's count; the pin says 1.
 
 ### Merge: thirteen follow-up units in one (2026-12-25)
 
@@ -358,8 +421,8 @@ script run by hipp and the live 3.54.1 pin with the output compared;
 units: tiny +0, full +376 B (`x.*`), max +1,856 B, xl +1,952 B.
 
 **Honest gaps.**
-- A pragma function read by a write of an attached or TEMP table is
-  still refused.
+- (closed, 2026-12-24) A pragma function read by a write of an attached
+  or TEMP table is still refused.
 
 ### Parity: whole-table copies between databases (2026-12-24)
 
@@ -546,7 +609,7 @@ Justification for xl: eight new leaves, each justified in its own entry:
 `pragma_tables`, `pragma_settings`, `attach_index`, `json_constraints` and
 `nested_from`, plus subquery flattening and TEMP triggers on every database.
 
-**Honest gap.** A write whose TEMP triggers reach another database reads
+**Honest gap** (closed, 2026-12-24). A write whose TEMP triggers reach another database reads
 main's tables without their indexes, so without an ORDER BY its rows may be
 taken in another order than the pin's.
 
@@ -2876,7 +2939,7 @@ measured figures with justifications in `ci/size-ratchet.toml`; the
 owner must approve the raises before they are pushed.
 
 **Honest gaps.**
-- An attached or TEMP write reading a pragma function or dbstat that
+- (closed in xl, 2026-12-24) An attached or TEMP write reading a pragma function or dbstat that
   another database answers is refused (the pin answers; the function's
   rows cannot be handed over as an external source).
 - A TEMP view the temp database cannot plan (over main's tables or a
@@ -3299,7 +3362,7 @@ are pushed.
 - (closed, 2026-12-22) `CREATE TABLE aux.x AS SELECT ... FROM <a main
   view>` and other non-INSERT / UPDATE / DELETE writes reading another
   database's view are refused as before.
-- A pragma table read by a statement that runs on an attached or the
+- (closed in xl, 2026-12-24) A pragma table read by a statement that runs on an attached or the
   TEMP database (an attached / TEMP write reading one) is refused
   (`Unsupported`): the check reads every database from main.
 - The other pragma tables' hidden `arg` / `schema` columns (v0.16).

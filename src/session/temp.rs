@@ -613,6 +613,32 @@ pub(super) fn view_head(t: &[Token], vh: ABytes, arena: &Arena) -> Option<(usize
     ))
 }
 
+#[cfg(feature = "vtab_db")]
+impl<S: Storage> Connection<S> {
+    /// Whether `ast` is an UPDATE or DELETE, which runs on the TEMP
+    /// database and asks main for the rows of its dbstat table `n`
+    /// (`trigger::xdb::MainFn`).
+    fn asks_dbstat(&self, ast: &Ast, n: &[u8]) -> bool {
+        #[cfg(feature = "temp_triggers")]
+        {
+            let body = match ast {
+                Ast::With { body, .. } => &**body,
+                b => b,
+            };
+            matches!(body, Ast::Update { .. } | Ast::Delete { .. })
+                && self.temp.as_deref().is_some_and(|c| {
+                    let v = c.catalog.find_vtab(&c.catalog_arena, n);
+                    v.is_some_and(super::vtab_db::is_dbstat)
+                })
+        }
+        #[cfg(not(feature = "temp_triggers"))]
+        {
+            let _ = (ast, n);
+            false
+        }
+    }
+}
+
 /// Whether `ast` reads its tables (and does not drop or alter one).
 #[cfg(feature = "vtab_db")]
 fn created_or_read(ast: &Ast) -> bool {
@@ -1068,7 +1094,8 @@ impl<S: Storage> Connection<S> {
             // One that reads another database is read by main
             // (`session::vtab_db`).
             #[cfg(feature = "vtab_db")]
-            if in_temp && self.vt_in(1, n).1 && created_or_read(&ast) {
+            if in_temp && self.vt_in(1, n).1 && created_or_read(&ast) && !self.asks_dbstat(&ast, n)
+            {
                 main += 1;
             }
             if in_temp && *kind == Kind::Object && self.temp_view(n).is_some() {
@@ -1824,6 +1851,23 @@ pub(super) async fn table_rows<T: Storage>(
     Ok(rows)
 }
 
+/// The result width of `text` prepared on the temp database, as a
+/// statement of the trigger program `nest`.
+#[cfg(feature = "temp_triggers")]
+pub(super) async fn width_of(
+    c: &mut Connection<MemStorage>,
+    text: &str,
+    nest: Option<super::trigger::xdb::Nest>,
+) -> Result<usize, MemError> {
+    let e = nest.map(|n| super::trigger::xdb::xdb_enter(c, n, None));
+    let prep: Boxed<'_, Result<Statement<'_, MemStorage>, MemError>> = Box::pin(c.prepare(text));
+    let width = prep.await.map(|st| st.column_count());
+    if let Some(e) = e {
+        super::trigger::xdb::xdb_leave(c, e);
+    }
+    width
+}
+
 /// Run one statement on the temp database to completion.
 pub(super) async fn run_temp(c: &mut Connection<MemStorage>, sql: &[u8]) -> Result<(), MemError> {
     let Ok(text) = core::str::from_utf8(sql) else {
@@ -2085,6 +2129,7 @@ impl<'c, S: Storage> Statement<'c, S> {
                 let f: Boxed<'_, _> = Box::pin(super::trigger::xdb::temp_run(
                     self.conn,
                     word.as_slice(),
+                    super::far::Link::default(),
                     move |c| Box::pin(run_fed(c, t, (last, changes, total))),
                 ));
                 f.await?
