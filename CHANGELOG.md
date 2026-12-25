@@ -501,6 +501,15 @@ Statements that were refused and now run:
 - With `functions`, "no such collation sequence" names the collation where
   the statement does.
 
+### Fixed: a subquery's constant column against a UNION ALL column
+
+- `xl`: `(SELECT 1 x FROM b) s2 ON s2.x <= s1.x`, where `s1` is a UNION ALL
+  of an INTEGER and a TEXT column, returned rows SQLite does not: the TEXT
+  arm compared its '0' with the number 1. The constant is now compared in
+  each arm, as SQLite does. The same goes for `x BETWEEN y AND z` over a
+  LEFT JOIN whose columns are `y` and `z`, and for a merged expression
+  (`z + 0`) that a term compares with a constant.
+
 ### Fixed: a subquery column a WHERE term fixes to a constant (issue #112)
 
 - With `s.n = 2` in the WHERE clause (or an inner join's ON), SQLite reads
