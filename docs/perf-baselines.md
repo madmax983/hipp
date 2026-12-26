@@ -1231,3 +1231,20 @@ The load phase alone is 158,891,697 Ir at n=2000. Inclusive at n=2000:
 `eval_row_sub` **94.95%**, of which `eval_in_list` 44.7%, `substitute` 21.7%
 and `sub_value_for` 14.6%. Checksums: 5915242605740 / 9491882442635 /
 19093784772242.
+
+### After: the hoisted set is sorted once and searched
+
+The first row to reach the term runs the subquery and tests as before. The
+second sorts a copy of the hoisted values, converted as `adjust_set` converts
+them, and keeps it with them in `Statement::hoist`; that row and every later
+one makes a binary search in it (`query::in_hoisted`). Checksums are unchanged.
+
+| n    | Ir before     | Ir after    | Δ Ir       | bytes before  | bytes after | Δ bytes | blocks before | blocks after |
+|------|---------------|-------------|------------|---------------|-------------|---------|---------------|--------------|
+| 500  | 335,248,791   | 81,172,942  | **-75.8%** | 136,289,553   | 31,460,323  | -76.9%  | 411,189       | 112,996      |
+| 1000 | 1,199,806,155 | 158,559,501 | **-86.8%** | 479,927,050   | 62,243,857  | -87.0%  | 1,368,662     | 223,395      |
+| 2000 | 4,375,780,793 | 323,579,459 | **-92.6%** | 1,797,976,003 | 123,857,488 | -93.1%  | 4,937,221     | 444,706      |
+
+Doubling n multiplied the total by 3.6 and now multiplies it by 2.0. Peak heap
+is unchanged. Without the load phase (158.9 M Ir), the five statements at
+n=2000 fall from 4,216.9 M to 164.8 M Ir.

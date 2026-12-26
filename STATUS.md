@@ -15,6 +15,29 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### Performance: IN (SELECT ...) searches its set (2026-12-26)
+
+**Built (`sql`).** `eval_row_sub` answers `x [NOT] IN (SELECT ...)` from the
+subquery's hoisted values by binary search (`query::in_hoisted`). The sorted
+copy (`query::InSet`) is made when a second row asks and lives in the
+`Statement::hoist` entry, so it is dropped with the values it copies. Row
+values, correlated subqueries, collations not built in, and a copy of the
+term that compares under another affinity or collation keep the linear test.
+
+**Evidence.** `examples/bolt_members` runs 75.8% / 86.8% / 92.6% fewer
+instructions at n=500 / 1000 / 2000, quadratic before and linear now
+(`docs/perf-baselines.md`). `tests/in_set_v17.rs` has the pin's answers, taken
+from the 3.54.1 library that `bench/` bundles (sqlite.org was not reachable).
+A random comparison outside the repository (affinities, collations, NULLs,
+compounds, DML with RETURNING) found no difference from the previous build.
+
+**Honest gaps.** An IN inside CASE, a function or a HAVING clause still copies
+the set for each row, and a written `IN (1, 2, ...)` list is still read
+through. The same random comparison showed older differences from the pin with
+integers past 2^53 against REAL values in an IN set, not touched here.
+
+**Size.** tiny +0 B, full +920 B, max +672 B (748 left), xl +588 B.
+
 ### Merge: the last three parity units in one (2026-12-25)
 
 PRs #145 (index choices of one table, WITHOUT ROWID), #146 (double-quoted
