@@ -1208,3 +1208,43 @@ of them need a real SQLite oracle (pin version, parser-stack messages,
 documented differences, the pin's freeblock layout).
 
 Size gates: tiny -160 B, full -208 B, max +16 B (a codegen shift), xl -24 B.
+
+## IN (SELECT ...) copies its set for every outer row (baseline at cb27bba)
+
+A new workload, `examples/bolt_members.rs`, covers set membership: bound
+INSERTs into `customers` and `orders`, then five `[NOT] IN (SELECT ...)`
+statements (two reports, one count, an UPDATE and a DELETE of orphan rows)
+whose outer rows are scanned and tested. Reproduce: as above, with
+`--example bolt_members`; a second argument `load` stops after the inserts.
+
+The set is computed once per statement (`Statement::hoist`), but for each
+outer row `eval_row_sub` clones it, `substitute` wraps every value in an
+expression node, and `eval_in_list` compares them one at a time.
+
+| n    | total Ir      | dhat bytes    | dhat blocks | peak bytes |
+|------|---------------|---------------|-------------|------------|
+| 500  | 335,248,791   | 136,289,553   | 411,189     | 499,131    |
+| 1000 | 1,199,806,155 | 479,927,050   | 1,368,662   | 886,163    |
+| 2000 | 4,375,780,793 | 1,797,976,003 | 4,937,221   | 1,655,678  |
+
+The load phase alone is 158,891,697 Ir at n=2000. Inclusive at n=2000:
+`eval_row_sub` **94.95%**, of which `eval_in_list` 44.7%, `substitute` 21.7%
+and `sub_value_for` 14.6%. Checksums: 5915242605740 / 9491882442635 /
+19093784772242.
+
+### After: the hoisted set is sorted once and searched
+
+The first row to reach the term runs the subquery and tests as before. The
+second sorts a copy of the hoisted values, converted as `adjust_set` converts
+them, and keeps it with them in `Statement::hoist`; that row and every later
+one makes a binary search in it (`query::in_hoisted`). Checksums are unchanged.
+
+| n    | Ir before     | Ir after    | Δ Ir       | bytes before  | bytes after | Δ bytes | blocks before | blocks after |
+|------|---------------|-------------|------------|---------------|-------------|---------|---------------|--------------|
+| 500  | 335,248,791   | 81,166,055  | **-75.8%** | 136,289,553   | 31,460,323  | -76.9%  | 411,189       | 112,996      |
+| 1000 | 1,199,806,155 | 158,539,096 | **-86.8%** | 479,927,050   | 62,243,857  | -87.0%  | 1,368,662     | 223,395      |
+| 2000 | 4,375,780,793 | 323,538,781 | **-92.6%** | 1,797,976,003 | 123,857,488 | -93.1%  | 4,937,221     | 444,706      |
+
+Doubling n multiplied the total by 3.6 and now multiplies it by 2.0. Peak heap
+is unchanged. Without the load phase (158.9 M before, 158.8 M after), the
+statements at n=2000 fall from 4,216.9 M to 164.7 M Ir.

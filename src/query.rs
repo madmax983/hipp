@@ -6291,17 +6291,7 @@ pub fn collect_subs<'x>(e: &'x RExpr, out: &mut AVec<SubKind<'x>>) {
 /// pin) — as an explicit `Collate`, since the IN list it
 /// becomes compares by its left operand's collation alone.
 fn in_sub_lhs(x: &RExpr, plan: &SubPlan, sx: RExpr) -> RExpr {
-    let core = plan.compound.as_slice().last().map_or(plan, |(_, t)| t);
-    let item = core.items.as_slice().first().or_else(|| {
-        core.values
-            .as_slice()
-            .first()
-            .and_then(|r| r.as_slice().first())
-    });
-    let coll = match item {
-        Some(i) => binary_coll(x, i),
-        None => expr_coll(x).unwrap_or_default(),
-    };
+    let coll = in_sub_coll(x, plan);
     RExpr::Collate(Box::new(sx), coll, crate::record::Implicit::NO)
 }
 
@@ -6309,7 +6299,6 @@ fn in_sub_lhs(x: &RExpr, plan: &SubPlan, sx: RExpr) -> RExpr {
 /// fix, `expr_index`: an index probe's): the pin's binary-comparison
 /// rule over `x` and the (rightmost core's) first result item, as
 /// `in_sub_lhs` applies it.
-#[cfg(feature = "expr_index")]
 pub(crate) fn in_sub_coll(x: &RExpr, plan: &SubPlan) -> Coll {
     let core = plan.compound.as_slice().last().map_or(plan, |(_, t)| t);
     let item = core.items.as_slice().first().or_else(|| {
@@ -7670,15 +7659,89 @@ pub(crate) fn fk_eq(
 /// the first row matches (only the left operand was converted,
 /// a silent 0).
 fn adjust_set(l: &RExpr, r: &RExpr, lv: OwnedValue, rv: OwnedValue) -> (OwnedValue, OwnedValue) {
-    let aff = match (cmp_class(l), cmp_class(r)) {
-        (CmpClass::None, CmpClass::None) => return (lv, rv),
+    let aff = set_affinity(cmp_class(l), cmp_class(r));
+    (apply_cmp_affinity(lv, aff), apply_cmp_affinity(rv, aff))
+}
+
+/// The affinity `adjust_set` gives both sides (`Blob` converts
+/// nothing).
+fn set_affinity(l: CmpClass, r: CmpClass) -> Affinity {
+    match (l, r) {
         (CmpClass::Numeric, _) | (_, CmpClass::Numeric) => Affinity::Numeric,
         (CmpClass::None, CmpClass::Text) | (CmpClass::Text, CmpClass::None) => Affinity::Text,
-        // Two affinities, neither numeric — or BLOB against
+        // No affinity; or two, neither numeric; or BLOB against
         // none: the pin compares as stored.
-        _ => return (lv, rv),
-    };
-    (apply_cmp_affinity(lv, aff), apply_cmp_affinity(rv, aff))
+        _ => Affinity::Blob,
+    }
+}
+
+/// The values of a hoisted `IN (SELECT ...)` set, sorted for
+/// lookup, as the pin's ephemeral index holds them (v0.17).
+#[cfg(feature = "sql")]
+#[derive(Debug)]
+pub struct InSet {
+    /// What the values were converted and ordered by. Another left
+    /// operand of the same subquery (a copy of the term made for an
+    /// equal column) may compare otherwise.
+    aff: Affinity,
+    coll: Coll,
+    null: bool,
+    vals: AVec<OwnedValue>,
+}
+
+/// `x [NOT] IN (SELECT ...)` from the subquery's hoisted values
+/// `vs`, as `eval_in_list` answers over them, by binary search.
+/// `slot` keeps the sorted set between rows. `None` where the
+/// linear test must run: a row value, a collation that is not
+/// built in (it need not be a total order), or a `slot` sorted for
+/// another comparison.
+#[cfg(feature = "sql")]
+pub fn in_hoisted<E>(
+    (x, plan, neg): (&RExpr, &SubPlan, bool),
+    (vs, aff): (&[OwnedValue], Option<Affinity>),
+    slot: &mut Option<InSet>,
+    ctx: &Ctx<'_>,
+) -> Result<Option<OwnedValue>, E> {
+    if matches!(x, RExpr::Scalar(ScalarFn::Vector, _)) {
+        return Ok(None);
+    }
+    if vs.is_empty() {
+        return Ok(Some(bool_val(neg)));
+    }
+    let coll = in_sub_coll(x, plan);
+    if !matches!(coll, Coll::Binary | Coll::NoCase | Coll::Rtrim) {
+        return Ok(None);
+    }
+    let aff = set_affinity(cmp_class(x), aff.map_or(CmpClass::None, class_of_affinity));
+    let set = slot.get_or_insert_with(|| {
+        let mut vals = AVec::new();
+        for v in vs {
+            if !matches!(v, OwnedValue::Null) {
+                vals.push(apply_cmp_affinity(v.clone(), aff));
+            }
+        }
+        crate::arena::sort_by(vals.as_mut_slice(), &mut |a: &OwnedValue, b| {
+            compare_coll(&a.as_value(), &b.as_value(), coll)
+        });
+        InSet {
+            aff,
+            coll,
+            null: vals.len() < vs.len(),
+            vals,
+        }
+    });
+    if set.aff != aff || set.coll != coll {
+        return Ok(None);
+    }
+    let xv = apply_cmp_affinity(eval::<E>(x, ctx)?, aff);
+    let null = matches!(xv, OwnedValue::Null);
+    let hit = !null
+        && set
+            .vals
+            .as_slice()
+            .binary_search_by(|v| compare_coll(&v.as_value(), &xv.as_value(), coll))
+            .is_ok();
+    Ok(Some(in_result(hit, null || set.null, neg)))
 }
 
 /// The affinity conversion of a written `IN (list)` test
@@ -10183,14 +10246,17 @@ fn eval_in_list<E>(
                 break;
             }
         }
-        if hit {
-            bool_val(!*neg)
-        } else if any_null {
-            OwnedValue::Null
-        } else {
-            bool_val(*neg)
-        }
+        in_result(hit, any_null, *neg)
     })
+}
+
+/// An IN test's answer: found, else NULL where a NULL was compared.
+fn in_result(hit: bool, null: bool, neg: bool) -> OwnedValue {
+    if null && !hit {
+        OwnedValue::Null
+    } else {
+        bool_val(hit != neg)
+    }
 }
 
 /// A CASE expression (out of line: see `eval`).

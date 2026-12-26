@@ -8868,6 +8868,16 @@ pub(crate) fn no_such_source<E>(arena: &Arena, s: &crate::sql::FromSource) -> Er
     )
 }
 
+/// One subquery's value kept for a statement: its key (plan node id,
+/// result column), the value, and an IN set's sorted copy once a second
+/// row asks (v0.17).
+#[cfg(feature = "sql")]
+type Hoisted = (
+    (usize, usize),
+    crate::query::SubValue,
+    Option<crate::query::InSet>,
+);
+
 pub struct Statement<'c, S: Storage> {
     /// The statement's claim on the connection's clock cache
     /// (v0.16, `datetime`; `query::Env::claim_clock`).
@@ -8930,7 +8940,7 @@ pub struct Statement<'c, S: Storage> {
     /// table, whose pre-statement snapshot the first use
     /// captures.
     #[cfg(feature = "sql")]
-    hoist: AVec<((usize, usize), crate::query::SubValue)>,
+    hoist: AVec<Hoisted>,
     /// Where the next subquery run's rows go (v0.17;
     /// `exec_subplan_inner` takes it): `DEST_MEM`, registers the pin
     /// preallocates (a scalar subquery's `SRT_Mem`, an INSERT's row:
@@ -8944,7 +8954,7 @@ pub struct Statement<'c, S: Storage> {
     /// read the written table, cached for the statement (v0.16
     /// review fix; see `eval_returning`).
     #[cfg(any(feature = "triggers", feature = "foreign_keys"))]
-    ret_hoist: AVec<((usize, usize), crate::query::SubValue)>,
+    ret_hoist: AVec<Hoisted>,
     /// v0.7 RETURNING results of a write statement, materialised
     /// by the write's execution on first step and then served
     /// one row per step, like a query's.
@@ -12042,9 +12052,9 @@ impl<'c, S: Storage> Statement<'c, S> {
             // root: its RETURNING subqueries are all cached.)
             let cached = core::mem::take(&mut self.hoist);
             let mut kept = AVec::new();
-            for (k, v) in cached.iter() {
-                if !per_row.iter().any(|p| *p == k.0) {
-                    kept.push((*k, v.clone()));
+            for h in cached {
+                if !per_row.iter().any(|p| *p == h.0.0) {
+                    kept.push(h);
                 }
             }
             self.ret_hoist = kept;
@@ -16756,6 +16766,26 @@ impl<'c, S: Storage> Statement<'c, S> {
         if !crate::query::has_sub(e) {
             return crate::query::eval::<S::Error>(e, &Ctx::of(row).with(&self.conn.env));
         }
+        // An IN set some row before this one computed (`hoist` holds
+        // uncorrelated ones only) is searched in place (v0.17): copying
+        // it into the expression and reading it through made a query
+        // quadratic.
+        if let RExpr::InSub(x, plan, neg) = e
+            && !crate::query::has_sub(x)
+            && let Some((_, crate::query::SubValue::Many(vs, aff), set)) = self
+                .hoist
+                .as_mut_slice()
+                .iter_mut()
+                .find(|h| h.0 == (plan.id, plan.scalar_col))
+            && let Some(v) = crate::query::in_hoisted::<S::Error>(
+                (x, plan, *neg),
+                (vs.as_slice(), *aff),
+                set,
+                &Ctx::of(row).with(&self.conn.env),
+            )?
+        {
+            return Ok(v);
+        }
         let values = self.compute_sub_values(e, row).await?;
         let mut pos = 0;
         let e2 = crate::query::substitute(e, values.as_slice(), &mut pos);
@@ -17022,13 +17052,13 @@ impl<'c, S: Storage> Statement<'c, S> {
             // Keyed by node id and result column: the parts of a
             // multi-column scalar subquery share their node id.
             let key = (plan.id, plan.scalar_col);
-            for (k, v) in self.hoist.iter() {
+            for (k, v, _) in self.hoist.iter() {
                 if *k == key {
                     return Ok(v.clone());
                 }
             }
             let v = self.exec_sub_kind_deferred(kind, outer).await?;
-            self.hoist.push((key, v.clone()));
+            self.hoist.push((key, v.clone(), None));
             return Ok(v);
         }
         self.exec_sub_kind_deferred(kind, outer).await

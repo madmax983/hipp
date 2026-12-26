@@ -614,6 +614,18 @@ Statements that were refused and now run:
 - **On Windows**, a rollback journal deleted while another connection had it
   open could stay and undo the commit. It is now emptied first.
 
+### Performance: `IN (SELECT ...)` is searched, not read through
+
+- With `sql` (every profile but `tiny`), a row tested with
+  `x [NOT] IN (SELECT ...)` against a subquery that does not depend on it
+  copied all the subquery's values and compared them one by one. The values
+  are now sorted once and each row makes a binary search, so such a query,
+  UPDATE or DELETE no longer costs rows times values.
+  `examples/bolt_members` (new) runs 75.8%, 86.8% and 92.6% fewer
+  instructions at 500, 1,000 and 2,000 rows. Answers are unchanged. Row
+  values, correlated subqueries and application-defined collations are
+  tested as before.
+
 ### Performance: table interior pages are written without a per-cell allocation
 
 - Rewriting a table B-tree interior page (on every leaf split) used to
