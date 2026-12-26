@@ -624,6 +624,17 @@ Statements that were refused and now run:
   12.8% fewer instructions at 500 to 2,000 rows and makes 59% fewer
   allocations. File bytes are unchanged.
 
+### Foreign key errors of trigger programs come at prepare
+
+- "foreign key mismatch" and "no such table" for a key that a trigger's
+  program would use now fail the firing statement when it is prepared, as
+  in SQLite, even when no row would fire the trigger. Before, an `INSERT`
+  in a program, the actions of an upsert's `DO UPDATE`, and what a program
+  inherits from `OR IGNORE` / `OR REPLACE` were only noticed when it ran.
+- The reverse too: an `UPDATE` that changes no key ignores an unusable key
+  of the table on itself, and `ON CONFLICT DO UPDATE` on a table without a
+  UNIQUE index checks no key or trigger, because it can never run.
+
 ### Double-quoted text
 
 - A double-quoted name that matches no column is text, as in SQLite's

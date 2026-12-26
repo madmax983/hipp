@@ -96,7 +96,8 @@ pub(super) struct TrigState {
     /// Trigger bodies are being planned for validation: the
     /// triggers checked so far (each once, as the pin compiles each
     /// program once), and how deep the check has nested.
-    pub validated: core::cell::RefCell<Option<AVec<AVec<u8>>>>,
+    #[allow(clippy::type_complexity)]
+    pub validated: core::cell::RefCell<Option<AVec<(AVec<u8>, Option<ConflictAction>)>>>,
     pub validate_depth: core::cell::Cell<usize>,
     /// A trigger program's statement is being planned on the main
     /// database (v0.16 review fix): its unqualified table names
@@ -283,33 +284,6 @@ fn value_error<E>(e: &Error<E>) -> bool {
     )
 }
 
-/// Whether a statement's text has an explicit conflict clause
-/// (`INSERT OR ...`, `UPDATE OR ...`, `REPLACE`): the one its
-/// trigger programs inherit.
-pub(super) fn explicit_conflict<E>(sql: &[u8], arena: &Arena) -> bool {
-    use crate::sql::lexer::Tok;
-    let Ok(toks) = crate::sql::lexer::lex::<E>(sql, arena) else {
-        return false;
-    };
-    let kw = |i: usize, w: &[u8]| {
-        matches!(toks.as_slice().get(i).map(|t| t.tok),
-            Some(Tok::Ident(h, false)) if eq_ci(handle_bytes(arena, h), w))
-    };
-    let mut depth = 0usize;
-    for (i, t) in toks.iter().enumerate() {
-        match t.tok {
-            Tok::LParen => depth += 1,
-            Tok::RParen => depth = depth.saturating_sub(1),
-            _ if depth > 0 => {}
-            _ if kw(i, b"REPLACE") => return true,
-            _ if kw(i, b"INSERT") || kw(i, b"UPDATE") => return kw(i + 1, b"OR"),
-            _ if kw(i, b"DELETE") => return false,
-            _ => {}
-        }
-    }
-    false
-}
-
 /// A write statement's target, conflict action, event and whether it
 /// has an upsert clause (`None`: no write).
 fn write_shape(ast: &Ast) -> Option<(crate::arena::ABytes, ConflictAction, TrigEvent, bool)> {
@@ -377,9 +351,7 @@ impl AbortWalk {
             replace: false,
         };
         walk.push(db, ast, arena);
-        if explicit_conflict::<E>(sql, arena) {
-            walk.orconf = walk.work.iter().next().map(|w| w.1.2);
-        }
+        walk.orconf = handed_on(ast);
         Some(walk)
     }
 
@@ -601,6 +573,13 @@ pub(super) fn ast_conflict(ast: &Ast) -> Option<ConflictAction> {
         Ast::With { body, .. } => ast_conflict(body),
         _ => None,
     }
+}
+
+/// The conflict action a write's triggers inherit (`None`: each of
+/// their statements keeps its own): the one its text states, or the
+/// one it inherited itself. A DELETE hands none on, as on the pin.
+pub(super) fn handed_on(ast: &Ast) -> Option<ConflictAction> {
+    ast_conflict(ast).filter(|c| *c != ConflictAction::Unset)
 }
 
 /// Whether the TEMP database has a BEFORE / AFTER trigger on main's
@@ -1083,11 +1062,9 @@ impl<S: Storage> Connection<S> {
     }
 
     /// The triggers a write of `table` may fire (`None`: none).
-    /// `sql` is the write's text (its explicit conflict clause).
     pub(super) fn trigger_target(
         &self,
         table: &[u8],
-        sql: &[u8],
         conflict: Option<ConflictAction>,
         arena: &Arena,
     ) -> Result<Option<Rc<Target>>, S::Error> {
@@ -1120,10 +1097,8 @@ impl<S: Storage> Connection<S> {
         let (names, colls, alias, view) = self.trigger_columns(table, arena)?;
         let orconf = if self.in_trigger() {
             self.trig.orconf
-        } else if explicit_conflict::<S::Error>(sql, arena) {
-            conflict
         } else {
-            None
+            conflict
         };
         Ok(Some(Rc::new(Target {
             names,
@@ -1267,8 +1242,9 @@ impl<S: Storage> Connection<S> {
     /// pin. Errors only the values could cause are not reported.
     /// Nested (v0.16 review fix): planning a body statement checks
     /// the triggers it may fire in turn, whatever their WHEN clauses
-    /// — each trigger once, at most `max_trigger_depth` deep — as the
-    /// pin compiles the whole nest when the statement is prepared.
+    /// — each trigger once per conflict action it inherits (`orconf`),
+    /// at most `max_trigger_depth` deep — as the pin compiles the whole
+    /// nest when the statement is prepared.
     /// Not done for a statement of a trigger program (the nest was
     /// checked when its top statement was prepared).
     pub(super) fn validate_triggers(
@@ -1276,6 +1252,7 @@ impl<S: Storage> Connection<S> {
         table: &[u8],
         event: TrigEvent,
         assigned: Option<&[AVec<u8>]>,
+        orconf: Option<ConflictAction>,
         arena: &Arena,
     ) -> Result<(), S::Error> {
         if self.in_trigger() {
@@ -1294,7 +1271,7 @@ impl<S: Storage> Connection<S> {
             Ok(())
         } else {
             self.trig.validate_depth.set(depth + 1);
-            let r = self.validate_inner(table, event, assigned, arena);
+            let r = self.validate_inner(table, event, assigned, orconf, arena);
             self.trig.validate_depth.set(depth);
             r
         };
@@ -1309,6 +1286,7 @@ impl<S: Storage> Connection<S> {
         table: &[u8],
         event: TrigEvent,
         assigned: Option<&[AVec<u8>]>,
+        orconf: Option<ConflictAction>,
         arena: &Arena,
     ) -> Result<(), S::Error> {
         let ca = &self.catalog_arena;
@@ -1355,10 +1333,13 @@ impl<S: Storage> Connection<S> {
                 let Some(seen) = seen.as_mut() else {
                     continue;
                 };
-                if seen.iter().any(|n| n.as_slice() == tname) {
+                if seen
+                    .iter()
+                    .any(|n| n.0.as_slice() == tname && n.1 == orconf)
+                {
                     continue;
                 }
-                seen.push(copy_vec(tname));
+                seen.push((copy_vec(tname), orconf));
             }
             let sql = handle_bytes(ca, t.sql);
             let mut spans: AVec<(bool, usize, usize)> = AVec::new();
@@ -1370,7 +1351,7 @@ impl<S: Storage> Connection<S> {
             }
             for (when, a, b) in spans.iter() {
                 let ckpt = arena.checkpoint();
-                let r = self.plan_step(sql, *when, *a, *b, &bind, None, arena);
+                let r = self.plan_step(sql, *when, *a, *b, &bind, orconf, arena);
                 arena.rewind(ckpt);
                 match r {
                     Err(e) if !value_error(&e) => return Err(e),
@@ -1534,9 +1515,7 @@ impl<S: Storage> Connection<S> {
             }
         };
         // What the statement's own triggers inherit.
-        let explicit =
-            orconf.is_some() || explicit_conflict::<S::Error>(sql.get(a..b).unwrap_or(&[]), &arena);
-        self.trig.orconf = if explicit { ast_conflict(&ast) } else { None };
+        self.trig.orconf = handed_on(&ast);
         let conflict = ast_conflict(&ast);
         let sql_text = arena.alloc_copy_handle(sql.get(a..b).unwrap_or(&[]))?;
         #[cfg(feature = "params")]
@@ -1787,14 +1766,10 @@ impl<'c, S: Storage> Statement<'c, S> {
             Ast::With { body, .. } => body.as_ref(),
             a => a,
         };
-        let (table, conflict) = match ast {
-            Ast::Insert {
-                table, conflict, ..
+        let table = match ast {
+            Ast::Insert { table, .. } | Ast::Update { table, .. } | Ast::Delete { table, .. } => {
+                *table
             }
-            | Ast::Update {
-                table, conflict, ..
-            } => (*table, Some(*conflict)),
-            Ast::Delete { table, .. } => (*table, None),
             _ => return Ok(()),
         };
         // DROP TABLE's implicit DELETE fires none (`foreign_keys`).
@@ -1803,10 +1778,10 @@ impl<'c, S: Storage> Statement<'c, S> {
             return Ok(());
         }
         let name = copy_vec(handle_bytes(&self.arena, table));
-        let sql = copy_vec(handle_bytes(&self.arena, self.sql_text));
-        self.trig =
-            self.conn
-                .trigger_target(name.as_slice(), sql.as_slice(), conflict, &self.arena)?;
+        let conflict = handed_on(ast);
+        self.trig = self
+            .conn
+            .trigger_target(name.as_slice(), conflict, &self.arena)?;
         Ok(())
     }
 

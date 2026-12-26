@@ -15,6 +15,37 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### Parity: foreign keys of trigger programs at prepare (2026-12-22)
+
+**Fixed** (`triggers` with `foreign_keys`; max and xl). `fk_validate` already
+ran for each statement of a program while the firing statement is prepared
+(`validate_triggers`), but as if it were a top-level one. Now:
+
+- An INSERT of a program looks at every key that names its table. A top-level
+  INSERT of one row skips the immediate ones (`compiles_program`).
+- A program is checked under the conflict action it inherits
+  (`trigger::handed_on`), once for each. A REPLACE's deletions hand on
+  REPLACE, an upsert's UPDATE and a key's action ABORT.
+- A DO UPDATE's own actions are followed, and one that no constraint can
+  reach (`upsert_runs`) checks nothing: the pin never compiles it.
+- An UPDATE that changes no key ignores an unusable key of the table on
+  itself.
+
+**Evidence.** `tests/trigger_fk_prepare_v17.rs` against the live pin. Outside
+the repository, 4,000 random schemas with broken keys and triggers, 8
+statements each: which statements fail, and the rows, agree in 3,999 (3,654
+before this unit and the whole-table copies of #140).
+
+**Size.** tiny and full 0 B, max +396 B (1,024 B of its budget are
+left), xl +1,164 B.
+
+**Honest gaps.**
+- `UPDATE OR REPLACE` that changes a key of the table on itself counts every
+  UNIQUE index on the pin. A TEMP trigger on the deletions that causes is
+  not checked at prepare.
+- Of several errors in one statement, the pin may report another.
+- The pin does not resolve the names in a DO UPDATE that can never run.
+
 ### Merge: the last three parity units in one (2026-12-25)
 
 PRs #145 (index choices of one table, WITHOUT ROWID), #146 (double-quoted
@@ -1493,11 +1524,6 @@ of its 1.25 MiB. The full and max growth is wrong answers fixed (ADR
   and the binding of TEMP triggers may differ.
 - ALTER refuses a TEMP text that uses `SELECT *` or MATCH on a virtual
   table when the scratch copy cannot plan it.
-- A column of an upsert's DO UPDATE is not followed into foreign key
-  actions at prepare; it fails when it runs.
-- (*) Older, and not only TEMP: a write whose own (not TEMP) trigger program
-  writes a table with a mismatched foreign key fails when the program
-  runs; the pin fails it at prepare, even when no row matches.
 - ALTER's errors do not carry the pin's "error in trigger ..." text.
 
 ### Parity: application-defined SQL functions (2026-12-22, issue #67, one part)
