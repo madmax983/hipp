@@ -1208,3 +1208,26 @@ of them need a real SQLite oracle (pin version, parser-stack messages,
 documented differences, the pin's freeblock layout).
 
 Size gates: tiny -160 B, full -208 B, max +16 B (a codegen shift), xl -24 B.
+
+## IN (SELECT ...) copies its set for every outer row (baseline at cb27bba)
+
+A new workload, `examples/bolt_members.rs`, covers set membership: bound
+INSERTs into `customers` and `orders`, then five `[NOT] IN (SELECT ...)`
+statements (two reports, one count, an UPDATE and a DELETE of orphan rows)
+whose outer rows are scanned and tested. Reproduce: as above, with
+`--example bolt_members`; a second argument `load` stops after the inserts.
+
+The set is computed once per statement (`Statement::hoist`), but for each
+outer row `eval_row_sub` clones it, `substitute` wraps every value in an
+expression node, and `eval_in_list` compares them one at a time.
+
+| n    | total Ir      | dhat bytes    | dhat blocks | peak bytes |
+|------|---------------|---------------|-------------|------------|
+| 500  | 335,248,791   | 136,289,553   | 411,189     | 499,131    |
+| 1000 | 1,199,806,155 | 479,927,050   | 1,368,662   | 886,163    |
+| 2000 | 4,375,780,793 | 1,797,976,003 | 4,937,221   | 1,655,678  |
+
+The load phase alone is 158,891,697 Ir at n=2000. Inclusive at n=2000:
+`eval_row_sub` **94.95%**, of which `eval_in_list` 44.7%, `substitute` 21.7%
+and `sub_value_for` 14.6%. Checksums: 5915242605740 / 9491882442635 /
+19093784772242.
