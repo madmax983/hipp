@@ -1240,3 +1240,26 @@ Doubling n multiplies the total by about 3 (3.34 at the last step). dhat,
 n=2000: 226,143 blocks / 56,416,127 B, peak 1,343,340 B. Checksums, equal to
 Python's sqlite3 running the same script: 565285389 / 568519815 / 631136297
 / 160762668.
+
+### After: DISTINCT finds a repeat by value
+
+`RowSet` keeps the indexes of the kept rows sorted by the rows' columns
+under each column's collation, in chunks of at most 256, and
+binary-searches them. `Statement::keyed`, the streamed DISTINCT, the window
+projection and `dedup_produced` share it. The kept rows and their order do
+not change. `dedup_produced` also moves the rows it keeps instead of
+cloning them.
+
+| n    | Ir before     | Ir after    | delta       |
+|------|---------------|-------------|-------------|
+| 500  | 64,968,961    | 44,950,553  | **-30.8%**  |
+| 1000 | 171,095,306   | 88,871,438  | **-48.1%**  |
+| 2000 | 507,899,222   | 177,277,203 | **-65.1%**  |
+| 4000 | 1,698,231,915 | 354,842,071 | **-79.1%**  |
+
+Doubling n now multiplies the total by 2.0. `RowSet::repeats` is 9.3% of the
+total at n=4000; finding repeats was 80.8%. dhat, n=2000: 226,143 ->
+217,954 blocks (-3.6%), 56,416,127 -> 56,049,302 B (-0.7%), peak 1,343,340
+-> 1,343,388 B. Checksums are identical.
+
+Size gates: tiny +0 B, full +632 B, max +320 B, xl +704 B.

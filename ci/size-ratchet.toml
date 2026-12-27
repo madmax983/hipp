@@ -298,7 +298,9 @@ justify_over = 4096
 # (On main with the 13 follow-up PRs: +1,148 B, and -1,280 B from
 # `Ast::copy_run` and sharing the upsert's clauses. STATUS.md.)
 # Merged (#145, #146, #148): measured, not summed.
-ratchet = 510724
+# +632 B (Bolt): SELECT DISTINCT finds repeated rows by binary search
+# (`RowSet`) instead of comparing each row with every one kept.
+ratchet = 511356
 budget = 524288
 statics_budget = 8192
 justify_over = 16384
@@ -616,7 +618,9 @@ justify_over = 16384
 # it), and `count(*)` of another database's table named in EXPLAIN QUERY
 # PLAN.
 # Merged (#145, #146, #148): measured, not summed.
-ratchet = 1047552
+# +320 B (Bolt): SELECT DISTINCT finds repeated rows by binary search
+# (`RowSet`) instead of comparing each row with every one kept.
+ratchet = 1047872
 budget = 1048576
 statics_budget = 8192
 justify_over = 32768
@@ -932,7 +936,9 @@ justify_over = 32768
 # other databases read under TEMP triggers (`far::reach`, `lend_again`:
 # the access paths over an attached database's pager from another's).
 # Merged (#145, #146, #148): measured, not summed.
-ratchet = 1556896
+# +704 B (Bolt): SELECT DISTINCT finds repeated rows by binary search
+# (`RowSet`) instead of comparing each row with every one kept.
+ratchet = 1557600
 # (1.5 MiB since 2026-12-23, 1.25 MiB before: ADR 0004.)
 budget = 1572864
 statics_budget = 8192

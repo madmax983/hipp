@@ -15,6 +15,23 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### Bolt: SELECT DISTINCT finds repeats by value (2026-12-27)
+
+`dup_row` compared each row with every distinct row so far, and rows from
+`keyed` a second time in `dedup_produced`. `RowSet` (`session.rs`) keeps the
+kept rows' indexes sorted by value, in chunks, and binary-searches them.
+
+**Evidence.** `examples/bolt_distinct` instructions -30.8% / -48.1% / -65.1% /
+-79.1% at n = 500 / 1000 / 2000 / 4000 (callgrind; `docs/perf-baselines.md`).
+`tests/distinct_rows_v17.rs`.
+
+**Gap (not new).** `SELECT DISTINCT a, c ... ORDER BY 1 DESC, 2` over an index
+on `a` can keep 32 where SQLite keeps the equal 32.0: SQLite makes such a
+query a GROUP BY and reads it in the index's order.
+
+**Size.** tiny 0 B, full +632 B, max +320 B (704 B of its budget are left),
+xl +704 B.
+
 ### Parity: foreign keys of trigger programs at prepare (2026-12-22)
 
 **Fixed** (`triggers` with `foreign_keys`; max and xl). `fk_validate` already

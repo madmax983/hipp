@@ -1964,10 +1964,7 @@ impl<'c, S: Storage> Statement<'c, S> {
             }
         }
         if plan.distinct {
-            produced = dedup_produced(
-                produced,
-                crate::query::exprs_colls(plan.items.as_slice()).as_slice(),
-            );
+            produced = dedup_produced(produced, plan.items.as_slice());
         }
         let mut rows = AVec::new();
         for p in produced.iter().skip(skip).take(take) {

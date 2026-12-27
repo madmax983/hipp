@@ -16523,8 +16523,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         .await?;
         let mut produced = self.project_qp_async(qp, rows.as_slice(), cap, pre).await?;
         if qp.distinct {
-            let colls = crate::query::exprs_colls(qp.items.as_slice());
-            produced = dedup_produced(produced, colls.as_slice());
+            produced = dedup_produced(produced, qp.items.as_slice());
         }
         let mut out: AVec<AVec<OwnedValue>> = AVec::new();
         for p in produced.iter() {
@@ -16545,10 +16544,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         (skip, take): (usize, usize),
     ) {
         if qp.distinct {
-            produced = dedup_produced(
-                produced,
-                crate::query::exprs_colls(qp.items.as_slice()).as_slice(),
-            );
+            produced = dedup_produced(produced, qp.items.as_slice());
         }
         let mut kept_ids: AVec<Option<i64>> = AVec::new();
         self.query_rows = ordered_window(
@@ -17598,10 +17594,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         #[cfg(not(feature = "window"))]
         let inline = cap.is_some();
         if plan.distinct && !inline {
-            produced = dedup_produced(
-                produced,
-                crate::query::exprs_colls(plan.items.as_slice()).as_slice(),
-            );
+            produced = dedup_produced(produced, plan.items.as_slice());
         }
         Ok((produced, first))
     }
@@ -17929,7 +17922,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         cols: &'a [Option<usize>],
         grp: Option<(&'a [RowData], &'a RowData)>,
         r: &'a RowData,
-        top: &'a TopN,
+        top: &'a mut TopN,
         out: &'a [Produced],
     ) -> KeyedFuture<'a, S::Error> {
         Box::pin(async move {
@@ -17943,7 +17936,7 @@ impl<'c, S: Storage> Statement<'c, S> {
             let mut keys: AVec<OwnedValue> = AVec::new();
             let mut vals: AVec<OwnedValue> = AVec::new();
             for pass in 0..3u8 {
-                match (pass, &top.dist) {
+                match (pass, &mut top.dist) {
                     (0, None) | (2, Some(_)) => {
                         for (k, (e, _)) in order.iter().enumerate() {
                             let at = cols.get(k).copied().flatten();
@@ -17970,7 +17963,7 @@ impl<'c, S: Storage> Statement<'c, S> {
                             });
                         }
                         if let Some(c) = d
-                            && dup_row(out, vals.as_slice(), c.as_slice())
+                            && c.repeats(out, vals.as_slice())
                         {
                             return Ok(None);
                         }
@@ -18046,7 +18039,7 @@ impl<'c, S: Storage> Statement<'c, S> {
                         cols.as_slice(),
                         None,
                         r,
-                        &top,
+                        &mut top,
                         out.as_slice(),
                     )
                     .await?
@@ -18240,7 +18233,7 @@ impl<'c, S: Storage> Statement<'c, S> {
                     cols.as_slice(),
                     Some((grows.as_slice(), &rep)),
                     &rep,
-                    &top,
+                    &mut top,
                     out.as_slice(),
                 )
                 .await?
@@ -18338,7 +18331,7 @@ impl<'c, S: Storage> Statement<'c, S> {
                         cols.as_slice(),
                         None,
                         r,
-                        &top,
+                        &mut top,
                         out.as_slice(),
                     )
                     .await?
@@ -18525,7 +18518,7 @@ impl<'c, S: Storage> Statement<'c, S> {
                     cols.as_slice(),
                     Some((grows.as_slice(), &rep)),
                     &rep,
-                    &top,
+                    &mut top,
                     out.as_slice(),
                 )
                 .await?
@@ -18573,11 +18566,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         groups: &[(AVec<OwnedValue>, AVec<RowData>)],
         (pre, distinct): ((usize, usize, usize), bool),
     ) -> Result<AVec<Produced>, S::Error> {
-        let colls = if distinct {
-            crate::query::exprs_colls(items)
-        } else {
-            AVec::new()
-        };
+        let mut seen = RowSet::new(items);
         let res = win_results::<S::Error>(
             wins,
             &mut units,
@@ -18619,7 +18608,7 @@ impl<'c, S: Storage> Statement<'c, S> {
             for (k, t) in a.iter().chain(b.iter()).enumerate() {
                 if k == a.len()
                     && if distinct {
-                        dup_row(out.as_slice(), vs.as_slice(), colls.as_slice())
+                        seen.repeats(out.as_slice(), vs.as_slice())
                     } else {
                         top.skip(out.as_slice(), keys.as_slice(), order_by, enc)
                     }
@@ -18650,7 +18639,7 @@ impl<'c, S: Storage> Statement<'c, S> {
             if vs.len() < ti.len() || keys.len() < to.len() {
                 continue;
             }
-            if distinct && dup_row(out.as_slice(), vs.as_slice(), colls.as_slice()) {
+            if distinct && seen.repeats(out.as_slice(), vs.as_slice()) {
                 continue;
             }
             out.push(Produced {
@@ -19525,7 +19514,7 @@ pub(crate) fn compound_col_coll<'x>(
 /// (v0.16; v0.9 compared raw): the pin applies NO affinity in
 /// compound operations or DISTINCT (`SELECT 1 UNION SELECT
 /// '1'` keeps both rows).
-#[cfg(feature = "query")]
+#[cfg(feature = "sql")]
 fn compound_rows_equal(a: &[OwnedValue], b: &[OwnedValue], colls: &[crate::record::Coll]) -> bool {
     a.len() == b.len()
         && a.iter().zip(b.iter()).enumerate().all(|(i, (x, y))| {
@@ -19535,7 +19524,7 @@ fn compound_rows_equal(a: &[OwnedValue], b: &[OwnedValue], colls: &[crate::recor
 
 /// Compare two compound rows ascending by every column under
 /// the merge key's collations (v0.16).
-#[cfg(feature = "sql")]
+#[cfg(feature = "query")]
 pub(crate) fn compound_key_cmp(
     a: &[OwnedValue],
     b: &[OwnedValue],
@@ -20163,7 +20152,7 @@ fn pre_skip(
 /// OFFSET + LIMIT rows went out (v0.17 review fix): `part` delivered
 /// terms, `end` that count, `done` set at the first row past it
 /// (which sorts past the window), and no later row is computed.
-/// Under DISTINCT (`dist`: its collations; v0.17) the rows counted are
+/// Under DISTINCT (`dist`: the rows it kept; v0.17) the rows counted are
 /// the distinct ones, as the pin's distinct table drops a repeat
 /// before `pushOntoSorter` sees it: `last` is the last row counted,
 /// `n` how many.
@@ -20174,7 +20163,7 @@ struct TopN {
     part: usize,
     end: usize,
     done: bool,
-    dist: Option<AVec<crate::record::Coll>>,
+    dist: Option<RowSet>,
     last: usize,
     n: usize,
 }
@@ -20209,7 +20198,7 @@ impl TopN {
     /// and over a partly delivered ORDER BY it counts distinct rows.
     fn distinct(mut self, on: bool, items: &[RExpr]) -> Self {
         if on {
-            self.dist = Some(crate::query::exprs_colls(items));
+            self.dist = Some(RowSet::new(items));
         }
         self
     }
@@ -21011,22 +21000,103 @@ pub(crate) fn groups_arrive_ordered(sources: &[SourcePlan]) -> bool {
 /// kept, values compared NULL-safely under each result
 /// column's collation (v0.16).
 #[cfg(feature = "query")]
-fn dedup_produced(produced: AVec<Produced>, colls: &[crate::record::Coll]) -> AVec<Produced> {
+fn dedup_produced(produced: AVec<Produced>, items: &[RExpr]) -> AVec<Produced> {
+    let mut seen = RowSet::new(items);
     let mut kept: AVec<Produced> = AVec::new();
-    for p in produced.iter() {
-        if !dup_row(kept.as_slice(), p.out.as_slice(), colls) {
-            kept.push(p.clone());
+    for p in produced {
+        if !seen.repeats(kept.as_slice(), p.out.as_slice()) {
+            kept.push(p);
         }
     }
     kept
 }
 
-/// Whether `vals` repeats a row of `kept` under DISTINCT collations
-/// `colls`.
+/// The rows a DISTINCT kept, found by value (Bolt: comparing a row
+/// with each kept one made DISTINCT O(rows x distinct rows)): their
+/// indexes sorted by the rows' columns under `colls`, in chunks so
+/// that an insertion moves few of them.
 #[cfg(feature = "query")]
-fn dup_row(kept: &[Produced], vals: &[OwnedValue], colls: &[crate::record::Coll]) -> bool {
-    kept.iter()
-        .any(|k| compound_rows_equal(k.out.as_slice(), vals, colls))
+struct RowSet {
+    colls: AVec<crate::record::Coll>,
+    /// None is empty.
+    chunks: AVec<AVec<usize>>,
+    /// How many of the kept rows were counted.
+    n: usize,
+    /// The chunk and the place in it of the last row that was new.
+    at: (usize, usize),
+}
+
+#[cfg(feature = "query")]
+impl RowSet {
+    const CHUNK: usize = 256;
+
+    fn new(items: &[RExpr]) -> Self {
+        RowSet {
+            colls: crate::query::exprs_colls(items),
+            chunks: AVec::new(),
+            n: 0,
+            at: (0, 0),
+        }
+    }
+
+    /// Whether `vals` repeats a row of `kept`. If it does not, the
+    /// caller may push it: `kept` may only grow by the row asked about
+    /// last.
+    #[inline(never)]
+    fn repeats(&mut self, kept: &[Produced], vals: &[OwnedValue]) -> bool {
+        if kept.len() > self.n {
+            self.add(kept.len() - 1);
+            self.n = kept.len();
+        }
+        // The last chunk whose first row is not greater, then the
+        // place in it.
+        let (mut c, mut lo) = (0, 0);
+        for inner in [false, true] {
+            let chunks = self.chunks.as_slice();
+            let chunk = chunks.get(c).map_or(&[][..], |c| c.as_slice());
+            let mut hi = if inner { chunk.len() } else { chunks.len() };
+            lo = 0;
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let i = if inner {
+                    chunk.get(mid)
+                } else {
+                    chunks.get(mid).and_then(|c| c.as_slice().first())
+                };
+                let row = i.and_then(|&i| kept.get(i));
+                let row = row.map_or(&[][..], |k| k.out.as_slice());
+                // (Only equality matters, so the text encoding does not.)
+                let enc = crate::record::TextEnc::Utf8;
+                let o = compound_key_cmp(row, vals, self.colls.as_slice(), enc);
+                match row.len().cmp(&vals.len()).then(o) {
+                    core::cmp::Ordering::Less => lo = mid + 1,
+                    core::cmp::Ordering::Greater => hi = mid,
+                    core::cmp::Ordering::Equal => return true,
+                }
+            }
+            if !inner {
+                c = lo.saturating_sub(1);
+            }
+        }
+        self.at = (c, lo);
+        false
+    }
+
+    /// Kept row `row` goes where `repeats` did not find it.
+    fn add(&mut self, row: usize) {
+        let (c, i) = self.at;
+        let Some(chunk) = self.chunks.as_mut_slice().get_mut(c) else {
+            self.chunks.push(AVec::filled(row, 1));
+            return;
+        };
+        chunk.insert_at(i, row);
+        if chunk.len() > Self::CHUNK {
+            let mut high = AVec::new();
+            high.extend_from_slice(chunk.as_slice().get(Self::CHUNK / 2..).unwrap_or(&[]));
+            chunk.truncate(Self::CHUNK / 2);
+            self.chunks.insert_at(c + 1, high);
+        }
+    }
 }
 
 /// The nested-loop join's per-execution state (`join_step`): the
@@ -21414,7 +21484,7 @@ fn keyed_sync<E>(
     qp: &QueryPlan,
     cols: &[Option<usize>],
     ctx: &Ctx<'_>,
-    top: &TopN,
+    top: &mut TopN,
     out: &[Produced],
     enc: crate::record::TextEnc,
 ) -> Result<Option<KeyedRow>, E> {
@@ -21422,7 +21492,7 @@ fn keyed_sync<E>(
     let mut keys: AVec<OwnedValue> = AVec::new();
     let mut vals: AVec<OwnedValue> = AVec::new();
     for pass in 0..3u8 {
-        match (pass, &top.dist) {
+        match (pass, &mut top.dist) {
             (0, None) | (2, Some(_)) => {
                 for (k, (e, _)) in order.iter().enumerate() {
                     let at = cols.get(k).copied().flatten();
@@ -21443,7 +21513,7 @@ fn keyed_sync<E>(
                     });
                 }
                 if let Some(c) = d
-                    && dup_row(out, vals.as_slice(), c.as_slice())
+                    && c.repeats(out, vals.as_slice())
                 {
                     return Ok(None);
                 }
@@ -21482,7 +21552,7 @@ fn project_rows<E>(
             }
             let ctx = Ctx::of(r).with(env);
             let Some((vals, keys)) =
-                keyed_sync::<E>(qp, cols.as_slice(), &ctx, &top, out.as_slice(), enc)?
+                keyed_sync::<E>(qp, cols.as_slice(), &ctx, &mut top, out.as_slice(), enc)?
             else {
                 continue;
             };
@@ -21613,7 +21683,7 @@ fn project_rows<E>(
             continue;
         }
         let Some((vals, keys)) =
-            keyed_sync::<E>(qp, cols.as_slice(), &ctx, &top, out.as_slice(), enc)?
+            keyed_sync::<E>(qp, cols.as_slice(), &ctx, &mut top, out.as_slice(), enc)?
         else {
             continue;
         };
