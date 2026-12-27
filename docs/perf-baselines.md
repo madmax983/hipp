@@ -1208,3 +1208,58 @@ of them need a real SQLite oracle (pin version, parser-stack messages,
 documented differences, the pin's freeblock layout).
 
 Size gates: tiny -160 B, full -208 B, max +16 B (a codegen shift), xl -24 B.
+
+## SELECT DISTINCT compares each row with every row kept (baseline at a335af7)
+
+Workload: `examples/bolt_distinct.rs` (new). It loads a page-view log of n
+rows through one bound INSERT (about n / 2 visitors, 8 sections), then runs
+five DISTINCT queries: the sections, the (visitor, section) pairs, the
+signed-up addresses (a NOCASE column), the 20 highest visitor ids (ORDER BY
+with a LIMIT), and a count over a DISTINCT subquery. `MemStorage`, release
+with debuginfo:
+
+```
+CARGO_PROFILE_RELEASE_DEBUG=true cargo build --release --example bolt_distinct
+valgrind --tool=callgrind --callgrind-out-file=cg.out target/release/examples/bolt_distinct 2000
+valgrind --tool=dhat --dhat-out-file=dh.json target/release/examples/bolt_distinct 2000
+callgrind_annotate --inclusive=yes cg.out | grep -E 'dup_row|dedup_produced|RowSet'
+```
+
+`dup_row` compares a new row with every distinct row so far. Rows that come
+through `keyed` (ORDER BY, subqueries) are compared so once as they come
+and again by `dedup_produced`.
+
+| n    | total Ir      | `dup_row` (streamed) | `dup_row` (`keyed`) | `dedup_produced` | together |
+|------|---------------|----------------------|---------------------|------------------|----------|
+| 500  | 64,968,961    | 21.88%               | 8.04%               | 5.15%            | 35.07%   |
+| 1000 | 171,095,306   | 32.30%               | 11.95%              | 7.36%            | 51.61%   |
+| 2000 | 507,899,222   | 42.65%               | 15.77%              | 9.29%            | 67.71%   |
+| 4000 | 1,698,231,915 | 50.81%               | 18.93%              | 11.07%           | 80.81%   |
+
+Doubling n multiplies the total by about 3 (3.34 at the last step). dhat,
+n=2000: 226,143 blocks / 56,416,127 B, peak 1,343,340 B. Checksums, equal to
+Python's sqlite3 running the same script: 565285389 / 568519815 / 631136297
+/ 160762668.
+
+### After: DISTINCT finds a repeat by value
+
+`RowSet` keeps the indexes of the kept rows sorted by the rows' columns
+under each column's collation, in chunks of at most 256, and
+binary-searches them. `Statement::keyed`, the streamed DISTINCT, the window
+projection and `dedup_produced` share it. The kept rows and their order do
+not change. `dedup_produced` also moves the rows it keeps instead of
+cloning them.
+
+| n    | Ir before     | Ir after    | delta       |
+|------|---------------|-------------|-------------|
+| 500  | 64,968,961    | 44,950,553  | **-30.8%**  |
+| 1000 | 171,095,306   | 88,871,438  | **-48.1%**  |
+| 2000 | 507,899,222   | 177,277,203 | **-65.1%**  |
+| 4000 | 1,698,231,915 | 354,842,071 | **-79.1%**  |
+
+Doubling n now multiplies the total by 2.0. `RowSet::repeats` is 9.3% of the
+total at n=4000; finding repeats was 80.8%. dhat, n=2000: 226,143 ->
+217,954 blocks (-3.6%), 56,416,127 -> 56,049,302 B (-0.7%), peak 1,343,340
+-> 1,343,388 B. Checksums are identical.
+
+Size gates: tiny +0 B, full +632 B, max +320 B, xl +704 B.

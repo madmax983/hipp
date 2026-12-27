@@ -5,6 +5,12 @@ All notable changes to hipp. Versions follow the milestones in
 
 ## Unreleased (0.17)
 
+### Faster SELECT DISTINCT
+
+- `SELECT DISTINCT` finds a repeated row by a search instead of comparing it
+  with every distinct row so far, so its cost no longer grows with the square
+  of the number of distinct rows. Rows and their order are unchanged.
+
 ### Pragma functions and TEMP triggers in cross-database writes
 
 - `xl`: a write of an attached or TEMP table may read a `pragma_*`

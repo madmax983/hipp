@@ -124,7 +124,7 @@ enum Mode {
     /// Project and return it.
     Plain,
     /// Project it; return it unless an equal row came before.
-    Distinct(AVec<Produced>),
+    Distinct(AVec<Produced>, RowSet),
     /// Fold it into the aggregates.
     Agg(Box<AggRun>),
     /// Keep it for the grouping projection at the end.
@@ -512,7 +512,7 @@ impl<S: Storage> Statement<'_, S> {
                 TopN::new(top.2).distinct(qp.distinct, qp.items.as_slice()),
             )
         } else if qp.distinct {
-            Mode::Distinct(AVec::new())
+            Mode::Distinct(AVec::new(), RowSet::new(qp.items.as_slice()))
         } else {
             Mode::Plain
         };
@@ -556,7 +556,7 @@ impl<S: Storage> Statement<'_, S> {
                 &Ctx::of(&RowData::empty()).with(&self.conn.env),
             )?;
         let capped = match mode {
-            Mode::Distinct(_) | Mode::Buffer(_) => true,
+            Mode::Distinct(..) | Mode::Buffer(_) => true,
             Mode::Sort(..) => qp.distinct || window.1 == usize::MAX,
             _ => false,
         };
@@ -589,7 +589,7 @@ impl<S: Storage> Statement<'_, S> {
     /// are then in `query_rows`.
     pub(super) async fn stream_step(&mut self, s: &mut Stream) -> Result<bool, S::Error> {
         loop {
-            if matches!(s.mode, Mode::Plain | Mode::Distinct(_)) && s.take == 0 {
+            if matches!(s.mode, Mode::Plain | Mode::Distinct(..)) && s.take == 0 {
                 return Ok(false);
             }
             // (A partly delivered ORDER BY ends the loop at a prefix
@@ -617,14 +617,13 @@ impl<S: Storage> Statement<'_, S> {
                     s.take -= 1;
                     return Ok(true);
                 }
-                Mode::Distinct(seen) => {
+                Mode::Distinct(kept, seen) => {
                     let vals = self.stream_items(s.qp.items.as_slice(), &s.acc).await?;
                     self.side_drop(s.row_side, s.pinned);
-                    let colls = crate::query::exprs_colls(s.qp.items.as_slice());
-                    if dup_row(seen.as_slice(), vals.as_slice(), colls.as_slice()) {
+                    if seen.repeats(kept.as_slice(), vals.as_slice()) {
                         continue;
                     }
-                    seen.push(Produced {
+                    kept.push(Produced {
                         out: vals.clone(),
                         keys: AVec::new(),
                         rowid: None,
@@ -1216,7 +1215,7 @@ impl<S: Storage> Statement<'_, S> {
             return Ok(());
         }
         let produced = match &mut s.mode {
-            Mode::Plain | Mode::Distinct(_) => return Ok(()),
+            Mode::Plain | Mode::Distinct(..) => return Ok(()),
             Mode::Agg(run) => {
                 let empty = empty_rep(s.qp.sources.as_slice());
                 let rep = run.rep.as_ref().or(run.first.as_ref()).unwrap_or(&empty);
