@@ -175,6 +175,11 @@ ACTION are supported, as are composite and self-referencing keys,
 `foreign_keys`, a write to a table in a foreign key is refused while the
 pragma is ON.
 
+Index the child key (`CREATE INDEX book_author ON book(author)`): deleting
+a parent row, or changing its key, then looks its children up. Without an
+index that starts with the key's columns, in the key's order and with the
+parent's collation, it reads the whole child table.
+
 ## JSON (`json`)
 
 ```sql

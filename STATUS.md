@@ -15,6 +15,30 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### Bolt: child rows of a foreign key come from an index (2026-12-28)
+
+`fk_children` read and decoded the whole child table for each parent row
+deleted or re-keyed, while EXPLAIN QUERY PLAN showed the pin's SEARCH.
+`fk_child_key` now picks the child's rowid, or an index that starts with
+the whole key, when the comparison's affinity (`query::fk_probe`, the pin's
+`sqlite3IndexAffinityOk`) and collation are the index's; `key_rowids` reads
+it, shared with the parent lookup.
+
+**Evidence.** `examples/bolt_cascade` instructions -22.1% / -34.7% / -50.4% at
+n = 500 / 1000 / 2000 (callgrind), allocations -81.5% (dhat, n=1000);
+`docs/perf-baselines.md`. `tests/fk_child_index_v17.rs` compares every
+index shape with none over 30 pairs of key types.
+
+**Size.** tiny and full 0 B, max +800 B (224 B of its budget are left),
+xl +800 B.
+
+**Honest gaps.**
+- An index with the key's columns in another order, or with only some of
+  them, is not used, though EXPLAIN QUERY PLAN shows the pin's search of it.
+- Found on the way, not new: `UPDATE OR REPLACE` that deletes the parent of
+  the row it updates, under ON DELETE SET NULL, leaves an extra index
+  entry ("wrong # of entries in index"): see the PR.
+
 ### Parity: foreign keys of trigger programs at prepare (2026-12-22)
 
 **Fixed** (`triggers` with `foreign_keys`; max and xl). `fk_validate` already

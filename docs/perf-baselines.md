@@ -1240,3 +1240,21 @@ Reproduce: `CARGO_PROFILE_RELEASE_DEBUG=true cargo build --release --example bol
 `valgrind --tool=callgrind --callgrind-out-file=cg.out target/release/examples/bolt_cascade 1000`;
 `callgrind_annotate --inclusive=yes cg.out | grep fk_children`;
 dhat: `valgrind --tool=dhat target/release/examples/bolt_cascade 1000`.
+
+### After: child rows are looked up in the child's index
+
+`fk_child_key` picks an index that starts with the key's columns (or the
+child's rowid) when the comparison's affinity and collation are the
+index's; its entries are the child rows. Otherwise the scan runs as
+before. The printed rows are unchanged.
+
+| n    | Ir before      | Ir after      | delta       |
+|------|----------------|---------------|-------------|
+| 500  | 2,539,042,150  | 1,976,742,109 | **-22.1%**  |
+| 1000 | 5,861,735,851  | 3,825,385,069 | **-34.7%**  |
+| 2000 | 15,332,126,941 | 7,597,862,555 | **-50.4%**  |
+
+From n=1000 to 2000 the cost grew 2.62 times; now 1.99. dhat (n=1000):
+4,578,308 -> 846,309 blocks (**-81.5%**), 573,960,292 -> 312,238,473 bytes
+(-45.6%), peak unchanged at 1,565,278 bytes. Of what is left at n=1000,
+85.8% is `fk_clauses` (PR #107).

@@ -514,16 +514,42 @@ impl<S: Storage> Connection<S> {
                     cc.push(ccol(*f.from.as_slice().get(j)?)?);
                 }
             }
-            let mut desc = AVec::new();
-            for col in ix.columns.iter() {
-                desc.push(KeyOrder {
-                    desc: col.desc,
-                    coll: col.coll,
-                });
-            }
-            return Some((Some((ix.root, desc)), cc, pc));
+            return Some((Some(index_key(ix)), cc, pc));
         }
         None
+    }
+
+    /// The lookup that finds the child rows of key `f` with parent key
+    /// `pvals` as a scan does: the rowid, or an index that starts with
+    /// the whole key, each column in the order of its comparison.
+    /// `None`: they are scanned for.
+    fn fk_child_key(
+        &self,
+        f: &Fk,
+        p: &Parent,
+        pvals: &[OwnedValue],
+        action: bool,
+    ) -> Option<ChildKey> {
+        let mut key = AVec::new();
+        for (i, v) in pvals.iter().enumerate() {
+            let (paff, caff, _) = f.term(p, i, action);
+            key.push(crate::query::fk_probe(v.clone(), paff, caff)?);
+        }
+        let cols = f.ccols.as_slice();
+        if cols.len() == 1 && cols.first().copied() == f.child.alias {
+            return Some((None, key));
+        }
+        let ix =
+            self.catalog
+                .indexes_for(&self.catalog_arena, f.child.name.as_slice())
+                .find(|ix| {
+                    ix.plain()
+                        && ix.columns.len() >= cols.len()
+                        && ix.columns.iter().zip(cols).enumerate().all(|(i, (x, c))| {
+                            x.col == Some(*c) && x.coll == f.term(p, i, action).2
+                        })
+                })?;
+        Some((Some(index_key(ix)), key))
     }
 
     /// The parent side of a located key.
@@ -1008,28 +1034,13 @@ pub(super) async fn fk_check_rows<S: Storage>(
     let mut out = AVec::new();
     for ct in plan.iter() {
         let sh = &ct.shape;
-        let gcols = sh.rules.as_ref().and_then(|r| r.gcols.as_ref());
         let mut cursor = ScanCursor::new(sh.root);
         let mut buf = AVec::new();
-        while let Some(rowid) = cursor.next_row_into(pager, &mut buf).await? {
-            let mut rec = crate::rules::decode_rec::<S::Error>(
-                buf.as_slice(),
-                sh.ncols,
-                sh.defaults.as_slice(),
-                gcols.map(|g| g.virt.as_slice()),
-            )?;
-            if let Some(g) = gcols {
-                g.fill::<S::Error>(rec.as_mut_slice(), rowid, true)?;
-            }
-            let row = row_data_for(sh.alias, sh.affs.as_slice(), rec.as_slice(), rowid).vals;
+        while let Some((rowid, row)) = next_shape_row(pager, &mut cursor, &mut buf, sh).await? {
             for (id, (parent, ccols, p)) in ct.keys.iter().enumerate() {
-                let mut vals = AVec::new();
-                for i in 0..ccols.len() {
-                    vals.push(key_val(row.as_slice(), ccols.as_slice(), i));
-                }
-                if vals.iter().any(|v| matches!(v, OwnedValue::Null)) {
+                let Some(vals) = key_vals(row.as_slice(), ccols.as_slice()) else {
                     continue;
-                }
+                };
                 let ok = match p {
                     Some(p) => parent_found(pager, p, vals.as_slice(), None).await?,
                     None => false,
@@ -1043,6 +1054,31 @@ pub(super) async fn fk_check_rows<S: Storage>(
     Ok(out)
 }
 
+/// The next row of a scan of `sh`'s table, its generated columns
+/// computed, and its rowid (`buf`: room for its record).
+async fn next_shape_row<S: Storage>(
+    pager: &mut Pager<S>,
+    cursor: &mut ScanCursor,
+    buf: &mut AVec<u8>,
+    sh: &Shape,
+) -> Result<Option<(i64, AVec<OwnedValue>)>, S::Error> {
+    let Some(rowid) = cursor.next_row_into(pager, buf).await? else {
+        return Ok(None);
+    };
+    let gcols = sh.rules.as_ref().and_then(|r| r.gcols.as_ref());
+    let mut rec = crate::rules::decode_rec::<S::Error>(
+        buf.as_slice(),
+        sh.ncols,
+        sh.defaults.as_slice(),
+        gcols.map(|g| g.virt.as_slice()),
+    )?;
+    if let Some(g) = gcols {
+        g.fill::<S::Error>(rec.as_mut_slice(), rowid, true)?;
+    }
+    let row = row_data_for(sh.alias, sh.affs.as_slice(), rec.as_slice(), rowid);
+    Ok(Some((rowid, row.vals)))
+}
+
 /// Whether parent key `vals` (child values) has a parent row: the
 /// values take the parent columns' affinities and are looked up in
 /// the parent index, or as the rowid (the pin's `MustBeInt`: a
@@ -1054,26 +1090,76 @@ async fn parent_found<S: Storage>(
     vals: &[OwnedValue],
     excl: Option<i64>,
 ) -> Result<bool, S::Error> {
-    match &p.index {
-        None => {
-            let v = vals.first().cloned().unwrap_or(OwnedValue::Null);
-            Ok(match apply_affinity(v, Affinity::Integer) {
-                OwnedValue::Integer(k) => {
-                    Some(k) != excl && btree::seek_rowid(pager, p.root, k).await?.is_some()
-                }
-                _ => false,
-            })
-        }
-        Some((root, desc)) => {
-            let mut key = AVec::new();
-            for (i, v) in vals.iter().enumerate() {
-                let aff = p.affs.as_slice().get(i).copied().unwrap_or(Affinity::Blob);
-                key.push(apply_affinity(v.clone(), aff));
-            }
-            let rowids =
-                btree::index_prefix_rowids(pager, *root, desc.as_slice(), key.as_slice()).await?;
-            Ok(rowids.iter().any(|r| Some(*r) != excl))
-        }
+    let mut key = AVec::new();
+    for (i, v) in vals.iter().enumerate() {
+        let aff = p.affs.as_slice().get(i).copied().unwrap_or(Affinity::Blob);
+        key.push(apply_affinity(v.clone(), aff));
+    }
+    let rowids = key_rowids(pager, p.root, p.index.as_ref(), key.as_slice()).await?;
+    Ok(rowids.iter().any(|r| Some(*r) != excl))
+}
+
+/// The rows whose key is `key`: the entries of `index` starting with
+/// it, or, without one, the row of the table at `root` with that rowid.
+async fn key_rowids<S: Storage>(
+    pager: &mut Pager<S>,
+    root: u32,
+    index: Option<&(u32, AVec<KeyOrder>)>,
+    key: &[OwnedValue],
+) -> Result<AVec<i64>, S::Error> {
+    if let Some((root, desc)) = index {
+        return btree::index_prefix_rowids(pager, *root, desc.as_slice(), key).await;
+    }
+    let mut out = AVec::new();
+    let v = key.first().cloned().unwrap_or(OwnedValue::Null);
+    if let OwnedValue::Integer(k) = apply_affinity(v, Affinity::Integer)
+        && btree::seek_rowid(pager, root, k).await?.is_some()
+    {
+        out.push(k);
+    }
+    Ok(out)
+}
+
+/// An index's root page and its columns' order.
+fn index_key(ix: &crate::schema::IndexDef) -> (u32, AVec<KeyOrder>) {
+    let mut desc = AVec::new();
+    for col in ix.columns.iter() {
+        desc.push(KeyOrder {
+            desc: col.desc,
+            coll: col.coll,
+        });
+    }
+    (ix.root, desc)
+}
+
+/// How child rows are looked up: the index (`None`: the rowid) and the
+/// key in it.
+type ChildKey = (Option<(u32, AVec<KeyOrder>)>, AVec<OwnedValue>);
+
+impl Fk {
+    /// Key position `i` of a child scan, `parent value = child column`:
+    /// both affinities and the collation.
+    fn term(&self, p: &Parent, i: usize, action: bool) -> (Option<Affinity>, Affinity, Coll) {
+        let sh = &self.child;
+        let c = self.ccols.as_slice().get(i).copied().unwrap_or(0);
+        let caff = sh.affs.as_slice().get(c).copied();
+        let ccoll = sh.colls.as_slice().get(c).copied().unwrap_or_default();
+        let ipk = p.ipk.as_slice().get(i).copied().unwrap_or(false);
+        let pcoll = p.colls.as_slice().get(i).copied().unwrap_or_default();
+        let (paff, coll) = if action {
+            // `OLD.pk = fk`: no affinity on OLD (INTEGER for the
+            // rowid), OLD's collation.
+            let paff = ipk.then_some(Affinity::Integer);
+            (paff, if ipk { ccoll } else { pcoll })
+        } else {
+            // The pin's register `= fk`: the parent column's affinity
+            // and collation.
+            let paff = p.affs.as_slice().get(i).copied();
+            let rowid = ipk && p.index.is_none();
+            let coll = if rowid { ccoll } else { pcoll };
+            (Some(paff.unwrap_or(Affinity::Blob)), coll)
+        };
+        (paff, caff.unwrap_or(Affinity::Blob), coll)
     }
 }
 
@@ -2155,6 +2241,19 @@ fn literal_of<E>(v: &OwnedValue, arena: &Arena) -> Result<Expr, E> {
     }))
 }
 
+/// The key `cols` of a row; `None` when one of its values is NULL.
+fn key_vals(row: &[OwnedValue], cols: &[usize]) -> Option<AVec<OwnedValue>> {
+    let mut out = AVec::new();
+    for i in 0..cols.len() {
+        let v = key_val(row, cols, i);
+        if matches!(v, OwnedValue::Null) {
+            return None;
+        }
+        out.push(v);
+    }
+    Some(out)
+}
+
 /// The value of key position `i` of `row` (a logical row: the rowid
 /// alias reads as the rowid).
 fn key_val(row: &[OwnedValue], cols: &[usize], i: usize) -> OwnedValue {
@@ -2383,14 +2482,9 @@ impl<'c, S: Storage> Statement<'c, S> {
         n: i64,
         excl: Option<i64>,
     ) -> Result<(), S::Error> {
-        let mut vals = AVec::new();
-        for i in 0..f.ccols.len() {
-            let v = key_val(row, f.ccols.as_slice(), i);
-            if matches!(v, OwnedValue::Null) {
-                return Ok(());
-            }
-            vals.push(v);
-        }
+        let Some(vals) = key_vals(row, f.ccols.as_slice()) else {
+            return Ok(());
+        };
         let Some(p) = &f.parent else {
             // DROP TABLE's DELETE: a missing parent is empty.
             if n < 0 {
@@ -2438,7 +2532,8 @@ impl<'c, S: Storage> Statement<'c, S> {
     }
 
     /// The child rows of key `f` matching parent key values `pvals`
-    /// as `matches` compares them (`skip`: rowids not scanned).
+    /// as `fk_eq` compares them (`skip`: rowids left out). They come
+    /// from an index on the key when one can serve, else from a scan.
     async fn fk_children(
         &mut self,
         f: &Fk,
@@ -2451,65 +2546,27 @@ impl<'c, S: Storage> Statement<'c, S> {
             return Ok(out);
         };
         let sh = &f.child;
-        let gcols = sh.rules.as_ref().and_then(|r| r.gcols.as_ref());
-        let mut cursor = ScanCursor::new(sh.root);
-        let mut buf = AVec::new();
-        while let Some(rowid) = cursor.next_row_into(&mut self.conn.pager, &mut buf).await? {
-            if skip.contains(&rowid) {
-                continue;
-            }
-            let mut rec = crate::rules::decode_rec::<S::Error>(
-                buf.as_slice(),
-                sh.ncols,
-                sh.defaults.as_slice(),
-                gcols.map(|g| g.virt.as_slice()),
-            )?;
-            if let Some(g) = gcols {
-                g.fill::<S::Error>(rec.as_mut_slice(), rowid, true)?;
-            }
-            let row = row_data_for(sh.alias, sh.affs.as_slice(), rec.as_slice(), rowid).vals;
-            let hit = (0..f.ccols.len()).all(|i| {
-                let cv = key_val(row.as_slice(), f.ccols.as_slice(), i);
-                let caff = f
-                    .ccols
-                    .as_slice()
-                    .get(i)
-                    .and_then(|c| sh.affs.as_slice().get(*c))
-                    .copied()
-                    .unwrap_or(Affinity::Blob);
-                let ccoll = f
-                    .ccols
-                    .as_slice()
-                    .get(i)
-                    .and_then(|c| sh.colls.as_slice().get(*c))
-                    .copied()
-                    .unwrap_or_default();
-                let pv = pvals.get(i).cloned().unwrap_or(OwnedValue::Null);
-                let ipk = p.ipk.as_slice().get(i).copied().unwrap_or(false);
-                let pcoll = p.colls.as_slice().get(i).copied().unwrap_or_default();
-                if action {
-                    // `OLD.pk = fk`: no affinity on OLD (INTEGER for
-                    // the rowid), OLD's collation.
-                    let (la, coll) = if ipk {
-                        (Some(Affinity::Integer), ccoll)
-                    } else {
-                        (None, pcoll)
-                    };
-                    crate::query::fk_eq(&pv, la, &cv, Some(caff), coll)
-                } else {
-                    // The pin's register `= fk`: the parent column's
-                    // affinity and collation.
-                    let paff = p.affs.as_slice().get(i).copied().unwrap_or(Affinity::Blob);
-                    let coll = if ipk && p.index.is_none() {
-                        ccoll
-                    } else {
-                        pcoll
-                    };
-                    crate::query::fk_eq(&pv, Some(paff), &cv, Some(caff), coll)
+        let lookup = self.conn.fk_child_key(f, p, pvals, action);
+        let pager = &mut self.conn.pager;
+        if let Some((index, key)) = lookup {
+            out = key_rowids(pager, sh.root, index.as_ref(), key.as_slice()).await?;
+        } else {
+            let mut cursor = ScanCursor::new(sh.root);
+            let mut buf = AVec::new();
+            while let Some((rowid, row)) = next_shape_row(pager, &mut cursor, &mut buf, sh).await? {
+                let hit = pvals.iter().enumerate().all(|(i, pv)| {
+                    let cv = key_val(row.as_slice(), f.ccols.as_slice(), i);
+                    let (paff, caff, coll) = f.term(p, i, action);
+                    crate::query::fk_eq(pv, paff, &cv, Some(caff), coll)
+                });
+                if hit {
+                    out.push(rowid);
                 }
-            });
-            if hit {
-                out.push(rowid);
+            }
+        }
+        for x in skip {
+            if let Some(k) = out.iter().position(|r| r == x) {
+                out.remove_at(k);
             }
         }
         Ok(out)
@@ -2529,14 +2586,9 @@ impl<'c, S: Storage> Statement<'c, S> {
         if n < 0 && self.conn.fk.zero(f.deferred) {
             return Ok(());
         }
-        let mut pvals = AVec::new();
-        for i in 0..f.pcols.len() {
-            let v = key_val(row, f.pcols.as_slice(), i);
-            if matches!(v, OwnedValue::Null) {
-                return Ok(());
-            }
-            pvals.push(v);
-        }
+        let Some(pvals) = key_vals(row, f.pcols.as_slice()) else {
+            return Ok(());
+        };
         let mut skip = AVec::new();
         if f.selfref {
             if n > 0 {
