@@ -5,6 +5,18 @@ All notable changes to hipp. Versions follow the milestones in
 
 ## Unreleased (0.17)
 
+### Performance: deleting a parent row searches the index on its children
+
+- With `PRAGMA foreign_keys = ON`, deleting or re-keying a parent row read
+  every row of each child table to find its children, even with the child
+  key indexed. It now looks them up in an index that starts with the
+  key's columns, in the order the key lists them, or by rowid when the key
+  is the child's INTEGER PRIMARY KEY, as SQLite does. On
+  `examples/bolt_cascade` (new) that is 35% fewer instructions with 1,000
+  tasks and 50% fewer with 2,000, and 82% fewer allocations. Answers and
+  errors are unchanged. A child key without such an index is still
+  scanned for.
+
 ### Pragma functions and TEMP triggers in cross-database writes
 
 - `xl`: a write of an attached or TEMP table may read a `pragma_*`

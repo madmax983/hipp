@@ -7656,6 +7656,25 @@ pub(crate) fn fk_eq(
     compare_coll(&lv.as_value(), &rv.as_value(), coll) == core::cmp::Ordering::Equal
 }
 
+/// The value to look up in an index on a column of affinity `ra` to
+/// find the rows for which `fk_eq` holds (the pin's
+/// `sqlite3IndexAffinityOk`); `None` when the comparison converts the
+/// column's value, so that the index is not in its order, or `l` is NULL.
+#[cfg(feature = "foreign_keys")]
+pub(crate) fn fk_probe(l: OwnedValue, la: Option<Affinity>, ra: Affinity) -> Option<OwnedValue> {
+    if matches!(l, OwnedValue::Null) {
+        return None;
+    }
+    let lc = la.map_or(CmpClass::None, class_of_affinity);
+    let aff = match (lc, class_of_affinity(ra)) {
+        (_, CmpClass::Numeric) => Affinity::Numeric,
+        (CmpClass::None, CmpClass::Text) => Affinity::Text,
+        (CmpClass::Numeric, _) | (CmpClass::Text, CmpClass::None) => return None,
+        _ => Affinity::Blob,
+    };
+    Some(apply_cmp_affinity(l, aff))
+}
+
 /// The affinity conversion of an IN over a subquery's set
 /// (v0.16 review fix): the set takes each column's comparison
 /// affinity from the left operand and the subquery's
