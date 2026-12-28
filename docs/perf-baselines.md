@@ -1208,3 +1208,35 @@ of them need a real SQLite oracle (pin version, parser-stack messages,
 documented differences, the pin's freeblock layout).
 
 Size gates: tiny -160 B, full -208 B, max +16 B (a codegen shift), xl -24 B.
+
+## Every parent delete scans its child tables whole (baseline at a335af7)
+
+`examples/bolt_cascade N` (new; callgrind, release + debuginfo): a
+project tracker with `PRAGMA foreign_keys = ON` and every child key
+indexed. N tasks in N / 10 projects, 2 N comments and N / 2 one-to-one
+detail rows; then tasks, projects and members are deleted by id
+(CASCADE through two levels, SET NULL), and deletes of 20 labels in use
+fail (RESTRICT). The four printed rows match Python's sqlite3 at every
+size below.
+
+To count (or, for RESTRICT, to find) the child rows of a deleted parent,
+`fk_children` reads and decodes every row of the child table, though
+`EXPLAIN QUERY PLAN` already shows the pin's `SEARCH ... USING COVERING
+INDEX`. So deletes cost O(deletes x child rows).
+
+| n    | total Ir       | `fk_children` inclusive Ir |
+|------|----------------|----------------------------|
+| 500  | 2,539,042,150  | 555,300,813 (21.87%)       |
+| 1000 | 5,861,735,851  | 2,023,720,896 (34.52%)     |
+| 2000 | 15,332,126,941 | 7,710,189,734 (50.29%)     |
+
+dhat (n=1000): 4,578,308 blocks, 573,960,292 bytes, of which
+`fk_children` 81.9% of the blocks and 46.6% of the bytes; peak
+1,565,278 bytes. The other large cost, `fk_clauses` (68% of the
+instructions at n=500), re-parses CREATE TABLE texts; that is a separate
+change (PR #107).
+
+Reproduce: `CARGO_PROFILE_RELEASE_DEBUG=true cargo build --release --example bolt_cascade`;
+`valgrind --tool=callgrind --callgrind-out-file=cg.out target/release/examples/bolt_cascade 1000`;
+`callgrind_annotate --inclusive=yes cg.out | grep fk_children`;
+dhat: `valgrind --tool=dhat target/release/examples/bolt_cascade 1000`.
