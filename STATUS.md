@@ -15,6 +15,44 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### Size pass: one copy of what many callers inlined (2026-12-29)
+
+`max` had 1,024 B of its budget left. No behaviour changes.
+
+**How.** Every instruction of the thumbv7em binary was attributed to its
+source line and the calls inlined around it (CONTRIBUTING.md, "Size
+ratchets"). Each candidate was then built alone and measured on max:
+
+| change | max |
+|---|---|
+| `record::compare_coll_in`: one copy of the UTF-16 comparison (21 places) | -3,568 B |
+| `datetime::c_i32` / `c_i64` (software `f64` compares) | -2,560 B |
+| `auto_commit!` calls `Connection::sync_and_commit` | -2,184 B |
+| the end of a schema change's step (`Statement::end_step`, 8 copies) | -1,440 B |
+| `balance::Node::buf` | -928 B |
+| `ParseKind`, `SchemaKind` and `Scope` are `repr(u16)`: `?` moves half-words | -892 B |
+| `SourceDesc::new`, `ScopeGroup::new`, `Parser::new`, `TopN::new` | -2,008 B |
+| `Env::finish` / `nested` | -784 B |
+| `OwnedValue::as_value`, `record::field_value` | -1,264 B |
+| `query::resolve_box` / `substitute_box` (`Box::new(f(..)?)`) | -720 B |
+| the small rest (`json::slice`, `RowData::empty`, `Num::as_f64`, ...) | -2,032 B |
+
+**Size.** tiny -324 B (77,140), full -3,936 B (506,788; 17,500 left), max
+-17,324 B (1,030,228; 18,348 left), xl -10,016 B (1,546,880; 25,984 left).
+
+**Speed.** Instructions on a host (callgrind, n = 500), before and after:
+`bolt_workload` -0.13%, `bolt_lookup` +0.06%, `bolt_overflow` +0.01%. On a
+microcontroller each value compared, decoded or viewed is now one more call;
+that cost is not measured.
+
+**Tried and left out.** `repr(u16)` on `Error` itself (+10,128 B), one copy of
+`parser::eq_ci` (+88 B) and of `Arena::with_functions` (0 B).
+
+**Not taken.** Linking with `--icf=all` would fold about 6 KB of identical
+functions, but the ratchet then measures a flag users have to set too.
+`arena::sort_by` has 17 copies of its swap (1.4 KB); sharing one needs
+`unsafe`.
+
 ### Parity: foreign keys of trigger programs at prepare (2026-12-22)
 
 **Fixed** (`triggers` with `foreign_keys`; max and xl). `fk_validate` already

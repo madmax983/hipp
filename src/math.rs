@@ -137,6 +137,8 @@ fn add(a: DD, b: DD) -> DD {
     quick_two_sum(u.hi, t.lo + u.lo)
 }
 
+// Size: one copy on a microcontroller, inlined on a host.
+#[cfg_attr(target_os = "none", inline(never))]
 fn neg(a: DD) -> DD {
     DD {
         hi: -a.hi,

@@ -1118,6 +1118,7 @@ impl<'a> Parser<'a> {
         }
     }
 
+    #[inline(never)]
     fn new(toks: AVec<Token>, arena: &'a Arena, sql: &'a [u8], lim: Limits) -> Parser<'a> {
         Parser {
             limit: toks.len(),
@@ -1228,6 +1229,8 @@ impl<'a> Parser<'a> {
     }
 
     /// `sql[a..b]`, or nothing when the range is not inside it.
+    // Size: one copy on a microcontroller, inlined on a host.
+    #[cfg_attr(target_os = "none", inline(never))]
     fn span(&self, a: usize, b: usize) -> &'a [u8] {
         self.sql.get(a..b.min(self.sql.len())).unwrap_or(&[])
     }
@@ -2675,6 +2678,7 @@ impl<'a> Parser<'a> {
         }
     }
 
+    #[inline(never)]
     fn item_end_offset(&self, tok_idx: usize) -> usize {
         // Offset just past the last significant token before tok_idx:
         // approximate with the next token's offset (items are followed

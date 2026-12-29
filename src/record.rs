@@ -31,6 +31,8 @@ pub enum OwnedValue {
 }
 
 impl OwnedValue {
+    // Size: one copy on a microcontroller, inlined on a host.
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn as_value(&self) -> Value<'_> {
         match self {
             OwnedValue::Null => Value::Null,
@@ -277,7 +279,10 @@ pub fn decode_record_each<'a, E>(
 
 /// The value of serial type `s` whose body is `bytes`, of the length
 /// `serial_body_len` gives.
-#[inline(always)]
+// Size: one copy on a microcontroller (`tiny` has one caller), inlined on
+// a host.
+#[cfg_attr(all(target_os = "none", feature = "query"), inline(never))]
+#[cfg_attr(not(all(target_os = "none", feature = "query")), inline(always))]
 fn field_value(s: u64, bytes: &[u8]) -> Value<'_> {
     match s {
         0 => Value::Null,
@@ -611,7 +616,10 @@ pub enum TextEnc {
 /// (`utf16::cmp`), as the pin's memcmp over its stored text does.
 /// NOCASE and RTRIM compare the UTF-8 form in every encoding (the
 /// pin defines them for UTF-8 only and converts: `utf16::view`).
-#[inline(always)]
+// Hot, so inlined, but its UTF-16 half in every caller took 3.5 KB of a
+// microcontroller's flash: one copy there.
+#[cfg_attr(all(target_os = "none", feature = "utf16"), inline(never))]
+#[cfg_attr(not(all(target_os = "none", feature = "utf16")), inline(always))]
 pub fn compare_coll_in(
     a: &Value<'_>,
     b: &Value<'_>,

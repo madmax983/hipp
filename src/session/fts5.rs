@@ -973,6 +973,12 @@ impl<S: Storage> Connection<S> {
         Ok(Some((t, rt)))
     }
 
+    /// The end of an autocommit write (`auto_commit!`).
+    pub(super) async fn sync_and_commit(&mut self) -> Result<(), S::Error> {
+        self.fts_sync_all().await?;
+        self.pager.drive_commit().await
+    }
+
     /// Flush every table's pending terms and totals (COMMIT, and the
     /// RELEASE that commits).
     pub(super) async fn fts_sync_all(&mut self) -> Result<(), S::Error> {

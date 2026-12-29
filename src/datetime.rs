@@ -170,6 +170,7 @@ struct Dt {
 
 /// x86-64's `(sqlite3_int64)x`: truncation, with the "integer
 /// indefinite" for NaN and out-of-range values.
+#[inline(never)]
 fn c_i64(x: f64) -> i64 {
     if x > -9_223_372_036_854_775_809.0 && x < 9_223_372_036_854_775_808.0 {
         x as i64
@@ -179,6 +180,7 @@ fn c_i64(x: f64) -> i64 {
 }
 
 /// x86-64's `(int)x`.
+#[inline(never)]
 fn c_i32(x: f64) -> i64 {
     if x > -2_147_483_649.0 && x < 2_147_483_648.0 {
         x as i64
