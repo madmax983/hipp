@@ -616,7 +616,9 @@ justify_over = 16384
 # it), and `count(*)` of another database's table named in EXPLAIN QUERY
 # PLAN.
 # Merged (#145, #146, #148): measured, not summed.
-ratchet = 1047552
+# -120 B (Bolt): a prepared write's triggers are checked once per schema
+# (bolt_triggers instructions -43.5% at n=500, dhat blocks -34.8%).
+ratchet = 1047432
 budget = 1048576
 statics_budget = 8192
 justify_over = 32768
@@ -932,7 +934,9 @@ justify_over = 32768
 # other databases read under TEMP triggers (`far::reach`, `lend_again`:
 # the access paths over an attached database's pager from another's).
 # Merged (#145, #146, #148): measured, not summed.
-ratchet = 1556896
+# +776 B (Bolt): a prepared write's triggers are checked once per schema
+# (max shrinks by 120 B with the same code: the inliner chose otherwise).
+ratchet = 1557672
 # (1.5 MiB since 2026-12-23, 1.25 MiB before: ADR 0004.)
 budget = 1572864
 statics_budget = 8192

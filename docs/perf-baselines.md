@@ -1208,3 +1208,54 @@ of them need a real SQLite oracle (pin version, parser-stack messages,
 documented differences, the pin's freeblock layout).
 
 Size gates: tiny -160 B, full -208 B, max +16 B (a codegen shift), xl -24 B.
+
+## Baseline: triggers fired by prepared statements (`bolt_triggers`), at a335af7
+
+Workload: `examples/bolt_triggers.rs` (new, needs `max`). n orders of
+three lines each are written by bound, prepared statements in one
+transaction. Triggers check the quantity, lower the stock, add up the
+order's total, queue reorders and keep an audit log. `MemStorage`,
+release with debuginfo:
+
+```
+CARGO_PROFILE_RELEASE_DEBUG=true cargo build --release --example bolt_triggers
+valgrind --tool=callgrind --callgrind-out-file=cg.out target/release/examples/bolt_triggers 500
+valgrind --tool=dhat --dhat-out-file=dh.json target/release/examples/bolt_triggers 500
+callgrind_annotate --inclusive=yes cg.out | grep validate_triggers
+```
+
+A statement planned again before an execution (`Statement::replan`)
+also plans the whole nest of triggers it may fire again
+(`validate_triggers`), which only prepare needs.
+
+| n    | total Ir      | `validate_triggers` incl. |
+|------|---------------|---------------------------|
+| 250  | 1,602,893,608 | 43.4%                     |
+| 500  | 3,188,373,938 | 1,390,172,531 (43.6%)     |
+| 1000 | 6,394,175,273 | 43.5%                     |
+
+dhat, n=500: 1,920,729 blocks / 308,261,397 B, peak 538,629 B.
+623,937 of those blocks (32.5%) and 62,507,044 B (20.3%) are allocated
+under `validate_triggers`. The output matches Python's `sqlite3` at
+n = 200, 500, 1000 and 2000.
+
+### After: the triggers of a prepared write are checked once per schema
+
+`Binds::checked` records the schema cookie the check last passed under,
+and `replan` skips it while the catalog has that cookie. The check binds
+no values (its rows are all NULL), so only a schema change can alter its
+result: one made by another connection, or undone by the statement's own
+rollback, is checked again.
+
+| n    | Ir before     | Ir after      | Δ Ir       |
+|------|---------------|---------------|------------|
+| 250  | 1,602,893,608 | 908,127,988   | **-43.3%** |
+| 500  | 3,188,373,938 | 1,801,209,937 | **-43.5%** |
+| 1000 | 6,394,175,273 | 3,617,685,138 | **-43.4%** |
+
+dhat, n=500: 1,920,729 → 1,251,847 blocks (**-34.8%**), 308,261,397 →
+241,690,451 B (-21.6%), peak 538,629 → 538,645 B. The output is unchanged.
+
+What is left: each firing parses its program's statements again from their
+text (`parse_trigger_step`, 58.8% of the instructions at n=500, most of it
+in `rules::keyword`).

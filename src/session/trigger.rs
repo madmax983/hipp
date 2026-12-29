@@ -99,6 +99,10 @@ pub(super) struct TrigState {
     #[allow(clippy::type_complexity)]
     pub validated: core::cell::RefCell<Option<AVec<(AVec<u8>, Option<ConflictAction>)>>>,
     pub validate_depth: core::cell::Cell<usize>,
+    /// The statement being planned again passed `validate_triggers`
+    /// under this schema (`Statement::replan`).
+    #[cfg(feature = "params")]
+    pub checked: core::cell::Cell<bool>,
     /// A trigger program's statement is being planned on the main
     /// database (v0.16 review fix): its unqualified table names
     /// are main's, never a TEMP table's (`Expander::fix_main`).
@@ -1258,6 +1262,10 @@ impl<S: Storage> Connection<S> {
         if self.in_trigger() {
             return Ok(());
         }
+        #[cfg(feature = "params")]
+        if self.trig.checked.get() {
+            return Ok(());
+        }
         let ca = &self.catalog_arena;
         if self.catalog.triggers_on(ca, table).next().is_none() {
             return Ok(());
@@ -1526,6 +1534,7 @@ impl<S: Storage> Connection<S> {
             plan_ckpt: arena.checkpoint(),
             stale: false,
             started: false,
+            checked: None,
         };
         let mut st = Statement::assemble(
             self,

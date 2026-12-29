@@ -5,6 +5,13 @@ All notable changes to hipp. Versions follow the milestones in
 
 ## Unreleased (0.17)
 
+### Performance: triggers of prepared statements
+
+- `max`, `xl`: a prepared INSERT, UPDATE or DELETE checks the triggers it may
+  fire once per schema, not before every execution. `examples/bolt_triggers`
+  (new) runs 43.3% to 43.5% fewer instructions and makes 34.8% fewer
+  allocations.
+
 ### Pragma functions and TEMP triggers in cross-database writes
 
 - `xl`: a write of an attached or TEMP table may read a `pragma_*`

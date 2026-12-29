@@ -897,6 +897,8 @@ impl<S: Storage> Connection<S> {
             plan_ckpt: arena.checkpoint(),
             stale: false,
             started: false,
+            #[cfg(feature = "triggers")]
+            checked: None,
         };
         let st = Statement::assemble(
             self,
@@ -2982,6 +2984,8 @@ impl<'c, S: Storage> Statement<'c, S> {
             plan_ckpt: arena.checkpoint(),
             stale: false,
             started: false,
+            #[cfg(feature = "triggers")]
+            checked: None,
         };
         self.conn.fk.nest += 1;
         self.conn.fk.ignore = true;

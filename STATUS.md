@@ -15,6 +15,26 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### Bolt: triggers checked once per prepared statement (2026-12-29)
+
+`Statement::replan` runs before every execution of a prepared statement and
+planned the whole trigger nest again (`validate_triggers`), 43.6% of the
+instructions of the new `examples/bolt_triggers`. It now skips the check while
+the catalog has the schema cookie it last passed under (`Binds::checked`).
+
+**Evidence.** callgrind, n = 250 / 500 / 1000: -43.3% / -43.5% / -43.4%
+instructions; dhat, n=500: -34.8% blocks (`docs/perf-baselines.md`).
+`tests/trigger_replan_v17.rs`: a schema changed by another connection or by
+the statement's own rollback is checked again. Outside the repository, 6,299
+random schemas with triggers, each with 5 prepared writes executed 4 times:
+the results, errors, counters and tables of the old and new builds agree.
+
+**Size.** tiny and full 0 B, max -120 B (1,144 B of its budget are left), xl
++776 B: the same code, inlined differently.
+
+**Gaps.** A program's statements are still parsed at every firing. Writes
+of attached and TEMP tables take another path and were not measured.
+
 ### Parity: foreign keys of trigger programs at prepare (2026-12-22)
 
 **Fixed** (`triggers` with `foreign_keys`; max and xl). `fk_validate` already
