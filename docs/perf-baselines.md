@@ -1208,3 +1208,33 @@ of them need a real SQLite oracle (pin version, parser-stack messages,
 documented differences, the pin's freeblock layout).
 
 Size gates: tiny -160 B, full -208 B, max +16 B (a codegen shift), xl -24 B.
+
+## Baseline: triggers fired by prepared statements (`bolt_triggers`), at a335af7
+
+Workload: `examples/bolt_triggers.rs` (new, needs `max`). n orders of
+three lines each are written by bound, prepared statements in one
+transaction. Triggers check the quantity, lower the stock, add up the
+order's total, queue reorders and keep an audit log. `MemStorage`,
+release with debuginfo:
+
+```
+CARGO_PROFILE_RELEASE_DEBUG=true cargo build --release --example bolt_triggers
+valgrind --tool=callgrind --callgrind-out-file=cg.out target/release/examples/bolt_triggers 500
+valgrind --tool=dhat --dhat-out-file=dh.json target/release/examples/bolt_triggers 500
+callgrind_annotate --inclusive=yes cg.out | grep validate_triggers
+```
+
+A statement planned again before an execution (`Statement::replan`)
+also plans the whole nest of triggers it may fire again
+(`validate_triggers`), which only prepare needs.
+
+| n    | total Ir      | `validate_triggers` incl. |
+|------|---------------|---------------------------|
+| 250  | 1,602,893,608 | 43.4%                     |
+| 500  | 3,188,373,938 | 1,390,172,531 (43.6%)     |
+| 1000 | 6,394,175,273 | 43.5%                     |
+
+dhat, n=500: 1,920,729 blocks / 308,261,397 B, peak 538,629 B.
+623,937 of those blocks (32.5%) and 62,507,044 B (20.3%) are allocated
+under `validate_triggers`. The output matches Python's `sqlite3` at
+n = 200, 500, 1000 and 2000.
