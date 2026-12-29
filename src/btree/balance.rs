@@ -63,6 +63,8 @@ impl Node {
         Ok(n)
     }
 
+    // Size: one copy on a microcontroller, inlined on a host.
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn buf(&mut self) -> PageBuf<'_> {
         PageBuf {
             hdr: if self.page == 1 { 100 } else { 0 },

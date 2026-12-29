@@ -5,6 +5,12 @@ All notable changes to hipp. Versions follow the milestones in
 
 ## Unreleased (0.17)
 
+### Smaller builds
+
+- Every profile is smaller on a microcontroller, with the same behaviour:
+  `max` by 17,324 bytes, `xl` by 10,016, `full` by 3,936 and `tiny` by 324.
+  `max` has 18,348 bytes left of its 1 MiB budget (it had 1,024).
+
 ### Pragma functions and TEMP triggers in cross-database writes
 
 - `xl`: a write of an attached or TEMP table may read a `pragma_*`

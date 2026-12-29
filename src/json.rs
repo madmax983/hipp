@@ -125,6 +125,8 @@ fn push_dec(out: &mut AVec<u8>, mut u: u64) {
         out.push(g(&d, n));
     }
 }
+// Size: one copy on a microcontroller, inlined on a host.
+#[cfg_attr(target_os = "none", inline(never))]
 fn slice(b: &[u8], from: usize, len: usize) -> &[u8] {
     let end = from.saturating_add(len).min(b.len());
     b.get(from.min(end)..end).unwrap_or(&[])

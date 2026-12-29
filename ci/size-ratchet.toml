@@ -39,7 +39,9 @@
 # +140 B (v0.17): a comment after a column's type is no part of it
 # (`lexer::token_end`): `INTEGER /* c */ PRIMARY KEY` was no rowid
 # alias, so SQLite's files read back a NULL key (ADR 0001: ungated).
-ratchet = 77464
+# -324 B (v0.17 size pass, STATUS.md): the kinds of an error are two
+# bytes wide, one `Parser` constructor.
+ratchet = 77140
 # Hard gate (SPEC §4.1): 128 KiB.
 budget = 131072
 # Engine statics (.data + .bss, minus the demo's caller-supplied heap).
@@ -298,7 +300,9 @@ justify_over = 4096
 # (On main with the 13 follow-up PRs: +1,148 B, and -1,280 B from
 # `Ast::copy_run` and sharing the upsert's clauses. STATUS.md.)
 # Merged (#145, #146, #148): measured, not summed.
-ratchet = 510724
+# -3,936 B (v0.17 size pass, STATUS.md): small functions that many callers
+# had inlined are one copy each; see max.
+ratchet = 506788
 budget = 524288
 statics_budget = 8192
 justify_over = 16384
@@ -616,7 +620,12 @@ justify_over = 16384
 # it), and `count(*)` of another database's table named in EXPLAIN QUERY
 # PLAN.
 # Merged (#145, #146, #148): measured, not summed.
-ratchet = 1047552
+# -17,324 B (v0.17 size pass, STATUS.md): small functions that many callers
+# had inlined are one copy each (`compare_coll_in` 3,568, the date
+# conversions 2,560, the end of an autocommit write 2,184, of a schema
+# change 1,440, plan and parser constructors, boxed resolving), some of
+# them only without an operating system.
+ratchet = 1030228
 budget = 1048576
 statics_budget = 8192
 justify_over = 32768
@@ -932,7 +941,8 @@ justify_over = 32768
 # other databases read under TEMP triggers (`far::reach`, `lend_again`:
 # the access paths over an attached database's pager from another's).
 # Merged (#145, #146, #148): measured, not summed.
-ratchet = 1556896
+# -10,016 B (v0.17 size pass, STATUS.md): as in max.
+ratchet = 1546880
 # (1.5 MiB since 2026-12-23, 1.25 MiB before: ADR 0004.)
 budget = 1572864
 statics_budget = 8192

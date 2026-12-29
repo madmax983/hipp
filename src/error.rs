@@ -22,6 +22,9 @@ pub(crate) use note::Place;
 
 /// Which arena scope ran out (SPEC §7.5.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// (Two bytes wide, so that an `Error`, which every `?` moves, is copied in
+// half-words: 0.9 KB of `max`.)
+#[repr(u16)]
 pub enum Scope {
     Statement,
     Transaction,
@@ -30,6 +33,8 @@ pub enum Scope {
 
 /// Sub-kind for `Error::Schema`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// (`u16`: see `Scope`.)
+#[repr(u16)]
 pub enum SchemaKind {
     UnknownTable,
     UnknownColumn,
@@ -962,6 +967,8 @@ pub enum SchemaKind {
 
 /// Sub-kind for `Error::Parse` — no strings, just the class of failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// (`u16`: see `Scope`.)
+#[repr(u16)]
 pub enum ParseKind {
     UnexpectedToken,
     UnexpectedEof,

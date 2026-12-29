@@ -124,6 +124,8 @@ impl RowData {
         r
     }
 
+    // Size: one copy on a microcontroller, inlined on a host.
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn empty() -> RowData {
         RowData {
             vals: AVec::new(),
@@ -1045,6 +1047,7 @@ impl SourceDesc {
 
     /// A source joined as an inner join with no USING columns
     /// (the planner fills `kind` / `using` for joined sources).
+    #[inline(never)]
     pub fn new(
         qualifier: AVec<u8>,
         columns: AVec<(AVec<u8>, Affinity)>,
@@ -1275,6 +1278,7 @@ pub struct WinScope {
 
 impl ScopeGroup {
     /// A scope group with no aliases.
+    #[inline(never)]
     pub fn new(sources: AVec<SourceDesc>, offsets: AVec<usize>, first_src: usize) -> ScopeGroup {
         ScopeGroup {
             sources,
@@ -1798,6 +1802,7 @@ impl Clone for SubPlan {
 impl SubPlan {
     /// The plan's output width: a VALUES core's row length,
     /// else the item count.
+    #[inline(never)]
     pub fn width(&self) -> usize {
         match self.values.as_slice().first() {
             Some(r) => r.len(),
@@ -2960,6 +2965,20 @@ pub(crate) fn resolve_lazy<E>(
     resolve_node::<E>(expr, arena, cur, &[], planner)
 }
 
+/// `resolve_node`, boxed: one copy of the box and the `?`.
+#[inline(never)]
+fn resolve_box<E>(
+    expr: &Expr,
+    arena: &Arena,
+    cur: &ScopeGroup,
+    enclosing: &[ScopeGroup],
+    planner: SubPlanner<'_, E>,
+) -> Result<Box<RExpr>, E> {
+    Ok(Box::new(resolve_node::<E>(
+        expr, arena, cur, enclosing, planner,
+    )?))
+}
+
 /// `resolve_scoped`'s recursion.
 fn resolve_node<E>(
     expr: &Expr,
@@ -3045,31 +3064,19 @@ fn resolve_node<E>(
             }
             RExpr::Neg(Box::new(r?))
         }
-        Expr::Pos(e) => RExpr::Pos(Box::new(resolve_node::<E>(
-            e,
-            arena,
-            cur,
-            enclosing,
-            &mut *planner,
-        )?)),
-        Expr::Not(e) => RExpr::Not(Box::new(resolve_node::<E>(
-            e,
-            arena,
-            cur,
-            enclosing,
-            &mut *planner,
-        )?)),
+        Expr::Pos(e) => RExpr::Pos(resolve_box::<E>(e, arena, cur, enclosing, &mut *planner)?),
+        Expr::Not(e) => RExpr::Not(resolve_box::<E>(e, arena, cur, enclosing, &mut *planner)?),
         Expr::IsNull(e, neg) => RExpr::IsNull(
-            Box::new(resolve_node::<E>(e, arena, cur, enclosing, &mut *planner)?),
+            resolve_box::<E>(e, arena, cur, enclosing, &mut *planner)?,
             *neg,
         ),
         Expr::Cast(e, ty) => RExpr::Cast(
-            Box::new(resolve_node::<E>(e, arena, cur, enclosing, &mut *planner)?),
+            resolve_box::<E>(e, arena, cur, enclosing, &mut *planner)?,
             crate::record::cast_affinity(handle_bytes(arena, *ty)),
         ),
         #[cfg(feature = "sql")]
         Expr::Collate(e, c, i) => RExpr::Collate(
-            Box::new(resolve_node::<E>(e, arena, cur, enclosing, &mut *planner)?),
+            resolve_box::<E>(e, arena, cur, enclosing, &mut *planner)?,
             *c,
             *i,
         ),
@@ -3653,13 +3660,7 @@ fn res_row_case<E>(
                 base: None,
                 whens: ws,
                 otherwise: match otherwise {
-                    Some(o) => Some(Box::new(resolve_node::<E>(
-                        o,
-                        arena,
-                        cur,
-                        enclosing,
-                        &mut *planner,
-                    )?)),
+                    Some(o) => Some(resolve_box::<E>(o, arena, cur, enclosing, &mut *planner)?),
                     None => None,
                 },
             }
@@ -3707,7 +3708,7 @@ fn res_in_list<E>(
                 out.push(resolve_node::<E>(e, arena, cur, enclosing, &mut *planner)?);
             }
             RExpr::InList(
-                Box::new(resolve_node::<E>(x, arena, cur, enclosing, &mut *planner)?),
+                resolve_box::<E>(x, arena, cur, enclosing, &mut *planner)?,
                 out,
                 *neg,
                 false,
@@ -3730,9 +3731,9 @@ fn res_between<E>(
     #[allow(unreachable_patterns)]
     Ok(match expr {
         Expr::Between(x, lo, hi, neg) => RExpr::Between(
-            Box::new(resolve_node::<E>(x, arena, cur, enclosing, &mut *planner)?),
-            Box::new(resolve_node::<E>(lo, arena, cur, enclosing, &mut *planner)?),
-            Box::new(resolve_node::<E>(hi, arena, cur, enclosing, &mut *planner)?),
+            resolve_box::<E>(x, arena, cur, enclosing, &mut *planner)?,
+            resolve_box::<E>(lo, arena, cur, enclosing, &mut *planner)?,
+            resolve_box::<E>(hi, arena, cur, enclosing, &mut *planner)?,
             *neg,
         ),
         _ => return Err(Error::Unsupported),
@@ -3752,8 +3753,8 @@ fn res_like<E>(
     #[allow(unreachable_patterns)]
     Ok(match expr {
         Expr::Like(x, p, neg) => RExpr::Like(
-            Box::new(resolve_node::<E>(x, arena, cur, enclosing, &mut *planner)?),
-            Box::new(resolve_node::<E>(p, arena, cur, enclosing, &mut *planner)?),
+            resolve_box::<E>(x, arena, cur, enclosing, &mut *planner)?,
+            resolve_box::<E>(p, arena, cur, enclosing, &mut *planner)?,
             *neg,
         ),
         _ => return Err(Error::Unsupported),
@@ -3786,24 +3787,12 @@ fn res_case<E>(
             }
             RExpr::Case {
                 base: match base {
-                    Some(b) => Some(Box::new(resolve_node::<E>(
-                        b,
-                        arena,
-                        cur,
-                        enclosing,
-                        &mut *planner,
-                    )?)),
+                    Some(b) => Some(resolve_box::<E>(b, arena, cur, enclosing, &mut *planner)?),
                     None => None,
                 },
                 whens: ws,
                 otherwise: match otherwise {
-                    Some(o) => Some(Box::new(resolve_node::<E>(
-                        o,
-                        arena,
-                        cur,
-                        enclosing,
-                        &mut *planner,
-                    )?)),
+                    Some(o) => Some(resolve_box::<E>(o, arena, cur, enclosing, &mut *planner)?),
                     None => None,
                 },
             }
@@ -4811,7 +4800,6 @@ pub(crate) fn agg_misuse<E>(
 }
 
 /// The aggregate a function name calls, if any.
-#[inline(always)]
 pub(crate) fn agg_kind(name: &[u8]) -> Option<AggKind> {
     const AGGS: &[(&[u8], AggKind)] = &[
         (b"count", AggKind::Count),
@@ -6396,6 +6384,12 @@ fn in_sub_list(x: &RExpr, plan: &SubPlan, sx: RExpr, value: &SubValue, neg: bool
     RExpr::InList(Box::new(sx), list, neg, true)
 }
 
+/// `substitute`, boxed.
+#[inline(never)]
+fn substitute_box(e: &RExpr, values: &[SubValue], pos: &mut usize) -> Box<RExpr> {
+    Box::new(substitute(e, values, pos))
+}
+
 /// `values` is consumed in `collect_subs` order; the caller
 /// guarantees the counts match.
 pub fn substitute(e: &RExpr, values: &[SubValue], pos: &mut usize) -> RExpr {
@@ -6425,13 +6419,13 @@ pub fn substitute(e: &RExpr, values: &[SubValue], pos: &mut usize) -> RExpr {
         | RExpr::Raise(_) => e.clone(),
         RExpr::Binary(op, a, b) => RExpr::Binary(
             *op,
-            Box::new(substitute(a, values, pos)),
-            Box::new(substitute(b, values, pos)),
+            substitute_box(a, values, pos),
+            substitute_box(b, values, pos),
         ),
-        RExpr::Neg(a) => RExpr::Neg(Box::new(substitute(a, values, pos))),
-        RExpr::Pos(a) => RExpr::Pos(Box::new(substitute(a, values, pos))),
-        RExpr::Not(a) => RExpr::Not(Box::new(substitute(a, values, pos))),
-        RExpr::IsNull(a, neg) => RExpr::IsNull(Box::new(substitute(a, values, pos)), *neg),
+        RExpr::Neg(a) => RExpr::Neg(substitute_box(a, values, pos)),
+        RExpr::Pos(a) => RExpr::Pos(substitute_box(a, values, pos)),
+        RExpr::Not(a) => RExpr::Not(substitute_box(a, values, pos)),
+        RExpr::IsNull(a, neg) => RExpr::IsNull(substitute_box(a, values, pos), *neg),
         RExpr::InList(x, l, neg, sub) => {
             let sx = substitute(x, values, pos);
             let mut out = AVec::new();
@@ -6441,14 +6435,14 @@ pub fn substitute(e: &RExpr, values: &[SubValue], pos: &mut usize) -> RExpr {
             RExpr::InList(Box::new(sx), out, *neg, *sub)
         }
         RExpr::Between(x, a, b, neg) => RExpr::Between(
-            Box::new(substitute(x, values, pos)),
-            Box::new(substitute(a, values, pos)),
-            Box::new(substitute(b, values, pos)),
+            substitute_box(x, values, pos),
+            substitute_box(a, values, pos),
+            substitute_box(b, values, pos),
             *neg,
         ),
         RExpr::Like(a, b, neg) => RExpr::Like(
-            Box::new(substitute(a, values, pos)),
-            Box::new(substitute(b, values, pos)),
+            substitute_box(a, values, pos),
+            substitute_box(b, values, pos),
             *neg,
         ),
         RExpr::Case {
@@ -6456,14 +6450,12 @@ pub fn substitute(e: &RExpr, values: &[SubValue], pos: &mut usize) -> RExpr {
             whens,
             otherwise,
         } => {
-            let sbase = base.as_ref().map(|b| Box::new(substitute(b, values, pos)));
+            let sbase = base.as_ref().map(|b| substitute_box(b, values, pos));
             let mut ws = AVec::new();
             for (w, t) in whens.iter() {
                 ws.push((substitute(w, values, pos), substitute(t, values, pos)));
             }
-            let sother = otherwise
-                .as_ref()
-                .map(|o| Box::new(substitute(o, values, pos)));
+            let sother = otherwise.as_ref().map(|o| substitute_box(o, values, pos));
             RExpr::Case {
                 base: sbase,
                 whens: ws,
@@ -6487,8 +6479,8 @@ pub fn substitute(e: &RExpr, values: &[SubValue], pos: &mut usize) -> RExpr {
             }
             RExpr::Scalar(*f, out)
         }
-        RExpr::Cast(a, aff) => RExpr::Cast(Box::new(substitute(a, values, pos)), *aff),
-        RExpr::Collate(a, c, i) => RExpr::Collate(Box::new(substitute(a, values, pos)), *c, *i),
+        RExpr::Cast(a, aff) => RExpr::Cast(substitute_box(a, values, pos), *aff),
+        RExpr::Collate(a, c, i) => RExpr::Collate(substitute_box(a, values, pos), *c, *i),
         RExpr::Agg {
             kind,
             distinct,
@@ -6843,6 +6835,8 @@ pub enum Num {
 }
 
 impl Num {
+    // Size: one copy on a microcontroller, inlined on a host.
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn as_f64(&self) -> f64 {
         match self {
             Num::Int(i) => *i as f64,
@@ -7375,6 +7369,7 @@ impl Env {
     /// they join `total_changes()`, and are `changes()` too unless
     /// the statement that caused it counts its own.
     #[cfg(feature = "fts5")]
+    #[inline(never)]
     pub fn nested(&self, n: i64) {
         self.changes.set(n);
         self.total_changes
@@ -7414,6 +7409,7 @@ impl Env {
     /// count becomes `changes()` and joins `total_changes()`; a
     /// failed statement leaves `changes()` 0.
     #[cfg(feature = "sql")]
+    #[inline(never)]
     pub fn finish(&self, ok: bool) {
         let n = if ok { self.pending.get() } else { 0 };
         self.changes.set(n);

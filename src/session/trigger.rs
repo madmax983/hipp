@@ -2538,16 +2538,7 @@ impl<'c, S: Storage> Statement<'c, S> {
             return Ok(Step::Done);
         }
         let r = self.exec_create_trigger().await;
-        match r {
-            Ok(()) => {
-                self.phase = Phase::Done;
-                Ok(Step::Done)
-            }
-            Err(e) => {
-                abort_write!(self, &e);
-                Err(e)
-            }
-        }
+        self.end_step(r).await
     }
 
     async fn exec_create_trigger(&mut self) -> Result<(), S::Error> {
@@ -2600,16 +2591,7 @@ impl<'c, S: Storage> Statement<'c, S> {
             return Ok(Step::Done);
         }
         let r = self.exec_drop_trigger().await;
-        match r {
-            Ok(()) => {
-                self.phase = Phase::Done;
-                Ok(Step::Done)
-            }
-            Err(e) => {
-                abort_write!(self, &e);
-                Err(e)
-            }
-        }
+        self.end_step(r).await
     }
 
     async fn exec_drop_trigger(&mut self) -> Result<(), S::Error> {

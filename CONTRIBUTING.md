@@ -69,6 +69,13 @@ thumbv7em and prints the table CI puts in its job summary):
 cargo xtask size full
 ```
 
+To find what to shrink, build that binary with
+`--config 'profile.tiny.debug=1'` (the code stays the same) and give every
+instruction's address to `llvm-symbolizer --inlines`. Add up the bytes of each
+function per place it is inlined: a small function with many copies is
+usually worth `#[inline(never)]`. If it is hot, use
+`#[cfg_attr(target_os = "none", inline(never))]`, which leaves hosts alone.
+
 ## Features and profiles
 
 - Features name capabilities (ADR 0006). A new leaf gets a feature that

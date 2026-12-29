@@ -56,10 +56,7 @@ macro_rules! abort_write {
 macro_rules! auto_commit {
     ($c:expr) => {{
         #[cfg(feature = "fts5")]
-        let r = match $c.fts_sync_all().await {
-            Ok(()) => $c.pager.drive_commit().await,
-            Err(e) => Err(e),
-        };
+        let r = $c.sync_and_commit().await;
         #[cfg(not(feature = "fts5"))]
         let r = $c.pager.drive_commit().await;
         r
@@ -11455,16 +11452,7 @@ impl<'c, S: Storage> Statement<'c, S> {
             );
         }
         let r = self.exec_create_as(name_b.as_slice()).await;
-        match r {
-            Ok(()) => {
-                self.phase = Phase::Done;
-                Ok(Step::Done)
-            }
-            Err(e) => {
-                abort_write!(self, &e);
-                Err(e)
-            }
-        }
+        self.end_step(r).await
     }
 
     #[cfg(feature = "sql")]
@@ -11692,6 +11680,17 @@ impl<'c, S: Storage> Statement<'c, S> {
         Ok(())
     }
 
+    /// The end of a step that ran a schema change: done, or undone.
+    #[cfg(any(feature = "query", feature = "indexes"))]
+    async fn end_step(&mut self, r: Result<(), S::Error>) -> Result<Step, S::Error> {
+        if let Err(e) = r {
+            abort_write!(self, &e);
+            return Err(e);
+        }
+        self.phase = Phase::Done;
+        Ok(Step::Done)
+    }
+
     /// `CREATE [UNIQUE] INDEX` (v0.3): allocate the root, write
     /// the schema row, then populate the index from the table's
     /// existing rows. A UNIQUE violation during population fails
@@ -11704,16 +11703,7 @@ impl<'c, S: Storage> Statement<'c, S> {
             return Ok(Step::Done);
         }
         let r = self.exec_create_index().await;
-        match r {
-            Ok(()) => {
-                self.phase = Phase::Done;
-                Ok(Step::Done)
-            }
-            Err(e) => {
-                abort_write!(self, &e);
-                Err(e)
-            }
-        }
+        self.end_step(r).await
     }
 
     #[cfg(feature = "indexes")]
@@ -11921,16 +11911,7 @@ impl<'c, S: Storage> Statement<'c, S> {
             return Ok(Step::Done);
         }
         let r = self.exec_drop_index().await;
-        match r {
-            Ok(()) => {
-                self.phase = Phase::Done;
-                Ok(Step::Done)
-            }
-            Err(e) => {
-                abort_write!(self, &e);
-                Err(e)
-            }
-        }
+        self.end_step(r).await
     }
 
     #[cfg(feature = "indexes")]
@@ -18671,16 +18652,7 @@ impl<'c, S: Storage> Statement<'c, S> {
             return Ok(Step::Done);
         }
         let r = self.exec_alter().await;
-        match r {
-            Ok(()) => {
-                self.phase = Phase::Done;
-                Ok(Step::Done)
-            }
-            Err(e) => {
-                abort_write!(self, &e);
-                Err(e)
-            }
-        }
+        self.end_step(r).await
     }
 
     /// `ALTER TABLE ... ADD COLUMN` (v0.4): rewrite the table's
@@ -18812,16 +18784,7 @@ impl<'c, S: Storage> Statement<'c, S> {
             return Ok(Step::Done);
         }
         let r = self.exec_create_view().await;
-        match r {
-            Ok(()) => {
-                self.phase = Phase::Done;
-                Ok(Step::Done)
-            }
-            Err(e) => {
-                abort_write!(self, &e);
-                Err(e)
-            }
-        }
+        self.end_step(r).await
     }
 
     /// `CREATE VIEW` (v0.4): a schema row with type `view`, root
@@ -18902,16 +18865,7 @@ impl<'c, S: Storage> Statement<'c, S> {
             return Ok(Step::Done);
         }
         let r = self.exec_drop_view().await;
-        match r {
-            Ok(()) => {
-                self.phase = Phase::Done;
-                Ok(Step::Done)
-            }
-            Err(e) => {
-                abort_write!(self, &e);
-                Err(e)
-            }
-        }
+        self.end_step(r).await
     }
 
     #[cfg(feature = "query")]
@@ -20187,6 +20141,7 @@ const PART_SHIFT: u32 = usize::BITS - 8;
 #[cfg(feature = "query")]
 impl TopN {
     /// The sorter for `pre_skip`'s third bound.
+    #[inline(never)]
     fn new(top: usize) -> Self {
         let part = if top == usize::MAX {
             0
