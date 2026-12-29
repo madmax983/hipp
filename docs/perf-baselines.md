@@ -1238,3 +1238,24 @@ dhat, n=500: 1,920,729 blocks / 308,261,397 B, peak 538,629 B.
 623,937 of those blocks (32.5%) and 62,507,044 B (20.3%) are allocated
 under `validate_triggers`. The output matches Python's `sqlite3` at
 n = 200, 500, 1000 and 2000.
+
+### After: the triggers of a prepared write are checked once per schema
+
+`Binds::checked` records the schema cookie the check last passed under,
+and `replan` skips it while the catalog has that cookie. The check binds
+no values (its rows are all NULL), so only a schema change can alter its
+result: one made by another connection, or undone by the statement's own
+rollback, is checked again.
+
+| n    | Ir before     | Ir after      | Δ Ir       |
+|------|---------------|---------------|------------|
+| 250  | 1,602,893,608 | 908,127,988   | **-43.3%** |
+| 500  | 3,188,373,938 | 1,801,209,937 | **-43.5%** |
+| 1000 | 6,394,175,273 | 3,617,685,138 | **-43.4%** |
+
+dhat, n=500: 1,920,729 → 1,251,847 blocks (**-34.8%**), 308,261,397 →
+241,690,451 B (-21.6%), peak 538,629 → 538,645 B. The output is unchanged.
+
+What is left: each firing parses its program's statements again from their
+text (`parse_trigger_step`, 58.8% of the instructions at n=500, most of it
+in `rules::keyword`).

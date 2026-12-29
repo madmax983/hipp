@@ -2292,6 +2292,8 @@ impl<S: Storage> Connection<S> {
                     plan_ckpt: arena.checkpoint(),
                     stale: false,
                     started: false,
+                    #[cfg(feature = "triggers")]
+                    checked: None,
                 };
                 (Ast::Begin, p, binds)
             }
@@ -2582,6 +2584,8 @@ impl<S: Storage> Connection<S> {
             plan_ckpt,
             stale: false,
             started: false,
+            #[cfg(feature = "triggers")]
+            checked: None,
         };
         if binds.table.count == 0 {
             let plan = self.plan(arena, &ast)?;
@@ -2593,7 +2597,13 @@ impl<S: Storage> Connection<S> {
         let bound = crate::sql::bind::bind_ast::<S::Error>(&ast, binds.values.as_slice(), arena)?;
         binds.src = Some(ast);
         match self.plan(arena, &bound) {
-            Ok(plan) => Ok((bound, plan, binds)),
+            Ok(plan) => {
+                #[cfg(feature = "triggers")]
+                {
+                    binds.checked = Some(self.catalog.cookie);
+                }
+                Ok((bound, plan, binds))
+            }
             Err(e) if !binding_dependent(&e) => Err(e),
             Err(_) => {
                 binds.stale = true;
@@ -8800,6 +8810,10 @@ struct Binds {
     stale: bool,
     /// `step` has run since prepare / the last `reset`.
     started: bool,
+    /// The schema cookie the triggers this write may fire were last
+    /// checked under (`Connection::validate_triggers`).
+    #[cfg(feature = "triggers")]
+    checked: Option<u32>,
 }
 
 /// Whether a planning error of the all-NULL bindings is a value
@@ -11057,7 +11071,19 @@ impl<'c, S: Storage> Statement<'c, S> {
                 &self.arena,
             )?;
         }
-        self.plan = self.conn.plan(&self.arena, &self.ast)?;
+        // The check reads the schema, never a bound value.
+        #[cfg(feature = "triggers")]
+        let cookie = Some(self.conn.catalog.cookie);
+        #[cfg(feature = "triggers")]
+        self.conn.trig.checked.set(self.binds.checked == cookie);
+        let plan = self.conn.plan(&self.arena, &self.ast);
+        #[cfg(feature = "triggers")]
+        self.conn.trig.checked.set(false);
+        self.plan = plan?;
+        #[cfg(feature = "triggers")]
+        {
+            self.binds.checked = cookie;
+        }
         self.binds.stale = false;
         self.row_ckpt = self.arena.checkpoint();
         // The new plan gets its own program.
