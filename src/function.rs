@@ -396,9 +396,10 @@ pub(crate) fn overloaded(name: &[u8], n: usize) -> bool {
     n == 2 && eq_ci(name, b"match")
 }
 
-/// A connection's application-defined functions.
+/// A connection's application-defined functions, and how many times
+/// they changed.
 #[derive(Default)]
-pub(crate) struct Registry(RefCell<Vec<Def>>);
+pub(crate) struct Registry(RefCell<Vec<Def>>, Cell<u32>);
 
 impl Registry {
     /// Register `body` as `name` for `nargs` arguments (-1: any
@@ -433,7 +434,13 @@ impl Registry {
                 body,
             });
         }
+        self.1.set(self.1.get().wrapping_add(1));
         Ok(())
+    }
+
+    /// How many times they changed.
+    pub(crate) const fn changes(&self) -> u32 {
+        self.1.get()
     }
 
     /// The function a call of `name` with `n` arguments runs. One

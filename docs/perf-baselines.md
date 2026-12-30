@@ -1236,3 +1236,30 @@ by name in a list of all of them: O(n²) for one change.
 
 dhat, n=50: 1,265,463 blocks / 220,774,924 B, peak 3,193,980 B. Checksums:
 325 / 650 / 1300, the same as Python's sqlite3.
+
+### After: a CREATE adds its entry to the catalog
+
+`schema::extend_catalog` compares the stored rows with the entries the
+connection holds and parses only the rows after them; anything but an
+addition reads the whole schema as before. `stat_follow` walks both lists
+once. Workload checksums are identical.
+
+| n   | Ir before      | Ir after      | Δ Ir        |
+|-----|----------------|---------------|-------------|
+| 25  | 665,701,767    | 136,207,378   | **-79.5%**  |
+| 50  | 2,743,521,868  | 454,086,541   | **-83.4%**  |
+| 100 | 12,590,866,411 | 1,785,057,446 | **-85.8%**  |
+
+dhat, n=50: 1,265,463 → 218,042 blocks (**-82.8%**), 220,774,924 →
+47,581,229 B (-78.4%), peak 3,193,980 → 3,193,988 B. At n=100
+`rebuild_catalog` goes from 12,027,502,403 to 1,231,800,684 Ir and
+`stat_follow` from 1,891,478,982 to 127,835,008.
+
+Equivalence check: the workspace tests, with `HIPP_ORACLE` set to the `hipp`
+CLI built from the baseline commit (the pinned SQLite could not be downloaded
+here). 1,811 tests pass. 21 fail, and the same 21 fail at the baseline.
+
+Every CREATE still reads and compares each schema row, so the total stays
+quadratic with a small constant.
+
+Size gates: tiny unchanged, full +1,536 B, max +2,608 B, xl +2,416 B.

@@ -3121,41 +3121,41 @@ impl<S: Storage> Connection<S> {
         let tabs = &self.catalog.tables;
         let idxs = &self.catalog.indexes;
         let st = &mut self.stat;
+        let mut at = 0;
         let mut k = 0;
-        while k < st.tabs.len() {
-            let gone = st.tabs.as_slice().get(k).is_some_and(|(n, ..)| {
-                !tabs
-                    .iter()
-                    .any(|t| eq_ci(handle_bytes(ca, t.name), n.as_slice()))
-            });
-            if gone {
+        while let Some((n, ..)) = st.tabs.as_slice().get(k) {
+            let is = |t: &crate::schema::TableDef| eq_ci(handle_bytes(ca, t.name), n.as_slice());
+            if found_from(tabs.as_slice(), &mut at, is) {
+                k += 1;
+            } else {
                 st.tabs.remove_at(k);
-            } else {
-                k += 1;
             }
         }
+        let mut at = 0;
         let mut k = 0;
-        while k < st.idxs.len() {
-            let gone = st.idxs.as_slice().get(k).is_some_and(|(n, ..)| {
-                !idxs
-                    .iter()
-                    .any(|i| eq_ci(handle_bytes(ca, i.name), n.as_slice()))
-            });
-            if gone {
-                st.idxs.remove_at(k);
-            } else {
+        while let Some((n, ..)) = st.idxs.as_slice().get(k) {
+            let is = |i: &crate::schema::IndexDef| eq_ci(handle_bytes(ca, i.name), n.as_slice());
+            if found_from(idxs.as_slice(), &mut at, is) {
                 k += 1;
+            } else {
+                st.idxs.remove_at(k);
             }
         }
+        let mut at = 0;
         for t in tabs.iter() {
             let n = handle_bytes(ca, t.name);
-            if !st.tabs.iter().any(|(x, ..)| eq_ci(x.as_slice(), n)) {
+            if !found_from(st.tabs.as_slice(), &mut at, |(x, ..)| {
+                eq_ci(x.as_slice(), n)
+            }) {
                 st.tabs.push((copy_vec(n), crate::xplan::ROWS, false));
             }
         }
+        let mut at = 0;
         for i in idxs.iter() {
             let n = handle_bytes(ca, i.name);
-            if !st.idxs.iter().any(|(x, ..)| eq_ci(x.as_slice(), n)) {
+            if !found_from(st.idxs.as_slice(), &mut at, |(x, ..)| {
+                eq_ci(x.as_slice(), n)
+            }) {
                 let mut a: AVec<i32> = AVec::new();
                 for _ in 0..=i.columns.len() {
                     a.push(0);
@@ -3345,6 +3345,22 @@ impl<S: Storage> Connection<S> {
             .find(|(x, ..)| eq_ci(x.as_slice(), n))
             .map(|e| e.1.clone())
     }
+}
+
+/// Whether `list` has an item that `is` it, asked from item `at` on and
+/// then from the start; `at` moves past the one found. Two lists in
+/// nearly the same order are compared in one pass over each.
+fn found_from<T>(list: &[T], at: &mut usize, is: impl Fn(&T) -> bool) -> bool {
+    let (head, tail) = list.split_at(list.len().min(*at));
+    let hit = tail
+        .iter()
+        .position(&is)
+        .map(|i| i + head.len())
+        .or_else(|| head.iter().position(is));
+    if let Some(i) = hit {
+        *at = i + 1;
+    }
+    hit.is_some()
 }
 
 /// The pin's `sqlite3DefaultRowEst` for index `i`: its table's

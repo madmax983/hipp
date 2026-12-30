@@ -15,6 +15,35 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### Bolt: a CREATE adds to the catalog (2026-12-30)
+
+After every schema change `rebuild_catalog` read `sqlite_schema` and parsed
+the text of every object in it: 91% to 96% of the instructions of a migration
+(`examples/bolt_schema`). With `sql` it now asks `schema::extend_catalog`
+first, which compares the stored rows with the catalog's entries, bytes for
+bytes and in order, and parses only the rows after them.
+
+It gives up, and the whole schema is read as before, when a row is not the
+entry's (ALTER, DROP, VACUUM, a rollback, another connection's change), when
+an entry has no row, when the parser's limits or the application's functions
+or collations changed since (`ReadAs`), when a view whose columns are not
+known might be of a new table, or when a new row fails to parse. The keys of
+WITHOUT ROWID tables, which have no row, are placed again among the indexes.
+`stat_follow` compares the statistics with the schema in one pass over each
+(it searched one for each entry of the other).
+
+Numbers are in `docs/perf-baselines.md`. Size: tiny unchanged, full +1,536 B,
+max +2,608 B, xl +2,416 B.
+
+**Checked.** `src/session/schema_tests.rs` compares the catalog after each of
+its statements, entry for entry, with one read afresh. The pinned SQLite could
+not be downloaded here: the workspace tests ran with the baseline's `hipp` shell
+in its place, and the 21 that fail are the 21 that fail without this change.
+**Run the suite against the pin before a release.**
+
+**Gap.** A CREATE still reads and compares every schema row, so a migration of
+n objects stays O(n²) with a small constant.
+
 ### Second size pass: how a vector is freed, and one path where there were two (2026-12-30)
 
 No behaviour changes; one Rust API note below.

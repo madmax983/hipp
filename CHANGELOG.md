@@ -5,6 +5,16 @@ All notable changes to hipp. Versions follow the milestones in
 
 ## Unreleased (0.17)
 
+### Faster schema changes
+
+- A CREATE statement no longer parses the text of the whole schema again; it
+  adds the new object to the schema held. A migration that creates many tables,
+  indexes and views (`examples/bolt_schema`, new) runs 79.5% / 83.4% / 85.8%
+  fewer instructions at 25 / 50 / 100 modules of five objects, and makes 82.8%
+  fewer allocations. ALTER, DROP, VACUUM and a rollback read the schema anew
+  as before. `full` grows by 1,536 bytes, `max` by 2,608 and `xl` by 2,416;
+  `tiny` is unchanged.
+
 ### Smaller builds
 
 - Every profile is smaller on a microcontroller, with the same behaviour:

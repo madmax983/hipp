@@ -411,6 +411,35 @@ pub struct Catalog {
     /// root page 1, columns `type name tbl_name rootpage sql`.
     #[cfg(feature = "sql")]
     pub schema_table: Option<TableDef>,
+    /// What the texts were read under; `None` until a build is done.
+    #[cfg(feature = "sql")]
+    read_as: Option<ReadAs>,
+}
+
+/// What a catalog's entries depend on besides their `sqlite_schema`
+/// rows.
+#[cfg(feature = "sql")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ReadAs {
+    lim: crate::sql::parser::Limits,
+    /// The application's functions (a DEFAULT may call one) and its
+    /// collations, by how often they changed.
+    #[cfg(feature = "functions")]
+    defs: (u32, u32),
+}
+
+#[cfg(feature = "sql")]
+impl ReadAs {
+    fn now(
+        lim: crate::sql::parser::Limits,
+        #[cfg(feature = "functions")] notes: &crate::error::Notes,
+    ) -> ReadAs {
+        ReadAs {
+            lim,
+            #[cfg(feature = "functions")]
+            defs: (notes.functions.changes(), notes.collations.changes()),
+        }
+    }
 }
 
 impl Catalog {
@@ -429,6 +458,8 @@ impl Catalog {
             objects: AVec::new(),
             #[cfg(feature = "sql")]
             schema_table: None,
+            #[cfg(feature = "sql")]
+            read_as: None,
         }
     }
 
@@ -713,11 +744,12 @@ fn col_coll(t: &TableDef, col: Option<usize>) -> Coll {
 /// root, numbered by its constraint's place among the table's
 /// UNIQUE / PRIMARY KEY sets, placed where its schema row would be
 /// (after the automatic indexes of earlier sets, before later ones
-/// and before every explicit index).
+/// and before every explicit index). `held` are those already made.
 #[cfg(feature = "without_rowid")]
 fn place_clustered_keys(
     catalog: &mut Catalog,
     arena: &Arena,
+    mut held: AVec<IndexDef>,
 ) -> core::result::Result<(), crate::error::ArenaError> {
     let mut adds: AVec<(usize, IndexDef)> = AVec::new();
     for t in catalog.tables.iter().filter(|t| t.without_rowid) {
@@ -745,6 +777,13 @@ fn place_clustered_keys(
             autos += 1;
         }
         let at = at.unwrap_or_else(|| last.map_or(catalog.indexes.len(), |l| l + 1));
+        let have = held
+            .iter()
+            .position(|i| eq_ci(handle_bytes(arena, i.table), tname));
+        if let Some(ix) = have.and_then(|i| held.remove_at(i)) {
+            adds.push((at, ix));
+            continue;
+        }
         let Some(set) = t.auto_sets.as_slice().get(k) else {
             continue;
         };
@@ -800,6 +839,8 @@ pub(crate) async fn build_catalog<S: Storage>(
         }
     }
     catalog_from_rows::<S::Error>(
+        #[cfg(feature = "sql")]
+        Catalog::empty(0),
         &rows,
         pager.schema_cookie(),
         catalog_arena,
@@ -807,6 +848,208 @@ pub(crate) async fn build_catalog<S: Storage>(
         #[cfg(feature = "functions")]
         notes,
     )
+}
+
+/// The catalog after a statement that only added to the schema, as a
+/// CREATE does: `old` with the new rows' entries. The rows `old` was
+/// built from are compared with it, not parsed again. `None` when they
+/// are not its entries, one for one and in order, or a new row changes
+/// what an old one means: the caller then builds from all rows
+/// (`build_catalog`).
+#[cfg(feature = "sql")]
+pub(crate) async fn extend_catalog<S: Storage>(
+    old: Catalog,
+    pager: &mut Pager<S>,
+    catalog_arena: &Arena,
+    lim: crate::sql::parser::Limits,
+    #[cfg(feature = "functions")] notes: &alloc::rc::Rc<crate::error::Notes>,
+) -> Result<Option<Catalog>, S::Error> {
+    let now = ReadAs::now(
+        lim,
+        #[cfg(feature = "functions")]
+        notes,
+    );
+    if old.read_as != Some(now) {
+        return Ok(None);
+    }
+    let mut old = Held::new(old);
+    let mut rows: AVec<SchemaRow> = AVec::new();
+    let mut cursor = ScanCursor::new(1);
+    let mut buf = AVec::new();
+    while cursor.next_row_into(pager, &mut buf).await?.is_some() {
+        if old.all_seen() {
+            collect_schema_row::<S::Error>(&mut rows, buf.as_slice())?;
+        } else if !old.see::<S::Error>(catalog_arena, buf.as_slice())? {
+            return Ok(None);
+        }
+    }
+    if !old.all_seen() || !old.unmoved_by(&rows) {
+        return Ok(None);
+    }
+    // (An error is the full build's to report.)
+    Ok(catalog_from_rows::<S::Error>(
+        old.catalog,
+        &rows,
+        pager.schema_cookie(),
+        catalog_arena,
+        lim,
+        #[cfg(feature = "functions")]
+        notes,
+    )
+    .ok())
+}
+
+/// A catalog compared with the schema rows as they are read
+/// (`extend_catalog`): how many entries of each list have been seen.
+#[cfg(feature = "sql")]
+struct Held {
+    catalog: Catalog,
+    objects: usize,
+    tables: usize,
+    #[cfg(feature = "vtab")]
+    vtabs: usize,
+    indexes: usize,
+    views: usize,
+    #[cfg(feature = "triggers")]
+    triggers: usize,
+}
+
+#[cfg(feature = "sql")]
+impl Held {
+    fn new(catalog: Catalog) -> Held {
+        let mut h = Held {
+            catalog,
+            objects: 0,
+            tables: 0,
+            #[cfg(feature = "vtab")]
+            vtabs: 0,
+            indexes: 0,
+            views: 0,
+            #[cfg(feature = "triggers")]
+            triggers: 0,
+        };
+        h.skip_clustered();
+        h
+    }
+
+    /// Pass over the indexes that have no schema row.
+    fn skip_clustered(&mut self) {
+        #[cfg(feature = "without_rowid")]
+        while self
+            .catalog
+            .indexes
+            .as_slice()
+            .get(self.indexes)
+            .is_some_and(|i| i.clustered)
+        {
+            self.indexes += 1;
+        }
+    }
+
+    fn all_seen(&self) -> bool {
+        let c = &self.catalog;
+        #[cfg(feature = "vtab")]
+        if self.vtabs != c.vtabs.len() {
+            return false;
+        }
+        #[cfg(feature = "triggers")]
+        if self.triggers != c.triggers.len() {
+            return false;
+        }
+        self.objects == c.objects.len()
+            && self.tables == c.tables.len()
+            && self.indexes == c.indexes.len()
+            && self.views == c.views.len()
+    }
+
+    /// Whether the next schema row is the next entry's.
+    #[inline(never)]
+    fn see<E>(&mut self, arena: &Arena, payload: &[u8]) -> Result<bool, E> {
+        let values = decode_record::<E>(payload, 5)?;
+        let [
+            Value::Text(ty),
+            Value::Text(name),
+            Value::Text(tbl_name),
+            Value::Integer(root),
+            sql,
+            ..,
+        ] = values.as_slice()
+        else {
+            return Ok(false);
+        };
+        let root = *root as u32;
+        let sql = match sql {
+            Value::Text(s) => Some(*s),
+            _ => None,
+        };
+        let c = &self.catalog;
+        let is = |h: ABytes, b: &[u8]| handle_bytes(arena, h) == b;
+        let table = eq_ci(ty, b"table");
+        let view = eq_ci(ty, b"view");
+        if table || view {
+            let next = c.objects.as_slice().get(self.objects);
+            if !next.is_some_and(|n| is(*n, name)) {
+                return Ok(false);
+            }
+            self.objects += 1;
+        }
+        if eq_ci(ty, b"index") {
+            let same = c.indexes.as_slice().get(self.indexes).is_some_and(|i| {
+                i.root == root
+                    && is(i.name, name)
+                    && is(i.table, tbl_name)
+                    && i.sql.map(|h| handle_bytes(arena, h)) == sql
+            });
+            self.indexes += 1;
+            self.skip_clustered();
+            return Ok(same);
+        }
+        #[cfg(feature = "triggers")]
+        if eq_ci(ty, b"trigger") {
+            let same = c.triggers.as_slice().get(self.triggers).is_some_and(|t| {
+                is(t.name, name) && is(t.table, tbl_name) && is(t.sql, sql.unwrap_or(&[]))
+            });
+            self.triggers += 1;
+            return Ok(same);
+        }
+        let Some(sql) = sql else {
+            return Ok(false);
+        };
+        if view {
+            let next = c.views.as_slice().get(self.views);
+            self.views += 1;
+            return Ok(next.is_some_and(|v| is(v.name, name) && is(v.sql, sql)));
+        }
+        if !table {
+            return Ok(false);
+        }
+        let next = c.tables.as_slice().get(self.tables);
+        if next.is_some_and(|t| t.root == root && is(t.name, name) && is(t.sql, sql)) {
+            self.tables += 1;
+            return Ok(true);
+        }
+        #[cfg(feature = "vtab")]
+        {
+            let next = c.vtabs.as_slice().get(self.vtabs);
+            if next.is_some_and(|v| is(v.name, name) && is(v.sql, sql)) {
+                self.vtabs += 1;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether the entries stay as they are beside the new `rows`: a
+    /// view whose columns are not known may be of a new table or view.
+    fn unmoved_by(&self, rows: &AVec<SchemaRow>) -> bool {
+        let open = self.catalog.views.iter().any(|v| v.columns.is_empty());
+        !rows.iter().any(|r| {
+            let ty = r.ty.as_slice();
+            // (Without `triggers` a trigger marks its table.)
+            (cfg!(not(feature = "triggers")) && eq_ci(ty, b"trigger"))
+                || (open && (eq_ci(ty, b"table") || eq_ci(ty, b"view")))
+        })
+    }
 }
 
 /// Decode one `sqlite_schema` record into `rows`; a record without
@@ -839,18 +1082,43 @@ fn collect_schema_row<E>(rows: &mut AVec<SchemaRow>, payload: &[u8]) -> Result<(
     Ok(())
 }
 
-/// Build the catalog from the collected schema rows (sync: no I/O).
+/// Build the catalog from the collected schema rows (sync: no I/O),
+/// or add them to `catalog`, whose own rows come before them.
 #[inline(never)]
 fn catalog_from_rows<E>(
+    #[cfg(feature = "sql")] mut catalog: Catalog,
     rows: &AVec<SchemaRow>,
     cookie: u32,
     catalog_arena: &Arena,
     lim: crate::sql::parser::Limits,
     #[cfg(feature = "functions")] notes: &alloc::rc::Rc<crate::error::Notes>,
 ) -> Result<Catalog, E> {
+    #[cfg(not(feature = "sql"))]
     let mut catalog = Catalog::empty(cookie);
+    // The indexes without a row are placed again among the new ones.
+    #[cfg(feature = "without_rowid")]
+    let held = {
+        let mut held = AVec::new();
+        if catalog.indexes.iter().any(|i| i.clustered) {
+            let mut rest = AVec::new();
+            for i in core::mem::take(&mut catalog.indexes) {
+                if i.clustered {
+                    held.push(i);
+                } else {
+                    rest.push(i);
+                }
+            }
+            catalog.indexes = rest;
+        }
+        held
+    };
     #[cfg(feature = "sql")]
     {
+        catalog.read_as = Some(ReadAs::now(
+            lim,
+            #[cfg(feature = "functions")]
+            notes,
+        ));
         for row in rows.iter() {
             if eq_ci(row.ty.as_slice(), b"table") || eq_ci(row.ty.as_slice(), b"view") {
                 catalog
@@ -858,6 +1126,9 @@ fn catalog_from_rows<E>(
                     .push(intern(catalog_arena, row.name.as_slice())?);
             }
         }
+    }
+    #[cfg(feature = "sql")]
+    if catalog.schema_table.is_none() {
         let mut columns = AVec::new();
         for (n, d) in [
             (b"type" as &[u8], b"TEXT" as &[u8]),
@@ -1383,7 +1654,7 @@ fn catalog_from_rows<E>(
     // place, named by its number among them (the pin keeps no
     // schema row for it).
     #[cfg(feature = "without_rowid")]
-    place_clustered_keys(&mut catalog, catalog_arena)?;
+    place_clustered_keys(&mut catalog, catalog_arena, held)?;
     // Pass 3: views (v0.4) — stored SQL, inert. Column names are
     // derived from the stored SELECT against the tables and the
     // views already derived (views may layer on views).
