@@ -873,12 +873,42 @@ fn a_live_pin_connection_is_refused() {
             .read_line(&mut line)
             .expect("ready");
     }
-    let r = block_on(async {
-        Connection::open(Solo(FileStorage::open(&o).expect("fs")), Config::default())
-            .await
-            .map(|_| ())
+    let refused = || {
+        let r = block_on(async {
+            Connection::open(Solo(FileStorage::open(&o).expect("fs")), Config::default())
+                .await
+                .map(|_| ())
+        });
+        assert!(matches!(r, Err(Error::DatabaseBusy)), "{:?}", r.err());
+    };
+    refused();
+    // Also while other files are locked and unlocked, which moves the
+    // entries of the system's list of locks (v0.17).
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        for t in 0..3 {
+            let done = &done;
+            s.spawn(move || {
+                let files: Vec<_> = (0..60)
+                    .map(|i| {
+                        let p = common::temp_db(&format!("wal-churn-{t}-{i}"));
+                        std::fs::File::create(p).expect("file")
+                    })
+                    .collect();
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    files.iter().for_each(|f| f.lock().expect("lock"));
+                    files.iter().for_each(|f| f.unlock().expect("unlock"));
+                }
+            });
+        }
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            (0..400).for_each(|_| refused());
+        }));
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Err(e) = r {
+            std::panic::resume_unwind(e);
+        }
     });
-    assert!(matches!(r, Err(Error::DatabaseBusy)), "{:?}", r.err());
     drop(child.stdin.take());
     let _ = child.wait();
     // Once it has gone, the database opens.

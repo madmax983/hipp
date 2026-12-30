@@ -17,6 +17,13 @@ All notable changes to hipp. Versions follow the milestones in
   `Drop`). Code that kept one in a variable and then used the connection
   needs a `drop(list)` between the two; the compiler points to the place.
 
+### A WAL database that SQLite holds (Linux)
+
+- **Fixed:** without shared-file locking (`max` with `std`, or a storage that
+  offers no locks), hipp could open a WAL database that a live SQLite
+  connection held, if other processes locked or unlocked files in that moment.
+  It now asks the system for the lock on the file itself.
+
 ### Pragma functions and TEMP triggers in cross-database writes
 
 - `xl`: a write of an attached or TEMP table may read a `pragma_*`

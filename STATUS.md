@@ -15,6 +15,19 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### A live SQLite on a WAL database is always seen (2026-12-30)
+
+`FileStorage::claim_wal` looked for another process's lock in `/proc/locks`
+only. That list comes in several reads, and an entry moves when an earlier one
+goes, so a lock could be missed. `oslock::elsewhere` now asks for a lock on the
+database file (`F_OFD_GETLK`), which SQLite holds as long as it has the
+database open in WAL mode. The list is still read, for the `-shm`. The query is
+built for `wal` on Linux without `locking` too; it adds no `unsafe`.
+
+**Evidence.** `a_live_pin_connection_is_refused` opens the file 400 more times
+while three threads lock and unlock other files. It failed at once before the
+fix. **Unchanged:** a lock of a SQLite inside this same process is not counted.
+
 ### Second size pass: how a vector is freed, and one path where there were two (2026-12-30)
 
 No behaviour changes; one Rust API note below.
@@ -68,8 +81,7 @@ tests, with a new one that counts drops. In one run
 every rerun. The cause is older: `FileStorage::posix_locked` reads
 `/proc/locks` in several pieces, and an entry can move between two reads while
 other processes lock and unlock (7% of runs beside three processes that do
-nothing else). **Open:** a file a live SQLite holds in WAL mode can be opened
-in that moment.
+nothing else). Fixed by the unit above.
 
 **Tried and left out.** `AVec::push` out of line (-216 B, one more call per
 value), one copy of `Box::new` for plan and expression nodes (-968 B for a

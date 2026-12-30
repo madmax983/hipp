@@ -88,7 +88,13 @@ pub(crate) mod lock;
 pub mod math;
 #[cfg(feature = "nested_from")]
 pub mod nested;
-#[cfg(all(feature = "std", feature = "locking"))]
+#[cfg(all(
+    feature = "std",
+    any(
+        feature = "locking",
+        all(feature = "wal", target_os = "linux", not(miri))
+    )
+))]
 mod oslock;
 pub mod pager;
 #[cfg(feature = "query")]
