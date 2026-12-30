@@ -1208,3 +1208,31 @@ of them need a real SQLite oracle (pin version, parser-stack messages,
 documented differences, the pin's freeblock layout).
 
 Size gates: tiny -160 B, full -208 B, max +16 B (a codegen shift), xl -24 B.
+
+## Every CREATE parses the whole schema again (baseline at 47126d7)
+
+Workload: `examples/bolt_schema.rs` (new), an application's first start. A
+migration creates N modules in one transaction, each two tables, two
+indexes and a view. Every tenth table then gains a column, and each module
+gets a few rows and two reads. `MemStorage`, release with debuginfo:
+
+```
+CARGO_PROFILE_RELEASE_DEBUG=true cargo build --release --example bolt_schema
+valgrind --tool=callgrind --callgrind-out-file=cg.out target/release/examples/bolt_schema 100
+valgrind --tool=dhat --dhat-out-file=dh.json target/release/examples/bolt_schema 50
+callgrind_annotate --inclusive=yes cg.out | grep -E 'rebuild_catalog|catalog_from_rows|stat_follow'
+```
+
+After each schema change `rebuild_catalog` reads all of `sqlite_schema` and
+parses the text of every object in it, so a migration of n objects parses
+n²/2 of them. `stat_follow`, which it ends in, looks up each table and index
+by name in a list of all of them: O(n²) for one change.
+
+| n   | total Ir       | `rebuild_catalog` incl.  | `catalog_from_rows` incl. | `stat_follow` incl.    |
+|-----|----------------|--------------------------|---------------------------|------------------------|
+| 25  | 665,701,767    | 607,775,680 (91.30%)     | 510,103,299 (76.63%)      | 26,156,546 (3.93%)     |
+| 50  | 2,743,521,868  | 2,576,981,915 (93.93%)   | 2,076,469,000 (75.69%)    | 214,329,137 (7.81%)    |
+| 100 | 12,590,866,411 | 12,027,502,403 (95.53%)  | 8,957,619,782 (71.14%)    | 1,891,478,982 (15.02%) |
+
+dhat, n=50: 1,265,463 blocks / 220,774,924 B, peak 3,193,980 B. Checksums:
+325 / 650 / 1300, the same as Python's sqlite3.
