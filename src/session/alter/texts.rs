@@ -16,13 +16,13 @@
 
 use super::super::attach::{ident, schema_tok};
 use super::super::temp::{
-    Kind, ast_names, is_cte, is_temp_schema_name, mem_err, run_temp, tok_index,
+    Kind, ast_names, is_cte, is_temp_schema_name, mem_err, run_on, tok_index,
 };
 use super::super::trigger::xdb::{Left, Nest, XDB_TEMP, spans, step_text, xdb_enter, xdb_leave};
 use super::super::*;
 use super::{
-    AlterOp, Change, Ed, Row, Second, apply, copy_vec, err, quoted, reads_twice, schema_rows,
-    tok_end, view_edits, write_rows,
+    AlterOp, Change, Ed, Row, Second, apply, copy_vec, err, quoted, reads_twice, tok_end,
+    view_edits, write_rows,
 };
 use crate::arena::ABytes;
 use crate::error::on_err;
@@ -513,7 +513,7 @@ impl Texts {
             }
             self.made.push(name);
             if let Some((sql, more)) = self.env.create(&n, arena, self.scratch.lim())? {
-                run_temp(&mut self.scratch, sql.as_slice()).await?;
+                run_on(&mut self.scratch, sql.as_slice()).await?;
                 for n in more.into_iter() {
                     work.push(n);
                 }

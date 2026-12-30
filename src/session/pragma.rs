@@ -18,6 +18,7 @@
 use super::*;
 use crate::arena::ABytes;
 use crate::pager::{be_u16, be_u32};
+use crate::query::log_est;
 use crate::record::{Affinity, decode_varint};
 
 #[cfg(feature = "pragma_lists")]
@@ -851,32 +852,6 @@ pub(super) fn dec_or_hex(z: &[u8]) -> Option<i64> {
         && t != b"+9223372036854775807".as_slice())
         || (v == i64::MIN && t != b"-9223372036854775808".as_slice());
     (!clamped).then_some(v)
-}
-
-/// The pin's `sqlite3LogEst` (v0.17, `PRAGMA optimize`).
-fn log_est(x: u64) -> i32 {
-    const A: [i32; 8] = [0, 2, 3, 5, 6, 7, 8, 9];
-    let mut x = x;
-    let mut y: i32 = 40;
-    if x < 8 {
-        if x < 2 {
-            return 0;
-        }
-        while x < 8 {
-            y -= 10;
-            x <<= 1;
-        }
-    } else {
-        while x > 255 {
-            y += 40;
-            x >>= 4;
-        }
-        while x > 15 {
-            y += 10;
-            x >>= 1;
-        }
-    }
-    A.get((x & 7) as usize).copied().unwrap_or(0) + y - 10
 }
 
 /// A STRICT column's standard type name for its declaration (the
@@ -3852,7 +3827,7 @@ async fn walk_pages<S: Storage>(
             return Err(Error::CorruptPage { page });
         }
         budget -= 1;
-        let d = page_copy(pager, page).await?;
+        let d = btree::page_copy(pager, page).await?;
         let h = btree::head::<S::Error>(d.as_slice(), page)?;
         if h.is_leaf() {
             let Some(p2) = p2 else { continue };
@@ -4151,11 +4126,6 @@ impl Ck {
     }
 }
 
-async fn page_copy<S: Storage>(pager: &mut Pager<S>, page: u32) -> Result<AVec<u8>, S::Error> {
-    let idx = pager.load(page).await?;
-    Ok(copy_vec(pager.frame_data(idx)))
-}
-
 /// The pin's `ptrmapPageno`: the pointer-map page holding `page`'s
 /// entry (0 below page 2; the lock-byte page is skipped).
 fn ptrmap_page(ck: &Ck, page: u32) -> u32 {
@@ -4182,7 +4152,7 @@ async fn check_ptrmap<S: Storage>(
     let off = (child as usize).checked_sub(pm as usize + 1).map(|k| 5 * k);
     let got = match off {
         Some(off) if pm != 0 && pm <= ck.npage => {
-            let d = page_copy(pager, pm).await?;
+            let d = btree::page_copy(pager, pm).await?;
             d.as_slice()
                 .get(off..off + 5)
                 .map(|e| (e[0], be_u32(e, 1)))
@@ -4236,7 +4206,7 @@ async fn check_list<S: Storage>(
             break;
         }
         n = n.wrapping_sub(1);
-        let d = page_copy(pager, page).await?;
+        let d = btree::page_copy(pager, page).await?;
         if free {
             let leaves = d
                 .as_slice()
@@ -4381,7 +4351,7 @@ fn check_tree<'a, S: Storage>(
         if ck.check_ref(page, parent) {
             return Ok((0, max_key, 0));
         }
-        let d = page_copy(pager, page).await?;
+        let d = btree::page_copy(pager, page).await?;
         let d = d.as_slice();
         let hdr = if page == 1 { 100 } else { 0 };
         let usable = ck.usable;
@@ -4642,7 +4612,7 @@ async fn bt_check<S: Storage>(
         let (trunk, n) = (pager.header().freelist_trunk, pager.header().freelist_count);
         check_list(ck, pager, true, trunk, n, Pfx::Freelist).await?;
         // The header's auto-vacuum fields (v0.16 fix: unchecked).
-        let p1 = page_copy(pager, 1).await?;
+        let p1 = btree::page_copy(pager, 1).await?;
         let field = |o: usize| {
             p1.as_slice()
                 .get(o..o + 4)

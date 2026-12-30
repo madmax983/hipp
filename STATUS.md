@@ -15,6 +15,67 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### Second size pass: how a vector is freed, and one path where there were two (2026-12-30)
+
+No behaviour changes; one Rust API note below.
+
+**How a vector is freed.** `Vec`'s drop code is inlined where a vector goes
+out of scope, which is about every function here. `arena::AVec` now has its
+own `Drop`, out of line on a microcontroller: it drops the elements and frees
+the allocation through one routine for every element type (`free_vec`, new
+`unsafe` inside `arena`). What matters is that it only reads the vector. The
+same routine written with safe code (`drop(mem::take(..))`), or one that also
+marks the vector empty, saves 2 KB instead of 49: LLVM then assumes at every
+call that the caller's memory changed.
+
+**One path where there were two.** A statement's own SELECT was planned and run
+by code of its own (`QueryPlan`) beside that of subqueries (`SubPlan`); both
+are `SubPlan` now, planned by `plan_subquery` and run by
+`exec_subplan_inner`. All schema changes end in `step_ddl` / `end_ddl` (tiny
+keeps its own CREATE TABLE step), all writes run in `step_write`,
+`SchemaRow` reads the schema for ALTER, DROP and VACUUM, and a statement
+routed to TEMP and to an attached database ends in `end_routed`.
+
+| change | max |
+|---|---|
+| `AVec`: its own `Drop`, `into_iter` without a second drop | -49,026 B |
+| one plan type, planner and executor; one path for schema changes, one for writes | -15,824 B |
+| `AVec::new` and `extend_from_slice` are one copy each | -4,704 B |
+| `arena::sort_by` swaps bytes; one record encoder and decoder, foreign key row check, page copy, `log_est`, INSERT planner of R*Tree and FTS5 | -2,872 B |
+| routed statements | -774 B |
+| `parser::find_word` (below) | +328 B |
+
+**Size.** tiny -3,288 B (73,852), full -37,512 B (469,276; 55,012 left), max
+-72,872 B (957,356; 91,220 left), xl -90,928 B (1,455,952; 116,912 left).
+
+**Speed.** Instructions on a host (callgrind, n = 500), before and after:
+`bolt_workload` -18.9%, `bolt_lookup` -1.3%, `bolt_overflow` +0.06%. The first
+build was 14.5% slower on `bolt_workload`: `rules::keyword` split its list of
+147 words for each name a statement declares, and the compiler no longer
+inlined that. It was 7% of the run before, so the lookup is a binary search
+now (`parser::find_word`). On a microcontroller each vector made, extended or
+dropped is one more call; that cost is not measured.
+
+**API.** With a `Drop` of its own an `AVec<T>` holds the borrows in `T` until it
+is dropped. `Connection::tables()`, `indexes()` and `views()` return such
+lists, so a list kept in a variable must be dropped before the connection is
+used again (two places in `tests/query.rs`).
+
+**Checked.** The whole workspace suite against the 3.54.1 shell, every feature
+set with clippy, the examples, the C probes, and miri over the arena's unit
+tests, with a new one that counts drops. In one run
+`a_live_pin_connection_is_refused` (`tests/wal_v16.rs`) failed, and it passed in
+every rerun. The cause is older: `FileStorage::posix_locked` reads
+`/proc/locks` in several pieces, and an entry can move between two reads while
+other processes lock and unlock (7% of runs beside three processes that do
+nothing else). **Open:** a file a live SQLite holds in WAL mode can be opened
+in that moment.
+
+**Tried and left out.** `AVec::push` out of line (-216 B, one more call per
+value), one copy of `Box::new` for plan and expression nodes (-968 B for a
+change to 200 lines), tiny's CREATE TABLE through the shared path (+224 B or
+more).
+
 ### Size pass: one copy of what many callers inlined (2026-12-29)
 
 `max` had 1,024 B of its budget left. No behaviour changes.
@@ -50,8 +111,6 @@ that cost is not measured.
 
 **Not taken.** Linking with `--icf=all` would fold about 6 KB of identical
 functions, but the ratchet then measures a flag users have to set too.
-`arena::sort_by` has 17 copies of its swap (1.4 KB); sharing one needs
-`unsafe`.
 
 ### Parity: foreign keys of trigger programs at prepare (2026-12-22)
 

@@ -1,7 +1,7 @@
 //! Subqueries, compounds and CTEs, unit `vm_subqueries` (ADR 0005
 //! Stage 2, `sql`). Today's executor (`eval_row_sub`, `cond_is_sub`,
 //! `where_row_sub`, `eval_group_sub`, `exec_subplan_need`,
-//! `run_query_compound`, `exec_recursive`) laid out as code:
+//! `exec_subplan_inner`, `exec_recursive`) laid out as code:
 //!
 //! - **Subquery nodes.** Where today's executor computes an
 //!   expression's subqueries (every node of a value, in `collect_subs`
@@ -714,14 +714,14 @@ pub(super) fn subplan(
     match p.rec {
         Some(rec) => recursive(b, p, rec, gx, at, need, sink),
         None => {
-            let qp = Rc::new(QueryPlan::of_sub(p));
+            let qp = Rc::new(p.clone());
             super::join::select(b, &qp, gx, at, need, sink)
         }
     }
 }
 
-/// A compound or VALUES query (`run_query_compound` /
-/// `exec_subplan_inner`'s compound finish): a UNION ALL chain without
+/// A compound or VALUES query (`exec_subplan_inner`'s compound
+/// finish): a UNION ALL chain without
 /// ORDER BY streams its cores in order under the compound's LIMIT /
 /// OFFSET; any other compound computes each core into a row list,
 /// combines them (`run_compound`, or the UNION-with-LIMIT-1
@@ -747,7 +747,7 @@ pub(super) fn compound(
     for (_, t) in qp.compound.iter() {
         cores.push(Rc::new((**t).clone()));
     }
-    let order = qp.comp_order();
+    let order = qp.comp_order.as_slice();
     let stream = order.is_empty() && qp.compound.iter().all(|(o, _)| *o == CompoundOp::UnionAll);
     if stream {
         for c in cores.iter() {
@@ -925,7 +925,7 @@ fn recursive(
     b.here(feed);
     let mut r = Some(());
     for step in steps.iter() {
-        let sq = Rc::new(QueryPlan::of_sub(step));
+        let sq = Rc::new((*step).clone());
         let send = b.label();
         r = super::join::core(
             b,

@@ -1123,104 +1123,10 @@ enum Plan {
 #[cfg(feature = "query")]
 type SourcePlan = crate::query::SubSource;
 
-/// A v0.4 query plan: everything resolved at prepare time.
+/// A query's plan: a subquery's with no enclosing scope (one struct
+/// since the second v0.17 size pass, so one planner and one executor).
 #[cfg(feature = "query")]
-#[derive(Debug, Clone)]
-pub(crate) struct QueryPlan {
-    pub(crate) sources: AVec<SourcePlan>,
-    pub(crate) items: AVec<RExpr>,
-    pub(crate) filter: Option<RExpr>,
-    pub(crate) group_by: AVec<RExpr>,
-    pub(crate) having: Option<RExpr>,
-    pub(crate) order_by: AVec<(RExpr, crate::sql::SortOrder)>,
-    pub(crate) distinct: bool,
-    /// LIMIT / OFFSET (v0.16: resolved expressions; see
-    /// `SubPlan::limit`).
-    pub(crate) limit: Option<RExpr>,
-    pub(crate) offset: Option<RExpr>,
-    pub(crate) has_agg: bool,
-    width: usize,
-    /// Compound tail (v0.9; see `SubPlan::compound`). When
-    /// non-empty, `order_by` is empty, `comp_order` carries
-    /// the compound ORDER BY, and `limit` / `offset` apply to
-    /// the combined result. Only filled under `sql`.
-    #[cfg_attr(not(feature = "sql"), allow(dead_code))]
-    pub(crate) compound: AVec<(crate::sql::CompoundOp, Box<QueryPlan>)>,
-    /// A VALUES core's resolved rows (v0.9; see
-    /// `SubPlan::values`).
-    #[cfg_attr(not(feature = "sql"), allow(dead_code))]
-    pub(crate) values: AVec<AVec<RExpr>>,
-    /// Compound ORDER BY (v0.9; see `SubPlan::comp_order`).
-    #[cfg_attr(not(feature = "sql"), allow(dead_code))]
-    comp_order: AVec<(usize, crate::sql::SortOrder)>,
-    /// See `SubPlan::comp_sub`.
-    #[cfg(feature = "sql")]
-    comp_sub: bool,
-    /// The cores one flattened reader became (`SelectStmt::nest`).
-    #[cfg(feature = "planner")]
-    #[cfg_attr(not(feature = "explain"), allow(dead_code))]
-    nest: AVec<(usize, usize)>,
-    /// The pin's select number (v0.16, `explain`; `SubPlan::sel`).
-    #[cfg(feature = "explain")]
-    sel: u32,
-    /// A core of a VALUES chain of one-row selects (v0.17, `explain`;
-    /// `SubPlan::vchain`).
-    #[cfg(feature = "explain")]
-    vchain: bool,
-}
-
-#[cfg(feature = "sql")]
-impl QueryPlan {
-    /// A subquery's plan as a query plan, for `insert_live` and the
-    /// bytecode VM's code generator (ADR 0005 Stage 2): the same
-    /// sources, expressions and compound tails. What only a subquery
-    /// has (its id, correlation, result column, recursion, shared
-    /// materialization) stays with the `SubPlan`.
-    #[cfg(feature = "vm")]
-    pub(crate) fn of_sub(p: &crate::query::SubPlan) -> QueryPlan {
-        QueryPlan::from_sub(p.clone())
-    }
-
-    /// `of_sub`, of a plan given up.
-    pub(crate) fn from_sub(p: crate::query::SubPlan) -> QueryPlan {
-        let width = p.width();
-        #[cfg_attr(not(feature = "vm"), allow(unused_mut))]
-        let mut compound = AVec::new();
-        #[cfg(feature = "vm")]
-        for (op, t) in p.compound {
-            compound.push((op, Box::new(QueryPlan::from_sub(*t))));
-        }
-        QueryPlan {
-            sources: p.sources,
-            items: p.items,
-            filter: p.filter,
-            group_by: p.group_by,
-            having: p.having,
-            order_by: p.order_by,
-            distinct: p.distinct,
-            limit: p.limit,
-            offset: p.offset,
-            has_agg: p.has_agg,
-            width,
-            compound,
-            values: p.values,
-            comp_order: p.comp_order,
-            comp_sub: p.comp_sub,
-            #[cfg(feature = "planner")]
-            nest: p.nest.clone(),
-            #[cfg(feature = "explain")]
-            sel: p.sel,
-            #[cfg(feature = "explain")]
-            vchain: p.vchain,
-        }
-    }
-
-    /// The compound ORDER BY (`SubPlan::comp_order`).
-    #[cfg(feature = "vm")]
-    pub(crate) fn comp_order(&self) -> &[(usize, crate::sql::SortOrder)] {
-        self.comp_order.as_slice()
-    }
-}
+pub(crate) type QueryPlan = crate::query::SubPlan;
 
 /// One compound member core's ORDER BY matching data (v0.16;
 /// replaces v0.9's per-item `(qualifier, name)` keys): each
@@ -1272,8 +1178,7 @@ impl CompKeys {
 }
 
 /// The common planned body of one SELECT core (v0.16; see
-/// `Connection::plan_core`): what `QueryPlan` and `SubPlan`
-/// both carry.
+/// `Connection::plan_core`): what a `SubPlan` carries of it.
 #[cfg(feature = "query")]
 struct CorePlan {
     sources: AVec<SourcePlan>,
@@ -1470,17 +1375,9 @@ enum Target {
 
 /// A planned subquery compound tail plus its resolved
 /// compound ORDER BY (v0.9).
-#[cfg(feature = "sql")]
+#[cfg(feature = "query")]
 type SubCompoundParts = (
     AVec<(crate::sql::CompoundOp, Box<crate::query::SubPlan>)>,
-    AVec<(usize, crate::sql::SortOrder)>,
-);
-
-/// A planned top-level compound tail plus its resolved
-/// compound ORDER BY (v0.9).
-#[cfg(feature = "query")]
-type QueryCompoundParts = (
-    AVec<(crate::sql::CompoundOp, Box<QueryPlan>)>,
     AVec<(usize, crate::sql::SortOrder)>,
 );
 
@@ -4457,7 +4354,7 @@ impl<S: Storage> Connection<S> {
 
     /// One FROM source description for resolving an UPDATE/DELETE
     /// statement's expressions (qualifier = alias if given, else
-    /// the table name — SQLite's rule, as in plan_query).
+    /// the table name — SQLite's rule, as in `plan_core`).
     #[cfg(feature = "write")]
     fn single_source(
         &self,
@@ -4693,9 +4590,8 @@ impl<S: Storage> Connection<S> {
     /// enclosing query, nearest first, with absolute slot/source
     /// numbering into the combined evaluation row. The
     /// subquery's own sources are numbered after all enclosing
-    /// sources. Mirrors `plan_query`, including term resolution
-    /// and the aggregate-argument subquery rule.
-    #[cfg(feature = "sql")]
+    /// sources (a statement's own SELECT has none enclosing it).
+    #[cfg(feature = "query")]
     fn plan_subquery(
         &self,
         stmt: &SelectStmt,
@@ -4709,7 +4605,7 @@ impl<S: Storage> Connection<S> {
     /// `plan_subquery`, also returning the head core's compound
     /// ORDER BY matching data (v0.16; a compound tail core is
     /// planned through this to supply its own).
-    #[cfg(feature = "sql")]
+    #[cfg(feature = "query")]
     fn plan_subquery_keyed(
         &self,
         stmt: &SelectStmt,
@@ -4932,7 +4828,10 @@ impl<S: Storage> Connection<S> {
                 );
             }
         }
+        #[cfg(feature = "sql")]
         self.stamp_subplan(&mut plan, base_width, base_src);
+        #[cfg(not(feature = "sql"))]
+        let _ = (&mut plan, base_width, base_src);
         Ok((plan, core.keys))
     }
 
@@ -5107,47 +5006,6 @@ impl<S: Storage> Connection<S> {
             keys.as_slice(),
             width,
             enclosing,
-            stmt,
-        )?;
-        Ok((tails, comp_order))
-    }
-
-    /// Plan one top-level statement's compound tail (v0.9):
-    /// the `plan_sub_compound` mirror for `QueryPlan`.
-    #[cfg(feature = "sql")]
-    fn plan_query_compound(
-        &self,
-        stmt: &SelectStmt,
-        arena: &Arena,
-        head: &CompKeys,
-        width: usize,
-        #[cfg(feature = "expr_index")] mut seen: AVec<Option<crate::record::Coll>>,
-    ) -> Result<QueryCompoundParts, S::Error> {
-        let mut tails: AVec<(crate::sql::CompoundOp, Box<QueryPlan>)> = AVec::new();
-        let mut keys: AVec<CompKeys> = AVec::new();
-        for (i, (op, core)) in stmt.compound.iter().enumerate() {
-            #[cfg(feature = "expr_index")]
-            if core.values.is_empty() {
-                self.merge_core
-                    .set(merge_member(stmt, i + 1).map(|(t, r, _)| (t, r, seen.clone())));
-            }
-            let _ = i;
-            let (p, k) = self.plan_query_keyed(core, arena)?;
-            #[cfg(feature = "expr_index")]
-            seen_colls(&mut seen, p.items.as_slice(), p.values.as_slice());
-            if p.width != width {
-                return Err(compound_width(arena, *op, !core.values.is_empty()));
-            }
-            tails.push((*op, Box::new(p)));
-            keys.push(k);
-        }
-        let comp_order = resolve_compound_order::<S::Error>(
-            stmt.order_by.as_slice(),
-            arena,
-            head,
-            keys.as_slice(),
-            width,
-            &[],
             stmt,
         )?;
         Ok((tails, comp_order))
@@ -6190,9 +6048,11 @@ impl<S: Storage> Connection<S> {
         }
         #[cfg(feature = "query")]
         {
-            Ok(Plan::Query(alloc::rc::Rc::new(
-                self.plan_query(stmt, arena)?,
-            )))
+            Ok(Plan::Query(alloc::rc::Rc::new(self.plan_subquery(
+                stmt,
+                arena,
+                &[],
+            )?)))
         }
         #[cfg(not(feature = "query"))]
         {
@@ -6336,164 +6196,9 @@ impl<S: Storage> Connection<S> {
     fn view_select_width(&self, stmt: &SelectStmt, arena: &Arena) -> Result<usize, S::Error> {
         match self.plan_select(stmt, arena)? {
             Plan::Scan { out, .. } => Ok(out.len()),
-            Plan::Query(q) => Ok(q.width),
+            Plan::Query(q) => Ok(q.width()),
             _ => Err(Error::Unsupported),
         }
-    }
-
-    /// The v0.4 general query planner: resolve every expression
-    /// against the FROM sources once, at prepare time.
-    #[cfg(feature = "query")]
-    fn plan_query(&self, stmt: &SelectStmt, arena: &Arena) -> Result<QueryPlan, S::Error> {
-        self.plan_query_keyed(stmt, arena).map(|(p, _)| p)
-    }
-
-    /// `plan_query`, also returning the head core's compound
-    /// ORDER BY matching data (v0.16; see `plan_subquery_keyed`).
-    #[cfg(feature = "query")]
-    fn plan_query_keyed(
-        &self,
-        stmt: &SelectStmt,
-        arena: &Arena,
-    ) -> Result<(QueryPlan, CompKeys), S::Error> {
-        // (A statement whose rewriting does not plan is planned as
-        // written: `session::unfold`.)
-        #[cfg(feature = "planner")]
-        if let Some(s) = self.unfold(stmt, arena, &[]) {
-            return match self.plan_query_keyed(&s, arena) {
-                Err(_) => self.plan_query_keyed(&unfold::unmarked(stmt), arena),
-                r => r,
-            };
-        }
-        #[cfg(feature = "planner")]
-        let numbered = self.numbered(stmt, arena);
-        #[cfg(feature = "planner")]
-        let stmt = numbered.as_deref().unwrap_or(stmt);
-        // A VALUES core (v0.9): no sources; rows resolve
-        // against the empty scope.
-        #[cfg(feature = "sql")]
-        if !stmt.values.is_empty() {
-            let (values, keys) = self.plan_values(stmt, arena, 0, &[])?;
-            let width = keys.names.len();
-            let (compound, comp_order) = if stmt.compound.is_empty() {
-                (AVec::new(), AVec::new())
-            } else {
-                self.plan_query_compound(
-                    stmt,
-                    arena,
-                    &keys,
-                    width,
-                    #[cfg(feature = "expr_index")]
-                    core_colls(&[], values.as_slice()),
-                )?
-            };
-            let qp = QueryPlan {
-                sources: AVec::new(),
-                items: AVec::new(),
-                filter: None,
-                group_by: AVec::new(),
-                having: None,
-                order_by: AVec::new(),
-                distinct: false,
-                limit: self.plan_limit(stmt.limit.as_deref(), arena)?,
-                offset: self.plan_limit(stmt.offset.as_deref(), arena)?,
-                has_agg: false,
-                width,
-                compound,
-                values,
-                comp_order,
-                #[cfg(feature = "sql")]
-                comp_sub: comp_sub(stmt),
-                #[cfg(feature = "planner")]
-                nest: stmt.nest.clone(),
-                #[cfg(feature = "explain")]
-                sel: stmt.sel,
-                #[cfg(feature = "explain")]
-                vchain: stmt.vchain,
-            };
-            return Ok((qp, keys));
-        }
-        #[cfg(feature = "expr_index")]
-        if !stmt.compound.is_empty() {
-            self.merge_core.set(merge_member(stmt, 0));
-        }
-        let core = self.plan_core(stmt, arena, &[])?;
-        let width = core.items.len();
-        #[cfg(feature = "sql")]
-        let (compound, comp_order) = if stmt.compound.is_empty() {
-            (AVec::new(), AVec::new())
-        } else {
-            self.plan_query_compound(
-                stmt,
-                arena,
-                &core.keys,
-                width,
-                #[cfg(feature = "expr_index")]
-                core_colls(core.items.as_slice(), &[]),
-            )?
-        };
-        #[cfg(not(feature = "sql"))]
-        let (compound, comp_order): QueryCompoundParts = (AVec::new(), AVec::new());
-        #[cfg_attr(not(feature = "window"), allow(unused_mut))]
-        let mut plan = QueryPlan {
-            sources: core.sources,
-            items: core.items,
-            filter: core.filter,
-            group_by: core.group_by,
-            having: core.having,
-            order_by: core.order_by,
-            distinct: stmt.distinct,
-            limit: core.limit,
-            offset: core.offset,
-            has_agg: core.has_agg,
-            width,
-            compound,
-            values: AVec::new(),
-            comp_order,
-            #[cfg(feature = "sql")]
-            comp_sub: comp_sub(stmt),
-            #[cfg(feature = "planner")]
-            nest: stmt.nest.clone(),
-            #[cfg(feature = "explain")]
-            sel: stmt.sel,
-            #[cfg(feature = "explain")]
-            vchain: false,
-        };
-        // A compound's cores sort by its ORDER BY (and, under
-        // UNION / INTERSECT / EXCEPT, every column) on the pin,
-        // which copies their window columns (v0.16 review fix,
-        // `window`; see `window::compound_sorts`).
-        #[cfg(feature = "window")]
-        if !plan.compound.is_empty() {
-            let mut ops = AVec::new();
-            for (op, _) in plan.compound.iter() {
-                ops.push(*op);
-            }
-            let mut cols = AVec::new();
-            for (j, _) in plan.comp_order.iter() {
-                cols.push(*j);
-            }
-            let sorts =
-                crate::window::compound_sorts(ops.as_slice(), cols.as_slice(), plan.items.len());
-            let mut it = sorts.iter();
-            if let Some(c) = it.next() {
-                crate::window::compound_copies(
-                    plan.items.as_mut_slice(),
-                    &mut plan.order_by,
-                    c.as_slice(),
-                    plan.distinct,
-                );
-            }
-            for ((_, t), c) in plan.compound.as_mut_slice().iter_mut().zip(it) {
-                crate::window::compound_copies(
-                    t.items.as_mut_slice(),
-                    &mut t.order_by,
-                    c.as_slice(),
-                    t.distinct,
-                );
-            }
-        }
-        Ok((plan, core.keys))
     }
 
     /// Plan the next subqueries as run by `q`'s loops, keeping what
@@ -6507,7 +6212,7 @@ impl<S: Storage> Connection<S> {
     }
 
     /// The shared core planner (v0.16: the common body of
-    /// `plan_query` and `plan_subquery`, formerly duplicated):
+    /// every SELECT):
     /// FROM sources and their join constraints, result items,
     /// WHERE, GROUP BY, HAVING, ORDER BY and LIMIT / OFFSET of
     /// one SELECT core. The core's sources are numbered after
@@ -10776,39 +10481,23 @@ impl<'c, S: Storage> Statement<'c, S> {
             #[cfg(feature = "sql")]
             Plan::Maint(_) => cold_step!(self.step_maint()),
             #[cfg(feature = "sql")]
-            Plan::Alter16 { .. } => cold_step!(self.step_alter16()),
-            #[cfg(feature = "sql")]
             Plan::Temp { .. } => cold_step!(self.step_temp()),
             #[cfg(feature = "attach")]
             Plan::Att(_) => cold_step!(self.step_att()),
             #[cfg(feature = "attach")]
             Plan::Attach(_) => cold_step!(self.step_attach()),
-            Plan::CreateTable => self.step_create().await,
-            #[cfg(feature = "vtab")]
-            Plan::Vtab(_) => cold_step!(self.step_vtab()),
-            #[cfg(feature = "sql")]
-            Plan::CreateTableAs { .. } => cold_step!(self.step_create_as()),
+            #[cfg(any(feature = "rtree", feature = "fts5"))]
+            Plan::Vtab(p) if p.writes() => cold_step!(self.step_write()),
             #[cfg(feature = "query")]
             Plan::Query(_) => self.step_query().await,
-            #[cfg(feature = "query")]
-            Plan::AlterAdd { .. } => cold_step!(self.step_alter()),
-            #[cfg(feature = "query")]
-            Plan::CreateView => cold_step!(self.step_create_view()),
-            #[cfg(feature = "query")]
-            Plan::DropView { .. } => cold_step!(self.step_drop_view()),
             #[cfg(feature = "sql")]
             Plan::Pragma(_) => cold_step!(self.step_pragma()),
-            #[cfg(feature = "indexes")]
-            Plan::CreateIndex { .. } => cold_step!(self.step_create_index()),
-            #[cfg(feature = "indexes")]
-            Plan::DropIndex { .. } => cold_step!(self.step_drop_index()),
+            #[cfg(not(feature = "write"))]
             Plan::Insert { .. } => self.step_insert().await,
             #[cfg(feature = "write")]
-            Plan::Update { .. } => self.step_update().await,
-            #[cfg(feature = "write")]
-            Plan::Delete { .. } => self.step_delete().await,
-            #[cfg(feature = "write")]
-            Plan::DropTable { .. } => cold_step!(self.step_drop_table()),
+            Plan::Insert { .. } | Plan::Update { .. } | Plan::Delete { .. } => {
+                self.step_write().await
+            }
             Plan::Scan { .. } => self.step_scan().await,
             Plan::Begin => self.step_begin().await,
             #[cfg(feature = "sql")]
@@ -10820,12 +10509,12 @@ impl<'c, S: Storage> Statement<'c, S> {
             }
             Plan::Commit => self.step_commit().await,
             #[cfg(feature = "triggers")]
-            Plan::CreateTrigger { .. } => cold_step!(self.step_create_trigger()),
-            #[cfg(feature = "triggers")]
-            Plan::DropTrigger { .. } => cold_step!(self.step_drop_trigger()),
-            #[cfg(feature = "triggers")]
-            Plan::Instead(_) => cold_step!(self.step_instead()),
+            Plan::Instead(_) => cold_step!(self.step_write()),
             Plan::Rollback => self.step_rollback().await,
+            Plan::CreateTable => self.step_create().await,
+            // The other CREATE and DROP, ALTER TABLE ... ADD.
+            #[cfg(any(feature = "write", feature = "query", feature = "indexes"))]
+            _ => cold_step!(self.step_ddl()),
         };
         #[cfg(feature = "sql")]
         let r = kept!(r);
@@ -11311,6 +11000,89 @@ impl<'c, S: Storage> Statement<'c, S> {
         Ok(Step::Done)
     }
 
+    /// One step of a schema change: run it, then commit or undo it.
+    #[cfg(any(feature = "write", feature = "query", feature = "indexes"))]
+    async fn step_ddl(&mut self) -> Result<Step, S::Error> {
+        if self.phase == Phase::Done {
+            return Ok(Step::Done);
+        }
+        let r = match &self.plan {
+            #[cfg(feature = "sql")]
+            Plan::CreateTableAs { .. } => match self.create_as_checks()? {
+                Some(name) => self.exec_create_as(name.as_slice()).await,
+                None => Ok(false),
+            },
+            #[cfg(feature = "query")]
+            Plan::AlterAdd { .. } => self.exec_alter().await,
+            #[cfg(feature = "sql")]
+            Plan::Alter16 { .. } => self.exec_alter16().await,
+            #[cfg(feature = "vtab")]
+            Plan::Vtab(_) => self.exec_vtab().await,
+            #[cfg(feature = "query")]
+            Plan::CreateView => self.exec_create_view().await,
+            #[cfg(feature = "query")]
+            Plan::DropView { .. } => self.exec_drop_view().await,
+            #[cfg(feature = "indexes")]
+            Plan::CreateIndex { .. } => self.exec_create_index().await,
+            #[cfg(feature = "indexes")]
+            Plan::DropIndex { .. } => self.exec_drop_index().await,
+            #[cfg(feature = "write")]
+            Plan::DropTable { .. } => self.exec_drop_table().await,
+            #[cfg(feature = "triggers")]
+            Plan::CreateTrigger { .. } => self.exec_create_trigger().await,
+            #[cfg(feature = "triggers")]
+            Plan::DropTrigger { .. } => self.exec_drop_trigger().await,
+            _ => Err(Error::Unsupported),
+        };
+        self.end_ddl(r).await
+    }
+
+    /// Whether the statement is an ALTER TABLE that edits schema texts.
+    #[cfg(feature = "sql")]
+    fn renames(&self) -> bool {
+        match &self.plan {
+            Plan::Alter16 { .. } => true,
+            #[cfg(any(feature = "rtree", feature = "fts5"))]
+            Plan::Vtab(p) => matches!(**p, vtab::VtPlan::Rename { .. }),
+            _ => false,
+        }
+    }
+
+    /// The end of a schema change `r`: when it changed something it
+    /// still has to commit (`true`), the new schema cookie and an
+    /// autocommit's commit; a failure is undone (§7.5.4: a failed write
+    /// leaves no trace; see `abort_write`).
+    #[cfg(any(feature = "write", feature = "query", feature = "indexes"))]
+    async fn end_ddl(&mut self, r: Result<bool, S::Error>) -> Result<Step, S::Error> {
+        let r = match r {
+            Ok(true) => {
+                self.conn.pager.bump_schema_cookie();
+                if self.conn.explicit_txn {
+                    Ok(())
+                } else {
+                    auto_commit!(self.conn)
+                }
+            }
+            r => r.map(|_| ()),
+        };
+        if let Err(e) = r {
+            #[cfg(feature = "foreign_keys")]
+            if core::mem::take(&mut self.conn.fk.drop_counted) {
+                self.conn.env.finish(false);
+            }
+            abort_write!(self, &e);
+            // (A rename may have rebuilt the catalog, or half of it, from
+            // the edited schema: read it back from the restored file.)
+            #[cfg(feature = "sql")]
+            if self.renames() {
+                let _ = self.conn.rebuild_catalog().await;
+            }
+            return Err(e);
+        }
+        self.phase = Phase::Done;
+        Ok(Step::Done)
+    }
+
     async fn step_create(&mut self) -> Result<Step, S::Error> {
         if self.phase == Phase::Done {
             return Ok(Step::Done);
@@ -11417,10 +11189,7 @@ impl<'c, S: Storage> Statement<'c, S> {
     /// ... with each new column's affinity applied — one atomic
     /// statement.
     #[cfg(feature = "sql")]
-    async fn step_create_as(&mut self) -> Result<Step, S::Error> {
-        if self.phase == Phase::Done {
-            return Ok(Step::Done);
-        }
+    fn create_as_checks(&self) -> Result<Option<AVec<u8>>, S::Error> {
         let Ast::CreateTable {
             name,
             if_not_exists,
@@ -11444,19 +11213,17 @@ impl<'c, S: Storage> Statement<'c, S> {
         }
         if taken.is_some() {
             if *if_not_exists {
-                self.phase = Phase::Done;
-                return Ok(Step::Done);
+                return Ok(None);
             }
             return Err(
                 says!(@at handle_bytes(&self.arena, *name); self.arena, DuplicateTable, "table {} already exists", Nm(as_written(&self.arena, self.sql_text, *name))),
             );
         }
-        let r = self.exec_create_as(name_b.as_slice()).await;
-        self.end_step(r).await
+        Ok(Some(name_b))
     }
 
     #[cfg(feature = "sql")]
-    async fn exec_create_as(&mut self, name: &[u8]) -> Result<(), S::Error> {
+    async fn exec_create_as(&mut self, name: &[u8]) -> Result<bool, S::Error> {
         if matches!(&self.plan, Plan::CreateTableAs { select: None, .. }) {
             // The name was taken at plan time and is free now
             // (another connection's schema change): plan again,
@@ -11495,11 +11262,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         }
         self.fill_schema_row(row, b"table", name, name, root, Some(sql.as_slice()))
             .await?;
-        self.conn.pager.bump_schema_cookie();
-        if !self.conn.explicit_txn {
-            auto_commit!(self.conn)?;
-        }
-        Ok(())
+        Ok(true)
     }
 
     /// Append one row to `sqlite_schema` (root page 1) with the
@@ -11680,17 +11443,6 @@ impl<'c, S: Storage> Statement<'c, S> {
         Ok(())
     }
 
-    /// The end of a step that ran a schema change: done, or undone.
-    #[cfg(any(feature = "query", feature = "indexes"))]
-    async fn end_step(&mut self, r: Result<(), S::Error>) -> Result<Step, S::Error> {
-        if let Err(e) = r {
-            abort_write!(self, &e);
-            return Err(e);
-        }
-        self.phase = Phase::Done;
-        Ok(Step::Done)
-    }
-
     /// `CREATE [UNIQUE] INDEX` (v0.3): allocate the root, write
     /// the schema row, then populate the index from the table's
     /// existing rows. A UNIQUE violation during population fails
@@ -11698,16 +11450,7 @@ impl<'c, S: Storage> Statement<'c, S> {
     /// rolls the transaction back — the half-built index and its
     /// schema row vanish with it).
     #[cfg(feature = "indexes")]
-    async fn step_create_index(&mut self) -> Result<Step, S::Error> {
-        if self.phase == Phase::Done {
-            return Ok(Step::Done);
-        }
-        let r = self.exec_create_index().await;
-        self.end_step(r).await
-    }
-
-    #[cfg(feature = "indexes")]
-    async fn exec_create_index(&mut self) -> Result<(), S::Error> {
+    async fn exec_create_index(&mut self) -> Result<bool, S::Error> {
         let Ast::CreateIndex {
             name,
             table,
@@ -11737,7 +11480,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         }
         if taken == Some(true) {
             if *if_not_exists {
-                return Ok(());
+                return Ok(false);
             }
             return Err(crate::error::named_err!(
                 &self.arena,
@@ -11833,11 +11576,7 @@ impl<'c, S: Storage> Statement<'c, S> {
                 kind: SchemaKind::UniqueViolation,
             });
         }
-        self.conn.pager.bump_schema_cookie();
-        if !self.conn.explicit_txn {
-            auto_commit!(self.conn)?;
-        }
-        Ok(())
+        Ok(true)
     }
 
     /// Fill the empty index rooted at `root` from the table rooted at
@@ -11906,56 +11645,30 @@ impl<'c, S: Storage> Statement<'c, S> {
     /// (pages + overflow chains) to the freelist, then remove its
     /// schema row.
     #[cfg(feature = "indexes")]
-    async fn step_drop_index(&mut self) -> Result<Step, S::Error> {
-        if self.phase == Phase::Done {
-            return Ok(Step::Done);
-        }
-        let r = self.exec_drop_index().await;
-        self.end_step(r).await
-    }
-
-    #[cfg(feature = "indexes")]
-    async fn exec_drop_index(&mut self) -> Result<(), S::Error> {
+    async fn exec_drop_index(&mut self) -> Result<bool, S::Error> {
         let Plan::DropIndex { root } = &self.plan else {
             unreachable!()
         };
         let Some(root) = *root else {
-            return Ok(()); // IF EXISTS no-op
+            return Ok(false); // IF EXISTS no-op
         };
         let Ast::DropIndex { name, .. } = &self.ast else {
             unreachable!()
         };
         let name_b = copy_vec(handle_bytes(&self.arena, *name));
         // Locate the schema row (its rowid keys the removal).
-        let mut cursor = ScanCursor::new(1);
-        let mut buf = AVec::new();
-        let mut schema_rowid = None;
-        while let Some(rowid) = cursor.next_row_into(&mut self.conn.pager, &mut buf).await? {
-            let values = crate::record::decode_record::<S::Error>(buf.as_slice(), 5)?;
-            if values.len() >= 2
-                && matches!(&values.as_slice()[0], Value::Text(t) if eq_ci(t, b"index"))
-                && let Value::Text(n) = &values.as_slice()[1]
-                && eq_ci(n, name_b.as_slice())
-            {
-                schema_rowid = Some((rowid, copy_vec(n)));
-                break;
-            }
-        }
-        let Some((schema_rowid, stored)) = schema_rowid else {
+        let rows = schema_rows(self.conn).await?;
+        let Some(row) = rows.iter().find(|r| r.is(b"index", name_b.as_slice())) else {
             return Err(Error::Schema {
                 kind: SchemaKind::UnknownIndex,
             });
         };
         // The pin's order: the schema row, the statistics, the tree (in
         // an auto-vacuum file the largest root then moves into its slot).
-        btree::btree_delete(&mut self.conn.pager, 1, schema_rowid).await?;
-        self.clear_stat_rows(1, stored.as_slice()).await?;
+        btree::btree_delete(&mut self.conn.pager, 1, row.rowid).await?;
+        self.clear_stat_rows(1, row.name.as_slice()).await?;
         self.drop_root(root).await?;
-        self.conn.pager.bump_schema_cookie();
-        if !self.conn.explicit_txn {
-            auto_commit!(self.conn)?;
-        }
-        Ok(())
+        Ok(true)
     }
 
     /// Whether this statement carries a v0.7 `RETURNING` clause
@@ -11968,6 +11681,8 @@ impl<'c, S: Storage> Statement<'c, S> {
             Plan::Delete { returning, .. } => !returning.is_empty(),
             #[cfg(feature = "triggers")]
             Plan::Instead(ip) => ip.has_returning(),
+            #[cfg(any(feature = "rtree", feature = "fts5"))]
+            Plan::Vtab(p) => p.returns() > 0,
             _ => false,
         }
     }
@@ -12176,46 +11891,73 @@ impl<'c, S: Storage> Statement<'c, S> {
         Err(Error::VmFallback)
     }
 
-    async fn step_insert(&mut self) -> Result<Step, S::Error> {
+    /// One step of an INSERT / UPDATE / DELETE, also through INSTEAD OF
+    /// triggers or a virtual table: the write, then its RETURNING rows
+    /// one per step. A failure undoes it but for OR FAIL
+    /// (`write_failed`).
+    #[cfg(feature = "write")]
+    async fn step_write(&mut self) -> Result<Step, S::Error> {
         // The Stage 3 probe (ADR 0005, unit `s3_probe`; build-only,
-        // never run: `cargo xtask flip-probe --s3`): with writes compiled to
-        // VM programs, today's INSERT executor (VALUES, SELECT, upsert,
-        // RETURNING, OR-conflict handling, its trigger and FK firing) is cut off here,
-        // so LTO drops what only it reaches (DDL keeps what it calls);
-        // the B-tree write primitives a VM write opcode calls stay
-        // (`s3_write_primitives`).
+        // never run: `cargo xtask flip-probe --s3`): with writes compiled
+        // to VM programs, today's write executors (VALUES, SELECT,
+        // upsert, FROM, RETURNING, OR-conflict handling, their trigger
+        // and FK firing) are cut off here, so LTO drops what only they
+        // reach (DDL keeps what it calls); the B-tree write primitives a
+        // VM write opcode calls stay (`s3_write_primitives`).
         #[cfg(all(feature = "vm", any(hipp_s3_probe, hipp_s3_probe = "writes")))]
         return self.s3_write_primitives().await;
         if self.phase == Phase::Done {
             return Ok(Step::Done);
         }
         #[cfg(feature = "sql")]
-        if self.has_returning() && !self.ret_loaded {
-            match self.exec_insert().await {
-                Ok(()) => {
-                    self.ret_loaded = true;
-                    self.ret_pos = 0;
+        let loaded = self.ret_loaded;
+        #[cfg(not(feature = "sql"))]
+        let loaded = false;
+        if !loaded {
+            let r = match &self.plan {
+                Plan::Update { .. } => self.exec_update().await,
+                Plan::Delete { .. } => self.exec_delete().await,
+                #[cfg(feature = "triggers")]
+                Plan::Instead(_) => self.exec_instead().await,
+                #[cfg(feature = "rtree")]
+                Plan::Vtab(p) if matches!(**p, vtab::VtPlan::Write(_)) => {
+                    self.exec_rtree_write().await
                 }
-                Err(e) => return Err(self.write_failed(e).await),
+                #[cfg(feature = "fts5")]
+                Plan::Vtab(_) => self.exec_fts5_write().await,
+                _ => self.exec_insert().await,
+            };
+            if let Err(e) = r {
+                return Err(self.write_failed(e).await);
             }
         }
         #[cfg(feature = "sql")]
         if self.has_returning() {
+            if !loaded {
+                self.ret_loaded = true;
+                self.ret_pos = 0;
+            }
             return self.serve_returning_fk().await;
         }
-        let r = self.exec_insert().await;
-        match r {
+        self.phase = Phase::Done;
+        Ok(Step::Done)
+    }
+
+    /// `step_write` of the builds with INSERT alone: no OR FAIL without
+    /// v0.5 / v0.7, the abort rule alone (inline, as the tiny profile
+    /// has always built it).
+    #[cfg(not(feature = "write"))]
+    async fn step_insert(&mut self) -> Result<Step, S::Error> {
+        #[cfg(all(feature = "vm", any(hipp_s3_probe, hipp_s3_probe = "writes")))]
+        return self.s3_write_primitives().await;
+        if self.phase == Phase::Done {
+            return Ok(Step::Done);
+        }
+        match self.exec_insert().await {
             Ok(()) => {
                 self.phase = Phase::Done;
                 Ok(Step::Done)
             }
-            // Same abort rule as CREATE (see step_create), but for
-            // OR FAIL (`write_failed`).
-            #[cfg(feature = "write")]
-            Err(e) => Err(self.write_failed(e).await),
-            // No OR FAIL without v0.5 / v0.7: the abort rule alone
-            // (inline, as the tiny profile has always built it).
-            #[cfg(not(feature = "write"))]
             Err(e) => {
                 abort_write!(self, &e);
                 Err(e)
@@ -14045,118 +13787,6 @@ impl<'c, S: Storage> Statement<'c, S> {
         Ok((joined, keep))
     }
 
-    #[cfg(feature = "write")]
-    async fn step_update(&mut self) -> Result<Step, S::Error> {
-        // The Stage 3 probe (ADR 0005, unit `s3_probe`; build-only,
-        // never run: `cargo xtask flip-probe --s3`): with writes compiled to
-        // VM programs, today's UPDATE executor (incl. FROM, RETURNING,
-        // OR-conflict handling, its trigger and FK firing) is cut off here,
-        // so LTO drops what only it reaches (DDL keeps what it calls).
-        #[cfg(all(feature = "vm", any(hipp_s3_probe, hipp_s3_probe = "writes")))]
-        return Err(Error::VmFallback);
-        if self.phase == Phase::Done {
-            return Ok(Step::Done);
-        }
-        #[cfg(feature = "sql")]
-        if self.has_returning() {
-            if !self.ret_loaded {
-                match self.exec_update().await {
-                    Ok(()) => {
-                        self.ret_loaded = true;
-                        self.ret_pos = 0;
-                    }
-                    Err(e) => return Err(self.write_failed(e).await),
-                }
-            }
-            return self.serve_returning_fk().await;
-        }
-        let r = self.exec_update().await;
-        match r {
-            Ok(()) => {
-                self.phase = Phase::Done;
-                Ok(Step::Done)
-            }
-            // Same abort rule as INSERT (see `write_failed`).
-            Err(e) => Err(self.write_failed(e).await),
-        }
-    }
-
-    #[cfg(feature = "write")]
-    async fn step_delete(&mut self) -> Result<Step, S::Error> {
-        // The Stage 3 probe (ADR 0005, unit `s3_probe`; build-only,
-        // never run: `cargo xtask flip-probe --s3`): with writes compiled to
-        // VM programs, today's DELETE executor (RETURNING, its trigger
-        // and FK firing) is cut off here,
-        // so LTO drops what only it reaches (DDL keeps what it calls).
-        #[cfg(all(feature = "vm", any(hipp_s3_probe, hipp_s3_probe = "writes")))]
-        return Err(Error::VmFallback);
-        if self.phase == Phase::Done {
-            return Ok(Step::Done);
-        }
-        #[cfg(feature = "sql")]
-        if self.has_returning() {
-            if !self.ret_loaded {
-                match self.exec_delete().await {
-                    Ok(()) => {
-                        self.ret_loaded = true;
-                        self.ret_pos = 0;
-                    }
-                    #[allow(unused_mut)]
-                    Err(mut e) => {
-                        #[cfg(feature = "triggers")]
-                        if self.trigger_failed(&mut e).await {
-                            return Err(e);
-                        }
-                        self.conn.env.finish(false);
-                        abort_write!(self, &e);
-                        return Err(e);
-                    }
-                }
-            }
-            return self.serve_returning_fk().await;
-        }
-        let r = self.exec_delete().await;
-        match r {
-            Ok(()) => {
-                self.phase = Phase::Done;
-                Ok(Step::Done)
-            }
-            #[allow(unused_mut)]
-            Err(mut e) => {
-                #[cfg(feature = "triggers")]
-                if self.trigger_failed(&mut e).await {
-                    return Err(e);
-                }
-                #[cfg(feature = "sql")]
-                self.conn.env.finish(false);
-                abort_write!(self, &e);
-                Err(e)
-            }
-        }
-    }
-
-    #[cfg(feature = "write")]
-    async fn step_drop_table(&mut self) -> Result<Step, S::Error> {
-        if self.phase == Phase::Done {
-            return Ok(Step::Done);
-        }
-        let r = self.exec_drop_table().await;
-        match r {
-            Ok(()) => {
-                self.phase = Phase::Done;
-                Ok(Step::Done)
-            }
-            Err(e) => {
-                #[cfg(feature = "foreign_keys")]
-                if core::mem::take(&mut self.conn.fk.drop_counted) {
-                    self.conn.env.finish(false);
-                }
-                abort_write!(self, &e);
-                Err(e)
-            }
-        }
-    }
-
     /// Materialise the rows an UPDATE/DELETE touches (v0.5):
     /// full scan, decode each record (short records materialise
     /// defaults), keep the rows the filter accepts. Collecting
@@ -15413,7 +15043,7 @@ impl<'c, S: Storage> Statement<'c, S> {
     /// Collection happens before any freeing, so the traversals
     /// see intact trees.
     #[cfg(feature = "write")]
-    async fn exec_drop_table(&mut self) -> Result<(), S::Error> {
+    async fn exec_drop_table(&mut self) -> Result<bool, S::Error> {
         let (root, index_roots, seq) = match &self.plan {
             Plan::DropTable {
                 root,
@@ -15423,7 +15053,7 @@ impl<'c, S: Storage> Statement<'c, S> {
             _ => unreachable!(),
         };
         let Some(root) = root else {
-            return Ok(()); // IF EXISTS no-op
+            return Ok(false); // IF EXISTS no-op
         };
         let Ast::DropTable { name, .. } = &self.ast else {
             unreachable!()
@@ -15440,34 +15070,28 @@ impl<'c, S: Storage> Statement<'c, S> {
         let mut schema_rowids = AVec::new();
         let mut trigger_rowids = AVec::new();
         let mut stored: Option<AVec<u8>> = None;
-        {
-            let mut cursor = ScanCursor::new(1);
-            let mut buf = AVec::new();
-            while let Some(rowid) = cursor.next_row_into(&mut self.conn.pager, &mut buf).await? {
-                let values = crate::record::decode_record::<S::Error>(buf.as_slice(), 5)?;
-                if values.len() >= 3 {
-                    let is_table_row = matches!(&values.as_slice()[0], Value::Text(t) if eq_ci(t, b"table"))
-                        && matches!(&values.as_slice()[1], Value::Text(n) if eq_ci(n, name_b.as_slice()));
-                    if is_table_row && let Value::Text(n) = &values.as_slice()[1] {
-                        stored = Some(copy_vec(n));
-                    }
-                    // Its indexes and (v0.16, every profile) its
-                    // triggers go with it, as on the pin.
-                    let is_index_row = matches!(&values.as_slice()[0], Value::Text(t) if eq_ci(t, b"index") || eq_ci(t, b"trigger"))
-                        && matches!(&values.as_slice()[2], Value::Text(n) if eq_ci(n, name_b.as_slice()));
-                    // (Not a TEMP trigger on a main table of the name,
-                    // v0.17, #57.)
-                    #[cfg(feature = "temp_triggers")]
-                    let is_index_row = is_index_row
-                        && !matches!(&values.as_slice()[1], Value::Text(n) if self.conn.is_foreign_trigger(n));
-                    if is_table_row || is_index_row {
-                        if matches!(&values.as_slice()[0], Value::Text(t) if eq_ci(t, b"trigger")) {
-                            trigger_rowids.push(rowid);
-                        } else {
-                            schema_rowids.push(rowid);
-                        }
-                    }
+        for r in schema_rows(self.conn).await? {
+            let trigger = eq_ci(r.ty.as_slice(), b"trigger");
+            if r.is(b"table", name_b.as_slice()) {
+                stored = Some(r.name);
+            } else if !(trigger || eq_ci(r.ty.as_slice(), b"index"))
+                || !eq_ci(r.tbl.as_slice(), name_b.as_slice())
+            {
+                // Its indexes and (v0.16, every profile) its triggers
+                // go with it, as on the pin.
+                continue;
+            } else {
+                // (Not a TEMP trigger on a main table of the name,
+                // v0.17, #57.)
+                #[cfg(feature = "temp_triggers")]
+                if self.conn.is_foreign_trigger(r.name.as_slice()) {
+                    continue;
                 }
+            }
+            if trigger {
+                trigger_rowids.push(r.rowid);
+            } else {
+                schema_rowids.push(r.rowid);
             }
         }
         // The pin's order: the statistics (the table may be one of
@@ -15498,7 +15122,8 @@ impl<'c, S: Storage> Statement<'c, S> {
         for r in roots.iter() {
             self.drop_root(*r).await?;
         }
-        self.drop_table_end().await
+        self.drop_table_end().await?;
+        Ok(false)
     }
 
     /// Free the tree rooted at `root`. In an auto-vacuum file (v0.16,
@@ -15812,16 +15437,22 @@ impl<'c, S: Storage> Statement<'c, S> {
             self.phase = Phase::Fresh;
             return Err(e);
         }
+        Ok(self.loaded_row())
+    }
+
+    /// Return the next row of `query_rows`, or the end of the statement.
+    #[cfg(feature = "query")]
+    fn loaded_row(&mut self) -> Step {
         if self.query_pos >= self.query_rows.len() {
             self.phase = Phase::Done;
             self.current_rowid = None;
-            return Ok(Step::Done);
+            return Step::Done;
         }
         self.current = self.query_rows.as_slice()[self.query_pos].clone();
         self.current_rowid = self.query_rowids.as_slice()[self.query_pos];
         self.query_pos += 1;
         self.phase = Phase::Running;
-        Ok(Step::Row)
+        Step::Row
     }
 
     /// Materialise a v0.4 query end to end (SPEC §5.7's
@@ -15836,16 +15467,23 @@ impl<'c, S: Storage> Statement<'c, S> {
         };
         // The plan is shared, not deep-copied, per execution.
         let qp = alloc::rc::Rc::clone(qp);
-        #[cfg(feature = "sql")]
-        if !qp.compound.is_empty() || !qp.values.is_empty() {
-            return self.run_query_compound(&qp).await;
-        }
-        // v0.17 (`sql`): one executor, the async one (the streamed
-        // plans and their blocking modes use it too); the synchronous
-        // v0.4 executor below serves the builds without `sql`.
+        // v0.17 (`sql`): one executor, the async one of the subqueries
+        // (the streamed plans' blocking modes project through it too);
+        // the synchronous v0.4 executor below serves the builds without
+        // `sql`.
         #[cfg(feature = "sql")]
         {
-            self.run_query_sub(&qp).await
+            let mut ids = AVec::new();
+            let rows = self
+                .exec_subplan_inner(&qp, &RowData::empty(), None, Some(&mut ids))
+                .await?;
+            // (A compound's rows have no rowid.)
+            while ids.len() < rows.len() {
+                ids.push(None);
+            }
+            self.query_rows = rows;
+            self.query_rowids = ids;
+            Ok(())
         }
         #[cfg(not(feature = "sql"))]
         {
@@ -16115,110 +15753,11 @@ impl<'c, S: Storage> Statement<'c, S> {
         Ok(src_rows)
     }
 
-    /// LIMIT 0 (`window`'s take): the query computes nothing and
-    /// returns no row, as the pin jumps past its whole loop (v0.17
-    /// fix: a FROM-less, compound or window query computed its
-    /// terms and could fail).
-    #[cfg(feature = "sql")]
-    fn limit_zero(&mut self, window: (usize, usize)) -> bool {
-        let z = window.1 == 0;
-        if z {
-            self.query_rows.clear();
-            self.query_rowids.clear();
-        }
-        z
-    }
-
-    /// Execute a compound / VALUES-core top-level query (v0.9):
-    /// each core's rows through the async core path, combined
-    /// left to right, then the compound ORDER BY / LIMIT.
-    #[cfg(feature = "sql")]
-    async fn run_query_compound(&mut self, qp: &QueryPlan) -> Result<(), S::Error> {
-        let window = self.limit_window(&qp.limit, &qp.offset).await?;
-        if self.limit_zero(window) {
-            return Ok(());
-        }
-        // Under a LIMIT, the pin's merge pulls each core only as far
-        // as it needs (#58: `session::merge`).
-        if let Some(t) = self.merge_tree(qp, window) {
-            return self.run_merge(qp, t).await;
-        }
-        // The OFFSET skips rows before their columns are computed
-        // (`pre_skip`) across a UNION ALL chain's cores.
-        let chain = qp.comp_order.is_empty()
-            && qp
-                .compound
-                .iter()
-                .all(|(op, _)| *op == crate::sql::CompoundOp::UnionAll);
-        let bounds = |c: &QueryPlan, seen: usize| {
-            arm_bounds(
-                c.items.as_slice(),
-                c.group_by.as_slice(),
-                c.order_by.as_slice(),
-                c.sources.as_slice(),
-                (c.distinct, c.has_agg, chain),
-                window,
-                ((0, 0), seen),
-            )
-        };
-        // (Each core's top-N sorter: `arm_keys`.)
-        let lim = window.0.saturating_add(window.1);
-        let ops: AVec<crate::sql::CompoundOp> = qp.compound.iter().map(|(op, _)| *op).collect();
-        let mut head = AVec::new();
-        let mut seen = 0usize;
-        let mut tails = AVec::new();
-        let mut cores = AVec::new();
-        let tail = qp.compound.iter().map(|(op, c)| (Some(*op), &**c));
-        for (k, (op, core)) in core::iter::once((None, qp)).chain(tail).enumerate() {
-            let (cap, pre) = bounds(core, seen);
-            let sorted = arm_keys(
-                core.items.as_slice(),
-                !core.distinct,
-                qp.comp_order.as_slice(),
-                ops.as_slice(),
-                (k, lim),
-            )
-            .map(|keys| {
-                let mut c = core.clone();
-                c.order_by = keys;
-                Box::new(c)
-            });
-            let (run, pre) = match &sorted {
-                Some(c) => (&**c, (0, usize::MAX, lim)),
-                None => (core, pre),
-            };
-            let rows = if op.is_some() && cap == Some(0) {
-                AVec::new()
-            } else {
-                self.exec_qp_core_values(run, cap, pre).await?
-            };
-            seen = seen.saturating_add(rows.len());
-            cores.push(core_colls(core.items.as_slice(), core.values.as_slice()));
-            match op {
-                None => head = rows,
-                Some(op) => tails.push((op, rows)),
-            }
-        }
-        let rows = run_compound(
-            head,
-            tails.as_slice(),
-            cores.as_slice(),
-            qp.comp_order.as_slice(),
-            self.conn.pager.text_enc(),
-        );
-        let rows = apply_window(rows, window);
-        let mut ids: AVec<Option<i64>> = AVec::new();
-        for _ in rows.iter() {
-            ids.push(None);
-        }
-        self.query_rows = rows;
-        self.query_rowids = ids;
-        Ok(())
-    }
-
-    /// `merge_tree` for a compound subquery `plan` with row window
-    /// `window` (its own LIMIT may be absent when its reader bounds
-    /// it).
+    /// The lazy merge tree of compound `plan` with row window `window`
+    /// (v0.17, #58): under a LIMIT (its own may be absent when its
+    /// reader bounds it), when the pin merges (an ORDER BY, or an
+    /// operator other than UNION ALL) and its cores may run more than
+    /// once (`merge::lazy_ok`).
     #[cfg(feature = "sql")]
     fn sub_merge_tree(
         &self,
@@ -16257,81 +15796,6 @@ impl<'c, S: Storage> Statement<'c, S> {
             window,
             one,
         )
-    }
-
-    /// The lazy merge tree of top-level compound `qp` with row window
-    /// `window` (v0.17, #58): under a LIMIT, when the pin merges
-    /// (an ORDER BY, or an operator other than UNION ALL) and its
-    /// cores may run more than once (`merge::lazy_ok`).
-    #[cfg(feature = "sql")]
-    fn merge_tree(&self, qp: &QueryPlan, window: (usize, usize)) -> Option<merge::Tree> {
-        if window.1 == usize::MAX
-            || qp.comp_sub
-            // (Without an ORDER BY a trailing UNION ALL runs its sides
-            // one after the other: no merge.)
-            || (qp.comp_order.is_empty()
-                && qp
-                    .compound
-                    .as_slice()
-                    .last()
-                    .is_none_or(|(op, _)| *op == crate::sql::CompoundOp::UnionAll))
-            || !merge::lazy_ok(
-                core::iter::once(qp)
-                    .chain(qp.compound.iter().map(|(_, c)| &**c))
-                    .map(|c| (c.items.as_slice(), c.filter.as_ref())),
-            )
-        {
-            return None;
-        }
-        let mut cores = AVec::new();
-        for c in core::iter::once(qp).chain(qp.compound.iter().map(|(_, c)| &**c)) {
-            cores.push(core_colls(c.items.as_slice(), c.values.as_slice()));
-        }
-        let ops: AVec<crate::sql::CompoundOp> = qp.compound.iter().map(|(op, _)| *op).collect();
-        let one =
-            qp.offset.is_none() && matches!(qp.limit, Some(RExpr::Literal(OwnedValue::Integer(1))));
-        merge::build(
-            cores.as_slice(),
-            ops.as_slice(),
-            qp.comp_order.as_slice(),
-            window,
-            one,
-        )
-    }
-
-    /// Run top-level compound `qp` through its merge tree `t`: the
-    /// rows it outputs, and an error after them for the last step
-    /// (`query_err`).
-    #[cfg(feature = "sql")]
-    async fn run_merge(&mut self, qp: &QueryPlan, mut t: merge::Tree) -> Result<(), S::Error> {
-        let mut cores: AVec<&QueryPlan> = AVec::new();
-        cores.push(qp);
-        for (_, c) in qp.compound.iter() {
-            cores.push(&**c);
-        }
-        let arms = merge::Arms::Top(cores.as_slice());
-        let mut rows: AVec<AVec<OwnedValue>> = AVec::new();
-        let root = merge::Child::Node(t.root());
-        let err = loop {
-            match self.merge_pull(&mut t, &arms, root).await {
-                Ok(Some(r)) => rows.push(r),
-                Ok(None) => break None,
-                Err(e) => break Some(e),
-            }
-        };
-        if let Some(e) = err {
-            if rows.is_empty() {
-                return Err(e);
-            }
-            self.query_err = Some(e);
-        }
-        let mut ids: AVec<Option<i64>> = AVec::new();
-        for _ in rows.iter() {
-            ids.push(None);
-        }
-        self.query_rows = rows;
-        self.query_rowids = ids;
-        Ok(())
     }
 
     /// The next row of merge-tree child `c` (`merge::Tree`): a merge
@@ -16407,111 +15871,41 @@ impl<'c, S: Storage> Statement<'c, S> {
             }
             o
         };
-        match arms {
-            merge::Arms::Top(cores) => {
-                let Some(arm) = cores.get(core).copied() else {
-                    return Ok((AVec::new(), true));
-                };
-                if !arm.values.is_empty() {
-                    let rows = self
-                        .exec_qp_core_values(arm, None, (0, usize::MAX, usize::MAX))
-                        .await?;
-                    return Ok((rows, true));
-                }
-                let mut c = arm.clone();
-                c.order_by = keyed(arm.items.as_slice());
-                let (cap, pre, whole) = merge::bounds(
-                    c.items.as_slice(),
-                    c.group_by.as_slice(),
-                    c.order_by.as_slice(),
-                    c.sources.as_slice(),
-                    (c.distinct, c.has_agg),
-                    (0, 0),
-                    bound,
-                    limit,
-                );
-                let rows = self.exec_qp_core_values(&c, cap, pre).await?;
-                Ok((rows, whole))
-            }
-            merge::Arms::Sub(cores, outer) => {
-                let Some(arm) = cores.get(core).copied() else {
-                    return Ok((AVec::new(), true));
-                };
-                let mut c = arm.clone();
-                c.order_by = keyed(arm.items.as_slice());
-                let (cap, pre, whole) = if arm.values.is_empty() {
-                    merge::bounds(
-                        c.items.as_slice(),
-                        c.group_by.as_slice(),
-                        c.order_by.as_slice(),
-                        c.sources.as_slice(),
-                        (c.distinct, c.has_agg),
-                        (outer.vals.len(), outer.rowids.len()),
-                        bound,
-                        limit,
-                    )
-                } else {
-                    (None, (0, usize::MAX, usize::MAX), true)
-                };
-                let p = self.exec_subplan_core(&c, outer, cap, None, pre).await?;
-                let mut rows = AVec::new();
-                for r in p.iter() {
-                    rows.push(r.out.clone());
-                }
-                Ok((rows, whole))
-            }
-        }
+        let outer = arms.outer;
+        let Some(arm) = arms.cores.get(core).copied() else {
+            return Ok((AVec::new(), true));
+        };
+        let mut c = arm.clone();
+        c.order_by = keyed(arm.items.as_slice());
+        let (cap, pre, whole) = if arm.values.is_empty() {
+            merge::bounds(
+                c.items.as_slice(),
+                c.group_by.as_slice(),
+                c.order_by.as_slice(),
+                c.sources.as_slice(),
+                (c.distinct, c.has_agg),
+                (outer.vals.len(), outer.rowids.len()),
+                bound,
+                limit,
+            )
+        } else {
+            (None, (0, usize::MAX, usize::MAX), true)
+        };
+        let rows = self.exec_core_values(&c, outer, cap, pre).await?;
+        Ok((rows, whole))
     }
 
-    /// One core's output rows for a compound top-level query
-    /// (v0.9): a VALUES core evaluates its rows against the
-    /// empty row; a SELECT core runs the async join/project
-    /// path. The core's own DISTINCT applies; ORDER BY / LIMIT
-    /// belong to the compound and are the caller's job.
+    /// The output rows of one core of a compound (`exec_subplan_core`).
     #[cfg(feature = "sql")]
-    async fn exec_qp_core_values(
+    async fn exec_core_values(
         &mut self,
-        qp: &QueryPlan,
+        plan: &QueryPlan,
+        outer: &RowData,
         cap: Option<usize>,
         pre: (usize, usize, usize),
     ) -> Result<AVec<AVec<OwnedValue>>, S::Error> {
-        if !qp.values.is_empty() {
-            let empty = RowData::empty();
-            let mut out = AVec::new();
-            for r in qp.values.iter() {
-                #[cfg(feature = "window")]
-                let rv = self.eval_values_row(r.as_slice(), &empty).await?;
-                #[cfg(not(feature = "window"))]
-                let rv = {
-                    let mut rv = AVec::new();
-                    for e in r.iter() {
-                        rv.push(self.eval_row_sub(e, &empty).await?);
-                    }
-                    rv
-                };
-                out.push(rv);
-            }
-            return Ok(out);
-        }
-        let mut rows: AVec<RowData> = AVec::new();
-        self.join_rows(
-            qp.sources.as_slice(),
-            qp.filter.as_ref(),
-            &RowData::empty(),
-            None,
-            &mut rows,
-        )
-        .await?;
-        let mut produced = self.project_qp_async(qp, rows.as_slice(), cap, pre).await?;
-        if qp.distinct {
-            let colls = crate::query::exprs_colls(qp.items.as_slice());
-            produced = dedup_produced(produced, colls.as_slice());
-        }
-        let mut out: AVec<AVec<OwnedValue>> = AVec::new();
-        for p in produced.iter() {
-            out.push(p.out.clone());
-        }
-        Ok(out)
+        let p = self.exec_subplan_core(plan, outer, cap, None, pre).await?;
+        Ok(p.iter().map(|r| r.out.clone()).collect())
     }
 
     /// DISTINCT, ORDER BY, LIMIT/OFFSET over produced rows
@@ -16543,91 +15937,6 @@ impl<'c, S: Storage> Statement<'c, S> {
     }
 
     // ---------------- v0.6 subquery execution ----------------
-
-    /// The v0.6 query path: like `run_query`, but ON / WHERE /
-    /// projection evaluate through `eval_row_sub`, which
-    /// executes each subquery node against the pager for the
-    /// row at hand and substitutes its value before the
-    /// synchronous evaluator runs.
-    #[cfg(feature = "sql")]
-    async fn run_query_sub(&mut self, qp: &QueryPlan) -> Result<(), S::Error> {
-        let window = self.limit_window(&qp.limit, &qp.offset).await?;
-        if self.limit_zero(window) {
-            return Ok(());
-        }
-        // Window calls (v0.16, `window`) read every input row: no
-        // bound passes into the sources.
-        #[cfg(feature = "window")]
-        let wins = !crate::window::calls(qp.items.as_slice(), qp.order_by.as_slice()).is_empty();
-        #[cfg(not(feature = "window"))]
-        #[cfg_attr(not(feature = "sql"), allow(unused_variables))]
-        let wins = false;
-        #[cfg(feature = "sql")]
-        let need = derived_need(
-            qp.sources.as_slice(),
-            wins || qp.filter.is_some() || !qp.group_by.is_empty() || qp.has_agg,
-            !qp.order_by.is_empty() || qp.distinct,
-            window,
-        );
-        #[cfg(not(feature = "sql"))]
-        let need = None;
-        // v0.16 review fix: an endless recursive CTE read as the
-        // outer loop through a WHERE or a join stops at the
-        // reader's LIMIT, as the pin's co-routine does.
-        #[cfg(feature = "sql")]
-        let grow = !wins
-            && streams_first(
-                qp.sources.as_slice(),
-                qp.group_by.is_empty() && !qp.has_agg && qp.order_by.is_empty() && !qp.distinct,
-            )
-            && (qp.filter.is_some() || qp.sources.len() > 1)
-            && window.1 != usize::MAX;
-        #[cfg(not(feature = "sql"))]
-        let grow = false;
-        let target = window.0.saturating_add(window.1);
-        let mut n = if grow { target.max(1) } else { 0 };
-        let mut rows: AVec<RowData> = AVec::new();
-        loop {
-            rows.clear();
-            let first = self
-                .join_rows(
-                    qp.sources.as_slice(),
-                    qp.filter.as_ref(),
-                    &RowData::empty(),
-                    if grow { Some(n) } else { need },
-                    &mut rows,
-                )
-                .await?;
-            if !grow || rows.len() >= target || first < n {
-                break;
-            }
-            n = n.saturating_mul(2);
-        }
-        let produced = self
-            .project_qp_async(
-                qp,
-                rows.as_slice(),
-                group_cap(
-                    qp.group_by.as_slice(),
-                    qp.order_by.as_slice(),
-                    qp.sources.as_slice(),
-                    window,
-                    0,
-                ),
-                pre_skip(
-                    qp.items.as_slice(),
-                    qp.group_by.as_slice(),
-                    qp.order_by.as_slice(),
-                    qp.sources.as_slice(),
-                    (qp.distinct, qp.has_agg),
-                    (0, 0),
-                    (window.0, window.0.saturating_add(window.1)),
-                ),
-            )
-            .await?;
-        self.finish_produced(qp, produced, window);
-        Ok(())
-    }
 
     /// One VALUES row against `outer` (v0.16, `window`): its window
     /// calls run over the row alone, as the pin's one-row SELECT
@@ -16906,33 +16215,10 @@ impl<'c, S: Storage> Statement<'c, S> {
         crate::query::fold_named(&p, arg_rows, self.conn.pager.text_enc(), &self.conn.env)
     }
 
-    /// The representative row for a top-level query's group
-    /// (v0.11 wrapper over `pick_rep`): when the lone min/max
-    /// aggregate's argument contains a subquery, the extremum
-    /// search must execute that subquery per row, which the
-    /// synchronous `pick_rep` cannot do.
-    #[cfg(feature = "sql")]
-    async fn pick_rep_qp_async(
-        &mut self,
-        qp: &QueryPlan,
-        grows: &[RowData],
-        empty_rep: &RowData,
-    ) -> Result<RowData, S::Error> {
-        if grows.is_empty() {
-            return Ok(empty_rep.clone());
-        }
-        if let Some(m) = rep_minmax(
-            qp.items.as_slice(),
-            qp.having.as_ref(),
-            qp.order_by.as_slice(),
-        ) && m.has_sub()
-        {
-            return self.extremum_rep(m, grows, empty_rep).await;
-        }
-        pick_rep::<S::Error>(&self.conn.env, qp, grows, empty_rep)
-    }
-
-    /// The `pick_rep_qp_async` mirror for a subquery's group.
+    /// The representative row for a query's group (v0.11 wrapper over
+    /// `pick_rep`): when the lone min/max aggregate's argument contains
+    /// a subquery, the extremum search must execute that subquery per
+    /// row, which the synchronous `pick_rep` cannot do.
     #[cfg(feature = "sql")]
     async fn pick_rep_sub_async(
         &mut self,
@@ -16951,7 +16237,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         {
             return self.extremum_rep(m, grows, empty_rep).await;
         }
-        pick_rep_sub::<S::Error>(&self.conn.env, plan, grows, empty_rep)
+        pick_rep::<S::Error>(&self.conn.env, plan, grows, empty_rep)
     }
 
     /// The extremum row of a group under the min/max aggregate
@@ -17206,16 +16492,20 @@ impl<'c, S: Storage> Statement<'c, S> {
         #[cfg(not(all(feature = "vm", any(hipp_flip_probe, hipp_s3_probe))))]
         {
             self.conn.sub_execs += 1;
-            alloc::boxed::Box::pin(self.exec_subplan_inner(plan, outer, need))
+            alloc::boxed::Box::pin(self.exec_subplan_inner(plan, outer, need, None))
         }
     }
 
+    /// `ids`: the plan is the statement's own (`run_query`): the rows'
+    /// rowids go there, and an error after a merge's rows is kept for
+    /// the step after them (`query_err`).
     #[cfg(feature = "sql")]
     async fn exec_subplan_inner(
         &mut self,
         plan: &crate::query::SubPlan,
         outer: &RowData,
         need: Option<usize>,
+        ids: Option<&mut AVec<Option<i64>>>,
     ) -> Result<AVec<AVec<OwnedValue>>, S::Error> {
         // (A materialized subquery fills a table: no `TopN` either.)
         let dest = core::mem::take(&mut self.dest);
@@ -17228,7 +16518,8 @@ impl<'c, S: Storage> Statement<'c, S> {
             return self.exec_recursive(plan, rec, outer, need).await;
         }
         let window = self.limit_window(&plan.limit, &plan.offset).await?;
-        // LIMIT 0: nothing is computed (`limit_zero`).
+        // LIMIT 0: nothing is computed, as the pin jumps past its whole
+        // loop.
         if window.1 == 0 {
             return Ok(AVec::new());
         }
@@ -17293,7 +16584,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         let src_need = None;
         // v0.16 review fix: an endless recursive CTE read through
         // a WHERE or a join stops at the reader's bound (see
-        // `run_query_sub`).
+        // the streamed plans' `Stream::grow`).
         #[cfg(feature = "sql")]
         let grow = lone
             && plan.values.is_empty()
@@ -17371,13 +16662,21 @@ impl<'c, S: Storage> Statement<'c, S> {
             for (_, c) in plan.compound.iter() {
                 cores.push(&**c);
             }
-            let arms = merge::Arms::Sub(cores.as_slice(), outer);
+            let arms = merge::Arms {
+                cores: cores.as_slice(),
+                outer,
+            };
             let root = merge::Child::Node(t.root());
             let mut rows: AVec<AVec<OwnedValue>> = AVec::new();
             while rows.len() < streamed.1 {
-                match self.merge_pull(&mut t, &arms, root).await? {
-                    Some(r) => rows.push(r),
-                    None => break,
+                match self.merge_pull(&mut t, &arms, root).await {
+                    Ok(Some(r)) => rows.push(r),
+                    Ok(None) => break,
+                    Err(e) if ids.is_none() || rows.is_empty() => return Err(e),
+                    Err(e) => {
+                        self.query_err = Some(e);
+                        break;
+                    }
                 }
             }
             return Ok(rows);
@@ -17489,7 +16788,7 @@ impl<'c, S: Storage> Statement<'c, S> {
             plan.order_by.as_slice(),
             self.conn.pager.text_enc(),
             window,
-            None,
+            ids,
         ))
     }
 
@@ -17963,296 +17262,6 @@ impl<'c, S: Storage> Statement<'c, S> {
         })
     }
 
-    /// Group / project for a top-level query whose expressions
-    /// contain subqueries (v0.6): `project_rows` with per-row /
-    /// per-group subquery execution.
-    #[cfg(feature = "sql")]
-    async fn project_qp_async(
-        &mut self,
-        qp: &QueryPlan,
-        rows: &[RowData],
-        cap: Option<usize>,
-        pre: (usize, usize, usize),
-    ) -> Result<AVec<Produced>, S::Error> {
-        let mut out = AVec::new();
-        let cols = order_cols(qp.order_by.as_slice(), qp.items.as_slice());
-        let (mut top, enc, order_by) = (
-            TopN::new(pre.2).distinct(qp.distinct, qp.items.as_slice()),
-            self.conn.pager.text_enc(),
-            qp.order_by.as_slice(),
-        );
-        // Window calls (v0.16, `window`; see `project_rows`).
-        #[cfg(feature = "window")]
-        let wins = crate::window::calls(qp.items.as_slice(), qp.order_by.as_slice());
-        #[cfg(feature = "window")]
-        let cap = if wins.is_empty() { cap } else { None };
-        // (A DISTINCT core drops its duplicates as they come, in
-        // `keyed` (`TopN::dist`), so a cap counts distinct rows.)
-        #[cfg(feature = "window")]
-        let mut pend: AVec<WinUnit> = AVec::new();
-        if !qp.has_agg {
-            #[cfg(feature = "window")]
-            let mut row_at = 0usize;
-            for r in rows {
-                #[cfg(feature = "window")]
-                if !wins.is_empty() {
-                    let mut ins = AVec::new();
-                    for w in wins.iter() {
-                        let mut v = AVec::new();
-                        for k in crate::window::children(w) {
-                            v.push(self.eval_row_sub(k, r).await?);
-                        }
-                        ins.push(v);
-                    }
-                    pend.push(WinUnit {
-                        at: row_at,
-                        rep: None,
-                        ins,
-                    });
-                    row_at += 1;
-                    continue;
-                }
-                // (`cap`: a plain core's LIMIT, rows past it unseen.)
-                if cap.is_some_and(|c| out.len() >= c) {
-                    break;
-                }
-                if out.len() < pre.0 {
-                    out.push(skipped_row());
-                    continue;
-                }
-                let Some((vals, keys)) = self
-                    .keyed(
-                        qp.items.as_slice(),
-                        order_by,
-                        cols.as_slice(),
-                        None,
-                        r,
-                        &top,
-                        out.as_slice(),
-                    )
-                    .await?
-                else {
-                    continue;
-                };
-                let rowid = if qp.sources.len() == 1 {
-                    r.rowids.as_slice()[0]
-                } else {
-                    None
-                };
-                out.push(Produced {
-                    out: vals,
-                    keys,
-                    rowid,
-                });
-                top.push(out.as_slice(), qp.order_by.as_slice(), enc);
-            }
-            #[cfg(feature = "window")]
-            if !wins.is_empty() {
-                return self
-                    .win_project_async(
-                        qp.items.as_slice(),
-                        qp.order_by.as_slice(),
-                        qp.sources.len() == 1,
-                        wins.as_slice(),
-                        pend,
-                        rows,
-                        &[],
-                        (pre, qp.distinct),
-                    )
-                    .await;
-            }
-            return Ok(out);
-        }
-        // Grouping, mirroring project_rows but with per-row
-        // subquery execution for the keys.
-        let total_width: usize = qp.sources.iter().map(|s| s.ncols).sum();
-        let empty_rep = RowData {
-            vals: {
-                let mut v = AVec::new();
-                for _ in 0..total_width {
-                    v.push(OwnedValue::Null);
-                }
-                v
-            },
-            rowids: {
-                let mut v = AVec::new();
-                for _ in qp.sources.iter() {
-                    v.push(None);
-                }
-                v
-            },
-            subs: crate::query::Subs::default(),
-        };
-        let mut groups: AVec<(AVec<OwnedValue>, AVec<RowData>)> = AVec::new();
-        if qp.group_by.is_empty() {
-            let mut all = AVec::new();
-            for r in rows {
-                all.push(r.clone());
-            }
-            groups.push((AVec::new(), all));
-        } else {
-            // v0.16: groups form and sort under each term's
-            // collation (a NOCASE column groups 'a' with 'A').
-            let gcolls = crate::query::exprs_colls(qp.group_by.as_slice());
-            let gdesc = group_desc(
-                qp.group_by.as_slice(),
-                qp.items.as_slice(),
-                qp.order_by.as_slice(),
-            );
-            // (Rows that arrive grouped close a group at the next key:
-            // `groups_adjacent`.)
-            let adj = groups_adjacent(qp.sources.as_slice(), qp.group_by.as_slice(), 0);
-            for r in rows {
-                let mut key = AVec::new();
-                for g in qp.group_by.iter() {
-                    key.push(self.eval_row_sub(g, r).await?);
-                }
-                let mut found = None;
-                let from = if adj {
-                    groups.len().saturating_sub(1)
-                } else {
-                    0
-                };
-                for (gi, (k, _)) in groups.iter().enumerate().skip(from) {
-                    if k.len() == key.len()
-                        && k.iter()
-                            .zip(key.iter())
-                            .zip(gcolls.iter())
-                            .all(|((a, b), c)| crate::query::values_equal_coll(a, b, *c))
-                    {
-                        found = Some(gi);
-                        break;
-                    }
-                }
-                match found {
-                    Some(gi) => groups.as_mut_slice()[gi].1.push(r.clone()),
-                    None => {
-                        let mut g = AVec::new();
-                        g.push(r.clone());
-                        groups.push((key, g));
-                    }
-                }
-            }
-            if !adj {
-                let enc = self.conn.pager.text_enc();
-                sort_groups(
-                    groups.as_mut_slice(),
-                    gcolls.as_slice(),
-                    gdesc.as_slice(),
-                    enc,
-                );
-            }
-        }
-        let lazy = lazy_aggs(qp.items.as_slice(), qp.order_by.as_slice());
-        #[cfg(feature = "window")]
-        let mut group_at = usize::MAX;
-        for (_, grows) in groups.iter() {
-            #[cfg(feature = "window")]
-            {
-                group_at = group_at.wrapping_add(1);
-            }
-            if cap.is_some_and(|c| out.len() >= c) {
-                break;
-            }
-            let rep = self
-                .pick_rep_qp_async(qp, grows.as_slice(), &empty_rep)
-                .await?;
-            if let Some(h) = &qp.having {
-                let mut early = AVec::new();
-                having_early(h, qp.group_by.as_slice(), &mut early);
-                let mut pass = true;
-                for c in early.iter() {
-                    pass &= crate::query::truthy(
-                        &self.eval_group_sub(c, grows.as_slice(), &rep).await?,
-                    ) == Some(true);
-                }
-                if !pass {
-                    continue;
-                }
-            }
-            // Every aggregate of the group finalizes before its HAVING
-            // runs, the HAVING's own included (its AND / OR then stop
-            // early over the values), or before result terms that may
-            // skip one (`lazy_aggs`).
-            // (A group the OFFSET skips steps them too: `pre_skip`; and
-            // one the top-N sorter may skip, as the pin finalizes every
-            // group before its sorter sees it: `TopN`.)
-            if qp.having.is_some() || lazy || out.len() < pre.0 || top.lim != usize::MAX {
-                let mut aggs = group_aggs(qp.items.as_slice(), qp.order_by.as_slice());
-                if let Some(h) = &qp.having {
-                    crate::query::collect_outer_aggs(h, &mut aggs);
-                }
-                for a in aggs.iter() {
-                    self.eval_group_sub(a, grows.as_slice(), &rep).await?;
-                }
-            }
-            if let Some(h) = &qp.having
-                && !self.cond_group_sub(h, grows.as_slice(), &rep).await?
-            {
-                continue;
-            }
-            #[cfg(feature = "window")]
-            if !wins.is_empty() {
-                let mut ins = AVec::new();
-                for w in wins.iter() {
-                    let mut v = AVec::new();
-                    for k in crate::window::children(w) {
-                        v.push(self.eval_group_sub(k, grows.as_slice(), &rep).await?);
-                    }
-                    ins.push(v);
-                }
-                pend.push(WinUnit {
-                    at: group_at,
-                    rep: Some(rep),
-                    ins,
-                });
-                continue;
-            }
-            // A group the OFFSET skips: its aggregates have stepped,
-            // its result columns are never computed (`pre_skip`).
-            if out.len() < pre.0 {
-                out.push(skipped_row());
-                continue;
-            }
-            let Some((vals, keys)) = self
-                .keyed(
-                    qp.items.as_slice(),
-                    order_by,
-                    cols.as_slice(),
-                    Some((grows.as_slice(), &rep)),
-                    &rep,
-                    &top,
-                    out.as_slice(),
-                )
-                .await?
-            else {
-                continue;
-            };
-            out.push(Produced {
-                out: vals,
-                keys,
-                rowid: None,
-            });
-            top.push(out.as_slice(), order_by, enc);
-        }
-        #[cfg(feature = "window")]
-        if !wins.is_empty() {
-            return self
-                .win_project_async(
-                    qp.items.as_slice(),
-                    qp.order_by.as_slice(),
-                    false,
-                    wins.as_slice(),
-                    pend,
-                    rows,
-                    groups.as_slice(),
-                    (pre, qp.distinct),
-                )
-                .await;
-        }
-        Ok(out)
-    }
-
     /// Group / project for a subquery (v0.6): `project_rows`
     /// over combined (outer ++ inner) rows; the empty-group
     /// representative keeps the outer row's values and pads the
@@ -18283,6 +17292,8 @@ impl<'c, S: Storage> Statement<'c, S> {
         #[cfg(feature = "window")]
         let mut pend: AVec<WinUnit> = AVec::new();
         if !plan.has_agg {
+            // (A statement's lone source: its rows keep their rowid.)
+            let single = outer.rowids.is_empty() && plan.sources.len() == 1;
             #[cfg(feature = "window")]
             let mut row_at = 0usize;
             for r in rows {
@@ -18326,10 +17337,14 @@ impl<'c, S: Storage> Statement<'c, S> {
                 else {
                     continue;
                 };
+                let rowid = match r.rowids.as_slice() {
+                    [id] if single => *id,
+                    _ => None,
+                };
                 out.push(Produced {
                     out: vals,
                     keys,
-                    rowid: None,
+                    rowid,
                 });
                 top.push(out.as_slice(), plan.order_by.as_slice(), enc);
             }
@@ -18339,7 +17354,7 @@ impl<'c, S: Storage> Statement<'c, S> {
                     .win_project_async(
                         plan.items.as_slice(),
                         plan.order_by.as_slice(),
-                        false,
+                        single,
                         wins.as_slice(),
                         pend,
                         rows,
@@ -18538,7 +17553,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         Ok(out)
     }
 
-    /// The window path of `project_qp_async` / `sub_project`
+    /// The window path of `sub_project`
     /// (v0.16, `window`): the projection
     /// evaluates through `eval_row_sub` / `eval_group_sub`.
     #[cfg(feature = "window")]
@@ -18646,22 +17661,13 @@ impl<'c, S: Storage> Statement<'c, S> {
 
     // ---------------- v0.4 DDL ----------------
 
-    #[cfg(feature = "query")]
-    async fn step_alter(&mut self) -> Result<Step, S::Error> {
-        if self.phase == Phase::Done {
-            return Ok(Step::Done);
-        }
-        let r = self.exec_alter().await;
-        self.end_step(r).await
-    }
-
     /// `ALTER TABLE ... ADD COLUMN` (v0.4): rewrite the table's
     /// schema row with the plan-time-computed SQL text, keeping
     /// the schema rowid (creation order is schema order). The
     /// table's records are untouched — short records already
     /// materialise the new column's default on read (§5.5).
     #[cfg(feature = "query")]
-    async fn exec_alter(&mut self) -> Result<(), S::Error> {
+    async fn exec_alter(&mut self) -> Result<bool, S::Error> {
         let Plan::AlterAdd {
             root,
             table,
@@ -18707,20 +17713,12 @@ impl<'c, S: Storage> Statement<'c, S> {
                 return Err(Error::Schema { kind });
             }
         }
-        let mut cursor = ScanCursor::new(1);
-        let mut buf = AVec::new();
-        let mut found = None;
-        while let Some(rowid) = cursor.next_row_into(&mut self.conn.pager, &mut buf).await? {
-            let values = crate::record::decode_record::<S::Error>(buf.as_slice(), 5)?;
-            if values.len() >= 2
-                && matches!(&values.as_slice()[0], Value::Text(t) if eq_ci(t, b"table"))
-                && matches!(&values.as_slice()[1], Value::Text(n) if eq_ci(n, table.as_slice()))
-            {
-                found = Some(rowid);
-                break;
-            }
-        }
-        let Some(srowid) = found else {
+        let rows = schema_rows(self.conn).await?;
+        let Some(srowid) = rows
+            .iter()
+            .find(|r| r.is(b"table", table.as_slice()))
+            .map(|r| r.rowid)
+        else {
             return Err(Error::Schema {
                 kind: SchemaKind::UnknownTable,
             });
@@ -18737,7 +17735,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         // v0.16: verify existing rows under the new definition
         // (NOT NULL, STRICT, CHECK — ABORT semantics, as the
         // pin's post-ADD check raises); any failure rolls the
-        // whole ALTER back (step_alter).
+        // whole ALTER back (`end_ddl`).
         if let Some(v) = verify {
             let gcols = v.rules.gcols.as_ref();
             let ncols = v.defaults.len();
@@ -18769,29 +17767,16 @@ impl<'c, S: Storage> Statement<'c, S> {
                 )?;
             }
         }
-        self.conn.pager.bump_schema_cookie();
         #[cfg(feature = "temp_triggers")]
         self.conn.alter_rebind().await?;
-        if !self.conn.explicit_txn {
-            auto_commit!(self.conn)?;
-        }
-        Ok(())
-    }
-
-    #[cfg(feature = "query")]
-    async fn step_create_view(&mut self) -> Result<Step, S::Error> {
-        if self.phase == Phase::Done {
-            return Ok(Step::Done);
-        }
-        let r = self.exec_create_view().await;
-        self.end_step(r).await
+        Ok(true)
     }
 
     /// `CREATE VIEW` (v0.4): a schema row with type `view`, root
     /// page 0, and the statement text as issued. Inert — nothing
     /// else happens, ever (SPEC §2).
     #[cfg(feature = "query")]
-    async fn exec_create_view(&mut self) -> Result<(), S::Error> {
+    async fn exec_create_view(&mut self) -> Result<bool, S::Error> {
         let Ast::CreateView {
             name,
             if_not_exists,
@@ -18818,10 +17803,7 @@ impl<'c, S: Storage> Statement<'c, S> {
                     name_b.as_slice()
                 ));
             }
-            Some(false) if *if_not_exists => {
-                self.phase = Phase::Done;
-                return Ok(());
-            }
+            Some(false) if *if_not_exists => return Ok(false),
             Some(false) => {
                 return Err(crate::error::named_err!(
                     &self.arena,
@@ -18852,29 +17834,16 @@ impl<'c, S: Storage> Statement<'c, S> {
             Some(sql_text.as_slice()),
         )
         .await?;
-        self.conn.pager.bump_schema_cookie();
-        if !self.conn.explicit_txn {
-            auto_commit!(self.conn)?;
-        }
-        Ok(())
+        Ok(true)
     }
 
     #[cfg(feature = "query")]
-    async fn step_drop_view(&mut self) -> Result<Step, S::Error> {
-        if self.phase == Phase::Done {
-            return Ok(Step::Done);
-        }
-        let r = self.exec_drop_view().await;
-        self.end_step(r).await
-    }
-
-    #[cfg(feature = "query")]
-    async fn exec_drop_view(&mut self) -> Result<(), S::Error> {
+    async fn exec_drop_view(&mut self) -> Result<bool, S::Error> {
         let Plan::DropView { exists } = &self.plan else {
             unreachable!()
         };
         if !*exists {
-            return Ok(());
+            return Ok(false);
         }
         let Ast::DropView { name, .. } = &self.ast else {
             unreachable!()
@@ -18883,46 +17852,33 @@ impl<'c, S: Storage> Statement<'c, S> {
         // The TEMP triggers on it go with it too (v0.17, #96).
         #[cfg(feature = "temp_triggers")]
         self.conn.drop_foreign(name_b.as_slice()).await?;
-        let mut cursor = ScanCursor::new(1);
-        let mut buf = AVec::new();
-        let mut found = None;
-        // Its triggers go with it (v0.16, every profile).
-        let mut trigs = AVec::new();
-        while let Some(rowid) = cursor.next_row_into(&mut self.conn.pager, &mut buf).await? {
-            let values = crate::record::decode_record::<S::Error>(buf.as_slice(), 5)?;
-            if values.len() >= 3
-                && matches!(&values.as_slice()[0], Value::Text(t) if eq_ci(t, b"trigger"))
-                && matches!(&values.as_slice()[2], Value::Text(n) if eq_ci(n, name_b.as_slice()))
-            {
-                #[cfg(feature = "temp_triggers")]
-                if matches!(&values.as_slice()[1], Value::Text(n) if self.conn.is_foreign_trigger(n))
-                {
-                    continue;
-                }
-                trigs.push(rowid);
-            }
-            if values.len() >= 2
-                && found.is_none()
-                && matches!(&values.as_slice()[0], Value::Text(t) if eq_ci(t, b"view"))
-                && matches!(&values.as_slice()[1], Value::Text(n) if eq_ci(n, name_b.as_slice()))
-            {
-                found = Some(rowid);
-            }
-        }
-        let Some(srowid) = found else {
+        let rows = schema_rows(self.conn).await?;
+        let Some(srowid) = rows
+            .iter()
+            .find(|r| r.is(b"view", name_b.as_slice()))
+            .map(|r| r.rowid)
+        else {
             return Err(Error::Schema {
                 kind: SchemaKind::UnknownView,
             });
         };
+        // Its triggers go with it (v0.16, every profile).
+        let mut trigs = AVec::new();
+        for r in rows.iter() {
+            if !eq_ci(r.ty.as_slice(), b"trigger") || !eq_ci(r.tbl.as_slice(), name_b.as_slice()) {
+                continue;
+            }
+            #[cfg(feature = "temp_triggers")]
+            if self.conn.is_foreign_trigger(r.name.as_slice()) {
+                continue;
+            }
+            trigs.push(r.rowid);
+        }
         while let Some(r) = trigs.pop() {
             btree::btree_delete(&mut self.conn.pager, 1, r).await?;
         }
         btree::btree_delete(&mut self.conn.pager, 1, srowid).await?;
-        self.conn.pager.bump_schema_cookie();
-        if !self.conn.explicit_txn {
-            auto_commit!(self.conn)?;
-        }
-        Ok(())
+        Ok(true)
     }
 
     /// Number of result columns (0 for non-SELECT statements
@@ -18938,7 +17894,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         match &self.plan {
             Plan::Scan { out, .. } => out.len(),
             #[cfg(feature = "query")]
-            Plan::Query(q) => q.width,
+            Plan::Query(q) => q.width(),
             #[cfg(feature = "sql")]
             Plan::Pragma(p) => p.width(),
             #[cfg(feature = "sql")]
@@ -21165,6 +20121,55 @@ fn decode_source_row<E>(
     Ok(())
 }
 
+/// One `sqlite_schema` row as stored.
+#[cfg(any(feature = "write", feature = "query", feature = "indexes"))]
+struct SchemaRow {
+    rowid: i64,
+    ty: AVec<u8>,
+    name: AVec<u8>,
+    #[cfg_attr(not(feature = "write"), allow(dead_code))]
+    tbl: AVec<u8>,
+    #[cfg_attr(not(feature = "sql"), allow(dead_code))]
+    root: Option<i64>,
+    #[cfg_attr(not(feature = "sql"), allow(dead_code))]
+    sql: Option<AVec<u8>>,
+}
+
+#[cfg(any(feature = "write", feature = "query", feature = "indexes"))]
+impl SchemaRow {
+    /// Whether it is the row of the `ty` named `name`.
+    fn is(&self, ty: &[u8], name: &[u8]) -> bool {
+        eq_ci(self.ty.as_slice(), ty) && eq_ci(self.name.as_slice(), name)
+    }
+}
+
+/// The database's `sqlite_schema` rows, in rowid order.
+#[cfg(any(feature = "write", feature = "query", feature = "indexes"))]
+async fn schema_rows<S: Storage>(c: &mut Connection<S>) -> Result<AVec<SchemaRow>, S::Error> {
+    let mut rows = AVec::new();
+    let mut cursor = ScanCursor::new(1);
+    let mut buf = AVec::new();
+    while let Some(rowid) = cursor.next_row_into(&mut c.pager, &mut buf).await? {
+        let v = crate::record::decode_record::<S::Error>(buf.as_slice(), 5)?;
+        let text = |i: usize| match v.as_slice().get(i) {
+            Some(Value::Text(t)) => Some(copy_vec(t)),
+            _ => None,
+        };
+        rows.push(SchemaRow {
+            rowid,
+            ty: text(0).unwrap_or_default(),
+            name: text(1).unwrap_or_default(),
+            tbl: text(2).unwrap_or_default(),
+            root: match v.as_slice().get(3) {
+                Some(Value::Integer(i)) => Some(*i),
+                _ => None,
+            },
+            sql: text(4),
+        });
+    }
+    Ok(rows)
+}
+
 /// Whether any expression of a query plan contains a
 /// current-scope subquery node (v0.6): such plans execute
 /// through the substitution path instead of the synchronous
@@ -21423,7 +20428,7 @@ fn project_rows<E>(
     let cols = order_cols(qp.order_by.as_slice(), qp.items.as_slice());
     // The OFFSET's rows and those the top-N sorter skips have no
     // column computed (`pre_skip`, `TopN`; v0.17, as the async
-    // executor's `project_qp_async`).
+    // executor's `sub_project`).
     let order = qp.order_by.as_slice();
     let mut top = TopN::new(pre.2).distinct(qp.distinct, qp.items.as_slice());
     if !qp.has_agg {
@@ -21808,24 +20813,6 @@ fn pick_rep<E>(
         qp.items.as_slice(),
         qp.having.as_ref(),
         qp.order_by.as_slice(),
-        grows,
-        empty_rep,
-    )
-}
-
-/// The `pick_rep` rule for a subquery's group.
-#[cfg(feature = "sql")]
-fn pick_rep_sub<E>(
-    env: &crate::query::Env,
-    plan: &crate::query::SubPlan,
-    grows: &[RowData],
-    empty_rep: &RowData,
-) -> Result<RowData, E> {
-    pick_rep_from::<E>(
-        env,
-        plan.items.as_slice(),
-        plan.having.as_ref(),
-        plan.order_by.as_slice(),
         grows,
         empty_rep,
     )

@@ -904,23 +904,11 @@ fn run_partition(
                 .unwrap_or(&[]),
         );
     }
-    let mut ms: AVec<Member<'_>> = AVec::new();
-    for &i in members {
-        if let Some(&(c, k)) = parsed.get(i) {
-            ms.push(Member::new(c, k, i));
-        }
-    }
     // Peer groups (the ranking functions): each position's group
     // number, and each group's first and one-past-last position.
     let mut gno: AVec<usize> = AVec::with_capacity(rows.len());
     let mut gbounds: AVec<(usize, usize)> = AVec::new();
-    let peers = |a: usize, b: usize| {
-        let (Some(x), Some(y)) = (okeys.as_slice().get(a), okeys.as_slice().get(b)) else {
-            return false;
-        };
-        crate::query::order_keys_cmp(x, y, rc.order.iter().copied(), enc)
-            == core::cmp::Ordering::Equal
-    };
+    let peers = |a: usize, b: usize| same_keys(okeys.as_slice(), rc.order.as_slice(), enc, a, b);
     for p in 0..rows.len() {
         if p == 0 || !peers(p, p - 1) {
             gbounds.push((p, p));
@@ -928,6 +916,12 @@ fn run_partition(
         gno.push(gbounds.len().saturating_sub(1));
         if let Some(b) = gbounds.as_mut_slice().last_mut() {
             b.1 = p + 1;
+        }
+    }
+    let mut ms: AVec<Member<'_>> = AVec::new();
+    for &i in members {
+        if let Some(&(c, k)) = parsed.get(i) {
+            ms.push(Member::new(c, k, i));
         }
     }
     let part = Part {
@@ -1017,6 +1011,20 @@ struct Part<'a> {
     calls: Calls<'a>,
 }
 
+/// Whether rows `a` and `b` have the same ORDER BY keys.
+fn same_keys(
+    keys: &[&[OwnedValue]],
+    order: &[SortOrder],
+    enc: crate::record::TextEnc,
+    a: usize,
+    b: usize,
+) -> bool {
+    let (Some(x), Some(y)) = (keys.get(a), keys.get(b)) else {
+        return false;
+    };
+    crate::query::order_keys_cmp(x, y, order.iter().copied(), enc) == core::cmp::Ordering::Equal
+}
+
 impl Part<'_> {
     /// Call `i`'s children values at partition position `pos`.
     fn kids(&self, pos: usize, i: usize) -> &[OwnedValue] {
@@ -1029,11 +1037,7 @@ impl Part<'_> {
     }
 
     fn peers(&self, a: usize, b: usize) -> bool {
-        let (Some(x), Some(y)) = (self.keys.get(a), self.keys.get(b)) else {
-            return false;
-        };
-        crate::query::order_keys_cmp(x, y, self.order.iter().copied(), self.enc)
-            == core::cmp::Ordering::Equal
+        same_keys(self.keys, self.order, self.enc, a, b)
     }
 
     /// The peer group of `pos`: (number, first, one past last).
@@ -1145,11 +1149,7 @@ impl Sim<'_> {
     }
 
     fn peers(&self, a: usize, b: usize) -> bool {
-        let (Some(x), Some(y)) = (self.keys.get(a), self.keys.get(b)) else {
-            return false;
-        };
-        crate::query::order_keys_cmp(x, y, self.order.iter().copied(), self.enc)
-            == core::cmp::Ordering::Equal
+        same_keys(self.keys, self.order, self.enc, a, b)
     }
 
     /// Check and load the offsets (the partition's first row).

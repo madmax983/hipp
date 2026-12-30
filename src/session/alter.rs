@@ -93,15 +93,7 @@ impl AlterOp {
     }
 }
 
-/// One `sqlite_schema` row as stored.
-pub(super) struct Row {
-    rowid: i64,
-    pub(super) ty: AVec<u8>,
-    pub(super) name: AVec<u8>,
-    pub(super) tbl: AVec<u8>,
-    root: i64,
-    pub(super) sql: Option<AVec<u8>>,
-}
+use super::SchemaRow as Row;
 
 /// One text edit: replace bytes `at..end` with `text`.
 struct Ed {
@@ -1503,35 +1495,6 @@ fn upsert_refs(u: &crate::sql::Upsert, out: &mut AVec<(Option<ABytes>, ABytes)>)
     }
 }
 
-/// The database's `sqlite_schema` rows.
-pub(super) async fn schema_rows<S: Storage>(c: &mut Connection<S>) -> Result<AVec<Row>, S::Error> {
-    let mut rows = AVec::new();
-    let mut cursor = ScanCursor::new(1);
-    let mut buf = AVec::new();
-    while let Some(rowid) = cursor.next_row_into(&mut c.pager, &mut buf).await? {
-        let v = crate::record::decode_record::<S::Error>(buf.as_slice(), 5)?;
-        let text = |i: usize| match v.as_slice().get(i) {
-            Some(Value::Text(t)) => copy_vec(t),
-            _ => AVec::new(),
-        };
-        rows.push(Row {
-            rowid,
-            ty: text(0),
-            name: text(1),
-            tbl: text(2),
-            root: match v.as_slice().get(3) {
-                Some(Value::Integer(i)) => *i,
-                _ => 0,
-            },
-            sql: match v.as_slice().get(4) {
-                Some(Value::Text(t)) => Some(copy_vec(t)),
-                _ => None,
-            },
-        });
-    }
-    Ok(rows)
-}
-
 /// Write the schema rows in place, by the UPDATEs the pin runs for `by`
 /// (an ALTER TABLE and its table; `None`: only the changed rows, once).
 /// RENAME COLUMN is one over every row that may name the column, changed
@@ -1567,7 +1530,7 @@ pub(super) async fn write_rows<S: Storage>(
                 Value::Text(row.ty.as_slice()),
                 Value::Text(name.as_slice()),
                 Value::Text(tbl.as_slice()),
-                Value::Integer(row.root),
+                Value::Integer(row.root.unwrap_or(0)),
                 sql.as_ref()
                     .or(row.sql.as_ref())
                     .map_or(Value::Null, |s| Value::Text(s.as_slice())),
@@ -1645,27 +1608,6 @@ fn view_edits(
 }
 
 impl<'c, S: Storage> Statement<'c, S> {
-    pub(super) async fn step_alter16(&mut self) -> Result<Step, S::Error> {
-        if self.phase == Phase::Done {
-            return Ok(Step::Done);
-        }
-        let r = self.exec_alter16().await;
-        match r {
-            Ok(()) => {
-                self.phase = Phase::Done;
-                Ok(Step::Done)
-            }
-            Err(e) => {
-                abort_write!(self, &e);
-                // The catalog may have been rebuilt (or half-built)
-                // from the edited schema: read it back from the
-                // restored file.
-                let _ = self.conn.rebuild_catalog().await;
-                Err(e)
-            }
-        }
-    }
-
     /// A schema row's text edited for `op` on table `tn` (`None`:
     /// unchanged), with the pin's checks on it. `bare`: a rename that
     /// edits no other object's body (`PRAGMA legacy_alter_table`).
@@ -1725,7 +1667,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         )
     }
 
-    async fn exec_alter16(&mut self) -> Result<(), S::Error> {
+    pub(super) async fn exec_alter16(&mut self) -> Result<bool, S::Error> {
         let Plan::Alter16 { table, op } = &self.plan else {
             return Err(Error::Unsupported);
         };
@@ -1733,7 +1675,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         let tn = table.as_slice();
         #[cfg(feature = "alter_constraints")]
         if let AlterOp::Constraint(c) = &op {
-            return self.exec_constraint(tn, c).await;
+            return self.exec_constraint(tn, c).await.map(|()| false);
         }
         let rows = schema_rows(self.conn).await?;
         #[cfg(not(feature = "triggers"))]
@@ -1914,7 +1856,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         if !self.conn.explicit_txn {
             auto_commit_all!(self.conn)?;
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Rewrite every row of the table rooted at `root` without
@@ -2011,7 +1953,7 @@ impl<S: Storage> Connection<S> {
         let key = matches!((op, t), (AlterOp::RenameCol { col, .. }, Some(t))
             if t.rowid_alias == Some(*col));
         let own = eq_ci(row.tbl.as_slice(), tn);
-        if eq_ci(row.ty.as_slice(), b"table") && row.root != 0 {
+        if eq_ci(row.ty.as_slice(), b"table") && row.root.unwrap_or(0) != 0 {
             self.edit_table(sql, own, key, tn, op, &strings, bare, arena)
                 .map(Some)
         } else if eq_ci(row.ty.as_slice(), b"index") {

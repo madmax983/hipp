@@ -1774,13 +1774,13 @@ impl<S: Storage> Connection<S> {
                 rowid_alias: sp.rowid_alias,
             };
             let null_truth = null_truth();
-            let mut conj: AVec<&RExpr> = AVec::new();
             #[cfg_attr(not(feature = "planner"), allow(unused_mut))]
             let mut truth: AVec<i32> = AVec::new();
             // (A lone table's, after the pin's constant propagation.)
             #[cfg(feature = "planner")]
             let lone = (n == 1 && sp.on.is_none())
                 .then(|| super::join::LoneWhere::new(info.filter, &s, true));
+            let mut conj: AVec<&RExpr> = AVec::new();
             #[cfg(feature = "planner")]
             if let Some(l) = &lone {
                 for e in l.conj.iter() {

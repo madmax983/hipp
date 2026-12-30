@@ -388,7 +388,7 @@ impl<S: Storage> Statement<'_, S> {
                 };
                 if src.live && streams(&a.sources, &a.values, &a.items, &a.order_by) {
                     let window = self.limit_window(&a.limit, &a.offset).await?;
-                    let qp = alloc::rc::Rc::new(QueryPlan::from_sub(*a));
+                    let qp = alloc::rc::Rc::new(*a);
                     src.stream = self.stream_build(qp, window)?;
                     continue;
                 }
@@ -1272,7 +1272,7 @@ impl<S: Storage> Statement<'_, S> {
                     (0, 0),
                     (s.window.0, s.window.0.saturating_add(s.window.1)),
                 );
-                self.project_qp_async(&s.qp, rows.as_slice(), cap, pre)
+                self.sub_project(&s.qp, &RowData::empty(), rows.as_slice(), cap, pre)
                     .await?
             }
             Mode::Sort(out, _) => core::mem::take(out),

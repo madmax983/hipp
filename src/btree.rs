@@ -1738,7 +1738,7 @@ pub async fn index_check_entry<S: Storage>(
     let mut budget = pager.page_count();
     loop {
         budget = budget.checked_sub(1).ok_or(Error::CorruptPage { page })?;
-        let snap = page_snap(pager, page).await?;
+        let snap = page_copy(pager, page).await?;
         let h = head::<S::Error>(snap.as_slice(), page)?;
         let interior = match h.kind {
             KIND_INTERIOR_INDEX => true,
@@ -1773,7 +1773,7 @@ pub async fn index_check_entry<S: Storage>(
                     budget = budget
                         .checked_sub(1)
                         .ok_or(Error::CorruptPage { page: p })?;
-                    let d = page_snap(pager, p).await?;
+                    let d = page_copy(pager, p).await?;
                     let hh = head::<S::Error>(d.as_slice(), p)?;
                     if hh.kind == KIND_LEAF_INDEX {
                         break if hh.ncell == 0 {
@@ -1790,7 +1790,7 @@ pub async fn index_check_entry<S: Storage>(
             } else if i + 1 < n {
                 Some(index_payload_at(pager, snap.as_slice(), &h, i + 1, page).await?)
             } else if let Some((sp, si)) = succ {
-                let d = page_snap(pager, sp).await?;
+                let d = page_copy(pager, sp).await?;
                 let hh = head::<S::Error>(d.as_slice(), sp)?;
                 Some(index_payload_at(pager, d.as_slice(), &hh, si, sp).await?)
             } else {
@@ -2050,8 +2050,11 @@ fn rec_varint_len(v: u32) -> usize {
 }
 
 /// A copy of page `page`'s image.
-#[cfg(all(feature = "indexes", feature = "sql"))]
-async fn page_snap<S: Storage>(pager: &mut Pager<S>, page: u32) -> Result<AVec<u8>, S::Error> {
+#[cfg(any(feature = "sql", feature = "autovacuum"))]
+pub(crate) async fn page_copy<S: Storage>(
+    pager: &mut Pager<S>,
+    page: u32,
+) -> Result<AVec<u8>, S::Error> {
     let idx = pager.load(page).await?;
     Ok(copy_bytes(pager.frame_data(idx)))
 }

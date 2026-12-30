@@ -1423,6 +1423,61 @@ impl<S: Storage> Connection<S> {
         }
     }
 
+    /// The rows an INSERT gives `n` targets of virtual table `name`: its
+    /// VALUES, and its SELECT. `listed`: the statement names columns.
+    #[cfg(any(feature = "rtree", feature = "fts5"))]
+    #[allow(clippy::type_complexity)]
+    pub(super) fn plan_vt_rows(
+        &self,
+        arena: &Arena,
+        name: &[u8],
+        n: usize,
+        listed: bool,
+        rows: &AVec<AVec<Expr>>,
+        select: &Option<Box<SelectStmt>>,
+    ) -> Result<(AVec<AVec<RExpr>>, Option<Box<crate::query::SubPlan>>), S::Error> {
+        use crate::query::{ScopeGroup, resolve_plain};
+        let mut rr = AVec::new();
+        let cur = ScopeGroup::new(AVec::new(), AVec::new(), 0);
+        let mut planner = self.sub_planner(arena);
+        for row in rows.iter() {
+            if row.len() != n && !(row.is_empty() && !listed) {
+                return Err(width_err!(
+                    arena,
+                    listed,
+                    Qn(None, name),
+                    n,
+                    row.len(),
+                    rows.as_slice(),
+                ));
+            }
+            let mut out = AVec::new();
+            for e in row.iter() {
+                let r = resolve_plain::<S::Error>(e, arena, &cur, &[], &mut planner)?;
+                out.push(r);
+            }
+            rr.push(out);
+        }
+        let sel = match select {
+            Some(s) => {
+                let p = self.plan_subquery(s, arena, &[])?;
+                if p.result_names.len() != n {
+                    return Err(width_err!(
+                        arena,
+                        listed,
+                        Qn(None, name),
+                        n,
+                        p.result_names.len(),
+                        &[] as &[AVec<crate::sql::Expr>],
+                    ));
+                }
+                Some(Box::new(p))
+            }
+            None => None,
+        };
+        Ok((rr, sel))
+    }
+
     /// Plan `ALTER TABLE vt RENAME TO new` of R*Tree or fts5 table
     /// `vt` (another module's table cannot be renamed here; without
     /// `vtab_alter` neither can one while the schema has views or
@@ -1677,58 +1732,28 @@ impl VtPlan {
             _ => 0,
         }
     }
+
+    /// Whether it writes rows (`Statement::step_write`).
+    #[cfg(any(feature = "rtree", feature = "fts5"))]
+    pub(super) fn writes(&self) -> bool {
+        match self {
+            #[cfg(feature = "rtree")]
+            VtPlan::Write(_) => true,
+            #[cfg(feature = "fts5")]
+            VtPlan::Fts5Write(_) => true,
+            _ => false,
+        }
+    }
 }
 
 impl<S: Storage> Statement<'_, S> {
-    /// Run a `Plan::Vtab` statement.
-    pub(super) async fn step_vtab(&mut self) -> Result<Step, S::Error> {
-        if self.phase == Phase::Done {
-            return Ok(Step::Done);
-        }
-        // An INSERT ... RETURNING: its rows, served one per step.
-        #[cfg(any(feature = "rtree", feature = "fts5"))]
-        if matches!(&self.plan, Plan::Vtab(p) if p.returns() > 0) {
-            if !self.ret_loaded {
-                if let Err(e) = self.exec_vtab().await {
-                    return Err(self.write_failed(e).await);
-                }
-                self.ret_loaded = true;
-                self.ret_pos = 0;
-            }
-            return Ok(self.serve_returning());
-        }
-        let r = self.exec_vtab().await;
-        match r {
-            Ok(()) => {
-                self.phase = Phase::Done;
-                Ok(Step::Done)
-            }
-            #[cfg(feature = "rtree")]
-            Err(e) if matches!(&self.plan, Plan::Vtab(p) if matches!(**p, VtPlan::Write(_))) => {
-                Err(self.write_failed(e).await)
-            }
-            #[cfg(feature = "fts5")]
-            Err(e) if matches!(&self.plan, Plan::Vtab(p) if matches!(**p, VtPlan::Fts5Write(_))) => {
-                Err(self.write_failed(e).await)
-            }
-            Err(e) => {
-                abort_write!(self, &e);
-                // (A rename's checks read the catalog of the new names.)
-                #[cfg(any(feature = "rtree", feature = "fts5"))]
-                if matches!(&self.plan, Plan::Vtab(p) if matches!(**p, VtPlan::Rename { .. })) {
-                    let _ = self.conn.rebuild_catalog().await;
-                }
-                Err(e)
-            }
-        }
-    }
-
-    async fn exec_vtab(&mut self) -> Result<(), S::Error> {
+    /// Run a `Plan::Vtab` statement that writes no rows (`writes`).
+    pub(super) async fn exec_vtab(&mut self) -> Result<bool, S::Error> {
         let Plan::Vtab(p) = &self.plan else {
             return Err(Error::Unsupported);
         };
         match &**p {
-            VtPlan::Noop => Ok(()),
+            VtPlan::Noop => Ok(false),
             #[cfg(feature = "fts4")]
             VtPlan::Refused(z) => {
                 let kind = SchemaKind::Fts4Definition;
@@ -1745,11 +1770,7 @@ impl<S: Storage> Statement<'_, S> {
                     Some(sql.as_slice()),
                 )
                 .await?;
-                self.conn.pager.bump_schema_cookie();
-                if !self.conn.explicit_txn {
-                    auto_commit!(self.conn)?;
-                }
-                Ok(())
+                Ok(true)
             }
             VtPlan::Create { name, sql, tab } => {
                 let (name, sql, tab) = (name.clone(), sql.clone(), tab.clone());
@@ -1770,20 +1791,18 @@ impl<S: Storage> Statement<'_, S> {
                     self.fts5_create(name.as_slice(), &tab).await?;
                 }
                 let _ = tab;
-                self.conn.pager.bump_schema_cookie();
-                if !self.conn.explicit_txn {
-                    auto_commit!(self.conn)?;
-                }
-                Ok(())
+                Ok(true)
             }
             VtPlan::Drop { name, tab } => {
                 let (name, tab) = (name.clone(), tab.clone());
-                self.drop_vtab(name.as_slice(), tab.as_ref()).await
+                self.drop_vtab(name.as_slice(), tab.as_ref()).await?;
+                Ok(false)
             }
+            // (`Statement::step_write`.)
             #[cfg(feature = "rtree")]
-            VtPlan::Write(_) => self.exec_rtree_write().await,
+            VtPlan::Write(_) => Err(Error::Unsupported),
             #[cfg(feature = "fts5")]
-            VtPlan::Fts5Write(_) => self.exec_fts5_write().await,
+            VtPlan::Fts5Write(_) => Err(Error::Unsupported),
             #[cfg(any(feature = "rtree", feature = "fts5"))]
             VtPlan::Rename { old, new } => {
                 let (old, new) = (old.clone(), new.clone());
@@ -1792,7 +1811,7 @@ impl<S: Storage> Statement<'_, S> {
                 if r.is_err() {
                     self.conn.fts5_renamed(new.as_slice(), old.as_slice());
                 }
-                r
+                r.map(|()| false)
             }
         }
     }
@@ -1872,7 +1891,7 @@ impl<S: Storage> Statement<'_, S> {
         // (the row, its new name, table and text).
         type Edit = (usize, AVec<u8>, AVec<u8>, Option<AVec<u8>>);
         let mut edits: AVec<Edit> = AVec::new();
-        let rows = Box::pin(super::alter::schema_rows(self.conn)).await?;
+        let rows = Box::pin(schema_rows(self.conn)).await?;
         for (i, row) in rows.iter().enumerate() {
             let sfx = sfx_of(row.tbl.as_slice());
             let Some(sql) = &row.sql else {
@@ -1974,21 +1993,10 @@ impl<S: Storage> Statement<'_, S> {
     /// DROP TABLE of a virtual table: its schema row, then (xDestroy)
     /// each shadow table in the pin's order.
     async fn drop_vtab(&mut self, name: &[u8], tab: Option<&VTab>) -> Result<(), S::Error> {
-        let mut gone = AVec::new();
-        {
-            let mut cursor = ScanCursor::new(1);
-            let mut buf = AVec::new();
-            while let Some(rowid) = cursor.next_row_into(&mut self.conn.pager, &mut buf).await? {
-                let values = crate::record::decode_record::<S::Error>(buf.as_slice(), 5)?;
-                let hit = matches!(values.as_slice().first(), Some(Value::Text(t)) if eq_ci(t, b"table"))
-                    && matches!(values.as_slice().get(1), Some(Value::Text(n)) if eq_ci(n, name));
-                if hit {
-                    gone.push(rowid);
-                }
+        for r in schema_rows(self.conn).await? {
+            if r.is(b"table", name) {
+                btree::btree_delete(&mut self.conn.pager, 1, r.rowid).await?;
             }
-        }
-        for r in gone.iter() {
-            btree::btree_delete(&mut self.conn.pager, 1, *r).await?;
         }
         #[cfg(feature = "rtree")]
         if tab.is_some_and(|t| matches!(t.module, Module::Rtree { .. })) {
@@ -2042,19 +2050,21 @@ impl<S: Storage> Statement<'_, S> {
         else {
             return Ok(());
         };
-        let mut gone = AVec::new();
-        {
-            let mut cursor = ScanCursor::new(1);
-            let mut buf = AVec::new();
-            while let Some(rowid) = cursor.next_row_into(&mut self.conn.pager, &mut buf).await? {
-                let values = crate::record::decode_record::<S::Error>(buf.as_slice(), 5)?;
-                if matches!(values.as_slice().get(1), Some(Value::Text(n)) if eq_ci(n, name)) {
-                    gone.push(rowid);
-                }
+        let hit = |r: &SchemaRow| eq_ci(r.name.as_slice(), name);
+        self.drop_plain(root, &hit).await
+    }
+
+    /// Drop the schema rows `hit` names, then the tree rooted at `root`.
+    #[cfg(any(feature = "rtree", feature = "fts5"))]
+    async fn drop_plain(
+        &mut self,
+        root: u32,
+        hit: &dyn Fn(&SchemaRow) -> bool,
+    ) -> Result<(), S::Error> {
+        for r in schema_rows(self.conn).await? {
+            if hit(&r) {
+                btree::btree_delete(&mut self.conn.pager, 1, r.rowid).await?;
             }
-        }
-        for r in gone.iter() {
-            btree::btree_delete(&mut self.conn.pager, 1, *r).await?;
         }
         #[cfg(feature = "autovacuum")]
         if self.conn.pager.autovac() {
@@ -2089,31 +2099,8 @@ impl<S: Storage> Statement<'_, S> {
         else {
             return Ok(());
         };
-        let mut gone = None;
-        let mut cursor = ScanCursor::new(1);
-        let mut buf = AVec::new();
-        while let Some(rowid) = cursor.next_row_into(&mut self.conn.pager, &mut buf).await? {
-            let values = crate::record::decode_record::<S::Error>(buf.as_slice(), 5)?;
-            if matches!(values.as_slice(), [Value::Text(ty), _, Value::Text(t), ..]
-                if eq_ci(ty, b"index") && eq_ci(t, name))
-            {
-                gone = Some(rowid);
-            }
-        }
-        if let Some(r) = gone {
-            btree::btree_delete(&mut self.conn.pager, 1, r).await?;
-        }
-        #[cfg(feature = "autovacuum")]
-        if self.conn.pager.autovac() {
-            let moved = crate::autovac::drop_tree(&mut self.conn.pager, root).await?;
-            if moved != 0 {
-                crate::autovac::schema_set_root(&mut self.conn.pager, moved, root).await?;
-                self.root_moved(moved, root);
-            }
-            return Ok(());
-        }
-        btree::clear_tree(&mut self.conn.pager, root, true).await?;
-        Ok(())
+        let hit = |r: &SchemaRow| eq_ci(r.ty.as_slice(), b"index") && eq_ci(r.tbl.as_slice(), name);
+        self.drop_plain(root, &hit).await
     }
 
     /// The rows of virtual-table source `sp` for the row `row`

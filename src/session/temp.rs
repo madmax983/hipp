@@ -1743,7 +1743,7 @@ impl<S: Storage> Connection<S> {
                 }
             }
             for s in script.iter() {
-                run_temp(&mut c, s.as_slice()).await.map_err(mem_err)?;
+                run_on(&mut c, s.as_slice()).await.map_err(mem_err)?;
             }
             self.temp = Some(Box::new(c));
         }
@@ -1790,7 +1790,7 @@ impl<S: Storage> Connection<S> {
             let mut tally = super::vtab_db::Tally::new(&self.env);
             #[cfg(all(feature = "vtab_db", feature = "fts5"))]
             tally.enter(&c.env);
-            let _ = run_temp(c, sql).await;
+            let _ = run_on(c, sql).await;
             #[cfg(all(feature = "vtab_db", feature = "fts5"))]
             {
                 tally.leave(&c.env);
@@ -1868,15 +1868,16 @@ pub(super) async fn width_of(
     width
 }
 
-/// Run one statement on the temp database to completion.
-pub(super) async fn run_temp(c: &mut Connection<MemStorage>, sql: &[u8]) -> Result<(), MemError> {
+/// Run one statement on `c`, the temp or an attached database, to
+/// completion.
+pub(super) async fn run_on<T: Storage>(c: &mut Connection<T>, sql: &[u8]) -> Result<(), T::Error> {
     let Ok(text) = core::str::from_utf8(sql) else {
         return Err(Error::Unsupported);
     };
-    let prep: Boxed<'_, Result<Statement<'_, MemStorage>, MemError>> = Box::pin(c.prepare(text));
+    let prep: Boxed<'_, Result<Statement<'_, T>, T::Error>> = Box::pin(c.prepare(text));
     let mut st = prep.await?;
     loop {
-        let step: Boxed<'_, Result<Step, MemError>> = Box::pin(st.step());
+        let step: Boxed<'_, Result<Step, T::Error>> = Box::pin(st.step());
         if step.await? == Step::Done {
             return Ok(());
         }
@@ -1905,13 +1906,13 @@ struct TempRun {
 /// `last_insert_rowid()` / `changes()`, the changes it added, and
 /// whether it ended the database's transaction.
 #[derive(Default)]
-struct TempRan {
-    rows: AVec<AVec<OwnedValue>>,
-    rowids: AVec<Option<i64>>,
-    last: i64,
-    changes: i64,
-    added: i64,
-    ended: bool,
+pub(super) struct Ran {
+    pub(super) rows: AVec<AVec<OwnedValue>>,
+    pub(super) rowids: AVec<Option<i64>>,
+    pub(super) last: i64,
+    pub(super) changes: i64,
+    pub(super) added: i64,
+    pub(super) ended: bool,
 }
 
 /// Run `t` to its end on the temp database, from the main
@@ -1921,8 +1922,8 @@ async fn run_fed(
     c: &mut Connection<MemStorage>,
     t: TempRun,
     counts: (i64, i64, i64),
-) -> (TempRan, Result<(), MemError>) {
-    let mut out = TempRan::default();
+) -> (Ran, Result<(), MemError>) {
+    let mut out = Ran::default();
     let in_txn = give_counts(c, counts);
     let r = run_fed_steps(c, &t, &mut out).await;
     take_counts(c, &mut out, in_txn, counts.2);
@@ -1931,7 +1932,10 @@ async fn run_fed(
 
 /// The main connection's counts, given to the temp database for a
 /// statement; whether a transaction is open there.
-fn give_counts(c: &Connection<MemStorage>, (last, changes, total): (i64, i64, i64)) -> bool {
+pub(super) fn give_counts<T: Storage>(
+    c: &Connection<T>,
+    (last, changes, total): (i64, i64, i64),
+) -> bool {
     c.env.last_rowid.set(last);
     c.env.changes.set(changes);
     // (A program or expression there reads the connection's count.)
@@ -1940,17 +1944,107 @@ fn give_counts(c: &Connection<MemStorage>, (last, changes, total): (i64, i64, i6
 }
 
 /// The counts the statement left there.
-fn take_counts(c: &Connection<MemStorage>, out: &mut TempRan, in_txn: bool, total: i64) {
+pub(super) fn take_counts<T: Storage>(c: &Connection<T>, out: &mut Ran, in_txn: bool, total: i64) {
     out.last = c.env.last_rowid.get();
     out.changes = c.env.changes.get();
     out.added = c.env.total_changes.get().saturating_sub(total);
     out.ended = in_txn && !c.explicit_txn;
 }
 
+impl<S: Storage> Statement<'_, S> {
+    /// Take over what a statement run on the temp or an attached
+    /// database left: its counters (`total_changes()` was `total`
+    /// before it), the end of its transaction, its rows and its error.
+    /// `top`: it ends a transaction that spans databases (`cross_end`).
+    pub(super) async fn end_routed(
+        &mut self,
+        ran: &mut Ran,
+        r: Result<(), S::Error>,
+        top: Option<bool>,
+        (last, total): (i64, i64),
+    ) -> Result<(), S::Error> {
+        let env = &self.conn.env;
+        env.last_rowid.set(ran.last);
+        env.changes.set(ran.changes);
+        env.total_changes.set(total.saturating_add(ran.added));
+        #[cfg(all(feature = "vtab_db", feature = "fts5"))]
+        self.conn.fts_spread(Some(last)).await?;
+        #[cfg(not(all(feature = "vtab_db", feature = "fts5")))]
+        let _ = last;
+        // A failure that ended that database's transaction (OR
+        // ROLLBACK, an I/O-class error) ends every database's.
+        if r.is_err() && ran.ended && self.conn.explicit_txn {
+            let _ = self.conn.pager.rollback().await;
+            self.conn.explicit_txn = false;
+            #[cfg(feature = "attach")]
+            {
+                self.conn.mirror_temp(b"ROLLBACK").await;
+                self.conn.mirror_att(b"ROLLBACK").await;
+            }
+        }
+        #[cfg(feature = "temp_triggers")]
+        let r = match top {
+            Some(keep) => self.cross_end(r, keep).await,
+            None => r,
+        };
+        #[cfg(not(feature = "temp_triggers"))]
+        let _ = top;
+        // The rows it gave before an error are served first, as on its
+        // own database: a RETURNING write that failed at its end (a
+        // deferred foreign key), `PRAGMA aux.integrity_check` over a
+        // corrupt page.
+        if let Err(e) = r {
+            if ran.rows.is_empty() {
+                return Err(e);
+            }
+            #[cfg(feature = "temp_triggers")]
+            self.conn.xdb_end(false).await?;
+            self.deferred = Some(e);
+        }
+        self.query_rows = core::mem::take(&mut ran.rows);
+        self.query_rowids = core::mem::take(&mut ran.rowids);
+        self.query_loaded = true;
+        self.query_pos = 0;
+        Ok(())
+    }
+}
+
+/// Run `st` to its end with the bindings `binds`, its rows to `out`
+/// (not those of a CTAS, `create`: its only row is the count of
+/// `PRAGMA count_changes`).
+pub(super) async fn run_out<T: Storage>(
+    st: &mut Statement<'_, T>,
+    binds: &[OwnedValue],
+    out: &mut Ran,
+    create: bool,
+) -> Result<(), T::Error> {
+    #[cfg(feature = "params")]
+    for (i, v) in binds.iter().enumerate() {
+        st.bind_value(i + 1, v.as_value())?;
+    }
+    #[cfg(not(feature = "params"))]
+    let _ = binds;
+    loop {
+        let step: Boxed<'_, Result<Step, T::Error>> = Box::pin(st.step());
+        match step.await {
+            Ok(Step::Done) => return Ok(()),
+            Ok(_) if create => continue,
+            Ok(_) => {}
+            Err(e) => {
+                #[cfg(feature = "temp_triggers")]
+                st.note_program_failure(&e);
+                return Err(e);
+            }
+        }
+        out.rows.push(st.current.clone());
+        out.rowids.push(st.current_rowid);
+    }
+}
+
 async fn run_fed_steps(
     c: &mut Connection<MemStorage>,
     t: &TempRun,
-    out: &mut TempRan,
+    out: &mut Ran,
 ) -> Result<(), MemError> {
     let TempRun {
         text,
@@ -1966,7 +2060,7 @@ async fn run_fed_steps(
         return Err(Error::Unsupported);
     };
     if let Some(ct) = create {
-        run_temp(c, ct.as_slice()).await?;
+        run_on(c, ct.as_slice()).await?;
     }
     #[cfg(feature = "foreign_keys")]
     {
@@ -2006,28 +2100,9 @@ async fn run_fed_steps(
             }
         }
     }
-    #[cfg(feature = "params")]
-    for (i, v) in binds.iter().enumerate() {
-        st.bind_value(i + 1, v.as_value())?;
-    }
-    loop {
-        let step: Boxed<'_, Result<Step, MemError>> = Box::pin(st.step());
-        match step.await {
-            Ok(Step::Done) => return Ok(()),
-            // (A CTAS returns no row: not the count of
-            // `PRAGMA count_changes`.)
-            #[cfg(feature = "pragma_settings")]
-            Ok(_) if create.is_some() => continue,
-            Ok(_) => {}
-            Err(e) => {
-                #[cfg(feature = "temp_triggers")]
-                st.note_program_failure(&e);
-                return Err(e);
-            }
-        }
-        out.rows.push(st.current.clone());
-        out.rowids.push(st.current_rowid);
-    }
+    #[cfg(not(feature = "params"))]
+    let binds: &AVec<OwnedValue> = &AVec::new();
+    run_out(&mut st, binds.as_slice(), out, create.is_some()).await
 }
 
 impl<'c, S: Storage> Statement<'c, S> {
@@ -2124,7 +2199,7 @@ impl<'c, S: Storage> Statement<'c, S> {
             // transaction here (v0.17, #57); so does a write whose
             // triggers reach other databases (#96: `trigger::xdb`).
             #[cfg(feature = "temp_triggers")]
-            let ((ran, r), top) = {
+            let ((mut ran, r), top) = {
                 let word = if creates { AVec::new() } else { t.text.clone() };
                 let f: Boxed<'_, _> = Box::pin(super::trigger::xdb::temp_run(
                     self.conn,
@@ -2135,70 +2210,27 @@ impl<'c, S: Storage> Statement<'c, S> {
                 f.await?
             };
             #[cfg(not(feature = "temp_triggers"))]
-            let (ran, r) = {
+            let (mut ran, r) = {
                 let Some(c) = self.conn.temp.as_deref_mut() else {
                     return Err(Error::Unsupported);
                 };
-                let mut ran = TempRan::default();
+                let mut ran = Ran::default();
                 let in_txn = give_counts(c, (last, changes, total));
                 let r = run_fed_steps(c, &t, &mut ran).await;
                 take_counts(c, &mut ran, in_txn, total);
                 (ran, r.map_err(mem_err))
             };
-            let env = &self.conn.env;
-            if !creates {
-                env.last_rowid.set(ran.last);
-                env.changes.set(ran.changes);
-                env.total_changes.set(total.saturating_add(ran.added));
+            if creates {
+                (ran.last, ran.changes, ran.added) = (last, changes, 0);
             }
-            #[cfg(all(feature = "vtab_db", feature = "fts5"))]
-            self.conn.fts_spread(Some(last)).await?;
-            // A failure that ended the temp database's transaction
-            // (OR ROLLBACK, an I/O-class error) ends the main one.
-            if r.is_err() && ran.ended && self.conn.explicit_txn {
-                let _ = self.conn.pager.rollback().await;
-                self.conn.explicit_txn = false;
-                #[cfg(feature = "attach")]
-                self.conn.mirror_att(b"ROLLBACK").await;
-            }
-            #[cfg(feature = "temp_triggers")]
-            let r = match top {
-                Some(keep) => self.cross_end(r, keep).await,
-                None => r,
-            };
-            // The RETURNING rows of a write that failed at its end come
-            // first (a deferred foreign key).
-            if let Err(e) = r {
-                #[cfg(feature = "sql")]
-                if !ran.rows.is_empty() {
-                    #[cfg(feature = "temp_triggers")]
-                    self.conn.xdb_end(false).await?;
-                    self.deferred = Some(e);
-                } else {
-                    return Err(e);
-                }
-                #[cfg(not(feature = "sql"))]
-                return Err(e);
-            }
-            self.query_rows = ran.rows;
-            self.query_rowids = ran.rowids;
-            self.query_loaded = true;
-            self.query_pos = 0;
+            #[cfg(not(feature = "temp_triggers"))]
+            let top = None;
+            self.end_routed(&mut ran, r, top, (last, total)).await?;
         }
-        if self.query_pos >= self.query_rows.len() {
-            self.phase = Phase::Done;
-            self.current_rowid = None;
-            #[cfg(feature = "sql")]
-            if let Some(e) = self.deferred.take() {
-                return Err(e);
-            }
-            return Ok(Step::Done);
+        match self.loaded_row() {
+            Step::Done => self.deferred.take().map_or(Ok(Step::Done), Err),
+            row => Ok(row),
         }
-        self.current = self.query_rows.as_slice()[self.query_pos].clone();
-        self.current_rowid = self.query_rowids.as_slice()[self.query_pos];
-        self.query_pos += 1;
-        self.phase = Phase::Running;
-        Ok(Step::Row)
     }
 }
 

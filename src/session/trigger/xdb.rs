@@ -1417,7 +1417,7 @@ impl<S: Storage> Connection<S> {
             let mut sql = copy_vec(b"DROP TRIGGER ");
             sql.extend_from_slice(super::super::alter::quoted(n.as_slice()).as_slice());
             let f: Boxed<'_, Result<(), MemError>> =
-                Box::pin(super::super::temp::run_temp(tc, sql.as_slice()));
+                Box::pin(super::super::temp::run_on(tc, sql.as_slice()));
             f.await.map_err(super::super::temp::mem_err)?;
         }
         Ok(())

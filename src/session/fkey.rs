@@ -2300,29 +2300,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         excl: Option<i64>,
         changed: Option<(&[bool], bool)>,
     ) -> Result<(), S::Error> {
-        // The Stage 3 probe (`cargo xtask flip-probe --s3`; build-only): the
-        // foreign-key runner, cut (Stage 3 compiles FK checks to VM code).
-        #[cfg(all(feature = "vm", any(hipp_s3_probe, hipp_s3_probe = "fk")))]
-        return Ok(());
-        let Some(tg) = self.fk.clone() else {
-            return Ok(());
-        };
-        // An upsert's DO UPDATE is a site of its own (`Skip`).
-        let upsert = changed.is_some() && matches!(self.plan, Plan::Insert { .. });
-        let skip = self.fk_skip[usize::from(upsert)];
-        for f in tg.child.iter() {
-            if !Self::fk_child_changes(&tg, f, changed) || skip == Some(f.id) {
-                continue;
-            }
-            self.fk_lookup(f, row, rowid, 1, excl).await?;
-        }
-        for f in tg.parent.iter() {
-            if !Self::fk_parent_changes(&tg, f, changed) {
-                continue;
-            }
-            self.fk_scan(f, row, rowid, -1, excl).await?;
-        }
-        Ok(())
+        self.fk_row_checks(row, rowid, excl, changed, 1).await
     }
 
     /// The checks of a row removed from the table (still stored).
@@ -2332,6 +2310,18 @@ impl<'c, S: Storage> Statement<'c, S> {
         rowid: i64,
         changed: Option<(&[bool], bool)>,
     ) -> Result<(), S::Error> {
+        self.fk_row_checks(row, rowid, None, changed, -1).await
+    }
+
+    /// `fk_new_row` (`by` 1) and `fk_old_row` (-1).
+    async fn fk_row_checks(
+        &mut self,
+        row: &[OwnedValue],
+        rowid: i64,
+        excl: Option<i64>,
+        changed: Option<(&[bool], bool)>,
+        by: i64,
+    ) -> Result<(), S::Error> {
         // The Stage 3 probe (`cargo xtask flip-probe --s3`; build-only): the
         // foreign-key runner, cut (Stage 3 compiles FK checks to VM code).
         #[cfg(all(feature = "vm", any(hipp_s3_probe, hipp_s3_probe = "fk")))]
@@ -2339,17 +2329,20 @@ impl<'c, S: Storage> Statement<'c, S> {
         let Some(tg) = self.fk.clone() else {
             return Ok(());
         };
+        // An upsert's DO UPDATE is a site of its own (`Skip`).
+        let upsert = changed.is_some() && matches!(self.plan, Plan::Insert { .. });
+        let skip = self.fk_skip[usize::from(upsert)].filter(|_| by > 0);
         for f in tg.child.iter() {
-            if !Self::fk_child_changes(&tg, f, changed) {
+            if !Self::fk_child_changes(&tg, f, changed) || skip == Some(f.id) {
                 continue;
             }
-            self.fk_lookup(f, row, rowid, -1, None).await?;
+            self.fk_lookup(f, row, rowid, by, excl).await?;
         }
         for f in tg.parent.iter() {
             if !Self::fk_parent_changes(&tg, f, changed) {
                 continue;
             }
-            self.fk_scan(f, row, rowid, 1, None).await?;
+            self.fk_scan(f, row, rowid, -by, excl).await?;
         }
         Ok(())
     }

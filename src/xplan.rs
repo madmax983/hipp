@@ -71,31 +71,7 @@ use crate::sql::{BinOp, SortOrder};
 
 // ------------------------------------------------------- LogEst
 
-/// The pin's `sqlite3LogEst`: 10 * log2(x), as an integer.
-pub fn log_est(x: u64) -> i32 {
-    const A: [i32; 8] = [0, 2, 3, 5, 6, 7, 8, 9];
-    let mut x = x;
-    let mut y: i32 = 40;
-    if x < 8 {
-        if x < 2 {
-            return 0;
-        }
-        while x < 8 {
-            y -= 10;
-            x <<= 1;
-        }
-    } else {
-        while x > 255 {
-            y += 40;
-            x >>= 4;
-        }
-        while x > 15 {
-            y += 10;
-            x >>= 1;
-        }
-    }
-    A.get((x & 7) as usize).copied().unwrap_or(0) + y - 10
-}
+pub use crate::query::log_est;
 
 /// The pin's `sqlite3LogEstAdd`: the LogEst of the sum.
 pub fn log_est_add(a: i32, b: i32) -> i32 {
@@ -1893,8 +1869,8 @@ pub(crate) fn order_sat(
     // The ordered columns: an index's keys, then the rowid or a
     // WITHOUT ROWID table's other columns; or the rowid alone.
     let nkey = ix.map_or(0, |m| m.keys.len());
-    let mut cols: AVec<(Option<&IdxKey>, KeyOrder)> = AVec::new();
     let mut rest: AVec<IdxKey> = AVec::new();
+    let mut cols: AVec<(Option<&IdxKey>, KeyOrder)> = AVec::new();
     if let Some(m) = ix {
         for (k, key) in m.keys.iter().enumerate() {
             let o = m.desc.as_slice().get(k).copied().unwrap_or_default();

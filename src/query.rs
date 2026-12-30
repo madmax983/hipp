@@ -7897,6 +7897,33 @@ pub fn binary_coll(l: &RExpr, r: &RExpr) -> Coll {
     .unwrap_or_default()
 }
 
+/// The pin's `sqlite3LogEst`: 10 * log2(x), as an integer.
+#[cfg(feature = "sql")]
+pub fn log_est(x: u64) -> i32 {
+    const A: [i32; 8] = [0, 2, 3, 5, 6, 7, 8, 9];
+    let mut x = x;
+    let mut y: i32 = 40;
+    if x < 8 {
+        if x < 2 {
+            return 0;
+        }
+        while x < 8 {
+            y -= 10;
+            x <<= 1;
+        }
+    } else {
+        while x > 255 {
+            y += 40;
+            x >>= 4;
+        }
+        while x > 15 {
+            y += 10;
+            x >>= 1;
+        }
+    }
+    A.get((x & 7) as usize).copied().unwrap_or(0) + y - 10
+}
+
 /// Call `f` on every direct child of `e` that evaluates against the
 /// same row (subquery plans are other cores and are not entered).
 #[cfg(feature = "sql")]
@@ -10527,6 +10554,7 @@ pub(crate) fn fix_constants<E>(
         let x = plan_const::<E>(v, env)?;
         Some(RExpr::AffLiteral(x, Some(aff), coll))
     });
+    drop(terms);
     if binds.is_empty() {
         return;
     }

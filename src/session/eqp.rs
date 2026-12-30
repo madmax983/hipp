@@ -371,46 +371,6 @@ fn repeated(order: &[(usize, crate::sql::SortOrder)]) -> usize {
         .count()
 }
 
-fn core_of_qp(p: &QueryPlan) -> Core<'_> {
-    Core {
-        sources: p.sources.as_slice(),
-        items: p.items.as_slice(),
-        filter: p.filter.as_ref(),
-        group_by: p.group_by.as_slice(),
-        having: p.having.as_ref(),
-        order_by: p.order_by.as_slice(),
-        distinct: p.distinct,
-        has_agg: p.has_agg,
-        values: p.values.as_slice(),
-        sel: p.sel,
-        vchain: p.vchain,
-    }
-}
-
-fn sel_of_qp(p: &QueryPlan) -> Sel<'_> {
-    let mut cores = AVec::new();
-    cores.push((CompoundOp::UnionAll, core_of_qp(p)));
-    for (op, t) in p.compound.iter() {
-        cores.push((*op, core_of_qp(t)));
-    }
-    Sel {
-        cores,
-        #[cfg(feature = "planner")]
-        nest: p.nest.as_slice(),
-        #[cfg(not(feature = "planner"))]
-        nest: &[],
-        comp_order: p.comp_order.len(),
-        dups: if p.comp_sub {
-            0
-        } else {
-            repeated(p.comp_order.as_slice())
-        },
-        sub: p.comp_sub.then(|| merged_terms(p.comp_order.as_slice())),
-        limit: p.limit.as_ref(),
-        offset: p.offset.as_ref(),
-    }
-}
-
 /// The subquery nodes of `e`, outermost first, left to right (not
 /// those inside them).
 fn subs<'x>(e: &'x RExpr, out: &mut AVec<&'x RExpr>) {
@@ -790,11 +750,6 @@ impl<'a> Walk<'a> {
     }
 
     /// A whole select statement under `parent`.
-    pub(super) fn select_qp(&mut self, qp: &QueryPlan, parent: i64) {
-        let s = sel_of_qp(qp);
-        self.select(&s, parent);
-    }
-
     pub(super) fn select_sub(&mut self, p: &SubPlan, parent: i64) {
         let s = sel_of_sub(p);
         self.select(&s, parent);
@@ -2641,7 +2596,7 @@ pub(super) fn describe<S: Storage>(
         }
     };
     match plan {
-        Plan::Query(qp) => w.select_qp(qp, 0),
+        Plan::Query(qp) => w.select_sub(qp, 0),
         Plan::Scan { access, .. } => {
             let name = match ast {
                 Ast::Select(s) => s

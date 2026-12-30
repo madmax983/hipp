@@ -2366,45 +2366,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         true
     }
 
-    /// An INSERT / UPDATE / DELETE of a view through its INSTEAD OF
-    /// triggers: they fire for each row; the view changes nothing
-    /// (`changes()` is 0).
-    pub(super) async fn step_instead(&mut self) -> Result<Step, S::Error> {
-        // The Stage 3 probe (ADR 0005, unit `s3_probe`; build-only,
-        // never run: `cargo xtask flip-probe --s3`): with writes compiled to
-        // VM programs, today's INSTEAD OF trigger runner for writes to a
-        // view is cut off here,
-        // so LTO drops what only it reaches (DDL keeps what it calls).
-        #[cfg(all(feature = "vm", any(hipp_s3_probe, hipp_s3_probe = "triggers")))]
-        return Err(Error::VmFallback);
-        if self.phase == Phase::Done {
-            return Ok(Step::Done);
-        }
-        if self.ret_loaded {
-            return self.serve_returning_fk().await;
-        }
-        let r = self.exec_instead().await;
-        match r {
-            Ok(()) if self.has_returning() => {
-                self.ret_loaded = true;
-                self.ret_pos = 0;
-                self.serve_returning_fk().await
-            }
-            Ok(()) => {
-                self.phase = Phase::Done;
-                Ok(Step::Done)
-            }
-            Err(mut e) => {
-                if !self.trigger_failed(&mut e).await {
-                    self.conn.env.finish(false);
-                    abort_write!(self, &e);
-                }
-                Err(e)
-            }
-        }
-    }
-
-    async fn exec_instead(&mut self) -> Result<(), S::Error> {
+    pub(super) async fn exec_instead(&mut self) -> Result<(), S::Error> {
         self.conn.env.pending.set(0);
         self.load_triggers()?;
         let Plan::Instead(ip) = &self.plan else {
@@ -2533,15 +2495,7 @@ impl<'c, S: Storage> Statement<'c, S> {
     }
 
     /// `CREATE TRIGGER`: its schema row.
-    pub(super) async fn step_create_trigger(&mut self) -> Result<Step, S::Error> {
-        if self.phase == Phase::Done {
-            return Ok(Step::Done);
-        }
-        let r = self.exec_create_trigger().await;
-        self.end_step(r).await
-    }
-
-    async fn exec_create_trigger(&mut self) -> Result<(), S::Error> {
+    pub(super) async fn exec_create_trigger(&mut self) -> Result<bool, S::Error> {
         let Plan::CreateTrigger {
             span,
             name,
@@ -2553,7 +2507,7 @@ impl<'c, S: Storage> Statement<'c, S> {
             return Err(Error::Unsupported);
         };
         if *skip {
-            return Ok(());
+            return Ok(false);
         }
         let (name, table) = (name.clone(), table.clone());
         // Which database's table the TEMP trigger is on (v0.17, #57).
@@ -2578,49 +2532,26 @@ impl<'c, S: Storage> Statement<'c, S> {
             Some(sql.as_slice()),
         )
         .await?;
-        self.conn.pager.bump_schema_cookie();
-        if !self.conn.explicit_txn {
-            auto_commit!(self.conn)?;
-        }
-        Ok(())
+        Ok(true)
     }
 
     /// `DROP TRIGGER`: its schema row goes.
-    pub(super) async fn step_drop_trigger(&mut self) -> Result<Step, S::Error> {
-        if self.phase == Phase::Done {
-            return Ok(Step::Done);
-        }
-        let r = self.exec_drop_trigger().await;
-        self.end_step(r).await
-    }
-
-    async fn exec_drop_trigger(&mut self) -> Result<(), S::Error> {
+    pub(super) async fn exec_drop_trigger(&mut self) -> Result<bool, S::Error> {
         let Plan::DropTrigger { name } = &self.plan else {
             return Err(Error::Unsupported);
         };
         let Some(name) = name.clone() else {
-            return Ok(());
+            return Ok(false);
         };
-        let mut cursor = ScanCursor::new(1);
-        let mut buf = AVec::new();
-        let mut found = None;
-        while let Some(rowid) = cursor.next_row_into(&mut self.conn.pager, &mut buf).await? {
-            let values = crate::record::decode_record::<S::Error>(buf.as_slice(), 2)?;
-            if matches!(values.as_slice().first(), Some(Value::Text(t)) if eq_ci(t, b"trigger"))
-                && matches!(values.as_slice().get(1), Some(Value::Text(n)) if eq_ci(n, name.as_slice()))
-            {
-                found = Some(rowid);
-                break;
-            }
-        }
-        let Some(rowid) = found else {
+        let rows = schema_rows(self.conn).await?;
+        let Some(rowid) = rows
+            .iter()
+            .find(|r| r.is(b"trigger", name.as_slice()))
+            .map(|r| r.rowid)
+        else {
             return Err(err(SchemaKind::UnknownTrigger));
         };
         btree::btree_delete(&mut self.conn.pager, 1, rowid).await?;
-        self.conn.pager.bump_schema_cookie();
-        if !self.conn.explicit_txn {
-            auto_commit!(self.conn)?;
-        }
-        Ok(())
+        Ok(true)
     }
 }

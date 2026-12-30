@@ -455,6 +455,7 @@ fn views_inert_both_directions() {
             assert_eq!(views.as_slice()[0].name, b"v");
             assert_eq!(views.as_slice()[0].columns.len(), 2);
             assert_eq!(views.as_slice()[1].columns.as_slice()[0], b"x");
+            drop(views);
             exec(&mut db, "DROP VIEW w").await.unwrap();
             assert!(db.prepare("DROP VIEW w").await.is_err());
             exec(&mut db, "DROP VIEW IF EXISTS w").await.unwrap();
@@ -482,6 +483,7 @@ fn views_inert_both_directions() {
         let views = db.views();
         assert_eq!(views.len(), 1);
         assert_eq!(views.as_slice()[0].columns.as_slice()[0], b"c");
+        drop(views);
         if cfg!(feature = "sql") {
             assert_eq!(collect(&mut db, "SELECT * FROM ov").await, vec!["2|x"]);
         } else {
