@@ -8598,10 +8598,6 @@ pub fn star_select(
 #[cfg(test)]
 mod tests {
 
-    /// The pin's statement length limit (v0.16): a length is all
-    /// the check reads, so the boundary is testable without a
-    /// gigabyte of SQL.
-    #[cfg(feature = "query")]
     #[cfg(feature = "sql")]
     #[test]
     fn find_word_finds_each_keyword_and_nothing_else() {
@@ -8631,6 +8627,10 @@ mod tests {
         assert_eq!(find_word("a", b"A"), Some("a"));
     }
 
+    /// The pin's statement length limit (v0.16): a length is all
+    /// the check reads, so the boundary is testable without a
+    /// gigabyte of SQL.
+    #[cfg(feature = "query")]
     #[test]
     fn statement_length_limit() {
         assert!(too_long::<()>(MAX_SQL_LENGTH).is_ok());
