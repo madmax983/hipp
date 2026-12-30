@@ -157,6 +157,8 @@ mod merge;
 mod pragma;
 #[cfg(feature = "rtree")]
 mod rtree;
+#[cfg(all(test, feature = "xl"))]
+mod schema_tests;
 #[cfg(feature = "pragma_settings")]
 pub(crate) mod settings;
 #[cfg(feature = "locking")]
@@ -1815,27 +1817,47 @@ impl<S: Storage> Connection<S> {
     }
 
     async fn rebuild_catalog(&mut self) -> Result<(), S::Error> {
-        self.catalog_arena.reset();
+        let lim = self.lim();
+        #[cfg(feature = "functions")]
+        let changes = self.env.notes.collations.changes();
         // With `sql` a statement may rebuild mid-way and then roll
         // the file back to the cookie the old catalog was built
         // from: a failed build must not leave that catalog (its
         // arena is gone) looking current, so it is replaced by an
         // empty one the next prepare rebuilds.
         #[cfg(feature = "sql")]
-        {
-            self.catalog = Catalog::empty(self.pager.schema_cookie().wrapping_add(1));
+        let more = {
+            let none = Catalog::empty(self.pager.schema_cookie().wrapping_add(1));
+            let old = core::mem::replace(&mut self.catalog, none);
+            alloc::boxed::Box::pin(crate::schema::extend_catalog(
+                old,
+                &mut self.pager,
+                &self.catalog_arena,
+                lim,
+                #[cfg(feature = "functions")]
+                &self.env.notes,
+            ))
+            .await?
+        };
+        #[cfg(feature = "sql")]
+        let held = more.is_some();
+        #[cfg(feature = "sql")]
+        if let Some(c) = more {
+            self.catalog = c;
         }
-        let lim = self.lim();
-        #[cfg(feature = "functions")]
-        let changes = self.env.notes.collations.changes();
-        self.catalog = build_catalog(
-            &mut self.pager,
-            &self.catalog_arena,
-            lim,
-            #[cfg(feature = "functions")]
-            &self.env.notes,
-        )
-        .await?;
+        #[cfg(not(feature = "sql"))]
+        let held = false;
+        if !held {
+            self.catalog_arena.reset();
+            self.catalog = build_catalog(
+                &mut self.pager,
+                &self.catalog_arena,
+                lim,
+                #[cfg(feature = "functions")]
+                &self.env.notes,
+            )
+            .await?;
+        }
         #[cfg(feature = "functions")]
         {
             self.colls_seen = changes;
