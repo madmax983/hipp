@@ -1274,11 +1274,18 @@ mod file_storage {
             std::fs::metadata(self.sibling("-wal")).is_ok_and(|m| m.len() > 0)
         }
         /// A live SQLite connection is seen by its POSIX lock (Linux:
-        /// `/proc/locks`); hipp connections, this process's included,
+        /// asked of the file, and looked up in `/proc/locks`); hipp connections, this process's included,
         /// by an exclusive `flock` on the database file (Unix), which
         /// SQLite's POSIX locks neither take nor see.
         #[cfg(feature = "wal")]
         fn claim_wal(&mut self) -> bool {
+            // The system answers for the database file at once; the list
+            // of all locks below comes in several reads, and an entry
+            // can move between two of them.
+            #[cfg(all(target_os = "linux", not(miri)))]
+            if crate::oslock::elsewhere(&self.file) {
+                return false;
+            }
             #[cfg(target_os = "linux")]
             if posix_locked(&[self.path.clone(), self.sibling("-shm")]) {
                 return false;

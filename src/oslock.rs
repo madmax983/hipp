@@ -17,11 +17,17 @@
 //! - **Windows**: `LockFileEx`, whose locks belong to the handle.
 //! - **Elsewhere** (`SUPPORTED` is false) storage reports no locks
 //!   and one connection owns the file, as without `locking`.
+//!
+//! Without `locking`, `wal` on Linux uses the lock query alone
+//! (`elsewhere`), to see a live SQLite connection.
 
+#[cfg(feature = "locking")]
 use crate::storage::{FileLocks, LockKind};
+#[cfg(feature = "locking")]
 use std::fs::File;
 
 /// This target has locks SQLite honours. (Miri has no such calls.)
+#[cfg(feature = "locking")]
 pub const SUPPORTED: bool = cfg!(all(
     not(miri),
     any(
@@ -34,13 +40,14 @@ pub const SUPPORTED: bool = cfg!(all(
 
 /// A second handle on an open file, through which its locks are taken
 /// and released.
+#[cfg(feature = "locking")]
 pub struct OsLocks(pub File);
 
 /// The locks would go by themselves only with the last handle on that
 /// opening of the file, and a process being started has copies of all
 /// of them until it runs its program: a closed connection stayed in the
 /// others' way for that moment.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "locking"))]
 impl Drop for OsLocks {
     fn drop(&mut self) {
         // (Length 0: to the end, however far.)
@@ -77,10 +84,12 @@ mod sys {
 
     #[cfg(not(target_os = "macos"))]
     mod k {
+        #[cfg(feature = "locking")]
         pub const RD: i16 = 0;
         pub const WR: i16 = 1;
         pub const UN: i16 = 2;
         pub const GETLK: i32 = 36;
+        #[cfg(feature = "locking")]
         pub const SETLK: i32 = 37;
     }
     #[cfg(target_os = "macos")]
@@ -99,9 +108,9 @@ mod sys {
         safe fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
     }
 
-    /// Run `cmd` over a range; the lock type it leaves, or `None` when
-    /// the call failed.
-    fn call(f: &File, cmd: c_int, kind: i16, start: u64, len: u64) -> Option<i16> {
+    /// Run `cmd` over a range; the lock type and process it leaves, or
+    /// `None` when the call failed.
+    fn call(f: &File, cmd: c_int, kind: i16, start: u64, len: u64) -> Option<(i16, c_int)> {
         let mut l = Flock {
             kind,
             whence: 0,
@@ -110,9 +119,10 @@ mod sys {
             pid: 0,
         };
         let p: *mut Flock = &mut l;
-        (fcntl(f.as_raw_fd(), cmd, p) == 0).then_some(l.kind)
+        (fcntl(f.as_raw_fd(), cmd, p) == 0).then_some((l.kind, l.pid))
     }
 
+    #[cfg(feature = "locking")]
     pub fn set(f: &File, start: u64, len: u64, kind: super::LockKind) -> bool {
         let kind = match kind {
             super::LockKind::Shared => k::RD,
@@ -122,10 +132,22 @@ mod sys {
         call(f, k::SETLK, kind, start, len).is_some()
     }
 
+    /// Whether another process holds a lock, shared ones too, anywhere
+    /// on the file. A failed query counts as unlocked. (Of several locks
+    /// the system names one. A lock of this process's own SQLite is no
+    /// answer: `false`.)
+    #[cfg(all(feature = "wal", target_os = "linux", not(miri)))]
+    pub fn elsewhere(f: &File) -> bool {
+        let me = c_int::try_from(std::process::id()).ok();
+        // (Length 0: to the end, however far.)
+        call(f, k::GETLK, k::WR, 0, 0).is_some_and(|(kind, pid)| kind != k::UN && Some(pid) != me)
+    }
+
     /// A lock elsewhere excludes a shared one here. A failed query
     /// counts as locked: the caller then leaves the file alone.
+    #[cfg(feature = "locking")]
     pub fn held(f: &File, start: u64, len: u64) -> bool {
-        call(f, k::GETLK, k::RD, start, len) != Some(k::UN)
+        call(f, k::GETLK, k::RD, start, len).is_none_or(|(kind, _)| kind != k::UN)
     }
 }
 
@@ -225,6 +247,10 @@ mod sys {
     }
 }
 
+#[cfg(all(feature = "wal", target_os = "linux", not(miri)))]
+pub use sys::elsewhere;
+
+#[cfg(feature = "locking")]
 impl FileLocks for OsLocks {
     fn set(&self, start: u64, len: u64, kind: LockKind) -> bool {
         sys::set(&self.0, start, len, kind)
@@ -234,7 +260,7 @@ impl FileLocks for OsLocks {
     }
 }
 
-#[cfg(all(test, unix, not(miri)))]
+#[cfg(all(test, unix, not(miri), feature = "locking"))]
 mod tests {
     use super::{LockKind, OsLocks, SUPPORTED};
     use crate::storage::FileLocks;
