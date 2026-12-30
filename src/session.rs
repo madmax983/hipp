@@ -1941,7 +1941,8 @@ impl<S: Storage> Connection<S> {
             kind: crate::error::ParseKind::ExplainBytecode,
         }) = eqp::query_plan_prefix::<S::Error>(sql.as_bytes())
         {
-            let p: Prep<'_, '_, S> = Box::pin(self.prepare_bytecode(sql, offset.saturating_add(7)));
+            let p: Prep<'_, '_, S> =
+                Box::pin(self.prepare_bytecode(sql, offset.get().saturating_add(7)));
             return kept!(p.await);
         }
         // `EXPLAIN QUERY PLAN <statement>` (v0.16, `explain`).
@@ -2315,14 +2316,14 @@ impl<S: Storage> Connection<S> {
         let rest = sql.get(at..).unwrap_or("");
         if eqp::query_plan_prefix::<S::Error>(rest.as_bytes())?.is_some() {
             return Err(Error::Parse {
-                offset: at,
+                offset: at.into(),
                 kind: crate::error::ParseKind::UnexpectedToken,
             });
         }
         let prep: Prep<'_, '_, S> = Box::pin(self.prepare(rest));
         let mut st = prep.await.map_err(|e| match e {
             Error::Parse { offset, kind } => Error::Parse {
-                offset: offset.saturating_add(at),
+                offset: offset.get().saturating_add(at).into(),
                 kind,
             },
             e => e,
@@ -2330,7 +2331,7 @@ impl<S: Storage> Connection<S> {
         // Of an empty statement, a syntax error (v0.17).
         if matches!(st.ast, Ast::Empty) {
             return Err(Error::Parse {
-                offset: sql.len(),
+                offset: sql.len().into(),
                 kind: crate::error::ParseKind::UnexpectedEof,
             });
         }
@@ -6293,7 +6294,7 @@ impl<S: Storage> Connection<S> {
         #[cfg(feature = "sql")]
         if count_of_view(stmt, arena, self.cfg.max_expr_depth) {
             return Err(Error::Parse {
-                offset: 0,
+                offset: 0.into(),
                 kind: crate::error::ParseKind::ExprTooDeep,
             });
         }
@@ -10802,7 +10803,7 @@ impl<'c, S: Storage> Statement<'c, S> {
         let slot = i
             .checked_sub(1)
             .and_then(|k| self.binds.values.as_mut_slice().get_mut(k))
-            .ok_or(Error::BindIndexOutOfRange { index: i })?;
+            .ok_or(Error::BindIndexOutOfRange { index: i.into() })?;
         *slot = match v {
             // The pin stores a NaN double as NULL.
             Value::Real(f) if f.is_nan() => OwnedValue::Null,
@@ -12760,7 +12761,7 @@ impl<'c, S: Storage> Statement<'c, S> {
             return Ok(());
         }
         let mut nrow = AVec::new();
-        nrow.extend_from_slice(row);
+        nrow.extend_cloned(row);
         if let Some(g) = self.plan_rules().and_then(|r| r.gcols) {
             g.fill_subs::<S::Error>(nrow.as_mut_slice(), rowid, true, &mut self.subs)?;
         }
@@ -12784,7 +12785,7 @@ impl<'c, S: Storage> Statement<'c, S> {
             return Ok(true);
         }
         let mut nrow = AVec::new();
-        nrow.extend_from_slice(row);
+        nrow.extend_cloned(row);
         if let Some(g) = self.plan_rules().and_then(|r| r.gcols) {
             g.fill_subs::<S::Error>(nrow.as_mut_slice(), rowid, true, &mut self.subs)?;
         }

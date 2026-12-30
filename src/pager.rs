@@ -120,7 +120,7 @@ pub fn parse_db_header<E>(probe: &[u8], file_len: u64) -> Result<DbHeader, E> {
         return Err(Error::WalUnsupported);
     }
     if probe[21] != 64 || probe[22] != 32 || probe[23] != 32 {
-        return Err(Error::CorruptPage { page: 1 });
+        return Err(Error::CorruptPage { page: 1.into() });
     }
     let encoding = be_u32(probe, 56);
     // v0.16 (`sql`): the pin reads the encoding's low two bits: 0 —
@@ -143,11 +143,11 @@ pub fn parse_db_header<E>(probe: &[u8], file_len: u64) -> Result<DbHeader, E> {
     }
     #[cfg(not(feature = "utf16"))]
     if encoding != 1 {
-        return Err(Error::CorruptPage { page: 1 });
+        return Err(Error::CorruptPage { page: 1.into() });
     }
     #[cfg(feature = "utf16")]
     if !(1..=3).contains(&encoding) {
-        return Err(Error::CorruptPage { page: 1 });
+        return Err(Error::CorruptPage { page: 1.into() });
     }
     let change_counter = be_u32(probe, 24);
     let in_header_size = be_u32(probe, 28);
@@ -157,7 +157,7 @@ pub fn parse_db_header<E>(probe: &[u8], file_len: u64) -> Result<DbHeader, E> {
     } else {
         // Trust the file's actual length instead (SQFMT §1.3.7).
         if !file_len.is_multiple_of(u64::from(page_size)) {
-            return Err(Error::CorruptPage { page: 1 });
+            return Err(Error::CorruptPage { page: 1.into() });
         }
         (file_len / u64::from(page_size)) as u32
     };
@@ -651,7 +651,7 @@ impl<F: SidecarFile> JFile<'_, F> {
                 if !m.reserve(off, buf.len()) {
                     return Err(Error::ArenaExhausted {
                         scope: crate::error::Scope::Transaction,
-                        needed: buf.len(),
+                        needed: buf.len().into(),
                     });
                 }
                 m.write_at(off, buf).await.map_err(Error::Storage)
@@ -1040,7 +1040,7 @@ impl<S: Storage> Pager<S> {
         let fl = storage.len().await.map_err(Error::Storage)?;
         #[cfg(feature = "sql")]
         if !in_log && u64::from(header.page_count) > fl.div_ceil(u64::from(header.page_size)) {
-            return Err(Error::CorruptPage { page: 1 });
+            return Err(Error::CorruptPage { page: 1.into() });
         }
         let _ = in_log;
 
@@ -1063,7 +1063,7 @@ impl<S: Storage> Pager<S> {
 
     fn check_page(&self, page: u32) -> Result<(), S::Error> {
         if page == 0 || page > self.header.page_count {
-            return Err(Error::PageOutOfRange { page });
+            return Err(Error::PageOutOfRange { page: page.into() });
         }
         Ok(())
     }
@@ -1473,7 +1473,7 @@ impl<S: Storage> Pager<S> {
         if self.header.freelist_count > 0 {
             let trunk = self.header.freelist_trunk;
             if trunk < 2 || trunk > self.header.page_count {
-                return Err(Error::CorruptPage { page: trunk });
+                return Err(Error::CorruptPage { page: trunk.into() });
             }
             let ti = self.load(trunk).await?;
             let (next_trunk, leaf_count) = {
@@ -1481,7 +1481,7 @@ impl<S: Storage> Pager<S> {
                 (be_u32(d, 0), be_u32(d, 4))
             };
             if leaf_count > self.trunk_capacity() {
-                return Err(Error::CorruptPage { page: trunk });
+                return Err(Error::CorruptPage { page: trunk.into() });
             }
             if leaf_count > 0 {
                 // (`leaf_count` is within the trunk's capacity.)
@@ -1500,7 +1500,7 @@ impl<S: Storage> Pager<S> {
                 // The leaf must appear exactly once in this trunk's
                 // array (see the hardening note above).
                 if seen != 1 || leaf < 2 || leaf > self.header.page_count || leaf == trunk {
-                    return Err(Error::CorruptPage { page: leaf });
+                    return Err(Error::CorruptPage { page: leaf.into() });
                 }
                 // Decrement the trunk's leaf count (a journaled,
                 // dirtying write to the trunk page).
@@ -1535,14 +1535,16 @@ impl<S: Storage> Pager<S> {
             // freelist count.
             if next_trunk != 0 {
                 if next_trunk < 2 || next_trunk > self.header.page_count || next_trunk == trunk {
-                    return Err(Error::CorruptPage { page: next_trunk });
+                    return Err(Error::CorruptPage {
+                        page: next_trunk.into(),
+                    });
                 }
                 let mut walked: Vec<u32> = alloc::vec![trunk];
                 let mut total = 1u32; // the trunk being consumed
                 let mut cur = next_trunk;
                 loop {
                     if walked.contains(&cur) {
-                        return Err(Error::CorruptPage { page: cur });
+                        return Err(Error::CorruptPage { page: cur.into() });
                     }
                     walked.push(cur);
                     let ci = self.load(cur).await?;
@@ -1551,17 +1553,17 @@ impl<S: Storage> Pager<S> {
                         (be_u32(d, 0), be_u32(d, 4))
                     };
                     if cnt > self.trunk_capacity() {
-                        return Err(Error::CorruptPage { page: cur });
+                        return Err(Error::CorruptPage { page: cur.into() });
                     }
                     total += 1 + cnt;
                     if total > self.header.freelist_count {
-                        return Err(Error::CorruptPage { page: cur });
+                        return Err(Error::CorruptPage { page: cur.into() });
                     }
                     if nxt == 0 {
                         break;
                     }
                     if nxt < 2 || nxt > self.header.page_count {
-                        return Err(Error::CorruptPage { page: nxt });
+                        return Err(Error::CorruptPage { page: nxt.into() });
                     }
                     cur = nxt;
                 }
@@ -1626,7 +1628,7 @@ impl<S: Storage> Pager<S> {
     /// first.
     pub async fn free_page(&mut self, page: u32) -> Result<(), S::Error> {
         if page < 2 || page > self.header.page_count {
-            return Err(Error::PageOutOfRange { page });
+            return Err(Error::PageOutOfRange { page: page.into() });
         }
         self.begin_write().await?;
         // `PRAGMA secure_delete` (v0.17, `sql`): the freed page's
@@ -1649,12 +1651,12 @@ impl<S: Storage> Pager<S> {
         }
         let trunk = self.header.freelist_trunk;
         if trunk < 2 || trunk > self.header.page_count {
-            return Err(Error::CorruptPage { page: trunk });
+            return Err(Error::CorruptPage { page: trunk.into() });
         }
         let ti = self.load(trunk).await?;
         let leaf_count = be_u32(&self.frames[ti].data, 4);
         if leaf_count > self.trunk_capacity() {
-            return Err(Error::CorruptPage { page: trunk });
+            return Err(Error::CorruptPage { page: trunk.into() });
         }
         // The pin fills a trunk to `usable/4 - 8` leaves only (its
         // `freePage2`, for files older versions read; v0.16 fix,
@@ -1891,7 +1893,7 @@ impl<S: Storage> Pager<S> {
         let idx = self.dirty_page(1).await?;
         let d = &mut self.frames[idx].data;
         if d.len() < off + 4 {
-            return Err(Error::CorruptPage { page: 1 });
+            return Err(Error::CorruptPage { page: 1.into() });
         }
         put_be_u32(d, off, v);
         match off {
@@ -2825,7 +2827,7 @@ impl<S: Storage> Pager<S> {
         }
         let ps = page_size as usize;
         if ps == 0 || img.len() < ps || !img.len().is_multiple_of(ps) {
-            return Err(Error::CorruptPage { page: 1 });
+            return Err(Error::CorruptPage { page: 1.into() });
         }
         let new_header = parse_db_header::<S::Error>(img, img.len() as u64)?;
         #[cfg(feature = "wal")]
@@ -2889,7 +2891,7 @@ impl<S: Storage> Pager<S> {
                 .map_err(Error::Storage)?;
             off += ps;
         }
-        let first = img.get(..ps).ok_or(Error::CorruptPage { page: 1 })?;
+        let first = img.get(..ps).ok_or(Error::CorruptPage { page: 1.into() })?;
         self.storage
             .write_at(0, first)
             .await
@@ -3195,7 +3197,9 @@ impl<S: Storage> Pager<S> {
         let sync = self.wal_cfg.sync >= 3;
         for page in 1..=n {
             let at = (page as usize - 1) * ps;
-            let chunk = img.get(at..at + ps).ok_or(Error::CorruptPage { page })?;
+            let chunk = img
+                .get(at..at + ps)
+                .ok_or(Error::CorruptPage { page: page.into() })?;
             let rand = self.rand64();
             let commit = if page == n { n } else { 0 };
             let Some(w) = self.wal.as_mut() else {
@@ -3441,7 +3445,7 @@ impl PagerCore<'_> {
         keep: bool,
     ) -> Result<core::result::Result<&'s [u8], Io>, ()> {
         if page == 0 || page > self.page_count {
-            return Err(Error::PageOutOfRange { page });
+            return Err(Error::PageOutOfRange { page: page.into() });
         }
         if let Some(i) = held.imgs.iter().position(|(p, _)| *p == page) {
             return Ok(Ok(held
@@ -3528,7 +3532,7 @@ async fn open_wal<S: Storage>(
     }
     *header = parse_db_header::<S::Error>(&probe[..], u64::from(w.n_page) * u64::from(ps))?;
     if header.page_size != ps {
-        return Err(Error::CorruptPage { page: 1 });
+        return Err(Error::CorruptPage { page: 1.into() });
     }
     header.page_count = w.n_page;
     Ok(Some(w))

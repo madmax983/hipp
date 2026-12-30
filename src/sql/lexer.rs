@@ -10,7 +10,9 @@ use alloc::vec::Vec;
 use crate::arena::{ABytes, AVec, Arena};
 use crate::error::{Error, ParseKind, Result};
 
+// (Size: a word for a tag, as `query::RExpr`.)
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[repr(u32)]
 pub enum Tok {
     /// Identifier or keyword text (arena handle) + was-quoted flag.
     /// Keywords are recognised by the parser, case-insensitively,
@@ -249,7 +251,10 @@ pub fn quoted_end(sql: &[u8], mut i: usize) -> usize {
 }
 
 fn perr<E>(offset: usize, kind: ParseKind) -> Error<E> {
-    Error::Parse { offset, kind }
+    Error::Parse {
+        offset: offset.into(),
+        kind,
+    }
 }
 
 fn is_ident_start(b: u8) -> bool {

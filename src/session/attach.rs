@@ -1528,7 +1528,7 @@ impl<S: Storage> Connection<S> {
                             && schema_tok(t, k).is_some()
                         {
                             return Err(Error::Parse {
-                                offset: t.get(k).map_or(0, |x| x.offset),
+                                offset: t.get(k).map_or(0, |x| x.offset).into(),
                                 kind: crate::error::ParseKind::UnexpectedToken,
                             });
                         }

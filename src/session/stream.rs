@@ -103,9 +103,9 @@ struct Level {
 /// Where an INSERT's rows come from, in turn (`insert_rows`).
 pub(super) struct InsertRows<E> {
     /// Rows computed.
-    rows: alloc::vec::IntoIter<AVec<OwnedValue>>,
+    rows: crate::arena::IntoIter<AVec<OwnedValue>>,
     /// VALUES rows to evaluate.
-    values: alloc::vec::IntoIter<AVec<RExpr>>,
+    values: crate::arena::IntoIter<AVec<RExpr>>,
     /// The SELECT's cores to run, the next one last (the whole SELECT
     /// as one unless `live`).
     arms: AVec<Box<crate::query::SubPlan>>,

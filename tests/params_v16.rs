@@ -663,11 +663,11 @@ fn the_bind_api_contract() {
         st.reset();
         assert!(matches!(
             st.bind_i64(0, 5),
-            Err(Error::BindIndexOutOfRange { index: 0 })
+            Err(Error::BindIndexOutOfRange { index }) if index == 0
         ));
         assert!(matches!(
             st.bind_i64(4, 5),
-            Err(Error::BindIndexOutOfRange { index: 4 })
+            Err(Error::BindIndexOutOfRange { index }) if index == 4
         ));
         st.bind_i64(1, -7).expect("bind 1");
         st.bind_f64(2, f64::NAN).expect("bind NaN");
@@ -741,7 +741,7 @@ fn numbering_and_api_in_the_tiny_grammar() {
         assert_eq!(st.parameter_index("?1"), None);
         assert!(matches!(
             st.bind_i64(6, 1),
-            Err(Error::BindIndexOutOfRange { index: 6 })
+            Err(Error::BindIndexOutOfRange { index }) if index == 6
         ));
         for k in 0..5i64 {
             st.bind_i64(3, k).expect("bind ?3");

@@ -793,7 +793,7 @@ impl Expander<'_> {
     fn read_body<E>(&self, rdepth: u32) -> Result<(), E> {
         if self.ctx.saturating_add(rdepth as usize) > self.lim.expr_depth {
             return Err(Error::Parse {
-                offset: 0,
+                offset: 0.into(),
                 kind: ParseKind::ExprTooDeep,
             });
         }
@@ -813,7 +813,10 @@ impl Expander<'_> {
         } else {
             return Ok(());
         };
-        Err(Error::Parse { offset: 0, kind })
+        Err(Error::Parse {
+            offset: 0.into(),
+            kind,
+        })
     }
 
     fn select_body<E>(&mut self, s: &mut SelectStmt) -> Result<(), E> {

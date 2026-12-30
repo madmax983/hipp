@@ -1032,7 +1032,7 @@ mod tests {
             }
         }
         let (more, b) = w.finish();
-        blocks.extend_from_slice(more.as_slice());
+        blocks.extend_cloned(more.as_slice());
         assert_eq!(b.end, blocks.as_slice().last().unwrap().0);
         assert!(b.root.as_slice()[0] > 1);
         let got = read(blocks.as_slice(), &b);

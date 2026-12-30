@@ -291,7 +291,7 @@ fn parse_error_offsets_match_the_pin() {
         assert_eq!(e.error_offset(sql), off, "{sql}: {e:?}");
     }
     let e: Error<MemError> = Error::Parse {
-        offset: 3,
+        offset: 3.into(),
         kind: ParseKind::UnexpectedToken,
     };
     assert_eq!(e.error_offset("ab"), None);

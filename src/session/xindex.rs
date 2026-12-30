@@ -973,7 +973,7 @@ impl<'c, S: Storage> Statement<'c, S> {
                         aff: None,
                     });
                 }
-                eq.extend_from_slice(acc.eq.as_slice());
+                eq.extend_cloned(acc.eq.as_slice());
                 a2.eq = eq;
                 let found = alloc::boxed::Box::pin(self.access_walk(
                     table_root,
@@ -1894,7 +1894,7 @@ impl<S: Storage> Connection<S> {
                 if obgrp {
                     group = true;
                     group_by = true;
-                    order.extend_from_slice(info.order_by);
+                    order.extend_cloned(info.order_by);
                 } else if !info.group_by.is_empty() {
                     group = true;
                     group_by = true;
@@ -1909,7 +1909,7 @@ impl<S: Storage> Connection<S> {
                         ));
                     }
                 } else if !info.has_agg && !info.order_by.is_empty() {
-                    order.extend_from_slice(info.order_by);
+                    order.extend_cloned(info.order_by);
                 } else if !info.has_agg && info.distinct && !redundant {
                     group = true;
                     for e in info.items.iter() {

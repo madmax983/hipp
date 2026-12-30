@@ -505,8 +505,8 @@ fn explain_runs_nothing() {
         match c.prepare("EXPLAIN SELECT 1").await {
             Err(Error::Parse {
                 kind: hipp::error::ParseKind::ExplainBytecode,
-                offset: 0,
-            }) => {}
+                offset,
+            }) if offset == 0 => {}
             other => panic!("EXPLAIN: {:?}", other.err()),
         }
         #[cfg(feature = "vm")]

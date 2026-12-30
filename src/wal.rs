@@ -403,7 +403,7 @@ impl<F: SidecarFile> Wal<F> {
         sync: bool,
     ) -> Result<(), F::Error> {
         if data.len() != self.page_size as usize {
-            return Err(Error::CorruptPage { page });
+            return Err(Error::CorruptPage { page: page.into() });
         }
         self.start(rand, sync).await?;
         if commit == 0

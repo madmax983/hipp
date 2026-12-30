@@ -55,7 +55,7 @@ pub(crate) fn scan(
         }
     }
     let mut defs = AVec::new();
-    defs.extend_from_slice(defaults);
+    defs.extend_cloned(defaults);
     let c = b.cursor();
     let info = b.p4(P4::Table(alloc::boxed::Box::new(TableInfo {
         root,

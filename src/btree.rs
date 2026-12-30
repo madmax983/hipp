@@ -58,19 +58,19 @@ impl PageHead {
 pub fn head<E>(bytes: &[u8], page: u32) -> Result<PageHead, E> {
     let hdr_off = if page == 1 { 100 } else { 0 };
     if bytes.len() < hdr_off + 8 {
-        return Err(Error::CorruptPage { page });
+        return Err(Error::CorruptPage { page: page.into() });
     }
     let kind = bytes[hdr_off];
     if !matches!(
         kind,
         KIND_INTERIOR_INDEX | KIND_INTERIOR_TABLE | KIND_LEAF_INDEX | KIND_LEAF_TABLE
     ) {
-        return Err(Error::CorruptPage { page });
+        return Err(Error::CorruptPage { page: page.into() });
     }
     let leaf = kind == KIND_LEAF_TABLE || kind == KIND_LEAF_INDEX;
     let hdr_len = if leaf { 8 } else { 12 };
     if bytes.len() < hdr_off + hdr_len {
-        return Err(Error::CorruptPage { page });
+        return Err(Error::CorruptPage { page: page.into() });
     }
     let cs = be_u16(bytes, hdr_off + 5);
     let content_start = if cs == 0 { 65536 } else { usize::from(cs) };
@@ -89,7 +89,7 @@ pub fn head<E>(bytes: &[u8], page: u32) -> Result<PageHead, E> {
 pub(crate) fn cell_ptr<E>(bytes: &[u8], head: &PageHead, i: usize, page: u32) -> Result<usize, E> {
     let off = head.cell_ptrs_off() + 2 * i;
     if off + 2 > bytes.len() {
-        return Err(Error::CorruptPage { page });
+        return Err(Error::CorruptPage { page: page.into() });
     }
     Ok(usize::from(be_u16(bytes, off)))
 }
@@ -126,24 +126,28 @@ pub struct CellMeta {
 /// pointers: untrusted.
 #[inline]
 fn cell_meta<E>(bytes: &[u8], at: usize, page: u32, usable: usize) -> Result<CellMeta, E> {
-    let cell_bytes = bytes.get(at..).ok_or(Error::CorruptPage { page })?;
+    let cell_bytes = bytes
+        .get(at..)
+        .ok_or(Error::CorruptPage { page: page.into() })?;
     let (plen, n1) = decode_varint::<E>(cell_bytes)?;
-    let rest = cell_bytes.get(n1..).ok_or(Error::CorruptPage { page })?;
+    let rest = cell_bytes
+        .get(n1..)
+        .ok_or(Error::CorruptPage { page: page.into() })?;
     let (rowid, n2) = decode_varint::<E>(rest)?;
     let plen = plen as usize;
     let local = table_leaf_local(usable, plen);
     let start = at + n1 + n2;
     let end = start
         .checked_add(local)
-        .ok_or(Error::CorruptPage { page })?;
+        .ok_or(Error::CorruptPage { page: page.into() })?;
     if end > bytes.len() {
-        return Err(Error::CorruptPage { page });
+        return Err(Error::CorruptPage { page: page.into() });
     }
     let mut overflow = 0u32;
     let mut cell_len = n1 + n2 + local;
     if plen > local {
         if end + 4 > bytes.len() {
-            return Err(Error::CorruptPage { page });
+            return Err(Error::CorruptPage { page: page.into() });
         }
         overflow = be_u32(bytes, end);
         cell_len += 4;
@@ -173,7 +177,7 @@ pub fn leaf_cells_meta<E>(bytes: &[u8], page: u32, usable: usize) -> Result<AVec
         return Err(Error::Unsupported);
     }
     if h.kind != KIND_LEAF_TABLE {
-        return Err(Error::CorruptPage { page });
+        return Err(Error::CorruptPage { page: page.into() });
     }
     // One allocation for the whole cell table instead of ~log2(ncell)
     // regrowths; capped at the pointers the page can hold, so a corrupt
@@ -196,13 +200,13 @@ pub fn interior_cells<E>(bytes: &[u8], page: u32) -> Result<(AVec<(u32, i64)>, u
         return Err(Error::Unsupported);
     }
     if h.kind != KIND_INTERIOR_TABLE {
-        return Err(Error::CorruptPage { page });
+        return Err(Error::CorruptPage { page: page.into() });
     }
     let mut out = AVec::new();
     for i in 0..usize::from(h.ncell) {
         let ptr = cell_ptr::<E>(bytes, &h, i, page)?;
         if ptr + 4 > bytes.len() {
-            return Err(Error::CorruptPage { page });
+            return Err(Error::CorruptPage { page: page.into() });
         }
         let child = be_u32(bytes, ptr);
         let (key, _) = decode_varint::<E>(&bytes[ptr + 4..])?;
@@ -266,13 +270,13 @@ pub async fn assemble_payload_into<S: Storage>(
         let (following, chunk) = {
             let d = pager.frame_data(idx);
             if d.len() < 4 {
-                return Err(Error::CorruptPage { page: next });
+                return Err(Error::CorruptPage { page: next.into() });
             }
             let following = be_u32(d, 0);
             let want = total_len - out.len();
             let take = want.min(per_page);
             if 4 + take > d.len() {
-                return Err(Error::CorruptPage { page: next });
+                return Err(Error::CorruptPage { page: next.into() });
             }
             (following, copy_bytes(&d[4..4 + take]))
         };
@@ -533,11 +537,17 @@ impl ScanCursor {
 fn cell_rowid<E>(d: &[u8], h: &PageHead, i: usize, page: u32) -> Result<i64, E> {
     let mut at = cell_ptr::<E>(d, h, i, page)?;
     at += if h.is_leaf() {
-        decode_varint::<E>(d.get(at..).ok_or(Error::CorruptPage { page })?)?.1
+        decode_varint::<E>(
+            d.get(at..)
+                .ok_or(Error::CorruptPage { page: page.into() })?,
+        )?
+        .1
     } else {
         4
     };
-    let c = d.get(at..).ok_or(Error::CorruptPage { page })?;
+    let c = d
+        .get(at..)
+        .ok_or(Error::CorruptPage { page: page.into() })?;
     Ok(decode_varint::<E>(c)?.0 as i64)
 }
 
@@ -547,7 +557,9 @@ fn child_of<E>(d: &[u8], h: &PageHead, i: usize, page: u32) -> Result<u32, E> {
         return Ok(h.rightmost);
     }
     let at = cell_ptr::<E>(d, h, i, page)?;
-    let c = d.get(at..at + 4).ok_or(Error::CorruptPage { page })?;
+    let c = d
+        .get(at..at + 4)
+        .ok_or(Error::CorruptPage { page: page.into() })?;
     Ok(be_u32(c, 0))
 }
 
@@ -589,7 +601,7 @@ async fn find_row<S: Storage>(
         }
         page = child;
     }
-    Err(Error::CorruptPage { page })
+    Err(Error::CorruptPage { page: page.into() })
 }
 
 /// Largest rowid in the table rooted at `root`, if any.
@@ -619,7 +631,7 @@ pub async fn seek_max_rowid<S: Storage>(
         }
         page = h.rightmost;
     }
-    Err(Error::CorruptPage { page })
+    Err(Error::CorruptPage { page: page.into() })
 }
 
 /// Find one row by rowid.
@@ -781,27 +793,29 @@ pub(crate) fn index_cell_layout<E>(
     let mut child = 0u32;
     if interior {
         if at + 4 > bytes.len() {
-            return Err(Error::CorruptPage { page });
+            return Err(Error::CorruptPage { page: page.into() });
         }
         child = be_u32(bytes, at);
         off += 4;
     }
-    let cell_bytes = bytes.get(off..).ok_or(Error::CorruptPage { page })?;
+    let cell_bytes = bytes
+        .get(off..)
+        .ok_or(Error::CorruptPage { page: page.into() })?;
     let (plen, n1) = decode_varint::<E>(cell_bytes)?;
     let plen = plen as usize;
     let local = index_local(usable, plen);
     let start = off + n1;
     let end = start
         .checked_add(local)
-        .ok_or(Error::CorruptPage { page })?;
+        .ok_or(Error::CorruptPage { page: page.into() })?;
     if end > bytes.len() {
-        return Err(Error::CorruptPage { page });
+        return Err(Error::CorruptPage { page: page.into() });
     }
     let mut overflow = 0u32;
     let mut total = (off - at) + n1 + local;
     if plen > local {
         if end + 4 > bytes.len() {
-            return Err(Error::CorruptPage { page });
+            return Err(Error::CorruptPage { page: page.into() });
         }
         overflow = be_u32(bytes, end);
         total += 4;
@@ -843,7 +857,7 @@ fn parse_index_cell<E>(
 pub fn index_leaf_cells<E>(bytes: &[u8], page: u32, usable: usize) -> Result<AVec<IndexCell>, E> {
     let h = head::<E>(bytes, page)?;
     if h.kind != KIND_LEAF_INDEX {
-        return Err(Error::CorruptPage { page });
+        return Err(Error::CorruptPage { page: page.into() });
     }
     let mut out = AVec::new();
     for i in 0..usize::from(h.ncell) {
@@ -863,7 +877,7 @@ pub fn index_interior_cells<E>(
 ) -> Result<(AVec<IndexCell>, u32), E> {
     let h = head::<E>(bytes, page)?;
     if h.kind != KIND_INTERIOR_INDEX {
-        return Err(Error::CorruptPage { page });
+        return Err(Error::CorruptPage { page: page.into() });
     }
     let mut out = AVec::new();
     for i in 0..usize::from(h.ncell) {
@@ -974,14 +988,14 @@ pub async fn index_payloads<S: Storage>(
                 .saturating_mul(1024)
                 .saturating_add(64)
         {
-            return Err(Error::CorruptPage { page });
+            return Err(Error::CorruptPage { page: page.into() });
         }
         let idx = pager.load(page).await?;
         let snap = copy_bytes(pager.frame_data(idx));
         let h = head::<S::Error>(snap.as_slice(), page)?;
         if h.is_leaf() {
             if h.kind != KIND_LEAF_INDEX {
-                return Err(Error::CorruptPage { page });
+                return Err(Error::CorruptPage { page: page.into() });
             }
             for c in index_leaf_cells::<S::Error>(snap.as_slice(), page, usable)?.iter() {
                 out.push(index_cell_payload(pager, c).await?);
@@ -989,7 +1003,7 @@ pub async fn index_payloads<S: Storage>(
             continue;
         }
         if h.kind != KIND_INTERIOR_INDEX {
-            return Err(Error::CorruptPage { page });
+            return Err(Error::CorruptPage { page: page.into() });
         }
         let (cells, rightmost) = index_interior_cells::<S::Error>(snap.as_slice(), page, usable)?;
         let n = cells.len();
@@ -999,7 +1013,7 @@ pub async fn index_payloads<S: Storage>(
         stack.push((page, seq + 1));
         if seq % 2 == 1 {
             let Some(c) = cells.as_slice().get((seq - 1) / 2) else {
-                return Err(Error::CorruptPage { page });
+                return Err(Error::CorruptPage { page: page.into() });
             };
             out.push(index_cell_payload(pager, c).await?);
         } else {
@@ -1008,7 +1022,7 @@ pub async fn index_payloads<S: Storage>(
                 None => rightmost,
             };
             if child == 0 || child == page {
-                return Err(Error::CorruptPage { page });
+                return Err(Error::CorruptPage { page: page.into() });
             }
             stack.push((child, 0));
         }
@@ -1111,7 +1125,7 @@ async fn index_search_raw<S: Storage>(
             let at = ptr + l.payload_off;
             let local = bytes
                 .get(at..at + l.local_len)
-                .ok_or(Error::CorruptPage { page })?;
+                .ok_or(Error::CorruptPage { page: page.into() })?;
             decode_index_values_into::<S::Error>(local, nfields, &mut vals)?;
             compare_entry_values(
                 probe.values.as_slice(),
@@ -1167,7 +1181,7 @@ async fn find_entry<S: Storage>(
         path.push((page, pos));
         page = child_of::<S::Error>(d, &h, pos, page)?;
     }
-    Err(Error::CorruptPage { page })
+    Err(Error::CorruptPage { page: page.into() })
 }
 
 // ----------------------------------------------------------------
@@ -1255,7 +1269,9 @@ impl LazyPage {
             .slots
             .as_mut_slice()
             .get_mut(i)
-            .ok_or(Error::CorruptPage { page: self.page })?;
+            .ok_or(Error::CorruptPage {
+                page: self.page.into(),
+            })?;
         *slot = Some(e);
         Ok(())
     }
@@ -1282,9 +1298,9 @@ impl LazyPage {
         let l = index_cell_layout::<S::Error>(snap, ptr, usable, self.page, self.interior)?;
         if in_place && l.local_len == l.payload_len {
             let at = ptr + l.payload_off;
-            let local = snap
-                .get(at..at + l.local_len)
-                .ok_or(Error::CorruptPage { page: self.page })?;
+            let local = snap.get(at..at + l.local_len).ok_or(Error::CorruptPage {
+                page: self.page.into(),
+            })?;
             return decode_index_entry::<S::Error>(local, nfields);
         }
         let cell = parse_index_cell::<S::Error>(snap, ptr, usable, self.page, self.interior)?;
@@ -1306,7 +1322,9 @@ impl LazyPage {
         }
         let e = self.decode(pager, nfields, i).await?;
         if i >= self.slots.len() {
-            return Err(Error::CorruptPage { page: self.page });
+            return Err(Error::CorruptPage {
+                page: self.page.into(),
+            });
         }
         Ok(e)
     }
@@ -1321,7 +1339,9 @@ impl LazyPage {
         self.fill(pager, nfields, i).await?;
         match self.slots.as_slice().get(i) {
             Some(Some(e)) => Ok(e),
-            _ => Err(Error::CorruptPage { page: self.page }),
+            _ => Err(Error::CorruptPage {
+                page: self.page.into(),
+            }),
         }
     }
 
@@ -1333,7 +1353,9 @@ impl LazyPage {
         let h = head::<E>(self.snap.as_slice(), self.page)?;
         let ptr = cell_ptr::<E>(self.snap.as_slice(), &h, i, self.page)?;
         if ptr + 4 > self.snap.len() {
-            return Err(Error::CorruptPage { page: self.page });
+            return Err(Error::CorruptPage {
+                page: self.page.into(),
+            });
         }
         Ok(be_u32(self.snap.as_slice(), ptr))
     }
@@ -1721,14 +1743,14 @@ pub async fn index_check_entry<S: Storage>(
             wr_orders.as_slice()
         }
         _ => {
-            full.extend_from_slice(key);
+            full.extend_cloned(key);
             full.push(OwnedValue::Integer(rowid));
             desc
         }
     };
     #[cfg(not(feature = "without_rowid"))]
     {
-        full.extend_from_slice(key);
+        full.extend_cloned(key);
         full.push(OwnedValue::Integer(rowid));
     }
     // The in-order successor so far: the divider after the child
@@ -1737,13 +1759,15 @@ pub async fn index_check_entry<S: Storage>(
     let mut page = root;
     let mut budget = pager.page_count();
     loop {
-        budget = budget.checked_sub(1).ok_or(Error::CorruptPage { page })?;
+        budget = budget
+            .checked_sub(1)
+            .ok_or(Error::CorruptPage { page: page.into() })?;
         let snap = page_copy(pager, page).await?;
         let h = head::<S::Error>(snap.as_slice(), page)?;
         let interior = match h.kind {
             KIND_INTERIOR_INDEX => true,
             KIND_LEAF_INDEX => false,
-            _ => return Err(Error::CorruptPage { page }),
+            _ => return Err(Error::CorruptPage { page: page.into() }),
         };
         let n = usize::from(h.ncell);
         let (mut lo, mut hi) = (0usize, n);
@@ -1772,7 +1796,7 @@ pub async fn index_check_entry<S: Storage>(
                 loop {
                     budget = budget
                         .checked_sub(1)
-                        .ok_or(Error::CorruptPage { page: p })?;
+                        .ok_or(Error::CorruptPage { page: p.into() })?;
                     let d = page_copy(pager, p).await?;
                     let hh = head::<S::Error>(d.as_slice(), p)?;
                     if hh.kind == KIND_LEAF_INDEX {
@@ -1783,7 +1807,7 @@ pub async fn index_check_entry<S: Storage>(
                         };
                     }
                     if hh.kind != KIND_INTERIOR_INDEX {
-                        return Err(Error::CorruptPage { page: p });
+                        return Err(Error::CorruptPage { page: p.into() });
                     }
                     p = child_at(pager, d.as_slice(), &hh, 0, p).await?;
                 }
@@ -2090,7 +2114,7 @@ async fn child_at<S: Storage>(
     let _ = pager;
     snap.get(at..at + 4)
         .map(|_| be_u32(snap, at))
-        .ok_or(Error::CorruptPage { page })
+        .ok_or(Error::CorruptPage { page: page.into() })
 }
 
 /// The first rowid whose index key starts with `prefix`, if any

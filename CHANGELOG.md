@@ -8,14 +8,26 @@ All notable changes to hipp. Versions follow the milestones in
 ### Smaller builds
 
 - Every profile is smaller on a microcontroller, with the same behaviour:
-  `max` by 90,196 bytes, `xl` by 100,944, `full` by 41,448 and `tiny` by
-  3,612. `max` has 91,220 bytes left of its 1 MiB budget (it had 1,024).
+  `max` by 134,308 bytes, `xl` by 208,716, `full` by 67,040 and `tiny` by
+  6,064. `max` has 135,332 bytes left of its 1 MiB budget (it had 1,024).
+  32 KB of this needs a storage error (`Storage::Error`) of at most two bytes;
+  see the guide, [Implementing `Storage`](docs/GUIDE.md#10-implementing-storage).
 - CREATE TABLE and other statements that declare names compile faster: a name
   is looked up among SQLite's keywords by a binary search.
 - **Rust API:** the lists `Connection::tables()`, `indexes()` and `views()`
   return borrow the connection until they are dropped (`AVec` has its own
   `Drop`). Code that kept one in a variable and then used the connection
   needs a `drop(list)` between the two; the compiler points to the place.
+- **Rust API:** the numbers in an `Error` have types of their own:
+  `error::Size` (`offset`, `needed`, `index`) and `error::PageNumber`
+  (`page`). They print and compare like the `usize` and `u32` they were, and
+  `get()` returns those; a pattern such as `CorruptPage { page: 2 }` becomes
+  `CorruptPage { page } if page == 2`. On a microcontroller they are capped, at
+  65,535 and 16,777,215, and a `ResultCode` over 65,535 keeps only its low byte.
+- **Rust API:** `AVec::extend_from_slice` and `replace_range` need `T: Copy`
+  (`extend_cloned` clones), an `AVec` is read by value with
+  `arena::IntoIter`, and `AVec::append` and `split_off` are new. In
+  `query::RExpr::Agg`, `marks` holds the four flags.
 
 ### A WAL database that SQLite holds (Linux)
 

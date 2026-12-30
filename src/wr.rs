@@ -392,7 +392,7 @@ impl WrState {
         };
         let h = self.register(root, key.as_slice());
         let mut out = AVec::new();
-        out.extend_from_slice(
+        out.extend_cloned(
             e.values
                 .as_slice()
                 .get(..nkey)
@@ -446,7 +446,7 @@ impl WrState {
             .key_values::<E>(tb.root, h, false)?
             .ok_or(Error::CorruptRecord)?;
         let mut full = AVec::new();
-        full.extend_from_slice(key);
+        full.extend_cloned(key);
         for j in ix.extras.iter() {
             full.push(kv.as_slice().get(*j).ok_or(Error::CorruptRecord)?.clone());
         }

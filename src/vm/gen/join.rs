@@ -134,7 +134,7 @@ pub(super) fn evaluable_w(e: &RExpr, width: usize, nsrc: usize, agg: bool, win: 
         RExpr::Win(_, k) => win && k.iter().all(|x| evaluable_w(x, width, nsrc, agg, false)),
         // An enclosing query's aggregate in an EXISTS subquery's
         // result list is never evaluated there: NULL (`inert`).
-        RExpr::Agg { inert: true, .. } => true,
+        RExpr::Agg { marks, .. } if marks.has(crate::query::AggMarks::INERT) => true,
         RExpr::Agg { args, lvl, .. } => {
             agg && *lvl == 0 && args.iter().all(|a| evaluable(a, width, nsrc, false))
         }
