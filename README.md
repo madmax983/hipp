@@ -100,9 +100,9 @@ grows a profile past its ratchet (`ci/size-ratchet.toml`; ADR 0003 / 0004).
 
 | profile | cargo flags | code size (ratchet) | budget | what you get |
 |---|---|---|---|---|
-| [`tiny`](docs/profiles/tiny.md) | `default-features = false` | ≤ 77,140 B | 128 KiB | rowid tables, INSERT, full scans and rowid lookups, transactions, rollback journal and crash recovery |
-| [`full`](docs/profiles/full.md) | `features = ["full"]` | ≤ 506,788 B | 512 KiB | + the core SQL dialect: indexes, expressions, joins, aggregates, UPDATE / DELETE, subqueries, upsert, views, CTEs, PRAGMA, savepoints, bound parameters, math functions |
-| [`max`](docs/profiles/max.md) | `features = ["max"]` | ≤ 1,030,228 B | 1 MiB | + window functions, triggers, foreign keys, JSON / JSONB, expression and partial indexes, WITHOUT ROWID, UTF-16, WAL, date / time, ATTACH, auto-vacuum, virtual tables, R*Tree, FTS5, EXPLAIN QUERY PLAN |
+| [`tiny`](docs/profiles/tiny.md) | `default-features = false` | ≤ 73,852 B | 128 KiB | rowid tables, INSERT, full scans and rowid lookups, transactions, rollback journal and crash recovery |
+| [`full`](docs/profiles/full.md) | `features = ["full"]` | ≤ 469,276 B | 512 KiB | + the core SQL dialect: indexes, expressions, joins, aggregates, UPDATE / DELETE, subqueries, upsert, views, CTEs, PRAGMA, savepoints, bound parameters, math functions |
+| [`max`](docs/profiles/max.md) | `features = ["max"]` | ≤ 957,356 B | 1 MiB | + window functions, triggers, foreign keys, JSON / JSONB, expression and partial indexes, WITHOUT ROWID, UTF-16, WAL, date / time, ATTACH, auto-vacuum, virtual tables, R*Tree, FTS5, EXPLAIN QUERY PLAN |
 | [`xl`](docs/profiles/xl.md) | `features = ["xl"]` (the default, with `std`) | ≤ 1,555,732 B | 1.5 MiB | + SQLite's cost-based join planner, automatic indexes, Bloom filters, MULTI-INDEX OR, skip-scans, the subquery flattener; FTS3 and FTS4; FTS5 tombstones and secure-delete; virtual tables in TEMP and attached databases; TEMP triggers on main tables; application-defined SQL functions; several processes on one file and collations; SQLite's full error messages |
 
 Every profile is `no_std`. Add `std` to any of them for `FileStorage`, the

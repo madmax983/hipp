@@ -1427,7 +1427,7 @@ pub fn boxed_gen(r: &TableRules) -> Option<Box<GenCols>> {
 /// the derived schema text. The ones in small letters never fall back
 /// to an identifier (`Parser::reserved`).
 #[cfg(feature = "sql")]
-const KEYWORDS: &str = "ABORT ACTION add AFTER all alter ALWAYS ANALYZE and as ASC ATTACH \
+pub(crate) const KEYWORDS: &str = "ABORT ACTION add AFTER all alter ALWAYS ANALYZE and as ASC ATTACH \
 autoincrement BEFORE BEGIN between BY CASCADE case CAST check collate COLUMN commit CONFLICT \
 constraint create CROSS CURRENT CURRENT_DATE CURRENT_TIME CURRENT_TIMESTAMP DATABASE default \
 deferrable DEFERRED delete DESC DETACH distinct DO drop EACH else END escape except EXCLUDE \
@@ -1440,10 +1440,10 @@ returning RIGHT ROLLBACK ROW ROWS SAVEPOINT select set table TEMP TEMPORARY then
 transaction TRIGGER UNBOUNDED union unique update using VACUUM values VIEW VIRTUAL when where \
 WINDOW WITH WITHOUT";
 
-/// The entry of `KEYWORDS` for `w`.
+/// The entry of `KEYWORDS` (in order, as `find_word` needs) for `w`.
 #[cfg(feature = "sql")]
 pub fn keyword(w: &[u8]) -> Option<&'static str> {
-    KEYWORDS.split(' ').find(|k| eq_ci(k.as_bytes(), w))
+    crate::sql::parser::find_word(KEYWORDS, w)
 }
 
 #[cfg(feature = "sql")]

@@ -157,7 +157,7 @@ fn int_serial(v: i64) -> u64 {
 /// Encode a record: header (varint header-length incl. itself, then
 /// one varint serial type per column) followed by the body.
 pub fn encode_record(values: &[Value<'_>], out: &mut AVec<u8>) {
-    encode_with(values, out, int_serial);
+    encode_with(values, out, false);
 }
 
 /// Encode a record the way the pin's ALTER TABLE ... DROP COLUMN
@@ -166,14 +166,19 @@ pub fn encode_record(values: &[Value<'_>], out: &mut AVec<u8>) {
 /// the constant types 8 / 9 (observed on the pin's rewritten rows).
 #[cfg(feature = "sql")]
 pub fn encode_record_plain(values: &[Value<'_>], out: &mut AVec<u8>) {
-    encode_with(values, out, |v| match v {
-        0 | 1 => 1,
-        v => int_serial(v),
-    });
+    encode_with(values, out, true);
 }
 
-#[inline(always)]
-fn encode_with<F: Fn(i64) -> u64>(values: &[Value<'_>], out: &mut AVec<u8>, int_serial: F) {
+/// `plain`: 0 and 1 are stored as one-byte integers.
+#[cfg_attr(not(feature = "sql"), inline(always))]
+fn encode_with(values: &[Value<'_>], out: &mut AVec<u8>, plain: bool) {
+    #[cfg(feature = "sql")]
+    let int_serial = |v: i64| match v {
+        0 | 1 if plain => 1,
+        v => int_serial(v),
+    };
+    #[cfg(not(feature = "sql"))]
+    let _ = plain;
     let mut serials = AVec::new();
     for v in values {
         serials.push(match v {
@@ -261,6 +266,10 @@ pub fn decode_record_into<'a, E>(
     out: &mut AVec<Value<'a>>,
 ) -> Result<(), E> {
     out.clear();
+    // Size: the one copy of the decoder on a microcontroller.
+    #[cfg(all(target_os = "none", feature = "query"))]
+    return decode_record_each(payload, max_cols, &mut |v| out.push(v));
+    #[cfg(not(all(target_os = "none", feature = "query")))]
     decode_fields(payload, max_cols, |v| out.push(v))
 }
 

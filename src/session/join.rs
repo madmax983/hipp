@@ -522,6 +522,7 @@ impl LoneWhere {
         }
         let now: AVec<&RExpr> = conj.iter().collect();
         let kinds = kinds(was.as_slice(), now.as_slice(), &|_| 1);
+        drop(now);
         LoneWhere {
             conj,
             kinds,
@@ -1839,6 +1840,7 @@ impl<S: Storage> Connection<S> {
         for e in before.iter() {
             written.push(e);
         }
+        drop(conj);
         let mut conj: AVec<&RExpr> = AVec::new();
         for e in prop.iter() {
             conj.push(e);

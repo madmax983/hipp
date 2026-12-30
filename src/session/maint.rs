@@ -33,7 +33,7 @@ use crate::error::{Nm, Qn, says};
 use crate::pager::{be_u32, put_be_u32};
 #[cfg(feature = "indexes")]
 use crate::record::compare_coll;
-use crate::record::{Coll, decode_record, render_int};
+use crate::record::{Coll, render_int};
 use crate::storage::{MemError, MemStorage};
 
 /// A planned savepoint or maintenance statement.
@@ -132,31 +132,6 @@ fn mem_err<E>(e: Error<MemError>) -> Error<E> {
 fn system_name(name: &[u8]) -> bool {
     name.get(..7)
         .is_some_and(|p| p.eq_ignore_ascii_case(b"sqlite_"))
-}
-
-/// One `sqlite_schema` row of the database being vacuumed.
-struct SchemaRow {
-    ty: AVec<u8>,
-    name: AVec<u8>,
-    tbl: AVec<u8>,
-    /// The row's record as stored, for rows copied unchanged.
-    raw: AVec<u8>,
-    root: Option<i64>,
-    sql: Option<AVec<u8>>,
-}
-
-impl SchemaRow {
-    fn is(&self, ty: &[u8]) -> bool {
-        self.ty.as_slice() == ty
-    }
-}
-
-/// Text of a decoded record field (NULL and non-text: `None`).
-fn text_of(v: Option<&Value<'_>>) -> Option<AVec<u8>> {
-    match v {
-        Some(Value::Text(t)) => Some(copy_vec(t)),
-        _ => None,
-    }
 }
 
 impl<S: Storage> Connection<S> {
@@ -799,29 +774,6 @@ impl<S: Storage> Statement<'_, S> {
         Ok(())
     }
 
-    /// The `sqlite_schema` rows of the database, in rowid order.
-    async fn schema_rows(&mut self) -> Result<AVec<SchemaRow>, S::Error> {
-        let mut out = AVec::new();
-        let mut cur = ScanCursor::new(1);
-        while let Some((_, payload)) = cur.next_row(&mut self.conn.pager).await? {
-            let vals = decode_record::<S::Error>(payload.as_slice(), 5)?;
-            let v = vals.as_slice();
-            let root = match v.get(3) {
-                Some(Value::Integer(r)) => Some(*r),
-                _ => None,
-            };
-            out.push(SchemaRow {
-                ty: text_of(v.first()).unwrap_or_default(),
-                name: text_of(v.get(1)).unwrap_or_default(),
-                tbl: text_of(v.get(2)).unwrap_or_default(),
-                root,
-                sql: text_of(v.get(4)),
-                raw: copy_vec(payload.as_slice()),
-            });
-        }
-        Ok(out)
-    }
-
     /// Build the vacuumed database image (header fields other than
     /// the page size, layout and schema are patched by the
     /// caller). `keep_rowids`: VACUUM INTO keeps every rowid.
@@ -831,16 +783,16 @@ impl<S: Storage> Statement<'_, S> {
         keep_rowids: bool,
         av: u8,
     ) -> Result<AVec<u8>, S::Error> {
-        let rows = self.schema_rows().await?;
+        let rows = schema_rows(self.conn).await?;
         let rs = rows.as_slice();
         // The pin's order: each table (sqlite_sequence once, after
         // the first AUTOINCREMENT table, as its CREATE makes it)
         // with its automatic indexes, then the other indexes, then
         // views, triggers and virtual tables, each group in rowid
         // order.
-        let seq = rs
-            .iter()
-            .position(|r| r.is(b"table") && eq_ci(r.name.as_slice(), b"sqlite_sequence"));
+        let seq = rs.iter().position(|r| {
+            r.ty.as_slice() == b"table" && eq_ci(r.name.as_slice(), b"sqlite_sequence")
+        });
         // The AUTOINCREMENT keyword, as a token: not the word inside
         // a string, a quoted name or a comment.
         let arena = &self.arena;
@@ -852,12 +804,15 @@ impl<S: Storage> Statement<'_, S> {
         let mut order: AVec<usize> = AVec::new();
         let mut seq_done = false;
         for (i, r) in rs.iter().enumerate() {
-            if !r.is(b"table") || r.root.unwrap_or(1) <= 0 || Some(i) == seq {
+            if r.ty.as_slice() != b"table" || r.root.unwrap_or(1) <= 0 || Some(i) == seq {
                 continue;
             }
             order.push(i);
             for (j, a) in rs.iter().enumerate() {
-                if a.is(b"index") && a.sql.is_none() && eq_ci(a.tbl.as_slice(), r.name.as_slice()) {
+                if a.ty.as_slice() == b"index"
+                    && a.sql.is_none()
+                    && eq_ci(a.tbl.as_slice(), r.name.as_slice())
+                {
                     order.push(j);
                 }
             }
@@ -870,7 +825,7 @@ impl<S: Storage> Statement<'_, S> {
             }
         }
         for (i, r) in rs.iter().enumerate() {
-            if r.is(b"index") && r.sql.is_some() {
+            if r.ty.as_slice() == b"index" && r.sql.is_some() {
                 order.push(i);
             }
         }
@@ -878,7 +833,9 @@ impl<S: Storage> Statement<'_, S> {
             .iter()
             .enumerate()
             .filter(|(_, r)| {
-                r.is(b"view") || r.is(b"trigger") || (r.is(b"table") && r.root.unwrap_or(0) == 0)
+                r.ty.as_slice() == b"view"
+                    || r.ty.as_slice() == b"trigger"
+                    || (r.ty.as_slice() == b"table" && r.root.unwrap_or(0) == 0)
             })
             .map(|(i, _)| i)
             .collect_avec();
@@ -915,7 +872,7 @@ impl<S: Storage> Statement<'_, S> {
         let mut open: Option<(i64, AVec<u8>)> = None;
         for &i in order.iter() {
             let r = &rs[i];
-            let table = r.is(b"table");
+            let table = r.ty.as_slice() == b"table";
             if table || r.sql.is_some() {
                 close_row(&mut dst, open.take()).await?;
             }
@@ -992,9 +949,9 @@ impl<S: Storage> Statement<'_, S> {
                     .filter(|c| c.0 == src)
                     .for_each(|c| c.0 = 0);
                 let keep = keep_rowids
-                    || rs
-                        .iter()
-                        .any(|a| a.is(b"index") && eq_ci(a.tbl.as_slice(), r.name.as_slice()))
+                    || rs.iter().any(|a| {
+                        a.ty.as_slice() == b"index" && eq_ci(a.tbl.as_slice(), r.name.as_slice())
+                    })
                     || self
                         .conn
                         .catalog
@@ -1040,7 +997,11 @@ impl<S: Storage> Statement<'_, S> {
         }
         for &i in tail.iter() {
             rowid += 1;
-            btree::btree_insert(&mut dst, 1, rowid, rs[i].raw.as_slice())
+            // (Its record as stored.)
+            let raw = btree::seek_rowid(&mut self.conn.pager, 1, rs[i].rowid)
+                .await?
+                .unwrap_or_default();
+            btree::btree_insert(&mut dst, 1, rowid, raw.as_slice())
                 .await
                 .map_err(mem_err)?;
         }

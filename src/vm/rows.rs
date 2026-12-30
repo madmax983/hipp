@@ -6,7 +6,7 @@
 //! as a whole (`session::stream`'s `Level::cache`, an access path's
 //! rows, an automatic index's sorted rows and its Bloom filter, a
 //! RIGHT / FULL source's rows with their match flags), DISTINCT's
-//! rows seen so far, `project_qp_async`'s groups (formed in arrival
+//! rows seen so far, `sub_project`'s groups (formed in arrival
 //! order under each GROUP BY term's collation, then sorted) and the
 //! streamed fold (`stream::AggRun`) — so rows, their order, bare
 //! columns and errors are exactly today's.
@@ -206,7 +206,7 @@ pub(crate) fn sub_rep(qp: &QueryPlan) -> bool {
     .is_some_and(|m| crate::query::has_sub(m.arg) || m.filter.is_some_and(crate::query::has_sub))
 }
 
-/// A GROUP BY's groups (`project_qp_async`'s grouping): each group's
+/// A GROUP BY's groups (`sub_project`'s grouping): each group's
 /// key (its first row's values) and rows, in arrival order; one group
 /// of every row without a GROUP BY.
 pub(crate) struct Groups {

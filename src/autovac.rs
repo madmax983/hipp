@@ -210,13 +210,6 @@ fn page_cells<E>(d: &[u8], page: u32) -> Result<PageCells, E> {
     })
 }
 
-async fn page_copy<S: Storage>(pager: &mut Pager<S>, page: u32) -> Result<AVec<u8>, S::Error> {
-    let idx = pager.load(page).await?;
-    let mut v = AVec::new();
-    v.extend_from_slice(pager.frame_data(idx));
-    Ok(v)
-}
-
 /// The root pages `sqlite_schema` names (tables and indexes; views
 /// and triggers have 0).
 async fn schema_roots<S: Storage>(pager: &mut Pager<S>) -> Result<AVec<u32>, S::Error> {
@@ -254,7 +247,7 @@ async fn walk_tree<S: Storage>(
     let mut stack: AVec<u32> = AVec::new();
     stack.push(root);
     while let Some(page) = stack.pop() {
-        let d = page_copy(pager, page).await?;
+        let d = btree::page_copy(pager, page).await?;
         let d = d.as_slice();
         let pcs = page_cells::<S::Error>(d, page)?;
         let interior = pcs.kind == KIND_INTERIOR_TABLE || pcs.kind == KIND_INTERIOR_INDEX;
@@ -275,7 +268,7 @@ async fn walk_tree<S: Storage>(
                 map.claim::<S::Error>(first, PTRMAP_OVERFLOW1, page)?;
                 let mut prev = first;
                 for _ in 1..n {
-                    let ov = page_copy(pager, prev).await?;
+                    let ov = btree::page_copy(pager, prev).await?;
                     let next = be_u32(ov.as_slice(), 0);
                     map.claim::<S::Error>(next, PTRMAP_OVERFLOW2, prev)?;
                     prev = next;
@@ -312,7 +305,7 @@ pub async fn derive<S: Storage>(pager: &mut Pager<S>) -> Result<Map, S::Error> {
     let mut seen = 0u32;
     while trunk != 0 {
         map.claim::<S::Error>(trunk, PTRMAP_FREEPAGE, 0)?;
-        let d = page_copy(pager, trunk).await?;
+        let d = btree::page_copy(pager, trunk).await?;
         let d = d.as_slice();
         let k = be_u32(d, 4);
         if k > usable / 4 - 2 {
@@ -358,7 +351,7 @@ async fn write_map<S: Storage>(pager: &mut Pager<S>, map: &Map, n: u32) -> Resul
     let mut pm = 2u32;
     while pm <= n.min(pager.page_count()) {
         let p = ptrmap_pageno(usable, ps, pm);
-        let mut want = page_copy(pager, p).await?;
+        let mut want = btree::page_copy(pager, p).await?;
         let mut q = p + 1;
         while q <= n && ptrmap_pageno(usable, ps, q) == p {
             let off = 5 * (q - p - 1) as usize;
@@ -468,14 +461,14 @@ async fn allocate<S: Storage>(
         let trunk = if prev == 0 {
             pager.header().freelist_trunk
         } else {
-            be_u32(page_copy(pager, prev).await?.as_slice(), 0)
+            be_u32(btree::page_copy(pager, prev).await?.as_slice(), 0)
         };
         let over = n_search > n;
         n_search += 1;
         if trunk > mx || trunk < 2 || over {
             return corrupt(if prev == 0 { 1 } else { prev });
         }
-        let d = page_copy(pager, trunk).await?;
+        let d = btree::page_copy(pager, trunk).await?;
         let d = d.as_slice();
         let k = be_u32(d, 4);
         if k == 0 && !search {
@@ -625,7 +618,7 @@ async fn relocate<S: Storage>(
     if from == to || from < 2 || to < 2 {
         return corrupt(from);
     }
-    let src = page_copy(pager, from).await?;
+    let src = btree::page_copy(pager, from).await?;
     let ti = pager.dirty_page(to).await?;
     pager.frame_data_mut(ti).copy_from_slice(src.as_slice());
     let d = src.as_slice();
@@ -869,7 +862,7 @@ pub async fn drop_tree<S: Storage>(pager: &mut Pager<S>, root: u32) -> Result<u3
         if max <= root || max > pager.page_count() {
             return corrupt(max);
         }
-        let src = page_copy(pager, max).await?;
+        let src = btree::page_copy(pager, max).await?;
         let ti = pager.dirty_page(root).await?;
         pager.frame_data_mut(ti).copy_from_slice(src.as_slice());
         pager.free_page(max).await?;

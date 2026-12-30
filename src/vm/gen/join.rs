@@ -34,7 +34,7 @@
 //!   the DISTINCT rows so far, or sorted (unless the one source's
 //!   order delivers the ORDER BY), or folded into the aggregates — the
 //!   streamed fold (count / sum / total / avg / min / max) or the
-//!   groups of `project_qp_async`, each group emitted as it is
+//!   groups of `sub_project`, each group emitted as it is
 //!   finalized (HAVING first) in GROUP BY order.
 //!
 //! - **Subqueries, compounds, CTEs** (unit `vm_subqueries`, `sql`;
@@ -1453,7 +1453,7 @@ impl G<'_, '_> {
         let derived = matches!(first, Some(Kind::Derived(_)));
         let tvf = first.is_some_and(|k| tvf_kind(&k) && !matches!(k, Kind::Host(_, true)));
         // Window calls read every input row: no bound passes into the
-        // first source (today's `run_query_sub` / `exec_subplan`'s
+        // first source (today's `exec_subplan_inner`'s
         // `wins`; review fix: a LIMIT, or a scalar subquery's one row,
         // bounded a derived or table-valued source's rows).
         if (!derived && !tvf) || self.win.is_some() {
@@ -1465,7 +1465,7 @@ impl G<'_, '_> {
         let reduced = qp.filter.is_some() || !qp.group_by.is_empty() || qp.has_agg;
         let reordered = !qp.order_by.is_empty() || qp.distinct;
         // (A compound's cores read their first source whole, as today's
-        // `exec_qp_core_values` and compound finish do: its LIMIT is
+        // `exec_core_values` and compound finish do: its LIMIT is
         // the compound's.)
         let bounded = qp.sources.len() == 1 && !reduced && !reordered && !self.arm;
         if !grow && !bounded {
@@ -2675,7 +2675,7 @@ impl G<'_, '_> {
     }
 }
 
-/// Window queries (unit `vm_rest`): today's `project_qp_async` window
+/// Window queries (unit `vm_rest`): today's `sub_project` window
 /// path laid out as code.
 #[cfg(feature = "window")]
 impl G<'_, '_> {

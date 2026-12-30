@@ -49,11 +49,11 @@ type Row = AVec<OwnedValue>;
 pub(super) type Pull<'a, E> =
     core::pin::Pin<Box<dyn core::future::Future<Output = Result<Option<Row>, E>> + 'a>>;
 
-/// The cores a merge tree pulls: a top-level compound's, or a
-/// subquery's with the outer row it reads.
-pub(super) enum Arms<'x> {
-    Top(&'x [&'x QueryPlan]),
-    Sub(&'x [&'x crate::query::SubPlan], &'x RowData),
+/// The cores a merge tree pulls, and the outer row they read (a
+/// top-level compound's: the empty one).
+pub(super) struct Arms<'x> {
+    pub(super) cores: &'x [&'x QueryPlan],
+    pub(super) outer: &'x RowData,
 }
 
 /// A merge key: `(result column, its order)` per term.

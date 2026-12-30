@@ -224,22 +224,24 @@ impl Parser<'_> {
         }
     }
 
-    fn or(&mut self) -> Result<Node, ExprErr> {
-        let mut l = self.and()?;
-        while self.eat(&Tk::Or) {
-            let r = self.and()?;
-            l = join(true, l, r);
+    /// An OR of ANDs (`or`), or an AND of NOTs.
+    fn chain(&mut self, or: bool) -> Result<Node, ExprErr> {
+        let mut l: Option<Node> = None;
+        loop {
+            let r = if or { self.chain(false)? } else { self.not()? };
+            let n = match l.take() {
+                None => r,
+                Some(l) => join(or, l, r),
+            };
+            if !self.eat(if or { &Tk::Or } else { &Tk::And }) {
+                return Ok(n);
+            }
+            l = Some(n);
         }
-        Ok(l)
     }
 
-    fn and(&mut self) -> Result<Node, ExprErr> {
-        let mut l = self.not()?;
-        while self.eat(&Tk::And) {
-            let r = self.not()?;
-            l = join(false, l, r);
-        }
-        Ok(l)
+    fn or(&mut self) -> Result<Node, ExprErr> {
+        self.chain(true)
     }
 
     fn not(&mut self) -> Result<Node, ExprErr> {

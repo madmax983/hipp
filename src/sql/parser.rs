@@ -130,6 +130,33 @@ pub fn handle_bytes(arena: &Arena, h: ABytes) -> &[u8] {
         .unwrap_or(&[])
 }
 
+/// `w`'s place in `list`, whatever its ASCII case: words in order (of
+/// their small letters), one space between two. A binary search: every
+/// name a statement declares is looked up among 147 keywords.
+#[cfg(feature = "sql")]
+pub(crate) fn find_word(list: &'static str, w: &[u8]) -> Option<&'static str> {
+    let b = list.as_bytes();
+    let (mut lo, mut hi) = (0, b.len());
+    while lo < hi {
+        // The word around the middle of what is left (at a space, the
+        // word before it).
+        let mid = lo + (hi - lo) / 2;
+        let from = b.get(lo..mid)?.iter().rposition(|c| *c == b' ');
+        let from = from.map_or(lo, |i| lo + i + 1);
+        let to = b.get(mid..hi)?.iter().position(|c| *c == b' ');
+        let to = to.map_or(hi, |i| mid + i);
+        let small = |x: &'_ [u8], i: usize| x.get(i).map(u8::to_ascii_lowercase);
+        let word = b.get(from..to)?;
+        let n = word.len().max(w.len());
+        match (0..n).find(|&i| small(word, i) != small(w, i)) {
+            None => return list.get(from..to),
+            Some(i) if small(word, i) < small(w, i) => lo = to + 1,
+            Some(_) => hi = from,
+        }
+    }
+    None
+}
+
 /// ASCII case-insensitive byte equality (SQLite identifier rules).
 pub fn eq_ci(a: &[u8], b: &[u8]) -> bool {
     a.eq_ignore_ascii_case(b)
@@ -886,9 +913,25 @@ pub fn parse_with_tokens<E>(
     arena: &Arena,
     lim: Limits,
 ) -> Result<(Ast, AVec<Token>), E> {
+    with_tokens(sql, arena, lim, false)
+}
+
+/// One statement and its tokens: a trigger program's (`in_trig`), else
+/// one whose constants stay as written.
+#[cfg(feature = "sql")]
+fn with_tokens<E>(
+    sql: &[u8],
+    arena: &Arena,
+    lim: Limits,
+    in_trig: bool,
+) -> Result<(Ast, AVec<Token>), E> {
     let toks = lex_checked::<E>(sql, arena)?;
     let mut p = Parser::new(toks, arena, sql, lim);
-    p.no_fold = true;
+    #[cfg(feature = "triggers")]
+    {
+        p.in_trig = in_trig;
+    }
+    p.no_fold = !in_trig;
     let ast = p.statement::<E>()?;
     p.expect_end::<E>()?;
     Ok((ast, p.toks))
@@ -8491,12 +8534,7 @@ pub fn token_end(sql: &[u8], off: usize) -> usize {
 /// `RAISE()` allowed.
 #[cfg(feature = "triggers")]
 pub fn parse_trigger_step<E>(sql: &[u8], arena: &Arena, lim: Limits) -> Result<Ast, E> {
-    let toks = lex_checked::<E>(sql, arena)?;
-    let mut p = Parser::new(toks, arena, sql, lim);
-    p.in_trig = true;
-    let ast = p.statement::<E>()?;
-    p.expect_end::<E>()?;
-    Ok(ast)
+    parse_trigger_step_tokens(sql, arena, lim).map(|(ast, _)| ast)
 }
 
 /// `parse_trigger_step`, also returning the statement's tokens
@@ -8507,12 +8545,7 @@ pub fn parse_trigger_step_tokens<E>(
     arena: &Arena,
     lim: Limits,
 ) -> Result<(Ast, AVec<Token>), E> {
-    let toks = lex_checked::<E>(sql, arena)?;
-    let mut p = Parser::new(toks, arena, sql, lim);
-    p.in_trig = true;
-    let ast = p.statement::<E>()?;
-    p.expect_end::<E>()?;
-    Ok((ast, p.toks))
+    with_tokens(sql, arena, lim, true)
 }
 
 /// Whether an alias starts at token `i` of `t` (v0.17, `attach`).
@@ -8569,6 +8602,35 @@ mod tests {
     /// the check reads, so the boundary is testable without a
     /// gigabyte of SQL.
     #[cfg(feature = "query")]
+    #[cfg(feature = "sql")]
+    #[test]
+    fn find_word_finds_each_keyword_and_nothing_else() {
+        let list = crate::rules::KEYWORDS;
+        assert_eq!(list.split(' ').count(), 147);
+        for k in list.split(' ') {
+            assert_eq!(find_word(list, k.as_bytes()), Some(k));
+            let (up, low) = (k.to_ascii_uppercase(), k.to_ascii_lowercase());
+            assert_eq!(find_word(list, up.as_bytes()), Some(k));
+            assert_eq!(find_word(list, low.as_bytes()), Some(k));
+            // One letter less or more, or two words, is another name.
+            for w in [
+                alloc::format!("{k}_"),
+                alloc::format!("{k}zz"),
+                alloc::format!("_{k}"),
+                alloc::format!("{k} {k}"),
+                k[..k.len() - 1].into(),
+            ] {
+                let there = list.split(' ').find(|x| x.eq_ignore_ascii_case(&w));
+                assert_eq!(find_word(list, w.as_bytes()), there, "{w}");
+            }
+        }
+        for w in ["", " ", "a", "zzz", "0", "_", "\u{e9}t\u{e9}"] {
+            assert_eq!(find_word(list, w.as_bytes()), None, "{w:?}");
+        }
+        assert_eq!(find_word("", b"a"), None);
+        assert_eq!(find_word("a", b"A"), Some("a"));
+    }
+
     #[test]
     fn statement_length_limit() {
         assert!(too_long::<()>(MAX_SQL_LENGTH).is_ok());

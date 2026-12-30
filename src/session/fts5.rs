@@ -330,7 +330,6 @@ impl<S: Storage> Connection<S> {
         name: &[u8],
         tab: VTab,
     ) -> Result<Plan, S::Error> {
-        use crate::query::{ScopeGroup, resolve_plain};
         let ncol = tab.visible();
         #[cfg(feature = "fts4")]
         let three = tab.fts3.is_some();
@@ -378,44 +377,8 @@ impl<S: Storage> Connection<S> {
                         }
                     }
                 }
-                let mut rr = AVec::new();
-                let cur = ScopeGroup::new(AVec::new(), AVec::new(), 0);
-                let mut planner = self.sub_planner(arena);
-                for row in rows.iter() {
-                    if row.len() != targets.len() && !(row.is_empty() && columns.is_none()) {
-                        return Err(width_err!(
-                            arena,
-                            columns.is_some(),
-                            Qn(None, name),
-                            targets.len(),
-                            row.len(),
-                            rows.as_slice(),
-                        ));
-                    }
-                    let mut out = AVec::new();
-                    for e in row.iter() {
-                        let r = resolve_plain::<S::Error>(e, arena, &cur, &[], &mut planner)?;
-                        out.push(r);
-                    }
-                    rr.push(out);
-                }
-                let sel = match select {
-                    Some(s) => {
-                        let p = self.plan_subquery(s, arena, &[])?;
-                        if p.result_names.len() != targets.len() {
-                            return Err(width_err!(
-                                arena,
-                                columns.is_some(),
-                                Qn(None, name),
-                                targets.len(),
-                                p.result_names.len(),
-                                &[] as &[AVec<crate::sql::Expr>],
-                            ));
-                        }
-                        Some(Box::new(p))
-                    }
-                    None => None,
-                };
+                let (rr, sel) =
+                    self.plan_vt_rows(arena, name, targets.len(), columns.is_some(), rows, select)?;
                 let multi = rr.len() > 1 || sel.is_some();
                 if !returning.is_empty() {
                     ret = self.plan_vtab_returning(arena, name, &tab, returning)?;

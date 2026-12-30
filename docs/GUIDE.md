@@ -764,6 +764,9 @@ let stats = db.arena_stats();          // page_count, pool_bytes, high-water mar
 let temp = db.temp_db();               // the TEMP database, once created (feature sql)
 ```
 
+The lists borrow the connection until they are dropped: `drop` one kept in a
+variable before you use the connection again.
+
 From SQL (feature `sql`): `sqlite_schema`, `PRAGMA table_info / index_list /
 index_info / index_xinfo / foreign_key_list / database_list / ...` and their
 table-valued forms (`SELECT * FROM pragma_table_info('t')`),

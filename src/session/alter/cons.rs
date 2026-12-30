@@ -368,7 +368,7 @@ impl<S: Storage> Connection<S> {
 impl<'c, S: Storage> Statement<'c, S> {
     /// Run `op` on table `tn`.
     pub(super) async fn exec_constraint(&mut self, tn: &[u8], op: &Cons) -> Result<(), S::Error> {
-        let rows = super::schema_rows(self.conn).await?;
+        let rows = schema_rows(self.conn).await?;
         let Some((at, sql)) = rows.iter().enumerate().find_map(|(i, r)| {
             let own = eq_ci(r.ty.as_slice(), b"table") && eq_ci(r.name.as_slice(), tn);
             Some((i, r.sql.as_ref().filter(|_| own)?))

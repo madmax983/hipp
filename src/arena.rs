@@ -16,7 +16,9 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::alloc::Layout;
 use core::cell::{Cell, UnsafeCell};
+use core::mem::{ManuallyDrop, align_of, needs_drop, size_of};
 
 use crate::error::{ArenaError, Scope};
 
@@ -711,16 +713,22 @@ impl ABytes {
 /// Used for small metadata (cell tables, descent stacks, catalog
 /// entries); bulk byte payloads go through `Arena` instead.
 pub struct AVec<T> {
-    vec: Vec<T>,
+    /// (Dropped by `AVec`'s own `Drop`.)
+    vec: ManuallyDrop<Vec<T>>,
 }
 
 impl<T> AVec<T> {
+    // (Size: one copy on a microcontroller, not one in about every
+    // function: 4 KB of `max`.)
+    #[cfg_attr(all(target_os = "none", feature = "query"), inline(never))]
     pub fn new() -> AVec<T> {
-        AVec { vec: Vec::new() }
+        AVec {
+            vec: ManuallyDrop::new(Vec::new()),
+        }
     }
     pub fn with_capacity(cap: usize) -> AVec<T> {
         AVec {
-            vec: Vec::with_capacity(cap),
+            vec: ManuallyDrop::new(Vec::with_capacity(cap)),
         }
     }
     /// `n` copies of `v` in one allocation (a zero byte fill becomes
@@ -730,9 +738,10 @@ impl<T> AVec<T> {
         T: Clone,
     {
         AVec {
-            vec: alloc::vec![v; n],
+            vec: ManuallyDrop::new(alloc::vec![v; n]),
         }
     }
+    #[cfg_attr(all(target_os = "none", feature = "query"), inline(never))]
     pub fn extend_from_slice(&mut self, b: &[T])
     where
         T: Clone,
@@ -821,6 +830,50 @@ impl<T> AVec<T> {
     }
 }
 
+/// Free the allocation of a vector whose capacity is `size` bytes, of
+/// elements aligned to `align`.
+///
+/// # Safety
+/// `p` is a `Vec<T>`'s pointer, `size` its capacity in bytes and `align`
+/// `T`'s alignment; nothing uses that allocation afterwards.
+#[allow(unsafe_code)]
+#[cfg_attr(target_os = "none", inline(never))]
+unsafe fn free_vec(p: *mut u8, size: usize, align: usize) {
+    if size != 0 {
+        // SAFETY: a vector's allocation comes from the global allocator
+        // with the layout of `[T; capacity]` (documented on `Vec`, which
+        // allocates nothing for a capacity of zero bytes), and that
+        // layout was valid when it was allocated.
+        unsafe {
+            alloc::alloc::dealloc(p, Layout::from_size_align_unchecked(size, align));
+        }
+    }
+}
+
+// Size: an `AVec` is dropped in about every function, and `Vec`'s own
+// drop code is inlined there. This one is a call that only reads the
+// vector (it does not even mark it empty: LLVM then need not assume the
+// caller's memory changed), which is 5 % of the whole program on a
+// microcontroller.
+impl<T> Drop for AVec<T> {
+    #[allow(unsafe_code)]
+    #[cfg_attr(target_os = "none", inline(never))]
+    fn drop(&mut self) {
+        let size = self.vec.capacity() * size_of::<T>();
+        let p = self.vec.as_mut_ptr();
+        // SAFETY: `vec` is dropped here and only here, once (a
+        // `ManuallyDrop` field does not drop itself): first its
+        // elements, then its allocation, which `p` and `size` describe.
+        // Nothing reads it after its own drop.
+        unsafe {
+            if needs_drop::<T>() {
+                core::ptr::drop_in_place(self.vec.as_mut_slice());
+            }
+            free_vec(p.cast(), size, align_of::<T>());
+        }
+    }
+}
+
 impl<T> Default for AVec<T> {
     fn default() -> Self {
         Self::new()
@@ -830,7 +883,7 @@ impl<T> Default for AVec<T> {
 impl<T: Clone> Clone for AVec<T> {
     fn clone(&self) -> Self {
         AVec {
-            vec: self.vec.clone(),
+            vec: ManuallyDrop::new(Vec::clone(&self.vec)),
         }
     }
 }
@@ -852,7 +905,7 @@ impl<T: core::fmt::Debug> core::fmt::Debug for AVec<T> {
 impl<T> FromIterator<T> for AVec<T> {
     fn from_iter<I: IntoIterator<Item = T>>(it: I) -> Self {
         AVec {
-            vec: it.into_iter().collect(),
+            vec: ManuallyDrop::new(it.into_iter().collect()),
         }
     }
 }
@@ -861,7 +914,12 @@ impl<T> IntoIterator for AVec<T> {
     type Item = T;
     type IntoIter = alloc::vec::IntoIter<T>;
     fn into_iter(self) -> Self::IntoIter {
-        self.vec.into_iter()
+        let mut me = ManuallyDrop::new(self);
+        // SAFETY: `me` is not dropped or used again: its vector moves
+        // out once.
+        #[allow(unsafe_code)]
+        let vec = unsafe { ManuallyDrop::take(&mut me.vec) };
+        vec.into_iter()
     }
 }
 
@@ -1029,6 +1087,18 @@ pub(crate) fn apply_perm(mut perm: AVec<usize>, swap: &mut dyn FnMut(usize, usiz
     }
 }
 
+/// Swap the `size` bytes at `a` and `b`.
+///
+/// # Safety
+/// As `core::ptr::swap_nonoverlapping`.
+#[allow(unsafe_code)]
+#[cfg_attr(not(feature = "query"), allow(dead_code))] // the tiny profile sorts nothing
+#[inline(never)]
+unsafe fn swap_bytes(a: *mut u8, b: *mut u8, size: usize) {
+    // SAFETY: the caller's.
+    unsafe { core::ptr::swap_nonoverlapping(a, b, size) }
+}
+
 /// Stably sort `v` by `cmp`, exactly as `slice::sort_by` would for a
 /// total order, through the shared `sort_perm` (v0.17 size pass:
 /// only this thin adapter is instantiated per element type).
@@ -1041,10 +1111,18 @@ pub(crate) fn sort_by<T>(v: &mut [T], cmp: &mut dyn FnMut(&T, &T) -> core::cmp::
             _ => core::cmp::Ordering::Equal,
         })
     };
-    let n = v.len();
+    let (n, size) = (v.len(), size_of::<T>());
+    let base = v.as_mut_ptr().cast::<u8>();
     apply_perm(perm, &mut |a, b| {
-        if a < n && b < n {
-            v.swap(a, b);
+        if a != b && a < n && b < n {
+            // SAFETY: `a` and `b` are different elements of `v`, which
+            // nothing else reads meanwhile; whole elements swap places,
+            // so each stays a valid `T`. (By bytes: one copy of the code
+            // serves every element type.)
+            #[allow(unsafe_code)]
+            unsafe {
+                swap_bytes(base.add(a * size), base.add(b * size), size);
+            }
         }
     });
 }
@@ -1307,6 +1385,48 @@ mod tests {
         let mut v = [4usize, 1, 3, 0, 2];
         sort_idx(&mut v, &mut |a, b| keys[a].cmp(&keys[b]));
         assert_eq!(v, [4, 1, 3, 2, 0]);
+    }
+
+    #[test]
+    fn avec_drops_each_element_once() {
+        use alloc::rc::Rc;
+        let r = Rc::new(());
+        let fill = |n: usize| -> AVec<Rc<()>> { (0..n).map(|_| r.clone()).collect() };
+        // Dropped whole, after growing past its first allocation.
+        let mut v = fill(3);
+        for _ in 0..40 {
+            v.push(r.clone());
+        }
+        assert_eq!(Rc::strong_count(&r), 44);
+        let c = v.clone();
+        assert_eq!(Rc::strong_count(&r), 87);
+        drop(v);
+        assert_eq!(Rc::strong_count(&r), 44);
+        // Moved into an iterator, read to its end or not.
+        let mut it = c.into_iter();
+        assert!(it.next().is_some());
+        assert_eq!(Rc::strong_count(&r), 43);
+        drop(it);
+        assert_eq!(fill(5).into_iter().count(), 5);
+        assert_eq!(Rc::strong_count(&r), 1);
+        // Shortened, sorted, and nested.
+        let mut v = fill(8);
+        v.truncate(6);
+        v.remove_front(2);
+        assert!(v.pop().is_some());
+        sort_by(v.as_mut_slice(), &mut |_, _| core::cmp::Ordering::Greater);
+        let mut outer: AVec<AVec<Rc<()>>> = AVec::new();
+        outer.push(v);
+        outer.push(fill(2));
+        assert_eq!(Rc::strong_count(&r), 6);
+        drop(outer);
+        assert_eq!(Rc::strong_count(&r), 1);
+        // No allocation to free: no capacity, or elements of no size.
+        drop(AVec::<u64>::with_capacity(0));
+        let mut z: AVec<()> = AVec::new();
+        z.push(());
+        sort_by(z.as_mut_slice(), &mut |_, _| core::cmp::Ordering::Equal);
+        assert_eq!(z.len(), 1);
     }
 
     #[test]

@@ -8,8 +8,14 @@ All notable changes to hipp. Versions follow the milestones in
 ### Smaller builds
 
 - Every profile is smaller on a microcontroller, with the same behaviour:
-  `max` by 17,324 bytes, `xl` by 10,016, `full` by 3,936 and `tiny` by 324.
-  `max` has 18,348 bytes left of its 1 MiB budget (it had 1,024).
+  `max` by 90,196 bytes, `xl` by 100,944, `full` by 41,448 and `tiny` by
+  3,612. `max` has 91,220 bytes left of its 1 MiB budget (it had 1,024).
+- CREATE TABLE and other statements that declare names compile faster: a name
+  is looked up among SQLite's keywords by a binary search.
+- **Rust API:** the lists `Connection::tables()`, `indexes()` and `views()`
+  return borrow the connection until they are dropped (`AVec` has its own
+  `Drop`). Code that kept one in a variable and then used the connection
+  needs a `drop(list)` between the two; the compiler points to the place.
 
 ### Pragma functions and TEMP triggers in cross-database writes
 

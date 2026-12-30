@@ -993,6 +993,7 @@ impl<S: Storage> Connection<S> {
             }
             let nk = sp.ncols;
             // The candidate terms.
+            let mut subst: AVec<Option<Expr>> = AVec::new();
             let mut cand: AVec<&Expr> = AVec::new();
             // (How many of them are the WHERE's.)
             let mut nwhere = 0;
@@ -1051,7 +1052,6 @@ impl<S: Storage> Connection<S> {
             // constant column stands in the term as that constant (v0.17
             // fix: `s2.x <= s1.x` over `(SELECT 1 x FROM b) s2` was not
             // pushed, and compared with a TEXT arm's '0' as a number).
-            let mut subst: AVec<Option<Expr>> = AVec::new();
             for (i, e) in cand.iter().enumerate() {
                 let mut x = (*e).clone();
                 let mut hit = false;
@@ -1374,6 +1374,7 @@ impl<S: Storage> Connection<S> {
             // its own WHERE: the term stays in the reader once.)
             let old = flat(k).then(|| dp.filter.clone());
             self.flat_raw.set(flat(k));
+            drop(arms);
             let r = self.replan_flat(arena, &f2, enclosing, p, k);
             self.flat_raw.set(false);
             r?;
