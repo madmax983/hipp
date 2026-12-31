@@ -305,7 +305,9 @@ justify_over = 4096
 # -3,936 B (v0.17 size pass, STATUS.md): small functions that many callers
 # had inlined are one copy each; see max.
 # -37,512 B (v0.17 second size pass, STATUS.md): see max.
-ratchet = 469276
+# +56 B (v0.17, bolt_latest): an index cursor's step is one function for
+# both directions (`IndexCursor::turn`).
+ratchet = 469332
 budget = 524288
 statics_budget = 8192
 justify_over = 16384
@@ -632,7 +634,10 @@ justify_over = 16384
 # (one routine that only reads the vector, about 49 KB) and one copy of
 # `new` (4.3 KB); a statement's own SELECT is planned and run as a
 # subquery is; one path for schema changes and one for writes.
-ratchet = 957356
+# +5,848 B (v0.17, bolt_latest instructions -83.8%): the first loop's
+# access path is read a row at a time (`xindex::Walk`), backwards too
+# (`btree::BackCursor`). STATUS.md.
+ratchet = 963204
 budget = 1048576
 statics_budget = 8192
 justify_over = 32768
@@ -950,7 +955,9 @@ justify_over = 32768
 # Merged (#145, #146, #148): measured, not summed.
 # -10,016 B (v0.17 size pass, STATUS.md): as in max.
 # -90,928 B (v0.17 second size pass, STATUS.md): as in max.
-ratchet = 1455952
+# +7,352 B (v0.17, bolt_latest instructions -83.8%): as in max, and the
+# min() / max() early-out over it. STATUS.md.
+ratchet = 1463304
 # (1.5 MiB since 2026-12-23, 1.25 MiB before: ADR 0004.)
 budget = 1572864
 statics_budget = 8192

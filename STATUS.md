@@ -15,6 +15,33 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### Access paths read a row at a time (2026-12-31)
+
+A streamed SELECT read its first source's index or rowid range whole
+(`access_rows`) before the join saw the first row, so `max(id)`, the newest
+ten rows or a page of a feed cost as much as the table. `xindex::Walk` now
+reads it as the rows are asked for, in either direction, and in the two
+passes of a WHERE_BIGNULL_SORT; the min() / max() early-out reads through it
+too, in subqueries as well. `IndexWalk::takes` holds the range test once, for
+the walk and for `access_walk`.
+
+**Evidence.** `examples/bolt_latest` at n=2000: instructions -83.8%, dhat
+blocks -83.3% (`docs/perf-baselines.md`). `tests/access_walk_v17.rs`: a
+corpus of ranges, directions, NULL placements and LIMITs over rowid and
+WITHOUT ROWID tables, and a bound on the pages a few rows read (it fails
+before the change: 347 reads for `max(id)`). 660 generated scripts (255,302
+statements) answer alike before and after. The pin could not be downloaded:
+the suite ran with the baseline's `hipp` shell in its place, and the tests
+that fail are the same before and after; the new corpus also agrees with
+Python's SQLite 3.55.0. **CI is the first run against the pin.**
+
+**Size.** tiny +0, full +56, max +5,848, xl +7,352 B.
+
+**Gaps.** Still read whole: a WITHOUT ROWID table backwards (its rows are
+numbered as they are read), a table of an attached or the TEMP database
+(but for min() / max()), a skip-scan, a MULTI-INDEX OR, a LIKE range, the
+inner loops of a join, and a subquery with a LIMIT.
+
 ### A live SQLite on a WAL database is always seen (2026-12-30)
 
 `FileStorage::claim_wal` looked for another process's lock in `/proc/locks`

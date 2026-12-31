@@ -556,6 +556,189 @@ macro_rules! on_db {
     }};
 }
 
+/// An access path read a row at a time (v0.17): what `access_rows`
+/// gives, without the rows after the last one asked for.
+pub(super) enum Walk {
+    /// Nothing to read.
+    Empty,
+    /// The rowid B-tree up to a rowid.
+    Up(btree::ScanCursor, Option<i64>),
+    /// The rowid B-tree backwards, down to a rowid.
+    Down(btree::BackCursor, Option<i64>),
+    Index(alloc::boxed::Box<IndexWalk>),
+}
+
+/// A range's end: its value and whether the range includes it.
+type End = Option<(OwnedValue, bool)>;
+
+/// A walk of an index: for each combination of the equality values,
+/// its entries within the range.
+pub(super) struct IndexWalk {
+    lo: End,
+    hi: End,
+    /// The equality value lists, one per probed column.
+    lists: AVec<AVec<OwnedValue>>,
+    /// The rowids an equality after every key column leaves.
+    rowid_vals: Option<AVec<i64>>,
+    /// The range on the rowid (`IdxAccess::range_rowid`).
+    rowids: (Rb, Rb),
+    /// Entries come from the last to the first.
+    back: bool,
+    /// The pass of a WHERE_BIGNULL_SORT walk (`IdxAccess::bignull`):
+    /// the entries whose next key column is NULL, or the others.
+    nulls: Option<bool>,
+    /// The combination: a place in each list.
+    pos: AVec<usize>,
+    /// Its values.
+    prefix: AVec<OwnedValue>,
+    /// Its entries, once positioned.
+    cur: Option<btree::IndexCursor>,
+}
+
+impl IndexWalk {
+    /// The next pass, or the next combination (the last list varies
+    /// fastest); false after the last.
+    fn advance(&mut self, acc: &crate::xplan::IdxAccess) -> bool {
+        self.cur = None;
+        if let (Some(want), Some((_, first))) = (&mut self.nulls, acc.bignull) {
+            let more = *want == first;
+            *want = !*want;
+            if more {
+                return true;
+            }
+        }
+        let mut j = self.pos.len();
+        while let Some(i) = j.checked_sub(1) {
+            j = i;
+            let len = self.lists.as_slice().get(j).map_or(0, |l| l.len());
+            if let Some(p) = self.pos.as_mut_slice().get_mut(j) {
+                *p += 1;
+                if *p < len {
+                    return true;
+                }
+                *p = 0;
+            }
+        }
+        false
+    }
+
+    /// Whether the entry `vals` of row `rowid` belongs to the
+    /// combination: `Some(false)` for one to step over, `None` where
+    /// its entries end.
+    fn takes(
+        &self,
+        acc: &crate::xplan::IdxAccess,
+        vals: &[OwnedValue],
+        rowid: i64,
+        enc: crate::record::TextEnc,
+    ) -> Option<bool> {
+        use crate::record::{compare_coll, compare_coll_in};
+        use core::cmp::Ordering;
+        let same = self.prefix.iter().enumerate().all(|(j, p)| {
+            let o = acc.desc.as_slice().get(j).copied().unwrap_or_default();
+            vals.get(j).is_some_and(|v| {
+                compare_coll(&v.as_value(), &p.as_value(), o.coll) == Ordering::Equal
+            })
+        });
+        if !same {
+            return None;
+        }
+        // An entry before the range (in the index's order) is stepped
+        // over on the way up and ends the way down; one after it, the
+        // other way round.
+        let before = (!self.back).then_some(false);
+        let after = self.back.then_some(false);
+        let k = self.prefix.len();
+        let ko = acc.desc.as_slice().get(k).copied().unwrap_or_default();
+        if let Some(want) = self.nulls
+            && want != matches!(vals.get(k), Some(OwnedValue::Null))
+        {
+            return (!want && ko.desc == self.back).then_some(false);
+        }
+        if self.on_key(acc) {
+            let (below, above) = if ko.desc {
+                (after, before)
+            } else {
+                (before, after)
+            };
+            let Some(v) = vals.get(k) else {
+                return Some(false);
+            };
+            // (NULL sorts below every value.)
+            if matches!(v, OwnedValue::Null) {
+                return below;
+            }
+            let cmp = |b: &OwnedValue| compare_coll_in(&v.as_value(), &b.as_value(), ko.coll, enc);
+            if let Some((l, incl)) = &self.lo {
+                let c = cmp(l);
+                if c == Ordering::Less || (c == Ordering::Equal && !incl) {
+                    return below;
+                }
+            }
+            if let Some((h, incl)) = &self.hi {
+                let c = cmp(h);
+                if c == Ordering::Greater || (c == Ordering::Equal && !incl) {
+                    return above;
+                }
+            }
+        }
+        if matches!(self.rowids.0, Rb::At(l) if rowid < l) {
+            return before;
+        }
+        if matches!(self.rowids.1, Rb::At(h) if rowid > h) {
+            return after;
+        }
+        Some(
+            self.rowid_vals
+                .as_ref()
+                .is_none_or(|rv| rv.iter().any(|r| *r == rowid)),
+        )
+    }
+
+    /// Whether the range is on the key column after the equalities.
+    fn on_key(&self, acc: &crate::xplan::IdxAccess) -> bool {
+        !acc.range_rowid
+            && self.pos.len() < acc.desc.len()
+            && (self.lo.is_some() || self.hi.is_some())
+    }
+
+    /// The seek probe of the combination's first entry, in the walk's
+    /// direction; `None` to start at that end of the index.
+    fn probe(&self, acc: &crate::xplan::IdxAccess) -> Option<AVec<btree::KeyPart>> {
+        let k = self.prefix.len();
+        let desc = acc.desc.as_slice().get(k).is_some_and(|o| o.desc);
+        // The value the walk starts at, and whether its own entries
+        // belong to it.
+        let start = if let Some(want) = self.nulls {
+            (want || desc == self.back).then_some((&OwnedValue::Null, want))
+        } else if !self.on_key(acc) {
+            None
+        } else if desc != self.back {
+            self.hi.as_ref().map(|(v, incl)| (v, *incl))
+        } else {
+            self.lo.as_ref().map(|(v, incl)| (v, *incl))
+        };
+        if self.prefix.is_empty() && start.is_none() {
+            return None;
+        }
+        let mut probe: AVec<btree::KeyPart> = AVec::new();
+        for v in self.prefix.iter().chain(start.map(|(v, _)| v)) {
+            probe.push(btree::KeyPart::Val(v.clone()));
+        }
+        // From before the first entry equal to these values, or after
+        // the last: backwards, or past a value left out.
+        let after = start.is_none_or(|(_, incl)| incl) == self.back;
+        while probe.len() < acc.desc.len() + 1 {
+            probe.push(if after {
+                btree::KeyPart::Max
+            } else {
+                btree::KeyPart::Min
+            });
+        }
+        Some(probe)
+    }
+}
+
 impl<'c, S: Storage> Statement<'c, S> {
     /// The rows source `sp` reads through its access path, against
     /// `row` (the enclosing row, or the combination so far for a
@@ -602,8 +785,22 @@ impl<'c, S: Storage> Statement<'c, S> {
         if let Some(f) = acc.first.as_deref() {
             let mut a = acc.clone();
             a.first = None;
-            let rows = alloc::boxed::Box::pin(self.access_rows(sp, &a, row)).await?;
-            for (vals, rowid) in rows {
+            // (Read no further than that row, where the path can be.)
+            let mut buf = AVec::new();
+            let mut walk = alloc::boxed::Box::pin(self.walk_open(sp, &a, row, db)).await?;
+            let mut rows = match walk {
+                Some(_) => AVec::new(),
+                None => alloc::boxed::Box::pin(self.access_rows(sp, &a, row)).await?,
+            }
+            .into_iter();
+            loop {
+                let next = match &mut walk {
+                    Some(w) => {
+                        alloc::boxed::Box::pin(self.walk_next(sp, &a, w, db, &mut buf)).await?
+                    }
+                    None => rows.next(),
+                };
+                let Some((vals, rowid)) = next else { break };
                 let r = placed(row, f.1, f.2, vals.as_slice(), rowid);
                 let v = self.eval_row_sub(&f.0, &r).await?;
                 if crate::query::truthy(&v) == Some(true) {
@@ -658,18 +855,7 @@ impl<'c, S: Storage> Statement<'c, S> {
                 .access_walk(sp.root, acc, row, db, Some(&mut ents), None)
                 .await?;
             for (rowid, e) in rowids.iter().zip(ents.iter()) {
-                let mut rec: AVec<OwnedValue> = AVec::new();
-                for _ in 0..sp.ncols {
-                    rec.push(OwnedValue::Null);
-                }
-                for (j, c) in cover.iter().enumerate() {
-                    if let (Some(c), Some(v)) = (c, e.as_slice().get(j))
-                        && let Some(slot) = rec.as_mut_slice().get_mut(*c)
-                    {
-                        *slot = v.clone();
-                    }
-                }
-                let vals = crate::rules::eval_vals(sp.rowid_alias, sp.affs.as_slice(), rec, *rowid);
+                let vals = cover_row(sp, cover.as_slice(), e.as_slice(), *rowid);
                 out.push((vals, Some(*rowid)));
             }
             return Ok(out);
@@ -849,8 +1035,6 @@ impl<'c, S: Storage> Statement<'c, S> {
         mut ents: Option<&mut AVec<AVec<OwnedValue>>>,
         mut pays: Option<&mut AVec<AVec<u8>>>,
     ) -> Result<AVec<i64>, S::Error> {
-        use crate::record::{compare_coll, compare_coll_in};
-        use core::cmp::Ordering;
         if let Some((text, blob, blob_first)) = like_passes(acc, self.conn.pager.text_enc()) {
             let Some(blob) = blob else {
                 return alloc::boxed::Box::pin(
@@ -896,7 +1080,6 @@ impl<'c, S: Storage> Statement<'c, S> {
             }
             return Ok(first);
         }
-        let enc = self.conn.pager.text_enc();
         let mut out: AVec<i64> = AVec::new();
         let (Some(lo), Some(hi)) = (
             self.bound_val(&acc.lo, row).await?,
@@ -904,7 +1087,6 @@ impl<'c, S: Storage> Statement<'c, S> {
         ) else {
             return Ok(out);
         };
-        let nk = acc.desc.len();
         // A MULTI-INDEX OR loop of an UPDATE / DELETE (v0.17,
         // `planner`): every branch's rowids (the write sorts them
         // and drops repeats, and checks the WHERE on each row).
@@ -941,6 +1123,8 @@ impl<'c, S: Storage> Statement<'c, S> {
             while let Some(e) = on_db!(self, db, |p| cur.next_entry(p)) {
                 let p: AVec<OwnedValue> = e.values.iter().take(acc.skip).cloned().collect();
                 let dup = prefixes.as_slice().last().is_some_and(|l| {
+                    use crate::record::compare_coll;
+                    use core::cmp::Ordering;
                     l.iter().zip(p.iter()).enumerate().all(|(j, (x, y))| {
                         let c = acc
                             .desc
@@ -988,16 +1172,9 @@ impl<'c, S: Storage> Statement<'c, S> {
             }
             return Ok(out);
         }
-        // The equality value lists, one per probed column.
-        let mut lists: AVec<AVec<OwnedValue>> = AVec::new();
-        for (j, p) in acc.eq.iter().enumerate() {
-            let key = acc.desc.as_slice().get(j).copied().unwrap_or_default();
-            let v = self.probe_vals(p, key, acc.reverse, row).await?;
-            if v.is_empty() {
-                return Ok(out);
-            }
-            lists.push(v);
-        }
+        let Some(lists) = self.probe_lists(acc, row).await? else {
+            return Ok(out);
+        };
         // The rowid B-tree itself.
         if acc.root == 0 {
             if let Some(vals) = lists.as_slice().first() {
@@ -1033,140 +1210,18 @@ impl<'c, S: Storage> Statement<'c, S> {
             return Ok(out);
         }
         // An index: walk each combination of the equality values.
-        let nprefix = lists.len().min(nk);
-        let rowid_vals: Option<AVec<i64>> = lists.as_slice().get(nk).map(|vals| {
-            let mut v = AVec::new();
-            for x in vals.iter() {
-                if let Some(r) = rowid_eq(x) {
-                    v.push(r);
-                }
-            }
-            v
-        });
-        let mut pos: AVec<usize> = AVec::new();
-        for _ in 0..nprefix {
-            pos.push(0);
-        }
+        let mut w = index_walk(acc, (lo, hi), lists, false);
         loop {
-            let mut prefix: AVec<OwnedValue> = AVec::new();
-            for (j, p) in pos.iter().enumerate() {
-                if let Some(v) = lists.as_slice().get(j).and_then(|l| l.as_slice().get(*p)) {
-                    prefix.push(v.clone());
-                }
-            }
-            // The range column, its direction and collation.
-            let k = prefix.len();
-            let ko = acc.desc.as_slice().get(k).copied().unwrap_or_default();
-            let on_key = !acc.range_rowid && k < nk && (lo.is_some() || hi.is_some());
-            let start = if on_key {
-                if ko.desc { hi.as_ref() } else { lo.as_ref() }
-            } else {
-                None
-            };
-            let mut probe: AVec<btree::KeyPart> = AVec::new();
-            for v in prefix.iter() {
-                probe.push(btree::KeyPart::Val(v.clone()));
-            }
-            if let Some((v, _)) = start {
-                probe.push(btree::KeyPart::Val(v.clone()));
-            }
-            while probe.len() < nk + 1 {
-                probe.push(btree::KeyPart::Min);
-            }
-            let mut cur = if prefix.is_empty() && start.is_none() {
-                btree::IndexCursor::new(acc.root, acc.desc.as_slice())
-            } else {
-                on_db!(self, db, |p| btree::IndexCursor::seek(
-                    p,
-                    acc.root,
-                    acc.desc.as_slice(),
-                    probe.as_slice()
-                ))
-            };
-            let (lo_r, hi_r) = if acc.range_rowid {
-                let f = |b: &Option<(OwnedValue, bool)>, lower: bool| match b {
-                    None => Rb::All,
-                    Some((v, incl)) => rowid_bound(v, lower, *incl),
-                };
-                (f(&lo, true), f(&hi, false))
-            } else {
-                (Rb::All, Rb::All)
-            };
             let mut found: AVec<i64> = AVec::new();
             let ents_from = ents.as_deref().map_or(0, |es| es.len());
             let mut nulls: AVec<bool> = AVec::new();
-            let none_left = lo_r == Rb::Empty || hi_r == Rb::Empty;
-            loop {
-                if none_left {
-                    break;
-                }
-                let Some(e) = on_db!(self, db, |p| cur.next_entry(p)) else {
-                    break;
-                };
-                let vals = e.values.as_slice();
-                let same = prefix.iter().enumerate().all(|(j, p)| {
-                    let c = acc
-                        .desc
-                        .as_slice()
-                        .get(j)
-                        .map(|o| o.coll)
-                        .unwrap_or_default();
-                    vals.get(j).is_some_and(|v| {
-                        compare_coll(&v.as_value(), &p.as_value(), c) == Ordering::Equal
-                    })
-                });
-                if !same {
-                    break;
-                }
-                let rowid = e.rowid::<S::Error>()?;
-                if on_key {
-                    let Some(v) = vals.get(k) else { continue };
-                    if matches!(v, OwnedValue::Null) {
-                        if ko.desc {
-                            break;
-                        }
-                        continue;
-                    }
-                    if let Some((l, incl)) = &lo {
-                        let c = compare_coll_in(&v.as_value(), &l.as_value(), ko.coll, enc);
-                        if c == Ordering::Less || (c == Ordering::Equal && !incl) {
-                            if ko.desc {
-                                break;
-                            }
-                            continue;
-                        }
-                    }
-                    if let Some((h, incl)) = &hi {
-                        let c = compare_coll_in(&v.as_value(), &h.as_value(), ko.coll, enc);
-                        if c == Ordering::Greater || (c == Ordering::Equal && !incl) {
-                            if ko.desc {
-                                continue;
-                            }
-                            break;
-                        }
-                    }
-                }
-                if let Rb::At(l) = lo_r
-                    && rowid < l
-                {
-                    continue;
-                }
-                if let Rb::At(h) = hi_r
-                    && rowid > h
-                {
-                    break;
-                }
-                if let Some(rv) = &rowid_vals
-                    && !rv.iter().any(|r| *r == rowid)
-                {
-                    continue;
-                }
+            while let Some((vals, rowid)) = self.walk_entry(acc, &mut w, db).await? {
                 found.push(rowid);
                 if let Some((f, _)) = acc.bignull {
-                    nulls.push(matches!(vals.get(f), Some(OwnedValue::Null)));
+                    nulls.push(matches!(vals.as_slice().get(f), Some(OwnedValue::Null)));
                 }
                 if let Some(es) = ents.as_deref_mut() {
-                    es.push(e.values);
+                    es.push(vals);
                 }
             }
             if acc.reverse {
@@ -1214,24 +1269,263 @@ impl<'c, S: Storage> Statement<'c, S> {
                 }
             }
             out.extend_from_slice(found.as_slice());
-            // The next combination (the last list varies fastest).
-            let mut j = nprefix;
-            loop {
-                if j == 0 {
-                    return Ok(out);
-                }
-                j -= 1;
-                let len = lists.as_slice().get(j).map_or(0, |l| l.len());
-                if let Some(p) = pos.as_mut_slice().get_mut(j) {
-                    *p += 1;
-                    if *p < len {
-                        break;
-                    }
-                    *p = 0;
-                }
+            if !w.advance(acc) {
+                return Ok(out);
             }
         }
     }
+
+    /// The next entry of the walk's combination: its values and rowid.
+    async fn walk_entry(
+        &mut self,
+        acc: &crate::xplan::IdxAccess,
+        w: &mut IndexWalk,
+        db: u8,
+    ) -> Result<Option<(AVec<OwnedValue>, i64)>, S::Error> {
+        if w.rowids.0 == Rb::Empty || w.rowids.1 == Rb::Empty {
+            return Ok(None);
+        }
+        let mut cur = match w.cur.take() {
+            Some(c) => c,
+            None => {
+                w.prefix.clear();
+                for (l, p) in w.lists.iter().zip(w.pos.iter()) {
+                    if let Some(v) = l.as_slice().get(*p) {
+                        w.prefix.push(v.clone());
+                    }
+                }
+                let desc = acc.desc.as_slice();
+                let mut c = match w.probe(acc) {
+                    None => btree::IndexCursor::new(acc.root, desc),
+                    Some(probe) => on_db!(self, db, |p| btree::IndexCursor::seek(
+                        p,
+                        acc.root,
+                        desc,
+                        probe.as_slice()
+                    )),
+                };
+                if w.back {
+                    c.turn_back();
+                }
+                c
+            }
+        };
+        let enc = self.conn.pager.text_enc();
+        while let Some(e) = on_db!(self, db, |p| cur.next_entry(p)) {
+            let rowid = e.rowid::<S::Error>()?;
+            match w.takes(acc, e.values.as_slice(), rowid, enc) {
+                Some(true) => {
+                    w.cur = Some(cur);
+                    return Ok(Some((e.values, rowid)));
+                }
+                Some(false) => {}
+                None => break,
+            }
+        }
+        Ok(None)
+    }
+
+    /// Opens access path `acc` of source `sp`, against `row`, to be read
+    /// a row at a time (`walk_next`); `None` for the paths whose rows
+    /// are computed together (`access_rows`).
+    pub(super) async fn walk_open(
+        &mut self,
+        sp: &SourcePlan,
+        acc: &crate::xplan::IdxAccess,
+        row: &RowData,
+        db: u8,
+    ) -> Result<Option<Walk>, S::Error> {
+        #[cfg(feature = "planner")]
+        if acc.or.is_some() || acc.auto.is_some() || acc.first.is_some() || acc.skip > 0 {
+            return Ok(None);
+        }
+        if acc
+            .bignull
+            .is_some_and(|(f, _)| f != acc.eq.len() || f >= acc.desc.len())
+            || acc.lo.as_ref().is_some_and(|b| b.like)
+            || (acc.root == 0 && !acc.eq.is_empty())
+        {
+            return Ok(None);
+        }
+        // (A WITHOUT ROWID table's rows are numbered as they are read, so
+        // they are read in one order, and turned round after.)
+        #[cfg(feature = "without_rowid")]
+        if acc.reverse && self.is_clustered(sp, db)? {
+            return Ok(None);
+        }
+        let (Some(lo), Some(hi)) = (
+            self.bound_val(&acc.lo, row).await?,
+            self.bound_val(&acc.hi, row).await?,
+        ) else {
+            return Ok(Some(Walk::Empty));
+        };
+        if acc.root == 0 {
+            let Some((lo, hi)) = rowid_span(&lo, &hi) else {
+                return Ok(Some(Walk::Empty));
+            };
+            return Ok(Some(if acc.reverse {
+                let max = hi.unwrap_or(i64::MAX);
+                Walk::Down(
+                    on_db!(self, db, |p| btree::BackCursor::new(p, sp.root, max)),
+                    lo,
+                )
+            } else {
+                Walk::Up(
+                    match lo {
+                        Some(m) => btree::ScanCursor::from_rowid(sp.root, m),
+                        None => btree::ScanCursor::new(sp.root),
+                    },
+                    hi,
+                )
+            }));
+        }
+        let Some(lists) = self.probe_lists(acc, row).await? else {
+            return Ok(Some(Walk::Empty));
+        };
+        let mut w = index_walk(acc, (lo, hi), lists, acc.reverse);
+        // (A range on that column leaves no NULL.)
+        if !w.on_key(acc) {
+            w.nulls = acc.bignull.map(|(_, first)| first);
+        }
+        Ok(Some(Walk::Index(alloc::boxed::Box::new(w))))
+    }
+
+    /// The next row of `w`, which `walk_open` opened for `sp` and `acc`.
+    pub(super) async fn walk_next(
+        &mut self,
+        sp: &SourcePlan,
+        acc: &crate::xplan::IdxAccess,
+        w: &mut Walk,
+        db: u8,
+        buf: &mut AVec<u8>,
+    ) -> Result<Option<(AVec<OwnedValue>, Option<i64>)>, S::Error> {
+        let rowid = match w {
+            Walk::Empty => None,
+            Walk::Up(cur, hi) => on_db!(self, db, |p| cur.next_row_into(p, buf))
+                .filter(|r| hi.is_none_or(|h| *r <= h)),
+            Walk::Down(cur, lo) => on_db!(self, db, |p| cur.next_row_into(p, buf))
+                .filter(|r| lo.is_none_or(|l| *r >= l)),
+            Walk::Index(ix) => loop {
+                let Some((vals, rowid)) = self.walk_entry(acc, ix, db).await? else {
+                    if ix.advance(acc) {
+                        continue;
+                    }
+                    break None;
+                };
+                if let Some(cover) = &acc.cover {
+                    let vals = cover_row(sp, cover.as_slice(), vals.as_slice(), rowid);
+                    return Ok(Some((vals, Some(rowid))));
+                }
+                if let Some(p) = on_db!(self, db, |p| btree::seek_rowid(p, sp.root, rowid)) {
+                    *buf = p;
+                    break Some(rowid);
+                }
+            },
+        };
+        let Some(rowid) = rowid else {
+            *w = Walk::Empty;
+            return Ok(None);
+        };
+        let vals = source_row::<S::Error>(sp, rowid, buf.as_slice())?;
+        Ok(Some((vals, Some(rowid))))
+    }
+
+    /// Whether `sp`, of database `db`, is a WITHOUT ROWID table.
+    #[cfg(feature = "without_rowid")]
+    fn is_clustered(&mut self, sp: &SourcePlan, db: u8) -> Result<bool, S::Error> {
+        #[cfg(feature = "attach")]
+        return Ok(match self.conn.pager_of(db)? {
+            Pg::Db(p) => p.wr.table_of(sp.root).is_some(),
+            Pg::Temp(p) => p.wr.table_of(sp.root).is_some(),
+        });
+        #[cfg(not(feature = "attach"))]
+        {
+            let _ = db;
+            Ok(self.conn.pager.wr.table_of(sp.root).is_some())
+        }
+    }
+
+    /// The equality value lists of `acc`, one per probed column; `None`
+    /// when one is empty (no row matches).
+    async fn probe_lists(
+        &mut self,
+        acc: &crate::xplan::IdxAccess,
+        row: &RowData,
+    ) -> Result<Option<AVec<AVec<OwnedValue>>>, S::Error> {
+        let mut lists: AVec<AVec<OwnedValue>> = AVec::new();
+        for (j, p) in acc.eq.iter().enumerate() {
+            let key = acc.desc.as_slice().get(j).copied().unwrap_or_default();
+            let v = self.probe_vals(p, key, acc.reverse, row).await?;
+            if v.is_empty() {
+                return Ok(None);
+            }
+            lists.push(v);
+        }
+        Ok(Some(lists))
+    }
+}
+
+/// A walk of `acc`'s index over the range `(lo, hi)` and the equality
+/// values `lists`, positioned on their first combination.
+fn index_walk(
+    acc: &crate::xplan::IdxAccess,
+    (lo, hi): (End, End),
+    lists: AVec<AVec<OwnedValue>>,
+    back: bool,
+) -> IndexWalk {
+    let nk = acc.desc.len();
+    let rowid_vals = lists.as_slice().get(nk).map(|vals| {
+        let mut v = AVec::new();
+        for x in vals.iter() {
+            if let Some(r) = rowid_eq(x) {
+                v.push(r);
+            }
+        }
+        v
+    });
+    let end = |b: &Option<(OwnedValue, bool)>, lower: bool| match b {
+        Some((v, incl)) if acc.range_rowid => rowid_bound(v, lower, *incl),
+        _ => Rb::All,
+    };
+    let rowids = (end(&lo, true), end(&hi, false));
+    let mut pos: AVec<usize> = AVec::new();
+    for _ in 0..lists.len().min(nk) {
+        pos.push(0);
+    }
+    IndexWalk {
+        lo,
+        hi,
+        lists,
+        rowid_vals,
+        rowids,
+        back,
+        nulls: None,
+        pos,
+        prefix: AVec::new(),
+        cur: None,
+    }
+}
+
+/// The row a covering index's entry `ent` holds: the key columns the
+/// query reads, every other column NULL.
+fn cover_row(
+    sp: &SourcePlan,
+    cover: &[Option<usize>],
+    ent: &[OwnedValue],
+    rowid: i64,
+) -> AVec<OwnedValue> {
+    let mut rec: AVec<OwnedValue> = AVec::new();
+    for _ in 0..sp.ncols {
+        rec.push(OwnedValue::Null);
+    }
+    for (c, v) in cover.iter().zip(ent.iter()) {
+        if let Some(c) = c
+            && let Some(slot) = rec.as_mut_slice().get_mut(*c)
+        {
+            *slot = v.clone();
+        }
+    }
+    crate::rules::eval_vals(sp.rowid_alias, sp.affs.as_slice(), rec, rowid)
 }
 
 /// The connection whose catalog holds a FROM source's table (v0.17,

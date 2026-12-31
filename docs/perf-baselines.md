@@ -1237,3 +1237,29 @@ the first one, so a query for one row costs as much as one for the table.
 
 n=2000: `access_rows` 858,901,259 inclusive (79.84%). dhat at n=2000:
 1,085,864 blocks / 134,944,741 B, peak 901,660 B.
+
+### After: the first loop walks its path a row at a time
+
+`xindex::Walk` reads the access path of a streamed SELECT's first loop as
+its rows are asked for, and the min() / max() early-out uses it too. A
+reversed path goes backwards from its end: `btree::BackCursor` over a rowid
+B-tree, `IndexCursor::turn_back` over an index. The loop that decides which
+entries belong to a range is shared with `access_walk`. Checksums are the
+same, and equal SQLite's.
+
+| n    | Ir before     | Ir after    | change     | the reads before | after      |
+|------|---------------|-------------|------------|------------------|------------|
+| 500  | 261,102,165   | 63,087,016  | **-75.8%** | 228,247,065      | 30,231,916 |
+| 1000 | 533,396,033   | 99,675,637  | **-81.3%** | 464,476,505      | 30,756,109 |
+| 2000 | 1,075,780,995 | 174,624,074 | **-83.8%** | 933,496,082      | 32,339,161 |
+| 4000 | 2,226,076,005 | 323,603,366 | **-85.5%** | 1,935,233,504    | 32,760,865 |
+
+The reads were O(n); they are now flat but for the trees' depth. ("The
+reads": the total less the baseline's load alone.) dhat at n=2000:
+1,085,864 -> 181,513 blocks (**-83.3%**), 134,944,741 -> 57,854,239 B
+(-57.1%), peak 901,660 -> 358,352 B.
+
+A query that reads its whole path does not pay for it: over 4,000 rows,
+`count(k)` over an index range -12.0%, `ORDER BY k DESC` -5.8%,
+`ORDER BY id DESC` -5.7%; an UPDATE through an index (`access_walk`) +0.6%.
+`bolt_workload` 1000 -1.5%, `bolt_lookup` 1000 +0.07%.
