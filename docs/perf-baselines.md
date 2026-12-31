@@ -1208,3 +1208,32 @@ of them need a real SQLite oracle (pin version, parser-stack messages,
 documented differences, the pin's freeblock layout).
 
 Size gates: tiny -160 B, full -208 B, max +16 B (a codegen shift), xl -24 B.
+
+## A walk of an index or a rowid range is read whole before its first row (baseline at a3bdeca)
+
+Workload: `examples/bolt_latest.rs` (new). It loads an event log of n rows
+and two indexes, then runs ten rounds of `max(id)`, `min(at)`, `max(at)`,
+the ten newest rows by id, one kind's ten newest rows, three pages of a
+feed (`WHERE at < ? ORDER BY at DESC LIMIT 20`) and two pages of an export
+(`WHERE id > ? ORDER BY id LIMIT 20`). `MemStorage`, release with debuginfo:
+
+```
+CARGO_PROFILE_RELEASE_DEBUG=true cargo build --release --example bolt_latest
+valgrind --tool=callgrind --callgrind-out-file=cg.out target/release/examples/bolt_latest 2000
+valgrind --tool=dhat --dhat-out-file=dh.json target/release/examples/bolt_latest 2000
+callgrind_annotate --inclusive=yes cg.out | grep access_rows
+```
+
+The plans are SQLite's, and deliver the rows in order. But the executor
+builds every row of the access path (`access_rows`) before the join sees
+the first one, so a query for one row costs as much as one for the table.
+
+| n    | total Ir      | load alone  | the reads     |
+|------|---------------|-------------|---------------|
+| 500  | 261,102,165   | 32,855,100  | 228,247,065   |
+| 1000 | 533,396,033   | 68,919,528  | 464,476,505   |
+| 2000 | 1,075,780,995 | 142,284,913 | 933,496,082   |
+| 4000 | 2,226,076,005 | 290,842,501 | 1,935,233,504 |
+
+n=2000: `access_rows` 858,901,259 inclusive (79.84%). dhat at n=2000:
+1,085,864 blocks / 134,944,741 B, peak 901,660 B.
