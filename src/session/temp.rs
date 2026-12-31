@@ -711,7 +711,7 @@ impl<S: Storage> Connection<S> {
         // INDEX / UNIQUE (hipp's parse would take it without TEMP).
         if temp_kw && (word(2, b"INDEX") || word(2, b"UNIQUE")) {
             return Err(Error::Parse {
-                offset: t.get(2).map_or(0, |x| x.offset),
+                offset: t.get(2).map_or(0, |x| x.offset).into(),
                 kind: crate::error::ParseKind::UnexpectedToken,
             });
         }
@@ -788,11 +788,13 @@ impl<S: Storage> Connection<S> {
             #[cfg(feature = "error_text")]
             Err(Error::Parse { offset, kind }) if temp_kw => {
                 let cut = match (t.get(1), t.get(2)) {
-                    (Some(a), Some(b)) if offset >= a.offset => b.offset.saturating_sub(a.offset),
+                    (Some(a), Some(b)) if offset >= a.offset.into() => {
+                        b.offset.saturating_sub(a.offset)
+                    }
                     _ => 0,
                 };
                 return Err(Error::Parse {
-                    offset: offset.saturating_add(cut),
+                    offset: offset.get().saturating_add(cut).into(),
                     kind,
                 });
             }

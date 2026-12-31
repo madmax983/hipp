@@ -598,11 +598,9 @@ impl<'a, S: Storage> Namer<'a, S> {
                     (None, Some(i)) => {
                         let (names, body) = (self.ctes[i].1.clone(), self.ctes[i].2);
                         // The CTE's body sees the CTEs before it.
-                        let saved: AVec<Cte<'a>> =
-                            self.ctes.as_slice()[i..].iter().cloned().collect();
-                        self.ctes.truncate(i);
+                        let saved: AVec<Cte<'a>> = self.ctes.split_off(i);
                         let mut cols = self.select(body, true);
-                        self.ctes.extend_from_slice(saved.as_slice());
+                        self.ctes.append(saved);
                         if !names.is_empty() {
                             cols = rename(cols, names.as_slice());
                             make_unique(cols.as_mut_slice());

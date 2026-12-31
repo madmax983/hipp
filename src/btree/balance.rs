@@ -123,7 +123,7 @@ pub(super) async fn balance<S: Storage>(
 ) -> Result<Option<Node>, S::Error> {
     let corrupt = |page| Error::CorruptPage { page };
     let mut depth = path.len();
-    while node.uneven().ok_or(corrupt(node.page))? {
+    while node.uneven().ok_or(corrupt(node.page.into()))? {
         let (mut parent, idx) = if depth == 0 {
             if node.ovfl.is_empty() {
                 break;
@@ -131,7 +131,7 @@ pub(super) async fn balance<S: Storage>(
             // `balance_deeper`: the root's node moves to a new child.
             let kind = node.buf().kind();
             let mut child = Node::fresh(pager, node.page, kind).await?;
-            copy_node(&node.buf(), &mut child.buf()).ok_or(corrupt(node.page))?;
+            copy_node(&node.buf(), &mut child.buf()).ok_or(corrupt(node.page.into()))?;
             child.ovfl = core::mem::take(&mut node.ovfl);
             node.dirty = true;
             node.buf().zero(kind & !LEAF);
@@ -168,7 +168,9 @@ async fn quick<S: Storage>(
     idx: usize,
     node: &mut Node,
 ) -> Result<bool, S::Error> {
-    let corrupt = Error::CorruptPage { page: node.page };
+    let corrupt = Error::CorruptPage {
+        page: node.page.into(),
+    };
     let n = node.buf().ncell();
     let kind = node.buf().kind();
     if !(is_table(kind)
@@ -188,11 +190,15 @@ async fn quick<S: Storage>(
     row_key(&node.d.as_slice()[at..], &mut div).ok_or(corrupt)?;
     let mut new = Node::fresh(pager, 0, kind).await?;
     let Some((_, cell)) = node.ovfl.pop() else {
-        return Err(Error::CorruptPage { page: node.page });
+        return Err(Error::CorruptPage {
+            page: node.page.into(),
+        });
     };
     new.put(0, cell)
         .and_then(|()| parent.put(idx, div))
-        .ok_or(Error::CorruptPage { page: parent.page })?;
+        .ok_or(Error::CorruptPage {
+            page: parent.page.into(),
+        })?;
     parent.dirty = true;
     parent.buf().set_right(new.page);
     new.store(pager).await?;
@@ -320,7 +326,7 @@ async fn spread<S: Storage>(
     let leaf = kind & LEAF != 0;
     let leaf_data = leaf && is_table(kind);
     if parent.buf().kind() != kind & !LEAF {
-        return Err(bad(up));
+        return Err(bad(up.into()));
     }
 
     // ---- which children, and the dividers between them ----
@@ -345,31 +351,31 @@ async fn spread<S: Storage>(
     let right_at = if last == n {
         parent.buf().hdr + 8
     } else {
-        parent.buf().cell(last - over).ok_or(bad(up))?.0
+        parent.buf().cell(last - over).ok_or(bad(up.into()))?.0
     };
     parent.dirty = true;
     let mut pages = [0u32; NEW];
-    pages[nold - 1] = child_at(parent, right_at).ok_or(bad(up))?;
+    pages[nold - 1] = child_at(parent, right_at).ok_or(bad(up.into()))?;
     let mut divs: [AVec<u8>; NB] = Default::default();
     for i in (0..nold - 1).rev() {
         let at = first + i;
         divs[i] = match parent.ovfl.as_slice().last() {
             Some((o, _)) if *o == at => match parent.ovfl.pop() {
                 Some((_, c)) => c,
-                None => return Err(bad(up)),
+                None => return Err(bad(up.into())),
             },
             _ => {
-                let at = at.checked_sub(parent.ovfl.len()).ok_or(bad(up))?;
-                let (off, len) = parent.buf().cell(at).ok_or(bad(up))?;
+                let at = at.checked_sub(parent.ovfl.len()).ok_or(bad(up.into()))?;
+                let (off, len) = parent.buf().cell(at).ok_or(bad(up.into()))?;
                 let c = copy_bytes(&parent.d.as_slice()[off..off + len]);
-                parent.remove(at).ok_or(bad(up))?;
+                parent.remove(at).ok_or(bad(up.into()))?;
                 c
             }
         };
         pages[i] = be_u32(divs[i].as_slice(), 0);
     }
     if !parent.ovfl.is_empty() {
-        return Err(bad(up));
+        return Err(bad(up.into()));
     }
 
     // ---- every cell, in order ----
@@ -384,12 +390,12 @@ async fn spread<S: Storage>(
     let me = pages[..nold]
         .iter()
         .position(|p| *p == node.page)
-        .ok_or(bad(up))?;
+        .ok_or(bad(up.into()))?;
     let mut node = Some(node);
     for i in 0..nold {
         let page = pages[i];
         if page == up || pages[..i].contains(&page) {
-            return Err(bad(page));
+            return Err(bad(page.into()));
         }
         let mut old = match node.take() {
             Some(n) if i == me => n,
@@ -399,10 +405,10 @@ async fn spread<S: Storage>(
             }
         };
         if gather(&mut old, i, kind, &mut cells.refs, &mut extra, nold).is_none() {
-            return Err(bad(page));
+            return Err(bad(page.into()));
         }
         old_end[i] = cells.refs.len();
-        let free = old.buf().free().ok_or(bad(page))?;
+        let free = old.buf().free().ok_or(bad(page.into()))?;
         let start = old.buf().ptrs();
         let held: usize = old.ovfl.iter().map(|(_, c)| c.len() + 2).sum();
         used[i] = usable - start - free + held;
@@ -411,7 +417,7 @@ async fn spread<S: Storage>(
             // leaves, with the page's right child among interior pages.
             let skip = if leaf { 4 } else { 0 };
             let at = extra.len();
-            extra.extend_from_slice(divs[i].as_slice().get(skip..).ok_or(bad(up))?);
+            extra.extend_from_slice(divs[i].as_slice().get(skip..).ok_or(bad(up.into()))?);
             while extra.len() - at < 4 {
                 extra.push(0);
             }
@@ -441,7 +447,7 @@ async fn spread<S: Storage>(
         leaf_data,
         bulk,
     )
-    .ok_or(bad(up))?;
+    .ok_or(bad(up.into()))?;
 
     // ---- the pages, the lowest numbers first ----
     let mut near = pages[0];
@@ -470,7 +476,7 @@ async fn spread<S: Storage>(
         .d
         .as_mut_slice()
         .get_mut(right_at..right_at + 4)
-        .ok_or(bad(up))?
+        .ok_or(bad(up.into()))?
         .copy_from_slice(&list[k - 1].page.to_be_bytes());
     if !leaf && nold != k {
         // The last page keeps the last old page's right child.
@@ -500,7 +506,7 @@ async fn spread<S: Storage>(
             })
         };
         done.and_then(|()| parent.put(first + i, div))
-            .ok_or(bad(up))?;
+            .ok_or(bad(up.into()))?;
     }
 
     // ---- the pages themselves ----
@@ -520,7 +526,7 @@ async fn spread<S: Storage>(
         };
         let ovfl = core::mem::take(&mut n.ovfl);
         let mut over = [0usize; NB + 1];
-        let over = over.get_mut(..ovfl.len()).ok_or(bad(n.page))?;
+        let over = over.get_mut(..ovfl.len()).ok_or(bad(n.page.into()))?;
         for (o, (at, _)) in over.iter_mut().zip(ovfl.iter()) {
             *o = *at;
         }
@@ -528,18 +534,18 @@ async fn spread<S: Storage>(
         cnt[i]
             .checked_sub(new)
             .and_then(|len| n.buf().edit(&cells, i, old, new, len, over))
-            .ok_or(bad(n.page))?;
+            .ok_or(bad(n.page.into()))?;
     }
 
     // ---- a root left with one child takes its place ----
-    let free = list[0].buf().free().ok_or(bad(up))?;
+    let free = list[0].buf().free().ok_or(bad(up.into()))?;
     let mut shrunk = false;
     if is_root && parent.buf().ncell() == 0 && parent.ovfl.is_empty() && parent.buf().hdr <= free {
         list[0]
             .buf()
             .defragment(None, free)
             .and_then(|()| copy_node(&list[0].buf(), &mut parent.buf()))
-            .ok_or(bad(up))?;
+            .ok_or(bad(up.into()))?;
         shrunk = true;
     }
     for n in nodes.iter() {

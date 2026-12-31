@@ -103,7 +103,9 @@ fn child(f: &Frame, i: usize) -> Result<u32, Error<()>> {
     let ptr = btree::cell_ptr::<()>(f.img.as_slice(), &h, i, f.page)?;
     match f.img.as_slice().get(ptr..ptr.saturating_add(4)) {
         Some(_) => Ok(be_u32(f.img.as_slice(), ptr)),
-        None => Err(Error::CorruptPage { page: f.page }),
+        None => Err(Error::CorruptPage {
+            page: f.page.into(),
+        }),
     }
 }
 
@@ -125,7 +127,9 @@ fn entry_of(
     let local = from
         .checked_add(l.local_len)
         .and_then(|end| bytes.get(from..end))
-        .ok_or(Error::CorruptPage { page: f.page })?;
+        .ok_or(Error::CorruptPage {
+            page: f.page.into(),
+        })?;
     let mut pay = AVec::with_capacity(l.payload_len);
     pay.extend_from_slice(local);
     let per_page = usable.saturating_sub(4);
@@ -141,13 +145,13 @@ fn entry_of(
         }
         let d = ready!(fetch(core, pins, next, true));
         if d.len() < 4 {
-            return Err(Error::CorruptPage { page: next });
+            return Err(Error::CorruptPage { page: next.into() });
         }
         let following = be_u32(d, 0);
         let take = l.payload_len.saturating_sub(pay.len()).min(per_page);
         let chunk = d
             .get(4..4usize.saturating_add(take))
-            .ok_or(Error::CorruptPage { page: next })?;
+            .ok_or(Error::CorruptPage { page: next.into() })?;
         pay.extend_from_slice(chunk);
         next = following;
     }
@@ -195,7 +199,7 @@ fn advance(
     loop {
         if stack.len() > MAX_DEPTH {
             let page = stack.as_slice().last().map_or(0, |f| f.page);
-            return Err(Error::CorruptPage { page });
+            return Err(Error::CorruptPage { page: page.into() });
         }
         let Some(top) = stack.as_mut_slice().last_mut() else {
             return Ok(Ok(None));
@@ -221,7 +225,9 @@ fn advance(
         let c = child(top, top.seq / 2)?;
         top.seq = top.seq.saturating_add(1);
         if c == 0 || c == top.page {
-            return Err(Error::CorruptPage { page: top.page });
+            return Err(Error::CorruptPage {
+                page: top.page.into(),
+            });
         }
         let f = ready!(frame(core, pins, c));
         stack.push(f);
@@ -276,7 +282,7 @@ impl IdxCursor {
         let mut page = self.root;
         loop {
             if st.len() > MAX_DEPTH {
-                return Err(Error::CorruptPage { page });
+                return Err(Error::CorruptPage { page: page.into() });
             }
             let mut f = ready!(frame(core, pins, page));
             let (i, equal) = ready!(search(core, pins, &f, self.nfields, probe, desc));
@@ -294,7 +300,7 @@ impl IdxCursor {
             }
             let c = child(&f, i)?;
             if c == 0 || c == page {
-                return Err(Error::CorruptPage { page });
+                return Err(Error::CorruptPage { page: page.into() });
             }
             st.push(f);
             page = c;

@@ -172,7 +172,7 @@ impl Eph {
         });
         if !dup {
             let mut v = AVec::with_capacity(vals.len());
-            v.extend_from_slice(vals);
+            v.extend_cloned(vals);
             self.push(v, None, false);
         }
         dup
@@ -304,7 +304,7 @@ impl Groups {
             Some(g) => g.1.push(row.clone()),
             None => {
                 let mut k = AVec::with_capacity(key.len());
-                k.extend_from_slice(key);
+                k.extend_cloned(key);
                 let mut rows = AVec::new();
                 rows.push(row.clone());
                 self.groups.push((k, rows));
@@ -629,13 +629,13 @@ impl Queue {
                 Ok(_) => return,
                 Err(at) => {
                     let mut v = AVec::with_capacity(row.len());
-                    v.extend_from_slice(row);
+                    v.extend_cloned(row);
                     self.seen.insert_at(at, v);
                 }
             }
         }
         let mut v = AVec::with_capacity(row.len());
-        v.extend_from_slice(row);
+        v.extend_cloned(row);
         self.with(info, enc, |q| q.push(v));
     }
 

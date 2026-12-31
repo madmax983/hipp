@@ -3824,7 +3824,7 @@ async fn walk_pages<S: Storage>(
     // whichever row it is, and the check stops at it.
     while let Some(page) = stack.pop() {
         if budget == 0 {
-            return Err(Error::CorruptPage { page });
+            return Err(Error::CorruptPage { page: page.into() });
         }
         budget -= 1;
         let d = btree::page_copy(pager, page).await?;
@@ -3862,12 +3862,12 @@ async fn walk_pages<S: Storage>(
                 .as_slice()
                 .get(at..at + 2)
                 .map(|_| usize::from(be_u16(d.as_slice(), at)))
-                .ok_or(Error::CorruptPage { page })?;
+                .ok_or(Error::CorruptPage { page: page.into() })?;
             let child = d
                 .as_slice()
                 .get(pc..pc + 4)
                 .map(|_| be_u32(d.as_slice(), pc))
-                .ok_or(Error::CorruptPage { page })?;
+                .ok_or(Error::CorruptPage { page: page.into() })?;
             stack.push(child);
         }
         stack.push(h.rightmost);
@@ -5035,5 +5035,5 @@ async fn row_count_est<S: Storage>(pager: &mut Pager<S>, root: u32) -> Result<u6
         let off = btree::cell_ptr::<S::Error>(d, &h, 0, page)?;
         page = crate::pager::be_u32(d, off);
     }
-    Err(Error::CorruptPage { page })
+    Err(Error::CorruptPage { page: page.into() })
 }

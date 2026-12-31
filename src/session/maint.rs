@@ -124,7 +124,7 @@ async fn close_row<E>(dst: &mut Pager<MemStorage>, row: Option<(i64, AVec<u8>)>)
 /// An in-memory pager's error, under the connection's storage
 /// error type: a failed read of the image being built.
 fn mem_err<E>(e: Error<MemError>) -> Error<E> {
-    e.map_storage(|_| Error::CorruptPage { page: 0 })
+    e.map_storage(|_| Error::CorruptPage { page: 0.into() })
 }
 
 /// Whether `name` starts with `sqlite_` in any case (the pin
@@ -720,7 +720,7 @@ impl<S: Storage> Statement<'_, S> {
         };
         let d = img.as_mut_slice();
         if d.len() < 100 {
-            return Err(Error::CorruptPage { page: 1 });
+            return Err(Error::CorruptPage { page: 1.into() });
         }
         put_be_u32(d, 24, counter);
         put_be_u32(d, 28, npages);
@@ -905,7 +905,7 @@ impl<S: Storage> Statement<'_, S> {
             let src = r
                 .root
                 .and_then(|v| u32::try_from(v).ok())
-                .ok_or(Error::CorruptPage { page: 1 })?;
+                .ok_or(Error::CorruptPage { page: 1.into() })?;
             copies.push((src, root, table, i));
             let mut vals: AVec<Value<'_>> = AVec::new();
             vals.push(Value::Text(r.ty.as_slice()));

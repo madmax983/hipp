@@ -202,7 +202,9 @@ pub enum BinOp {
 /// A scalar SQL expression (v0.4). Column references are by
 /// (optional qualifier, name); resolution to FROM-source slots is
 /// a plan-time step (see session/query).
+// (Size: a word for a tag, as `query::RExpr`.)
 #[derive(Debug)]
+#[repr(u32)]
 pub enum Expr {
     Literal(Literal),
     Column {

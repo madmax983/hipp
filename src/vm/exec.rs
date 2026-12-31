@@ -636,7 +636,7 @@ impl Vm {
                     .and_then(|end| self.regs.as_slice().get(from..end))
                     .ok_or(Error::Unsupported)?;
                 self.out.clear();
-                self.out.extend_from_slice(vals);
+                self.out.extend_cloned(vals);
                 self.out_rowid = self.rowid_of(op.p3);
                 Flow::Yield(Exec::Row)
             }
@@ -778,7 +778,7 @@ fn cut(acc: &mut RowData, base: u32, src: u32) {
 fn prefix_of(acc: &RowData, w: u32, n: u32) -> RowData {
     let mut r = RowData::empty();
     r.vals
-        .extend_from_slice(acc.vals.as_slice().get(..w as usize).unwrap_or(&[]));
+        .extend_cloned(acc.vals.as_slice().get(..w as usize).unwrap_or(&[]));
     r.rowids
         .extend_from_slice(acc.rowids.as_slice().get(..n as usize).unwrap_or(&[]));
     while r.vals.len() < w as usize {
@@ -838,7 +838,7 @@ impl Vm {
                         Ok(r) => r,
                     };
                 cut(&mut self.acc, op.p2, op.p3);
-                self.acc.vals.extend_from_slice(vals);
+                self.acc.vals.extend_cloned(vals);
                 self.acc.rowids.push(rowid);
                 Flow::Next
             }
@@ -887,7 +887,7 @@ impl Vm {
                     Err(io) => return Ok(Flow::Stay(Exec::Pending(io))),
                     Ok((v, r)) => {
                         let mut c = AVec::with_capacity(v.len());
-                        c.extend_from_slice(v);
+                        c.extend_cloned(v);
                         (c, r)
                     }
                 };
@@ -1131,7 +1131,7 @@ impl Vm {
             Code::ListValues => {
                 let mut vals = AVec::new();
                 if let Some(r) = eph(&mut self.curs, op.p1)?.cur() {
-                    vals.extend_from_slice(r.0.as_slice());
+                    vals.extend_cloned(r.0.as_slice());
                 }
                 for j in 0..op.p3 {
                     let v = vals
@@ -1152,7 +1152,7 @@ impl Vm {
                 let mut vals: AVec<OwnedValue> = AVec::new();
                 match self.curs.as_slice().get(op.p2 as usize) {
                     Some(Cursor::Index(i)) if i.valid => {
-                        vals.extend_from_slice(i.entry.as_slice().get(..n).unwrap_or(&[]));
+                        vals.extend_cloned(i.entry.as_slice().get(..n).unwrap_or(&[]));
                     }
                     _ => return Err(Error::Unsupported),
                 }
@@ -1355,7 +1355,7 @@ impl Vm {
                     SubKind::Exists => *slot = SubValue::One(OwnedValue::Integer(1), None),
                     SubKind::In => {
                         if let SubValue::Many(vs, _) = slot {
-                            vs.extend_from_slice(vals);
+                            vs.extend_cloned(vals);
                         }
                     }
                 }
@@ -1371,14 +1371,14 @@ impl Vm {
             }
             Code::EphPut => {
                 let mut row = AVec::with_capacity(op.p3 as usize);
-                row.extend_from_slice(regs_at(&self.regs, op.p2, op.p3 as usize)?);
+                row.extend_cloned(regs_at(&self.regs, op.p2, op.p3 as usize)?);
                 eph(&mut self.curs, op.p1)?.push(row, None, false);
                 Flow::Next
             }
             Code::EphRow => {
                 let mut vals = AVec::new();
                 if let Some(r) = eph(&mut self.curs, op.p1)?.cur() {
-                    vals.extend_from_slice(r.0.as_slice());
+                    vals.extend_cloned(r.0.as_slice());
                 }
                 for j in 0..op.p3 {
                     let v = vals
@@ -1745,7 +1745,7 @@ impl Vm {
                 for c in calls.iter() {
                     let n = crate::window::children(c).len();
                     let mut v = AVec::with_capacity(n);
-                    v.extend_from_slice(regs_at(&self.regs, r, n)?);
+                    v.extend_cloned(regs_at(&self.regs, r, n)?);
                     r = r.saturating_add(n as u32);
                     ins.push(v);
                 }

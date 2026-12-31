@@ -71,7 +71,7 @@ pub fn is_ptrmap(usable: u32, page_size: u32, page: u32) -> bool {
 }
 
 fn corrupt<T, E>(page: u32) -> Result<T, E> {
-    Err(Error::CorruptPage { page })
+    Err(Error::CorruptPage { page: page.into() })
 }
 
 /// The derived pointer map: each page's (role, parent), indexed by
@@ -221,7 +221,7 @@ async fn schema_roots<S: Storage>(pager: &mut Pager<S>) -> Result<AVec<u32>, S::
         if let Some(Value::Integer(r)) = vals.as_slice().get(3)
             && *r > 0
         {
-            out.push(u32::try_from(*r).map_err(|_| Error::CorruptPage { page: 1 })?);
+            out.push(u32::try_from(*r).map_err(|_| Error::CorruptPage { page: 1.into() })?);
         }
     }
     Ok(out)
@@ -252,7 +252,8 @@ async fn walk_tree<S: Storage>(
         let pcs = page_cells::<S::Error>(d, page)?;
         let interior = pcs.kind == KIND_INTERIOR_TABLE || pcs.kind == KIND_INTERIOR_INDEX;
         for &pc in pcs.cells.iter() {
-            let c = cell_at(d, pc, pcs.kind, usable).ok_or(Error::CorruptPage { page })?;
+            let c =
+                cell_at(d, pc, pcs.kind, usable).ok_or(Error::CorruptPage { page: page.into() })?;
             if interior {
                 map.claim::<S::Error>(c.child, PTRMAP_BTREE, page)?;
                 stack.push(c.child);
@@ -574,7 +575,9 @@ async fn modify_pointer<S: Storage>(
     let pcs = page_cells::<S::Error>(d, parent)?;
     for &pc in pcs.cells.iter() {
         if ty == PTRMAP_OVERFLOW1 {
-            let c = cell_at(d, pc, pcs.kind, usable).ok_or(Error::CorruptPage { page: parent })?;
+            let c = cell_at(d, pc, pcs.kind, usable).ok_or(Error::CorruptPage {
+                page: parent.into(),
+            })?;
             if let Some(at) = ovfl_ptr_at(&c, pc) {
                 if at + 4 > usable {
                     return corrupt(parent);
@@ -627,7 +630,8 @@ async fn relocate<S: Storage>(
         let pcs = page_cells::<S::Error>(d, from)?;
         let interior = pcs.kind == KIND_INTERIOR_TABLE || pcs.kind == KIND_INTERIOR_INDEX;
         for &pc in pcs.cells.iter() {
-            let c = cell_at(d, pc, pcs.kind, usable).ok_or(Error::CorruptPage { page: from })?;
+            let c =
+                cell_at(d, pc, pcs.kind, usable).ok_or(Error::CorruptPage { page: from.into() })?;
             if let Some(at) = ovfl_ptr_at(&c, pc) {
                 if at + 4 > d.len() {
                     return corrupt(from);

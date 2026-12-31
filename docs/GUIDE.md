@@ -430,6 +430,12 @@ most:
 | `NoClock` | A statement needs the time and no `Config::clock` is set. |
 | `Storage(E)` | Your storage returned an error. It is passed through untouched. |
 
+`offset` and `needed` are an `error::Size`, `page` is an `error::PageNumber`.
+They print and compare like numbers, and `get()` returns the `usize` or `u32`.
+On a microcontroller they are small and capped: 65,535 means "that or more" for
+a `Size`, 16,777,215 for a page. An error whose offset is capped gives no
+`near "..."` and no `error_offset`.
+
 Match on the variants to handle an error:
 
 ```rust
@@ -658,6 +664,9 @@ The contract:
   recovery uses it to tell a hot journal from a fresh one. `delete` must be
   idempotent.
 - `Error` is whatever you like. It comes back as `hipp::Error::Storage(e)`.
+  On a microcontroller keep it at two bytes or less, for example a plain
+  `enum`: `hipp::Error` is then four bytes, one register. With a four-byte
+  storage error it is eight, and `max` is 32 KB larger.
 
 [`examples/custom_storage.rs`](../examples/custom_storage.rs) is a complete,
 working implementation: a wrapper over `MemStorage` that simulates power loss

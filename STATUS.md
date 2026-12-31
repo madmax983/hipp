@@ -15,6 +15,65 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### Third size pass: what fits a register (2026-12-30)
+
+SQL behaviour is unchanged; the Rust API changes are listed below. The savings
+come from the shape of three types, not from the engine's code paths.
+
+**An error is four bytes** on a microcontroller. `Error<E>` was 8 bytes (12 in
+`xl`), so every `?`, and every poll of a future that returns `Result<(), _>`,
+went through memory. Its numbers are now `error::Size` (two bytes) and
+`error::PageNumber` (three), `ResultCode` is two bytes, and the enum is aligned
+to four. On a host the numbers are `u32`, and nothing is capped that hipp can
+reach (SQL text ends at 1,000,000,000 bytes). `src/error.rs` checks the size
+and the caps when it is compiled, so the `no-std` gate covers them.
+
+**One copy of a vector's code.** `arena::AVec` no longer holds a `Vec`: it has
+the pointer, length and capacity itself, and one routine each to grow, push,
+splice and free, for elements of any layout (new `unsafe` inside `arena`).
+`Vec`'s are compiled once per element type. Turning a `Vec` into an `AVec`
+still copies nothing, and growth doubles as `Vec`'s does.
+
+**Expression nodes are copied in words.** rustc gave `query::RExpr` a one-byte
+tag with small fields beside it, so each `?` on one copied those bytes one by
+one. `RExpr`, `sql::Expr` and `lexer::Tok` have a tag of one word now
+(`repr(u32)`). `RExpr::Agg` keeps its four flags in one byte (`AggMarks`), so
+that a node stays at 32 bytes.
+
+| change | max |
+|---|---|
+| `AVec` without a `Vec` inside, `arena::IntoIter` | -11,364 B |
+| `Error` in four bytes, aligned to four | -28,752 B |
+| `repr(u32)` on `RExpr`, `Expr` and `Tok` | -3,996 B |
+
+**Size.** tiny -2,452 B (71,400), full -25,592 B (443,684; 80,604 left), max
+-44,112 B (913,244; 135,332 left), xl -107,772 B (1,348,180; 224,684 left).
+
+**Speed.** Instructions on a host (callgrind, n = 500), before and after:
+`bolt_workload` +1.4%, `bolt_lookup` +1.1%, `bolt_overflow` -0.3%. Growing a
+vector computes its layout at run time now. Not measured on a microcontroller.
+
+**Evidence.** `avec_does_what_vec_does` runs random operations on an `AVec` and
+a `Vec` side by side (counted elements, bytes, wide elements, elements without
+a size); it and the other arena tests are clean under miri.
+The whole suite against the 3.54.1 pin: 1,831 passed, none failed. All feature
+sets are clean under clippy.
+
+**Honest gaps.**
+- The error is four bytes only while `Storage::Error` is at most two. The size
+  demo's has no size; one or two bytes add 0.5 KB to `max`, four bytes add
+  32 KB (measured). The guide says so where it explains `Storage`.
+- On a microcontroller an error cannot name an offset past 65,534 or a page
+  past 16,777,214, and `ArenaExhausted::needed` stops at 65,535.
+
+**API.** `Error`'s numbers have the new types; `AVec::extend_from_slice` and
+`replace_range` need `Copy`.
+
+**Tried and left.** A niche in the capacity like `Vec`'s (+15 KB as an enum
+byte; through a `Vec<u8>` it saves 1.8 KB of `full` and costs 0.6 KB of `max`,
+and breaks `Vec::from_raw_parts`' contract), out-of-line `Box::pin` (+1.1 KB).
+One copy of `Box::new` is still open: -1.1 KB for about 200 changed lines.
+
 ### A live SQLite on a WAL database is always seen (2026-12-30)
 
 `FileStorage::claim_wal` looked for another process's lock in `/proc/locks`

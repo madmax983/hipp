@@ -66,7 +66,10 @@ const BP_CONCAT: u8 = 10;
 const BP_COLLATE: u8 = 11;
 
 fn perr<E>(offset: usize, kind: ParseKind) -> Error<E> {
-    Error::Parse { offset, kind }
+    Error::Parse {
+        offset: offset.into(),
+        kind,
+    }
 }
 
 /// The pin's UNION-with-LIMIT-1 shortcut (3.54.0, v0.17 review fix):

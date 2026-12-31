@@ -20,11 +20,133 @@ pub(crate) use note::Notes;
 #[cfg(all(feature = "pragma_tables", feature = "temp_triggers"))]
 pub(crate) use note::Place;
 
+/// A number that an error carries: how many bytes, an offset into the SQL
+/// text, an index. Compare it with a `usize`, or [`get`](Size::get) it.
+///
+/// It is capped: at `u32::MAX`, or at 65,535 on a microcontroller (a
+/// target without an operating system), where an [`Error`] is so four
+/// bytes when the storage error is one or two. (Size: every `?` moves an
+/// error, and four bytes is one register: 27 KB of `max`.)
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Size(SizeBits);
+#[cfg(target_os = "none")]
+type SizeBits = u16;
+#[cfg(not(target_os = "none"))]
+type SizeBits = u32;
+
+impl Size {
+    /// The cap: this number stands for itself and all larger ones.
+    pub const MAX: Size = Size(SizeBits::MAX);
+    pub const fn new(n: usize) -> Size {
+        if n < Self::MAX.get() {
+            Size(n as SizeBits)
+        } else {
+            Self::MAX
+        }
+    }
+    pub const fn get(self) -> usize {
+        self.0 as usize
+    }
+}
+impl From<usize> for Size {
+    fn from(n: usize) -> Size {
+        Size::new(n)
+    }
+}
+impl PartialEq<usize> for Size {
+    fn eq(&self, n: &usize) -> bool {
+        self.get() == *n
+    }
+}
+
+/// The page number that an error carries. Compare it with a `u32`, or
+/// [`get`](PageNumber::get) it.
+///
+/// On a microcontroller it is capped at 16,777,215 (see [`Size`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct PageNumber(PageBits);
+#[cfg(target_os = "none")]
+type PageBits = [u8; 3];
+#[cfg(not(target_os = "none"))]
+type PageBits = u32;
+
+impl PageNumber {
+    /// The cap: this number stands for itself and all larger ones.
+    pub const MAX: PageNumber = PageNumber(if cfg!(target_os = "none") {
+        PageNumber::bits(0x00FF_FFFF)
+    } else {
+        PageNumber::bits(u32::MAX)
+    });
+    pub const fn new(n: u32) -> PageNumber {
+        if n < Self::MAX.get() {
+            PageNumber(Self::bits(n))
+        } else {
+            Self::MAX
+        }
+    }
+    #[cfg(target_os = "none")]
+    const fn bits(n: u32) -> PageBits {
+        let [a, b, c, _] = n.to_le_bytes();
+        [a, b, c]
+    }
+    #[cfg(not(target_os = "none"))]
+    const fn bits(n: u32) -> PageBits {
+        n
+    }
+    #[cfg(target_os = "none")]
+    pub const fn get(self) -> u32 {
+        let [a, b, c] = self.0;
+        u32::from_le_bytes([a, b, c, 0])
+    }
+    #[cfg(not(target_os = "none"))]
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+impl From<u32> for PageNumber {
+    fn from(n: u32) -> PageNumber {
+        PageNumber::new(n)
+    }
+}
+impl PartialEq<u32> for PageNumber {
+    fn eq(&self, n: &u32) -> bool {
+        self.get() == *n
+    }
+}
+
+macro_rules! shown_as_number {
+    ($($t:ty)*) => {$(
+        impl core::fmt::Debug for $t {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                core::fmt::Debug::fmt(&self.get(), f)
+            }
+        }
+        impl core::fmt::Display for $t {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                core::fmt::Display::fmt(&self.get(), f)
+            }
+        }
+    )*};
+}
+shown_as_number!(Size PageNumber);
+
+// The caps and the size of an error, checked wherever they apply: a build
+// for a microcontroller cannot run the tests below.
+const _: () = {
+    let capped = cfg!(target_os = "none");
+    let (size, page) = (Size::new(70_000).get(), PageNumber::new(0x0102_0304).get());
+    assert!(size == if capped { 65_535 } else { 70_000 });
+    assert!(page == if capped { 0x00FF_FFFF } else { 0x0102_0304 });
+    assert!(Size::new(65_534).get() == 65_534);
+    assert!(PageNumber::new(0x00FE_DCBA).get() == 0x00FE_DCBA);
+    assert!(ResultCode::from_raw(0x2BCD).get() == 0x2BCD);
+    let code = ResultCode::from_raw(0x0001_0213).get();
+    assert!(code == if capped { 0x13 } else { 0x0001_0213 });
+    assert!(size_of::<Error<()>>() <= if capped { 4 } else { 12 });
+};
+
 /// Which arena scope ran out (SPEC §7.5.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-// (Two bytes wide, so that an `Error`, which every `?` moves, is copied in
-// half-words: 0.9 KB of `max`.)
-#[repr(u16)]
 pub enum Scope {
     Statement,
     Transaction,
@@ -33,8 +155,6 @@ pub enum Scope {
 
 /// Sub-kind for `Error::Schema`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-// (`u16`: see `Scope`.)
-#[repr(u16)]
 pub enum SchemaKind {
     UnknownTable,
     UnknownColumn,
@@ -967,8 +1087,6 @@ pub enum SchemaKind {
 
 /// Sub-kind for `Error::Parse` — no strings, just the class of failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-// (`u16`: see `Scope`.)
-#[repr(u16)]
 pub enum ParseKind {
     UnexpectedToken,
     UnexpectedEof,
@@ -1080,7 +1198,12 @@ pub enum ParseKind {
 }
 
 /// The core error type. Generic over the storage error `E`.
+///
+/// On a microcontroller it is four bytes, one register, when `E` is at
+/// most two; keep a storage error that small there. (Size: `align` makes
+/// it one word to copy, 2.4 KB of `max`.)
 #[derive(Debug)]
+#[repr(align(4))]
 pub enum Error<E> {
     /// First 16 bytes are not `SQLite format 3\0`.
     BadMagic,
@@ -1104,7 +1227,7 @@ pub enum Error<E> {
     /// SQLite), or write it with SQLite.
     AutoVacuumUnsupported,
     /// A page's bytes violate the format.
-    CorruptPage { page: u32 },
+    CorruptPage { page: PageNumber },
     /// A record's bytes violate the format.
     CorruptRecord,
     /// Truncated or overlong varint.
@@ -1114,13 +1237,13 @@ pub enum Error<E> {
     /// Overflow chain loops back on itself.
     OverflowChainCycle,
     /// Page number beyond the database size.
-    PageOutOfRange { page: u32 },
+    PageOutOfRange { page: PageNumber },
     /// A feature a foreign file uses that v0.1 does not implement.
     Unsupported,
     /// Schema-layer failure (unknown/duplicate names, count mismatches).
     Schema { kind: SchemaKind },
     /// SQL outside the v0.1 grammar; `offset` is a byte offset into the SQL.
-    Parse { offset: usize, kind: ParseKind },
+    Parse { offset: Size, kind: ParseKind },
     /// All cache frames pinned/in use (SPEC §5.2).
     CacheExhausted,
     /// A second driver for an in-flight transaction stage (SPEC §5.1.2).
@@ -1130,7 +1253,7 @@ pub enum Error<E> {
     /// (`nested: true`), or `COMMIT`/`ROLLBACK` with none open.
     TransactionState { nested: bool },
     /// An arena hit its configured maximum (SPEC §7.5.4).
-    ArenaExhausted { scope: Scope, needed: usize },
+    ArenaExhausted { scope: Scope, needed: Size },
     /// The rollback journal is malformed beyond safe recovery.
     CorruptJournal,
     /// A statement needs the wall clock (`DEFAULT
@@ -1143,7 +1266,7 @@ pub enum Error<E> {
     /// `SQLITE_RANGE`). Bind by an index the statement has, or
     /// look one up with `parameter_index`.
     #[cfg(feature = "params")]
-    BindIndexOutOfRange { index: usize },
+    BindIndexOutOfRange { index: Size },
     /// A `bind_*` call on a statement that has been stepped and
     /// not reset (v0.16, `params`; the pin's `SQLITE_MISUSE`).
     /// Call `Statement::reset` first. (`clear_bindings` is allowed
@@ -1547,7 +1670,7 @@ pub(crate) use named_q;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ArenaError {
     pub scope: Scope,
-    pub needed: usize,
+    pub needed: Size,
 }
 
 impl<E> From<ArenaError> for Error<E> {

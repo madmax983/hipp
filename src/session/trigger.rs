@@ -1956,7 +1956,7 @@ impl<'c, S: Storage> Statement<'c, S> {
                 )
                 .await
             {
-                Ok(p) => produced.extend_from_slice(p.as_slice()),
+                Ok(p) => produced.append(p),
                 Err(_) => {
                     failed = true;
                     break;
@@ -2080,7 +2080,7 @@ impl<'c, S: Storage> Statement<'c, S> {
             && let Some(g) = self.plan_rules().and_then(|r| r.gcols)
         {
             let mut rec = AVec::new();
-            rec.extend_from_slice(vals);
+            rec.extend_cloned(vals);
             g.fill_subs::<S::Error>(rec.as_mut_slice(), rowid, true, &mut old_subs)?;
         }
         let bind = crate::sql::trig::Binding {
@@ -2413,7 +2413,7 @@ impl<'c, S: Storage> Statement<'c, S> {
                 TrigEvent::Update => {
                     let old = r.get(..ip.ncols).unwrap_or(r);
                     let mut new = AVec::new();
-                    new.extend_from_slice(old);
+                    new.extend_cloned(old);
                     for (j, c) in ip.map.iter().enumerate() {
                         if let (Some(slot), Some(v)) =
                             (new.as_mut_slice().get_mut(*c), r.get(ip.ncols + j))
@@ -2485,7 +2485,7 @@ impl<'c, S: Storage> Statement<'c, S> {
             return Ok(());
         }
         let mut rd = RowData::empty();
-        rd.vals.extend_from_slice(row);
+        rd.vals.extend_cloned(row);
         rd.rowids.push(None);
         rd.subs = self.subs.clone();
         let vals = self.eval_returning(ip.returning.as_slice(), &rd).await?;

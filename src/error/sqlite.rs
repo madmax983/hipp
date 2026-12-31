@@ -18,94 +18,118 @@
 
 use core::fmt;
 
-use super::{Error, ParseKind, SchemaKind};
+use super::{Error, ParseKind, SchemaKind, Size};
 
 /// A SQLite result code: a primary code (`SQLITE_CONSTRAINT`, 19) in the
 /// low byte, and for an extended code (`SQLITE_CONSTRAINT_UNIQUE`,
 /// 2067) the sub-kind above it. The values are SQLite's, so a caller
 /// can compare them with any SQLite binding's codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct ResultCode(i32);
+pub struct ResultCode(CodeBits);
+/// (Two bytes on a microcontroller, high one first so that they order like
+/// the number: with them an [`Error`] is four. See `Size`.)
+#[cfg(target_os = "none")]
+type CodeBits = [u8; 2];
+#[cfg(not(target_os = "none"))]
+type CodeBits = i32;
 
 impl ResultCode {
     /// `SQLITE_ERROR`: generic error (SQL logic error, missing object).
-    pub const ERROR: Self = Self(1);
+    pub const ERROR: Self = Self::from_raw(1);
     /// `SQLITE_BUSY`: another connection holds the database.
-    pub const BUSY: Self = Self(5);
+    pub const BUSY: Self = Self::from_raw(5);
     /// `SQLITE_BUSY_SNAPSHOT`: a write from an outdated WAL snapshot.
-    pub const BUSY_SNAPSHOT: Self = Self(5 | (2 << 8));
+    pub const BUSY_SNAPSHOT: Self = Self::from_raw(5 | (2 << 8));
     /// `SQLITE_LOCKED`: a conflict within the same connection.
-    pub const LOCKED: Self = Self(6);
+    pub const LOCKED: Self = Self::from_raw(6);
     /// `SQLITE_NOMEM`: an allocation (here: an arena or the cache) failed.
-    pub const NOMEM: Self = Self(7);
+    pub const NOMEM: Self = Self::from_raw(7);
     /// `SQLITE_READONLY`: a write the connection may not make
     /// (`PRAGMA query_only`).
-    pub const READONLY: Self = Self(8);
+    pub const READONLY: Self = Self::from_raw(8);
     /// `SQLITE_IOERR`: the storage device reported an error.
-    pub const IOERR: Self = Self(10);
+    pub const IOERR: Self = Self::from_raw(10);
     /// `SQLITE_CORRUPT`: the file's bytes violate the format.
-    pub const CORRUPT: Self = Self(11);
+    pub const CORRUPT: Self = Self::from_raw(11);
     /// `SQLITE_FULL`: no room for the row (or the rowid space is spent).
-    pub const FULL: Self = Self(13);
+    pub const FULL: Self = Self::from_raw(13);
     /// `SQLITE_CANTOPEN`: a database file could not be opened.
-    pub const CANTOPEN: Self = Self(14);
+    pub const CANTOPEN: Self = Self::from_raw(14);
     /// `SQLITE_SCHEMA`: another connection changed the schema.
     #[cfg(feature = "locking")]
-    pub const SCHEMA: Self = Self(17);
+    pub const SCHEMA: Self = Self::from_raw(17);
     /// `SQLITE_TOOBIG`: a string or blob past the length limit.
-    pub const TOOBIG: Self = Self(18);
+    pub const TOOBIG: Self = Self::from_raw(18);
     /// `SQLITE_CONSTRAINT`: a constraint was violated.
-    pub const CONSTRAINT: Self = Self(19);
+    pub const CONSTRAINT: Self = Self::from_raw(19);
     /// `SQLITE_MISMATCH`: a value of the wrong type for a rowid.
-    pub const MISMATCH: Self = Self(20);
+    pub const MISMATCH: Self = Self::from_raw(20);
     /// `SQLITE_MISUSE`: the API was called out of order.
-    pub const MISUSE: Self = Self(21);
+    pub const MISUSE: Self = Self::from_raw(21);
     /// `SQLITE_RANGE`: a bind index out of range.
-    pub const RANGE: Self = Self(25);
+    pub const RANGE: Self = Self::from_raw(25);
     /// `SQLITE_NOTADB`: the file is not a database.
-    pub const NOTADB: Self = Self(26);
+    pub const NOTADB: Self = Self::from_raw(26);
     /// `SQLITE_ERROR_MISSING_COLLSEQ`: no such collation sequence.
-    pub const ERROR_MISSING_COLLSEQ: Self = Self(1 | (1 << 8));
+    pub const ERROR_MISSING_COLLSEQ: Self = Self::from_raw(1 | (1 << 8));
     /// `SQLITE_CORRUPT_VTAB`: a virtual table's own storage is corrupt.
-    pub const CORRUPT_VTAB: Self = Self(11 | (1 << 8));
+    pub const CORRUPT_VTAB: Self = Self::from_raw(11 | (1 << 8));
     /// `SQLITE_CONSTRAINT_CHECK`.
-    pub const CONSTRAINT_CHECK: Self = Self(19 | (1 << 8));
+    pub const CONSTRAINT_CHECK: Self = Self::from_raw(19 | (1 << 8));
     /// `SQLITE_CONSTRAINT_FOREIGNKEY`.
-    pub const CONSTRAINT_FOREIGNKEY: Self = Self(19 | (3 << 8));
+    pub const CONSTRAINT_FOREIGNKEY: Self = Self::from_raw(19 | (3 << 8));
     /// `SQLITE_CONSTRAINT_NOTNULL`.
-    pub const CONSTRAINT_NOTNULL: Self = Self(19 | (5 << 8));
+    pub const CONSTRAINT_NOTNULL: Self = Self::from_raw(19 | (5 << 8));
     /// `SQLITE_CONSTRAINT_PRIMARYKEY`.
-    pub const CONSTRAINT_PRIMARYKEY: Self = Self(19 | (6 << 8));
+    pub const CONSTRAINT_PRIMARYKEY: Self = Self::from_raw(19 | (6 << 8));
     /// `SQLITE_CONSTRAINT_TRIGGER`: a trigger program's `RAISE()`.
-    pub const CONSTRAINT_TRIGGER: Self = Self(19 | (7 << 8));
+    pub const CONSTRAINT_TRIGGER: Self = Self::from_raw(19 | (7 << 8));
     /// `SQLITE_CONSTRAINT_UNIQUE`.
-    pub const CONSTRAINT_UNIQUE: Self = Self(19 | (8 << 8));
+    pub const CONSTRAINT_UNIQUE: Self = Self::from_raw(19 | (8 << 8));
     /// `SQLITE_CONSTRAINT_DATATYPE`: a STRICT column's type.
-    pub const CONSTRAINT_DATATYPE: Self = Self(19 | (12 << 8));
+    pub const CONSTRAINT_DATATYPE: Self = Self::from_raw(19 | (12 << 8));
 
     /// The result code with SQLite's integer value `code`.
     #[must_use]
+    #[cfg(not(target_os = "none"))]
     pub const fn from_raw(code: i32) -> Self {
         Self(code)
+    }
+    /// The code with this value: SQLite's integer, or one of the
+    /// application's own. One over 65,535 does not fit an [`Error`] on a
+    /// microcontroller, and keeps only its primary code.
+    #[must_use]
+    #[cfg(target_os = "none")]
+    pub const fn from_raw(code: i32) -> Self {
+        let [a, b, c, d] = code.to_be_bytes();
+        Self(if a == 0 && b == 0 { [c, d] } else { [0, d] })
     }
 
     /// The code as SQLite's integer (`sqlite3_extended_errcode()`).
     #[must_use]
+    #[cfg(not(target_os = "none"))]
     pub const fn get(self) -> i32 {
         self.0
+    }
+    /// The code as SQLite's integer (`sqlite3_extended_errcode()`).
+    #[must_use]
+    #[cfg(target_os = "none")]
+    pub const fn get(self) -> i32 {
+        let [a, b] = self.0;
+        i32::from_be_bytes([0, 0, a, b])
     }
 
     /// The primary code (`sqlite3_errcode()` without extended result
     /// codes): the low byte.
     #[must_use]
     pub const fn primary(self) -> Self {
-        Self(self.0 & 0xff)
+        Self::from_raw(self.get() & 0xff)
     }
 
     /// SQLite's symbolic name, such as `SQLITE_CONSTRAINT_UNIQUE`.
     #[must_use]
     pub const fn name(self) -> &'static str {
-        match self.0 {
+        match self.get() {
             1 => "SQLITE_ERROR",
             5 => "SQLITE_BUSY",
             6 => "SQLITE_LOCKED",
@@ -142,7 +166,7 @@ impl ResultCode {
     /// `constraint failed`.
     #[must_use]
     pub const fn description(self) -> &'static str {
-        match self.0 & 0xff {
+        match self.get() & 0xff {
             1 => "SQL logic error",
             5 => "database is locked",
             6 => "database table is locked",
@@ -745,7 +769,10 @@ impl<E> Error<E> {
         let Error::Parse { offset, kind } = self else {
             return None;
         };
-        let at = skip_blanks(sql.as_bytes(), *offset);
+        if *offset == Size::MAX {
+            return None; // somewhere after what an error can say
+        }
+        let at = skip_blanks(sql.as_bytes(), offset.get());
         // (Of a token the pin's parser actions refuse, it has no place.)
         #[cfg(feature = "params")]
         if matches!(
@@ -794,8 +821,11 @@ impl<E> fmt::Display for MessageIn<'_, E> {
             }
             return f.write_str(self.err.message());
         };
+        if *offset == Size::MAX {
+            return f.write_str(kind.message()); // (see `error_offset`)
+        }
         let bytes = self.sql.as_bytes();
-        let at = skip_blanks(bytes, *offset);
+        let at = skip_blanks(bytes, offset.get());
         let tok = self
             .sql
             .get(at..at + token_len(&bytes[at.min(bytes.len())..]))
@@ -981,7 +1011,25 @@ mod tests {
     type E = Error<()>;
 
     fn parse(offset: usize, kind: ParseKind) -> E {
-        Error::Parse { offset, kind }
+        Error::Parse {
+            offset: offset.into(),
+            kind,
+        }
+    }
+
+    #[test]
+    fn numbers_read_like_numbers_and_stop_at_the_cap() {
+        use crate::error::{PageNumber, Size};
+        let e: E = Error::CorruptPage { page: 7.into() };
+        assert_eq!(format!("{e:?}"), "CorruptPage { page: 7 }");
+        assert!(matches!(e, Error::CorruptPage { page } if page == 7 && page.get() == 7));
+        assert_eq!(Size::from(usize::MAX), Size::MAX);
+        assert_eq!(PageNumber::from(u32::MAX), PageNumber::MAX);
+        assert_eq!(Size::new(12).to_string(), "12");
+        // A capped offset is no place in the text.
+        let e = parse(usize::MAX, ParseKind::UnexpectedToken);
+        assert_eq!(e.error_offset("SELECT ,"), None);
+        assert_eq!(e.message_in("SELECT ,").to_string(), e.message());
     }
 
     #[test]

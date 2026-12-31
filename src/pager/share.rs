@@ -496,7 +496,7 @@ impl<S: Storage> Pager<S> {
         }
         let h = parse_db_header::<S::Error>(&probe, len)?;
         if u64::from(h.page_count) > len.div_ceil(u64::from(h.page_size)) {
-            return Err(Error::CorruptPage { page: 1 });
+            return Err(Error::CorruptPage { page: 1.into() });
         }
         self.adopt(h, &probe)
     }
@@ -590,7 +590,7 @@ impl<S: Storage> Pager<S> {
         let mut h = parse_db_header::<S::Error>(&img, u64::from(n) * u64::from(ps))?;
         if h.page_size != ps {
             if w.mx_frame > 0 {
-                return Err(Error::CorruptPage { page: 1 });
+                return Err(Error::CorruptPage { page: 1.into() });
             }
             // A log without frames says nothing of the page size.
             w.set_page_size(h.page_size);

@@ -18,7 +18,9 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::alloc::Layout;
 use core::cell::{Cell, UnsafeCell};
-use core::mem::{ManuallyDrop, align_of, needs_drop, size_of};
+use core::marker::PhantomData;
+use core::mem::{ManuallyDrop, needs_drop, size_of};
+use core::ptr::NonNull;
 
 use crate::error::{ArenaError, Scope};
 
@@ -435,14 +437,14 @@ impl Arena {
         if inner.capacity >= self.max && !inner.chunks.is_empty() {
             return Err(ArenaError {
                 scope: self.scope,
-                needed: len,
+                needed: len.into(),
             });
         }
         let last_cap = inner.chunks.last().map_or(0, |c| c.len);
         let Some(new_cap) = next_cap(last_cap, inner.capacity, len, self.max) else {
             return Err(ArenaError {
                 scope: self.scope,
-                needed: len,
+                needed: len.into(),
             });
         };
         let raw: *mut [u8] = Box::into_raw(alloc::vec![0u8; new_cap].into_boxed_slice());
@@ -712,23 +714,203 @@ impl ABytes {
 /// A growable array whose storage lives in this module (SPEC §7.5.1).
 /// Used for small metadata (cell tables, descent stacks, catalog
 /// entries); bulk byte payloads go through `Arena` instead.
+///
+/// It grows and frees like a `Vec<T>`, and becomes one (and back)
+/// without copying. (Size: it is not a `Vec` inside, because that
+/// compiles its growth, insertion and drop code once per element type,
+/// 10 KB of `max`. Here they are [`Raw`]'s, compiled once.)
 pub struct AVec<T> {
-    /// (Dropped by `AVec`'s own `Drop`.)
-    vec: ManuallyDrop<Vec<T>>,
+    raw: Raw,
+    of: PhantomData<T>,
 }
 
+// SAFETY: an `AVec<T>` owns its elements like a `Vec<T>`, and hands them
+// out only under the same borrows.
+#[allow(unsafe_code)]
+unsafe impl<T: Send> Send for AVec<T> {}
+// SAFETY: as above.
+#[allow(unsafe_code)]
+unsafe impl<T: Sync> Sync for AVec<T> {}
+
+/// The allocation of an [`AVec`], whatever its elements are: each routine
+/// is told their layout (`el`, always `T`'s) instead.
+///
+/// `ptr` is what `Vec<T>` would hold: from the global allocator, with the
+/// layout of `[T; cap]`, or dangling and aligned when that is zero bytes.
+/// `cap` is 0 when `T` has no size. The first `len` elements are
+/// initialized, and `len <= cap` unless `T` has no size.
+struct Raw {
+    ptr: NonNull<u8>,
+    len: usize,
+    cap: usize,
+}
+
+#[allow(unsafe_code)]
+impl Raw {
+    /// Make the allocation exactly `cap` elements, which is more than it
+    /// has. False, and nothing changed, when the size overflows or the
+    /// allocator refuses.
+    ///
+    /// # Safety
+    /// `el` is the layout of the elements.
+    unsafe fn resize(&mut self, cap: usize, el: Layout) -> bool {
+        let Some(size) = cap.checked_mul(el.size()) else {
+            return false;
+        };
+        let Ok(to) = Layout::from_size_align(size, el.align()) else {
+            return false;
+        };
+        if size == 0 {
+            return true;
+        }
+        // SAFETY: `to` is not empty. A `cap` that is not 0 means that
+        // `ptr` came from the global allocator with the layout
+        // `cap * size`, which was valid then.
+        let p = unsafe {
+            if self.cap == 0 {
+                alloc::alloc::alloc(to)
+            } else {
+                let from = Layout::from_size_align_unchecked(self.cap * el.size(), el.align());
+                alloc::alloc::realloc(self.ptr.as_ptr(), from, size)
+            }
+        };
+        let Some(p) = NonNull::new(p) else {
+            return false;
+        };
+        self.ptr = p;
+        self.cap = cap;
+        true
+    }
+
+    /// Room for `more` elements after the ones there are, at least
+    /// doubling an allocation that is too small (`Vec`'s growth). False
+    /// as in [`Raw::resize`].
+    ///
+    /// # Safety
+    /// `el` is the layout of the elements.
+    #[inline(never)]
+    unsafe fn try_reserve(&mut self, more: usize, el: Layout) -> bool {
+        let Some(need) = self.len.checked_add(more) else {
+            return false;
+        };
+        if need <= self.cap || el.size() == 0 {
+            return true;
+        }
+        let least = if el.size() == 1 { 8 } else { 4 };
+        let cap = need.max(self.cap.saturating_mul(2)).max(least);
+        // SAFETY: the caller's; `cap >= need > self.cap`.
+        unsafe { self.resize(cap, el) }
+    }
+
+    /// `try_reserve`, ending like `Vec` when there is no memory.
+    ///
+    /// # Safety
+    /// `el` is the layout of the elements.
+    #[inline]
+    unsafe fn reserve(&mut self, more: usize, el: Layout) {
+        // SAFETY: the caller's.
+        if more > self.cap.wrapping_sub(self.len) && !unsafe { self.try_reserve(more, el) } {
+            alloc::alloc::handle_alloc_error(el);
+        }
+    }
+
+    /// Move the element at `v` to the end.
+    ///
+    /// # Safety
+    /// `el` is the layout of the elements, and `v` points to one that the
+    /// caller gives away.
+    #[cfg_attr(target_os = "none", inline(never))]
+    #[cfg_attr(not(target_os = "none"), inline)]
+    unsafe fn push(&mut self, v: *const u8, el: Layout) {
+        // SAFETY: there is room for the element after `reserve`, and `v`
+        // is no part of the allocation, which `self` borrows alone.
+        unsafe {
+            self.reserve(1, el);
+            let to = self.ptr.as_ptr().add(self.len * el.size());
+            core::ptr::copy_nonoverlapping(v, to, el.size());
+        }
+        self.len += 1;
+    }
+
+    /// Put the `n` elements at `v` where the `del` elements from `at` were.
+    ///
+    /// # Safety
+    /// `el` is the layout of the elements; `at + del <= len`; the caller
+    /// gives away the elements at `v`, and has taken or dropped those at
+    /// `at..at + del`.
+    #[cfg_attr(target_os = "none", inline(never))]
+    #[cfg_attr(not(target_os = "none"), inline)]
+    unsafe fn splice(&mut self, at: usize, del: usize, v: *const u8, n: usize, el: Layout) {
+        let size = el.size();
+        // SAFETY: after `reserve` the allocation holds `len + n`
+        // elements, so both ranges are inside it; `v` is no part of it.
+        unsafe {
+            self.reserve(n, el);
+            let p = self.ptr.as_ptr().add(at * size);
+            let tail = self.len - at - del;
+            if tail > 0 && n != del {
+                core::ptr::copy(p.add(del * size), p.add(n * size), tail * size);
+            }
+            core::ptr::copy_nonoverlapping(v, p, n * size);
+            self.len = at + n + tail;
+        }
+    }
+
+    /// Free the allocation. (Size: this reads `self` and does not mark it
+    /// empty, so LLVM need not assume that a caller's memory changed.)
+    ///
+    /// # Safety
+    /// `el` is the layout of the elements, and nothing uses the
+    /// allocation afterwards.
+    #[cfg_attr(target_os = "none", inline(never))]
+    unsafe fn free(&self, el: Layout) {
+        let size = self.cap * el.size();
+        if size != 0 {
+            // SAFETY: the allocation was made with this layout.
+            unsafe {
+                let of = Layout::from_size_align_unchecked(size, el.align());
+                alloc::alloc::dealloc(self.ptr.as_ptr(), of);
+            }
+        }
+    }
+}
+
+#[allow(unsafe_code)]
 impl<T> AVec<T> {
+    const EL: Layout = Layout::new::<T>();
+
     // (Size: one copy on a microcontroller, not one in about every
     // function: 4 KB of `max`.)
     #[cfg_attr(all(target_os = "none", feature = "query"), inline(never))]
     pub fn new() -> AVec<T> {
         AVec {
-            vec: ManuallyDrop::new(Vec::new()),
+            raw: Raw {
+                ptr: NonNull::<T>::dangling().cast(),
+                len: 0,
+                cap: 0,
+            },
+            of: PhantomData,
         }
     }
     pub fn with_capacity(cap: usize) -> AVec<T> {
+        let mut v = Self::new();
+        // SAFETY: `EL` is `T`'s layout.
+        if cap > 0 && !unsafe { v.raw.resize(cap, Self::EL) } {
+            alloc::alloc::handle_alloc_error(Self::EL);
+        }
+        v
+    }
+    /// `v`, without copying its elements.
+    fn of(v: Vec<T>) -> AVec<T> {
+        let mut v = ManuallyDrop::new(v);
         AVec {
-            vec: ManuallyDrop::new(Vec::with_capacity(cap)),
+            raw: Raw {
+                // SAFETY: a `Vec`'s pointer is never null.
+                ptr: unsafe { NonNull::new_unchecked(v.as_mut_ptr().cast()) },
+                len: v.len(),
+                cap: if size_of::<T>() == 0 { 0 } else { v.capacity() },
+            },
+            of: PhantomData,
         }
     }
     /// `n` copies of `v` in one allocation (a zero byte fill becomes
@@ -737,22 +919,60 @@ impl<T> AVec<T> {
     where
         T: Clone,
     {
-        AVec {
-            vec: ManuallyDrop::new(alloc::vec![v; n]),
-        }
+        Self::of(alloc::vec![v; n])
     }
-    #[cfg_attr(all(target_os = "none", feature = "query"), inline(never))]
     pub fn extend_from_slice(&mut self, b: &[T])
+    where
+        T: Copy,
+    {
+        self.replace_range(self.len(), 0, b);
+    }
+    /// `extend_from_slice` for elements that are cloned, not copied.
+    pub fn extend_cloned(&mut self, b: &[T])
     where
         T: Clone,
     {
-        self.vec.extend_from_slice(b);
+        // SAFETY: `EL` is `T`'s layout.
+        unsafe { self.raw.reserve(b.len(), Self::EL) };
+        for x in b {
+            self.push(x.clone());
+        }
+    }
+    /// Move the elements of `b` to the end.
+    pub fn append(&mut self, mut b: AVec<T>) {
+        let n = core::mem::take(&mut b.raw.len);
+        // SAFETY: `b` has forgotten its `n` elements, so they move.
+        unsafe {
+            let at = self.len();
+            self.raw.splice(at, 0, b.raw.ptr.as_ptr(), n, Self::EL);
+        }
+    }
+    /// Keep the first `n` elements (all of them when there are fewer)
+    /// and return the rest.
+    #[must_use]
+    pub fn split_off(&mut self, n: usize) -> AVec<T> {
+        let mut r = Self::new();
+        let n = n.min(self.len());
+        let rest = self.len() - n;
+        self.raw.len = n;
+        // SAFETY: `self` has forgotten the elements after `n`, so they
+        // move.
+        unsafe {
+            let p = self.raw.ptr.as_ptr().add(n * size_of::<T>());
+            r.raw.splice(0, 0, p, rest, Self::EL);
+        }
+        r
     }
     pub fn push(&mut self, v: T) {
-        self.vec.push(v);
+        let v = ManuallyDrop::new(v);
+        // SAFETY: `v` is not dropped or used here again, so it moves.
+        unsafe { self.raw.push((&raw const v).cast(), Self::EL) };
     }
     pub fn pop(&mut self) -> Option<T> {
-        self.vec.pop()
+        self.raw.len = self.raw.len.checked_sub(1)?;
+        // SAFETY: the element after the new length was initialized, and
+        // `self` has just forgotten it.
+        Some(unsafe { self.raw.ptr.cast::<T>().add(self.raw.len).read() })
     }
     /// Reserve room for `n` more elements, reporting an allocation
     /// the global allocator refuses (or a size overflow) as
@@ -760,45 +980,64 @@ impl<T> AVec<T> {
     /// function library's large results — `zeroblob(N)`,
     /// `printf('%*d', N, ...)` — size their buffers through this).
     pub fn try_reserve(&mut self, n: usize) -> Result<(), ArenaError> {
-        self.vec.try_reserve(n).map_err(|_| ArenaError {
+        // SAFETY: `EL` is `T`'s layout.
+        if unsafe { self.raw.try_reserve(n, Self::EL) } {
+            return Ok(());
+        }
+        Err(ArenaError {
             scope: Scope::Statement,
-            needed: n,
+            needed: n.into(),
         })
     }
     pub fn len(&self) -> usize {
-        self.vec.len()
+        self.raw.len
     }
     pub fn is_empty(&self) -> bool {
-        self.vec.is_empty()
+        self.raw.len == 0
     }
     pub fn clear(&mut self) {
-        self.vec.clear();
+        self.truncate(0);
     }
     pub fn as_slice(&self) -> &[T] {
-        &self.vec
+        // SAFETY: `ptr` is aligned and its first `len` elements are
+        // initialized; they are borrowed like `self`.
+        unsafe { core::slice::from_raw_parts(self.raw.ptr.cast().as_ptr(), self.raw.len) }
     }
     pub fn as_mut_slice(&mut self) -> &mut [T] {
-        &mut self.vec
+        // SAFETY: as in `as_slice`, borrowed alone.
+        unsafe { core::slice::from_raw_parts_mut(self.raw.ptr.cast().as_ptr(), self.raw.len) }
     }
     pub fn iter(&self) -> core::slice::Iter<'_, T> {
-        self.vec.iter()
+        self.as_slice().iter()
     }
     /// Insert `v` at `idx`, shifting later elements up; an index
     /// past the end appends (never panics).
     pub fn insert_at(&mut self, idx: usize, v: T) {
-        let i = idx.min(self.vec.len());
-        self.vec.insert(i, v);
+        let i = idx.min(self.len());
+        let v = ManuallyDrop::new(v);
+        // SAFETY: `i <= len`; `v` is not dropped or used here again, so
+        // it moves.
+        unsafe { self.raw.splice(i, 0, (&raw const v).cast(), 1, Self::EL) };
     }
     /// Keep the first `n` elements (all of them when there are
     /// fewer).
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn truncate(&mut self, n: usize) {
-        self.vec.truncate(n);
+        let gone = self.len().saturating_sub(n);
+        self.raw.len -= gone;
+        if needs_drop::<T>() {
+            // SAFETY: the `gone` elements after the new length were
+            // initialized, and `self` has just forgotten them.
+            unsafe {
+                let p = self.raw.ptr.cast::<T>().add(self.raw.len);
+                core::ptr::slice_from_raw_parts_mut(p.as_ptr(), gone).drop_in_place();
+            }
+        }
     }
     /// Remove the first `n` elements (all of them when there are
     /// fewer), shifting the rest down.
     pub fn remove_front(&mut self, n: usize) {
-        let n = n.min(self.vec.len());
-        self.vec.drain(..n);
+        *self = self.split_off(n);
     }
     /// Replace the elements in `at..at + del` (clamped to the
     /// length) by `ins`, in place: only the elements after the
@@ -806,70 +1045,55 @@ impl<T> AVec<T> {
     /// parsing shifts just its container's payload).
     pub fn replace_range(&mut self, at: usize, del: usize, ins: &[T])
     where
-        T: Clone,
+        T: Copy,
     {
-        let len = self.vec.len();
-        let at = at.min(len);
-        let end = at.saturating_add(del).min(len);
-        self.vec.splice(at..end, ins.iter().cloned());
+        let at = at.min(self.len());
+        let del = del.min(self.len() - at);
+        // SAFETY: `at + del <= len`, and `T` is `Copy`: it has no drop
+        // and `ins` keeps its elements.
+        unsafe {
+            self.raw
+                .splice(at, del, ins.as_ptr().cast(), ins.len(), Self::EL);
+        }
     }
     /// Insert `v` at `at`, shifting later elements up (panics if
     /// `at > len`, like `Vec::insert`).
     pub fn insert(&mut self, at: usize, v: T) {
-        self.vec.insert(at, v);
+        assert!(at <= self.len());
+        self.insert_at(at, v);
     }
     /// Remove and return the element at `idx`, shifting later ones
     /// down; `None` (nothing removed) past the end (v0.16, `attach`:
     /// DETACH closes up the database list).
     pub fn remove_at(&mut self, idx: usize) -> Option<T> {
-        if idx < self.vec.len() {
-            Some(self.vec.remove(idx))
-        } else {
-            None
-        }
-    }
-}
-
-/// Free the allocation of a vector whose capacity is `size` bytes, of
-/// elements aligned to `align`.
-///
-/// # Safety
-/// `p` is a `Vec<T>`'s pointer, `size` its capacity in bytes and `align`
-/// `T`'s alignment; nothing uses that allocation afterwards.
-#[allow(unsafe_code)]
-#[cfg_attr(target_os = "none", inline(never))]
-unsafe fn free_vec(p: *mut u8, size: usize, align: usize) {
-    if size != 0 {
-        // SAFETY: a vector's allocation comes from the global allocator
-        // with the layout of `[T; capacity]` (documented on `Vec`, which
-        // allocates nothing for a capacity of zero bytes), and that
-        // layout was valid when it was allocated.
+        let n = self.len().checked_sub(idx)?.checked_sub(1)?;
+        self.raw.len -= 1;
+        // SAFETY: `idx` was inside the vector, with `n` elements after
+        // it; the one at `idx` moves out before they take its place.
         unsafe {
-            alloc::alloc::dealloc(p, Layout::from_size_align_unchecked(size, align));
+            let p = self.raw.ptr.cast::<T>().add(idx);
+            let v = p.read();
+            p.copy_from(p.add(1), n);
+            Some(v)
         }
     }
 }
 
 // Size: an `AVec` is dropped in about every function, and `Vec`'s own
 // drop code is inlined there. This one is a call that only reads the
-// vector (it does not even mark it empty: LLVM then need not assume the
-// caller's memory changed), which is 5 % of the whole program on a
+// vector (see `Raw::free`), which is 5 % of the whole program on a
 // microcontroller.
 impl<T> Drop for AVec<T> {
     #[allow(unsafe_code)]
     #[cfg_attr(target_os = "none", inline(never))]
     fn drop(&mut self) {
-        let size = self.vec.capacity() * size_of::<T>();
-        let p = self.vec.as_mut_ptr();
-        // SAFETY: `vec` is dropped here and only here, once (a
-        // `ManuallyDrop` field does not drop itself): first its
-        // elements, then its allocation, which `p` and `size` describe.
-        // Nothing reads it after its own drop.
+        // SAFETY: the elements are dropped here once, then their
+        // allocation, and nothing reads the vector after its own drop.
         unsafe {
             if needs_drop::<T>() {
-                core::ptr::drop_in_place(self.vec.as_mut_slice());
+                core::ptr::drop_in_place(self.as_mut_slice());
             }
-            free_vec(p.cast(), size, align_of::<T>());
+            self.raw.free(Self::EL);
         }
     }
 }
@@ -882,15 +1106,22 @@ impl<T> Default for AVec<T> {
 
 impl<T: Clone> Clone for AVec<T> {
     fn clone(&self) -> Self {
-        AVec {
-            vec: ManuallyDrop::new(Vec::clone(&self.vec)),
+        // Without a drop they are nearly always bytes and numbers, which
+        // `to_vec` copies in one go.
+        if !needs_drop::<T>() {
+            return Self::of(self.as_slice().to_vec());
         }
+        let mut r = Self::with_capacity(self.len());
+        for x in self.iter() {
+            r.push(x.clone());
+        }
+        r
     }
 }
 
 impl<T: PartialEq> PartialEq for AVec<T> {
     fn eq(&self, other: &Self) -> bool {
-        self.vec == other.vec
+        self.as_slice() == other.as_slice()
     }
 }
 
@@ -898,40 +1129,109 @@ impl<T: Eq> Eq for AVec<T> {}
 
 impl<T: core::fmt::Debug> core::fmt::Debug for AVec<T> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_list().entries(self.vec.iter()).finish()
+        f.debug_list().entries(self.iter()).finish()
     }
 }
 
 impl<T> FromIterator<T> for AVec<T> {
     fn from_iter<I: IntoIterator<Item = T>>(it: I) -> Self {
-        AVec {
-            vec: ManuallyDrop::new(it.into_iter().collect()),
+        let it = it.into_iter();
+        let mut r = Self::with_capacity(it.size_hint().0);
+        for x in it {
+            r.push(x);
+        }
+        r
+    }
+}
+
+/// What is left of an [`AVec`] that is read by value. (Size: not `Vec`'s
+/// iterator, for the same reason as `AVec`: 1.2 KB of `max`.)
+pub struct IntoIter<T> {
+    /// (The elements before `at` are gone.)
+    raw: Raw,
+    at: usize,
+    of: PhantomData<T>,
+}
+impl<T> Iterator for IntoIter<T> {
+    type Item = T;
+    #[cfg_attr(target_os = "none", inline(never))]
+    #[allow(unsafe_code)]
+    fn next(&mut self) -> Option<T> {
+        if self.at == self.raw.len {
+            return None;
+        }
+        // SAFETY: the elements in `at..len` are initialized, and this one
+        // is not in that range any more.
+        let v = unsafe { self.raw.ptr.cast::<T>().add(self.at).read() };
+        self.at += 1;
+        Some(v)
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = self.raw.len - self.at;
+        (n, Some(n))
+    }
+}
+impl<T> ExactSizeIterator for IntoIter<T> {}
+impl<T> DoubleEndedIterator for IntoIter<T> {
+    #[allow(unsafe_code)]
+    fn next_back(&mut self) -> Option<T> {
+        if self.at == self.raw.len {
+            return None;
+        }
+        self.raw.len -= 1;
+        // SAFETY: as in `next`.
+        Some(unsafe { self.raw.ptr.cast::<T>().add(self.raw.len).read() })
+    }
+}
+impl<T> Drop for IntoIter<T> {
+    #[allow(unsafe_code)]
+    #[cfg_attr(target_os = "none", inline(never))]
+    fn drop(&mut self) {
+        // SAFETY: the elements in `at..len` are initialized and dropped
+        // here once, then their allocation (`AVec`'s, whose layout `EL`
+        // describes).
+        unsafe {
+            if needs_drop::<T>() {
+                let p = self.raw.ptr.cast::<T>().add(self.at);
+                core::ptr::slice_from_raw_parts_mut(p.as_ptr(), self.raw.len - self.at)
+                    .drop_in_place();
+            }
+            self.raw.free(AVec::<T>::EL);
+        }
+    }
+}
+impl<T> IntoIterator for AVec<T> {
+    type Item = T;
+    type IntoIter = IntoIter<T>;
+    #[allow(unsafe_code)]
+    fn into_iter(self) -> IntoIter<T> {
+        let me = ManuallyDrop::new(self);
+        IntoIter {
+            // SAFETY: `me` is not dropped or used again, so its
+            // allocation moves.
+            raw: unsafe { core::ptr::read(&raw const me.raw) },
+            at: 0,
+            of: PhantomData,
         }
     }
 }
 
-impl<T> IntoIterator for AVec<T> {
-    type Item = T;
-    type IntoIter = alloc::vec::IntoIter<T>;
-    fn into_iter(self) -> Self::IntoIter {
-        let mut me = ManuallyDrop::new(self);
-        // SAFETY: `me` is not dropped or used again: its vector moves
-        // out once.
-        #[allow(unsafe_code)]
-        let vec = unsafe { ManuallyDrop::take(&mut me.vec) };
-        vec.into_iter()
-    }
-}
+// SAFETY: as for `AVec`.
+#[allow(unsafe_code)]
+unsafe impl<T: Send> Send for IntoIter<T> {}
+// SAFETY: as for `AVec`.
+#[allow(unsafe_code)]
+unsafe impl<T: Sync> Sync for IntoIter<T> {}
 
 impl<T> core::ops::Index<usize> for AVec<T> {
     type Output = T;
     fn index(&self, i: usize) -> &T {
-        &self.vec[i]
+        &self.as_slice()[i]
     }
 }
 impl<T> core::ops::IndexMut<usize> for AVec<T> {
     fn index_mut(&mut self, i: usize) -> &mut T {
-        &mut self.vec[i]
+        &mut self.as_mut_slice()[i]
     }
 }
 
@@ -1427,6 +1727,112 @@ mod tests {
         z.push(());
         sort_by(z.as_mut_slice(), &mut |_, _| core::cmp::Ordering::Equal);
         assert_eq!(z.len(), 1);
+    }
+
+    /// `AVec::replace_range`.
+    type Replace<T> = fn(&mut AVec<T>, usize, usize, &[T]);
+
+    /// `steps` random operations on an `AVec` and a `Vec`, which must
+    /// agree after each. `make` gives the elements, `replace` is
+    /// `replace_range` where they are `Copy`.
+    fn like_vec<T: Clone + PartialEq + core::fmt::Debug>(
+        seed: u64,
+        steps: usize,
+        make: &dyn Fn(usize) -> T,
+        replace: Option<Replace<T>>,
+    ) {
+        let mut r = Rng(seed);
+        let (mut a, mut v): (AVec<T>, Vec<T>) = (AVec::new(), Vec::new());
+        for step in 0..steps {
+            let n = v.len();
+            let (at, k) = (r.below(n as u64 + 2) as usize, r.below(4) as usize);
+            let some: Vec<T> = (0..k).map(|i| make(step * 4 + i)).collect();
+            match r.below(12) {
+                0..=2 => {
+                    a.push(make(step));
+                    v.push(make(step));
+                }
+                3 => assert_eq!(a.pop(), v.pop()),
+                4 => {
+                    a.insert_at(at, make(step));
+                    v.insert(at.min(n), make(step));
+                }
+                5 => {
+                    let gone = (at < n).then(|| v.remove(at));
+                    assert_eq!(a.remove_at(at), gone);
+                }
+                6 => {
+                    a.truncate(n.saturating_sub(k));
+                    v.truncate(n.saturating_sub(k));
+                }
+                7 => {
+                    a.extend_cloned(&some);
+                    v.extend_from_slice(&some);
+                }
+                8 => {
+                    let rest = a.split_off(at);
+                    assert_eq!(rest.as_slice(), v.split_off(at.min(n)).as_slice());
+                    if k > 0 {
+                        v.extend_from_slice(rest.as_slice());
+                        a.append(rest);
+                    }
+                }
+                9 => {
+                    a.remove_front(k);
+                    v.drain(..k.min(n));
+                }
+                10 => {
+                    if let Some(f) = replace {
+                        f(&mut a, at, k, &some);
+                        let at = at.min(n);
+                        v.splice(at..(at + k).min(n), some.iter().cloned());
+                    }
+                }
+                _ => {
+                    // By value, from both ends.
+                    let mut it = a.clone().into_iter();
+                    assert_eq!(it.len(), n);
+                    let (x, y) = (it.next(), it.next_back());
+                    let mut w = v.clone().into_iter();
+                    assert_eq!((x, y), (w.next(), w.next_back()));
+                    a = it.collect();
+                    v = w.collect();
+                }
+            }
+            assert_eq!(a.as_slice(), v.as_slice());
+        }
+    }
+
+    #[test]
+    fn avec_does_what_vec_does() {
+        use alloc::rc::Rc;
+        let steps = if cfg!(miri) { 300 } else { 5000 };
+        // Elements with a drop, one byte wide, wide with another
+        // alignment, and of no size.
+        let all: AVec<Rc<usize>> = (0..steps * 4 + 4).map(Rc::new).collect();
+        like_vec(1, steps, &|i| all[i].clone(), None);
+        assert!(all.iter().all(|x| Rc::strong_count(x) == 1));
+        like_vec(2, steps, &|i| i as u8, Some(AVec::replace_range));
+        like_vec(
+            3,
+            steps,
+            &|i| (i as u8, i as u64, 7u16),
+            Some(AVec::replace_range),
+        );
+        like_vec(4, steps, &|_| (), Some(AVec::replace_range));
+    }
+
+    #[test]
+    fn avec_reports_memory_it_cannot_have() {
+        let mut v: AVec<u64> = AVec::filled(3, 5);
+        for n in [usize::MAX, usize::MAX / 8, isize::MAX as usize / 8] {
+            assert!(v.try_reserve(n).is_err());
+        }
+        assert_eq!(v.as_slice(), [3; 5]);
+        assert!(v.try_reserve(100).is_ok());
+        v.extend_from_slice(&[4; 100]);
+        assert_eq!(v.len(), 105);
+        assert_eq!(v.remove_at(usize::MAX), None);
     }
 
     #[test]

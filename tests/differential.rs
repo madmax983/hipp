@@ -278,7 +278,7 @@ fn a7_rejections() {
         let mut q = db.prepare("SELECT x FROM c").await.expect("prep");
         let r = q.step().await;
         assert!(
-            matches!(r, Err(Error::CorruptPage { page: 2 })),
+            matches!(r, Err(Error::CorruptPage { page }) if page == 2),
             "corrupt scan: {:?}",
             r.err()
         );

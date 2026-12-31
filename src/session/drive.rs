@@ -509,7 +509,7 @@ fn vt_next_sync<E>(
                 return Ok(None);
             };
             *pos += 1;
-            out.extend_from_slice(vals.as_slice());
+            out.extend_cloned(vals.as_slice());
             Some(*rowid)
         }
         #[cfg(feature = "rtree")]
@@ -538,7 +538,7 @@ impl<S: Storage> Connection<S> {
             Ok(Some(_)) | Err(Error::Parse { .. }) => {
                 let skip = rest.len().saturating_sub(rest.trim_start().len());
                 return Err(Error::Parse {
-                    offset: at.saturating_add(skip),
+                    offset: at.saturating_add(skip).into(),
                     kind: crate::error::ParseKind::UnexpectedToken,
                 });
             }
@@ -547,7 +547,7 @@ impl<S: Storage> Connection<S> {
         let prep: Prep<'_, '_, S> = Box::pin(self.prepare(rest));
         let mut st = prep.await.map_err(|e| match e {
             Error::Parse { offset, kind } => Error::Parse {
-                offset: offset.saturating_add(at),
+                offset: offset.get().saturating_add(at).into(),
                 kind,
             },
             e => e,
@@ -555,7 +555,7 @@ impl<S: Storage> Connection<S> {
         // Of an empty statement, a syntax error (v0.17).
         if matches!(st.ast, crate::sql::Ast::Empty) {
             return Err(Error::Parse {
-                offset: sql.len(),
+                offset: sql.len().into(),
                 kind: crate::error::ParseKind::UnexpectedEof,
             });
         }

@@ -1784,15 +1784,12 @@ impl<'a> Member<'a> {
         };
         let args = self.kids.get(..self.call.nargs).unwrap_or(&[]);
         let mut owned = AVec::new();
-        owned.extend_from_slice(args);
+        owned.extend_cloned(args);
         let node = RExpr::Agg {
             kind,
-            distinct: false,
-            star: self.call.star,
+            marks: crate::query::AggMarks::new(false, self.call.star),
             args: owned,
             lvl: 0,
-            inert: false,
-            alias: false,
             ext: None,
             end: (0, 0),
         };

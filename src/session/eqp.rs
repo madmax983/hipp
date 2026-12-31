@@ -101,16 +101,16 @@ pub(super) fn query_plan_prefix<E>(sql: &[u8]) -> Result<Option<usize>, E> {
                 // (Of nothing the grammar has, a syntax error.)
                 #[cfg(feature = "error_text")]
                 1 if !starts_statement(word) => Err(Error::Parse {
-                    offset: start,
+                    offset: start.into(),
                     kind: crate::error::ParseKind::UnexpectedToken,
                 }),
                 // `EXPLAIN <statement>`: the pin's bytecode listing.
                 1 => Err(Error::Parse {
-                    offset: words[0],
+                    offset: (words[0]).into(),
                     kind: crate::error::ParseKind::ExplainBytecode,
                 }),
                 _ => Err(Error::Parse {
-                    offset: start,
+                    offset: start.into(),
                     kind: crate::error::ParseKind::UnexpectedToken,
                 }),
             };
@@ -436,14 +436,13 @@ fn subs<'x>(e: &'x RExpr, out: &mut AVec<&'x RExpr>) {
 /// per distinct call.
 fn agg_sorters<'x>(e: &'x RExpr, out: &mut AVec<&'x RExpr>) {
     if let RExpr::Agg {
-        distinct,
-        lvl: 0,
-        ext,
-        ..
+        marks, lvl: 0, ext, ..
     } = e
     {
         let order = ext.as_ref().is_some_and(|x| !x.order.is_empty());
-        if (*distinct || order) && !out.iter().any(|o| crate::query::same_expr(o, e)) {
+        if (marks.has(crate::query::AggMarks::DISTINCT) || order)
+            && !out.iter().any(|o| crate::query::same_expr(o, e))
+        {
             out.push(e);
         }
         return;
@@ -1209,8 +1208,7 @@ impl<'a> Walk<'a> {
         let [
             RExpr::Agg {
                 kind: crate::query::AggKind::Count,
-                star: true,
-                distinct: false,
+                marks,
                 lvl: 0,
                 ext: None,
                 ..
@@ -1219,7 +1217,9 @@ impl<'a> Walk<'a> {
         else {
             return None;
         };
-        if c.filter.is_some()
+        if !marks.has(crate::query::AggMarks::STAR)
+            || marks.has(crate::query::AggMarks::DISTINCT)
+            || c.filter.is_some()
             || !c.group_by.is_empty()
             || c.having.is_some()
             || sp.derived.is_some()
@@ -1255,10 +1255,7 @@ impl<'a> Walk<'a> {
         }
         for e in aggs.iter() {
             let RExpr::Agg {
-                kind,
-                distinct,
-                ext,
-                ..
+                kind, marks, ext, ..
             } = e
             else {
                 continue;
@@ -1285,7 +1282,7 @@ impl<'a> Walk<'a> {
             let mm = c.sources.first().map_or(0, |s| s.eqp.minmax);
             #[cfg(not(feature = "planner"))]
             let mm = 0u8;
-            if *distinct && !unique && mm != 2 {
+            if marks.has(crate::query::AggMarks::DISTINCT) && !unique && mm != 2 {
                 self.add(parent, &[b"USE TEMP B-TREE FOR ", name, b"(DISTINCT)"]);
             }
             if order && mm == 0 {

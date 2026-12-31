@@ -169,7 +169,7 @@ fn descend(
 ) -> Sync<(Leaf, usize)> {
     loop {
         if levels.len() > MAX_DEPTH {
-            return Err(Error::CorruptPage { page });
+            return Err(Error::CorruptPage { page: page.into() });
         }
         let usable = core.usable() as usize;
         let bytes = ready!(fetch(core, pins, page, true));
@@ -204,7 +204,7 @@ fn descend(
             Aim::Key(k) => keys.as_slice().partition_point(|x| *x < k),
         };
         let Some(&child) = kids.as_slice().get(at) else {
-            return Err(Error::CorruptPage { page });
+            return Err(Error::CorruptPage { page: page.into() });
         };
         levels.push(Level { kids, at });
         page = child;
@@ -462,7 +462,7 @@ impl TableCursor {
             let d = ready!(fetch(core, pins, page, false));
             let following = match d.get(..4) {
                 Some(_) => be_u32(d, 0),
-                None => return Err(Error::CorruptPage { page }),
+                None => return Err(Error::CorruptPage { page: page.into() }),
             };
             let take = cell
                 .payload_len
@@ -470,7 +470,7 @@ impl TableCursor {
                 .min(per_page);
             let chunk = d
                 .get(4..4usize.saturating_add(take))
-                .ok_or(Error::CorruptPage { page })?;
+                .ok_or(Error::CorruptPage { page: page.into() })?;
             self.pay.buf.extend_from_slice(chunk);
             self.pay.next = following;
             self.pay.hops = hops;
@@ -606,9 +606,9 @@ impl Sorter {
         let n = info.nout.min(vals.len());
         let (o, k) = vals.split_at(n);
         let mut out = AVec::with_capacity(o.len());
-        out.extend_from_slice(o);
+        out.extend_cloned(o);
         let mut keys = AVec::with_capacity(k.len());
-        keys.extend_from_slice(k);
+        keys.extend_cloned(k);
         self.rows.push(SRow { out, keys, rowid });
         if let Some((skip, take)) = window {
             let keep = skip.saturating_add(take);

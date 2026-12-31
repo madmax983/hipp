@@ -149,7 +149,7 @@ impl Nested {
         let own = |r: Option<crate::sql::trig::RowRef<'_>>| {
             r.map(|r| {
                 let mut o = AVec::new();
-                o.extend_from_slice(r.vals);
+                o.extend_cloned(r.vals);
                 (o, r.rowid, r.subs.clone())
             })
         };

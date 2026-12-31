@@ -575,7 +575,7 @@ impl LoneWhere {
                 }
             }
         }
-        ts.extend_from_slice(more.as_slice());
+        ts.append(more);
         ts
     }
 }
@@ -1886,7 +1886,7 @@ impl<S: Storage> Connection<S> {
         if obgrp {
             group = true;
             group_by_o = true;
-            order.extend_from_slice(order_by.as_slice());
+            order.extend_cloned(order_by.as_slice());
         } else if !group_by.is_empty() {
             group = true;
             group_by_o = true;
@@ -1894,7 +1894,7 @@ impl<S: Storage> Connection<S> {
                 order.push((e.clone(), unsorted(e)));
             }
         } else if !has_agg && !order_by.is_empty() {
-            order.extend_from_slice(order_by.as_slice());
+            order.extend_cloned(order_by.as_slice());
         } else if !has_agg && distinct {
             group = true;
             distinct_by = true;

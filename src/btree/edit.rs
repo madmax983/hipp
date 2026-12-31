@@ -83,7 +83,7 @@ async fn free_chain<S: Storage>(
     while n > 0 {
         n -= 1;
         if page < 2 {
-            return Err(Error::CorruptPage { page });
+            return Err(Error::CorruptPage { page: page.into() });
         }
         let next = if n > 0 {
             let idx = pager.load(page).await?;
@@ -108,7 +108,7 @@ async fn place<S: Storage>(
     mut cell: AVec<u8>,
     bulk: bool,
 ) -> Result<(), S::Error> {
-    let bad = || Error::CorruptPage { page };
+    let bad = || Error::CorruptPage { page: page.into() };
     // The smallest build has no UPDATE.
     let replace = replace && cfg!(any(feature = "write", feature = "indexes"));
     let usable = pager.usable() as usize;
@@ -169,7 +169,7 @@ async fn take_out<S: Storage>(
     page: u32,
     pos: usize,
 ) -> Result<(), S::Error> {
-    let bad = || Error::CorruptPage { page };
+    let bad = || Error::CorruptPage { page: page.into() };
     let usable = pager.usable() as usize;
     let idx = pager.load(page).await?;
     let b = frame_buf(pager, idx, page);
@@ -354,7 +354,7 @@ async fn overwrite<S: Storage>(
     let per = pager.usable() as usize - 4;
     loop {
         let (part, rest) = payload.split_at(len.min(payload.len()));
-        let bad = Error::CorruptPage { page };
+        let bad = Error::CorruptPage { page: page.into() };
         let idx = pager.load(page).await?;
         let Some(now) = pager.frame_data(idx).get(off..off + part.len()) else {
             return Err(bad);
@@ -526,7 +526,7 @@ pub async fn index_delete_core<S: Storage>(
     if !hit {
         return Ok(false);
     }
-    let bad = || Error::CorruptPage { page };
+    let bad = || Error::CorruptPage { page: page.into() };
     let mut inner = Node::load(pager, page).await?;
     let kind = inner.buf().kind();
     if kind & LEAF != 0 {
@@ -593,7 +593,7 @@ pub async fn clear_tree<S: Storage>(
     let mut seen = 0;
     let mut held = 0;
     while let Some((page, i)) = stack.pop() {
-        let bad = || Error::CorruptPage { page };
+        let bad = || Error::CorruptPage { page: page.into() };
         let idx = pager.load(page).await?;
         head::<S::Error>(pager.frame_data(idx), page)?;
         let b = frame_buf(pager, idx, page);

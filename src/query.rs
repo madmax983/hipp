@@ -241,8 +241,7 @@ fn to_slots((w, s): (u32, u32)) -> (usize, usize) {
 pub fn agg_parts(e: &RExpr) -> Option<AggParts<'_>> {
     let RExpr::Agg {
         kind,
-        distinct,
-        star,
+        marks,
         args,
         #[cfg(feature = "sql")]
         ext,
@@ -260,8 +259,8 @@ pub fn agg_parts(e: &RExpr) -> Option<AggParts<'_>> {
         let k = n.saturating_add(x.order.len()).min(all.len());
         return Some(AggParts {
             kind: *kind,
-            distinct: *distinct,
-            star: *star,
+            distinct: marks.has(AggMarks::DISTINCT),
+            star: marks.has(AggMarks::STAR),
             args: all.get(..n).unwrap_or(&[]),
             inputs: all.get(..k).unwrap_or(&[]),
             filter: if x.filter { all.get(k) } else { None },
@@ -272,8 +271,8 @@ pub fn agg_parts(e: &RExpr) -> Option<AggParts<'_>> {
     }
     Some(AggParts {
         kind: *kind,
-        distinct: *distinct,
-        star: *star,
+        distinct: marks.has(AggMarks::DISTINCT),
+        star: marks.has(AggMarks::STAR),
         args: all,
         inputs: all,
         filter: None,
@@ -585,9 +584,61 @@ pub type WinBox = Box<crate::window::WinCall>;
 #[cfg(not(feature = "window"))]
 pub type WinBox = core::convert::Infallible;
 
+/// What marks an aggregate call ([`RExpr::Agg`]). (One byte, for the
+/// size of an `RExpr`.)
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AggMarks(u8);
+
+impl AggMarks {
+    /// The call has DISTINCT.
+    pub const DISTINCT: AggMarks = AggMarks(1);
+    /// The argument is `*`.
+    pub const STAR: AggMarks = AggMarks(2);
+    /// An enclosing query's aggregate in the result list or
+    /// ORDER BY of an EXISTS subquery (v0.16 review fix,
+    /// `mark_exists_inert`): the pin never evaluates those
+    /// terms, so the aggregate is no misuse where its owner
+    /// cannot aggregate (`WHERE EXISTS (SELECT max(t.a) FROM
+    /// u)`) and does not make the EXISTS subquery an
+    /// aggregate one. It still makes its owner an aggregate
+    /// query from the owner's result list (`SELECT
+    /// EXISTS(SELECT max(t.a) FROM u) FROM t` is one row) —
+    /// see `has_result_agg`. Evaluates as NULL.
+    pub const INERT: AggMarks = AggMarks(4);
+    /// Copied in from an enclosing query's result-column
+    /// alias (v0.16 review fix, `alias_from_outer`): the pin
+    /// substitutes an alias without re-resolving it, so such
+    /// an aggregate is no misuse in a subquery's WHERE
+    /// (`HAVING EXISTS (SELECT 1 FROM t x WHERE x.b = s)`
+    /// over `sum(b) AS s`), where a written one is.
+    pub const ALIAS: AggMarks = AggMarks(8);
+
+    /// The marks of a written call.
+    pub fn new(distinct: bool, star: bool) -> AggMarks {
+        let mut m = AggMarks::default();
+        m.set(Self::DISTINCT, distinct);
+        m.set(Self::STAR, star);
+        m
+    }
+    pub const fn has(self, m: AggMarks) -> bool {
+        self.0 & m.0 != 0
+    }
+    /// Add `m`, if `on`.
+    pub fn set(&mut self, m: AggMarks, on: bool) {
+        if on {
+            self.0 |= m.0;
+        }
+    }
+}
+
 /// A resolved expression: column references are flat slot indices
 /// into `RowData::vals`; `Rowid(src)` reads `RowData::rowids[src]`.
+// Size: the tag is a word, and the fields of each variant follow in the
+// order they are written in, so that a node is copied in whole words. With
+// the one-byte tag that rustc picks, each `?` on a node copied the bytes
+// next to the tag one by one (4 KB of `max`).
 #[derive(Debug)]
+#[repr(u32)]
 pub enum RExpr {
     Literal(OwnedValue),
     /// A computed subquery result value carrying the result
@@ -658,10 +709,6 @@ pub enum RExpr {
     /// collation onto its left operand.
     Collate(Box<RExpr>, Coll, crate::record::Implicit),
     Agg {
-        kind: AggKind,
-        distinct: bool,
-        star: bool,
-        args: AVec<RExpr>,
         /// Which query the aggregate belongs to (v0.16 fix,
         /// ungated): 0 is the query whose expression holds it;
         /// `n` is the query `n` subquery levels out. The pin
@@ -673,24 +720,8 @@ pub enum RExpr {
         /// into the subquery before executing it (see
         /// `visit_aggs`, `session::eval_group_sub`).
         lvl: u8,
-        /// An enclosing query's aggregate in the result list or
-        /// ORDER BY of an EXISTS subquery (v0.16 review fix,
-        /// `mark_exists_inert`): the pin never evaluates those
-        /// terms, so the aggregate is no misuse where its owner
-        /// cannot aggregate (`WHERE EXISTS (SELECT max(t.a) FROM
-        /// u)`) and does not make the EXISTS subquery an
-        /// aggregate one. It still makes its owner an aggregate
-        /// query from the owner's result list (`SELECT
-        /// EXISTS(SELECT max(t.a) FROM u) FROM t` is one row) —
-        /// see `has_result_agg`. Evaluates as NULL.
-        inert: bool,
-        /// Copied in from an enclosing query's result-column
-        /// alias (v0.16 review fix, `alias_from_outer`): the pin
-        /// substitutes an alias without re-resolving it, so such
-        /// an aggregate is no misuse in a subquery's WHERE
-        /// (`HAVING EXISTS (SELECT 1 FROM t x WHERE x.b = s)`
-        /// over `sum(b) AS s`), where a written one is.
-        alias: bool,
+        marks: AggMarks,
+        kind: AggKind,
         /// The ORDER BY / FILTER layout of `args` (v0.16, `sql`);
         /// None when the call had neither clause.
         #[cfg(feature = "sql")]
@@ -702,6 +733,7 @@ pub enum RExpr {
         /// long (`RowData::extended`).
         #[cfg(feature = "sql")]
         end: (u32, u32),
+        args: AVec<RExpr>,
     },
     /// A subquery whose execution failed with an evaluation error
     /// (v0.16 review fix): `substitute` puts it where the
@@ -763,24 +795,18 @@ impl Clone for RExpr {
             Self::Collate(a, b, c) => Self::Collate(a.clone(), b.clone(), c.clone()),
             Self::Agg {
                 kind,
-                distinct,
-                star,
+                marks,
                 args,
                 lvl,
-                inert,
-                alias,
                 #[cfg(feature = "sql")]
                 ext,
                 #[cfg(feature = "sql")]
                 end,
             } => Self::Agg {
                 kind: kind.clone(),
-                distinct: distinct.clone(),
-                star: star.clone(),
+                marks: marks.clone(),
                 args: args.clone(),
                 lvl: lvl.clone(),
-                inert: inert.clone(),
-                alias: alias.clone(),
                 #[cfg(feature = "sql")]
                 ext: ext.clone(),
                 #[cfg(feature = "sql")]
@@ -2332,20 +2358,16 @@ fn alias_from_outer<E>(
     let mut misused = false;
     walk_aggs_mut(&mut out, 0, &mut |a, dd| {
         if let RExpr::Agg {
-            lvl,
-            alias,
-            inert,
-            end,
-            ..
+            lvl, marks, end, ..
         } = a
         {
-            misused |= dd > 0 && *lvl >= dd && !*inert;
+            misused |= dd > 0 && *lvl >= dd && !marks.has(AggMarks::INERT);
             // The subqueries in its arguments moved with the rest.
             let (w, s) = if *lvl == 0 { home } else { to_slots(*end) };
             *end = slot_pair(w.saturating_add(by.0), s.saturating_add(by.1)).ok_or(())?;
             if *lvl >= dd {
                 *lvl = lvl.checked_add(up).ok_or(())?;
-                *alias = true;
+                marks.set(AggMarks::ALIAS, true);
             }
         }
         Ok(false)
@@ -2996,7 +3018,7 @@ fn resolve_node<E>(
                 note_big_hex(arena, *text, *neg);
             }
             return Err(Error::Parse {
-                offset: *offset,
+                offset: (*offset).into(),
                 kind: crate::error::ParseKind::HexLiteralTooBig,
             });
         }
@@ -4842,23 +4864,18 @@ pub(crate) fn json_agg_args(
     all: &mut AVec<RExpr>,
 ) -> usize {
     let n = nargs.min(all.len());
-    let mut own: AVec<RExpr> = AVec::new();
-    own.extend_from_slice(all.as_slice().get(..n).unwrap_or(&[]));
-    let rest: AVec<RExpr> = {
-        let mut r = AVec::new();
-        r.extend_from_slice(all.as_slice().get(n..).unwrap_or(&[]));
-        r
-    };
+    let mut own = core::mem::take(all);
+    let rest = own.split_off(n);
     let mut out: AVec<RExpr> = AVec::new();
     if distinct && !a.object {
-        out.extend_from_slice(own.as_slice());
+        out.extend_cloned(own.as_slice());
     }
     for x in own.as_mut_slice() {
         crate::jsub::carry(x);
     }
     out.push(RExpr::Scalar(ScalarFn::Json(a.frag_fn()), own));
     let k = out.len();
-    out.extend_from_slice(rest.as_slice());
+    out.append(rest);
     *all = out;
     k
 }
@@ -5291,12 +5308,9 @@ fn resolve_agg<E>(
     }
     Ok(RExpr::Agg {
         kind,
-        distinct,
-        star,
+        marks: AggMarks::new(distinct, star),
         args: all,
         lvl,
-        inert: false,
-        alias: false,
         #[cfg(feature = "sql")]
         ext,
         #[cfg(feature = "sql")]
@@ -5385,30 +5399,24 @@ pub fn same_expr(a: &RExpr, b: &RExpr) -> bool {
         (
             RExpr::Agg {
                 kind: k1,
-                distinct: d1,
-                star: s1,
+                marks: m1,
                 args: a1,
                 lvl: l1,
-                inert: i1,
                 ext: e1,
                 ..
             },
             RExpr::Agg {
                 kind: k2,
-                distinct: d2,
-                star: s2,
+                marks: m2,
                 args: a2,
                 lvl: l2,
-                inert: i2,
                 ext: e2,
                 ..
             },
         ) => {
             k1 == k2
-                && d1 == d2
-                && s1 == s2
+                && m1.0 | AggMarks::ALIAS.0 == m2.0 | AggMarks::ALIAS.0
                 && l1 == l2
-                && i1 == i2
                 && match (e1, e2) {
                     (None, None) => true,
                     (Some(x), Some(y)) => {
@@ -5483,7 +5491,8 @@ pub fn visit_aggs<'x>(e: &'x RExpr, d: u8, f: &mut dyn FnMut(&'x RExpr, u8)) {
 pub fn plan_has_foreign_agg(p: &SubPlan) -> bool {
     let mut any = false;
     visit_plan_all_aggs(p, 0, &mut |a, d| {
-        any |= matches!(a, RExpr::Agg { lvl, inert: false, .. } if *lvl > d);
+        any |=
+            matches!(a, RExpr::Agg { lvl, marks, .. } if *lvl > d && !marks.has(AggMarks::INERT));
     });
     any
 }
@@ -5597,7 +5606,7 @@ fn visit_plan_all_aggs<'x>(p: &'x SubPlan, d: u8, f: &mut dyn FnMut(&'x RExpr, u
 /// subquery whose arguments reference only this query's columns
 /// (`visit_aggs`). Aggregates a subquery owns are not this
 /// query's, and neither are the inert ones of an EXISTS
-/// subquery's result list (see `RExpr::Agg::inert`).
+/// subquery's result list (see `AggMarks::INERT`).
 pub fn has_agg(e: &RExpr) -> bool {
     let mut any = false;
     visit_aggs(e, 0, &mut |a, _| any |= !is_inert(a));
@@ -5615,9 +5624,9 @@ pub fn has_result_agg(e: &RExpr) -> bool {
     any
 }
 
-/// Whether `e` is an inert aggregate node (`RExpr::Agg::inert`).
+/// Whether `e` is an inert aggregate node (`AggMarks::INERT`).
 fn is_inert(e: &RExpr) -> bool {
-    matches!(e, RExpr::Agg { inert: true, .. })
+    matches!(e, RExpr::Agg { marks, .. } if marks.has(AggMarks::INERT))
 }
 
 /// Mark the enclosing queries' aggregates in an EXISTS
@@ -5640,10 +5649,10 @@ pub fn mark_exists_inert(p: &mut SubPlan) {
     }
     fn mark(e: &mut RExpr, d: u8) {
         let _ = walk_aggs_mut(e, d, &mut |a, dd| {
-            if let RExpr::Agg { lvl, inert, .. } = a
+            if let RExpr::Agg { lvl, marks, .. } = a
                 && *lvl > dd
             {
-                *inert = true;
+                marks.set(AggMarks::INERT, true);
             }
             Ok(false)
         });
@@ -5686,7 +5695,11 @@ pub fn mark_exists_inert(p: &mut SubPlan) {
 /// disallowed).
 pub fn where_agg(e: &RExpr, allow_foreign: bool) -> bool {
     has_agg(e)
-        || (!allow_foreign && direct_agg(e, &|a| !matches!(a, RExpr::Agg { alias: true, .. })))
+        || (!allow_foreign
+            && direct_agg(
+                e,
+                &|a| !matches!(a, RExpr::Agg { marks, .. } if marks.has(AggMarks::ALIAS)),
+            ))
 }
 
 /// Whether `e` holds an aggregate node of any query outside a
@@ -5746,8 +5759,8 @@ pub fn dropped_term_aggs(e: &RExpr, own: bool, out: &mut AVec<RExpr>) {
             && (*lvl > d || (own && *lvl == d))
         {
             let mut c = a.clone();
-            if let RExpr::Agg { lvl, inert, .. } = &mut c {
-                *inert |= *lvl > d;
+            if let RExpr::Agg { lvl, marks, .. } = &mut c {
+                marks.set(AggMarks::INERT, *lvl > d);
                 *lvl = lvl.saturating_sub(d);
             }
             out.push(c);
@@ -6483,12 +6496,9 @@ pub fn substitute(e: &RExpr, values: &[SubValue], pos: &mut usize) -> RExpr {
         RExpr::Collate(a, c, i) => RExpr::Collate(substitute_box(a, values, pos), *c, *i),
         RExpr::Agg {
             kind,
-            distinct,
-            star,
+            marks,
             args,
             lvl,
-            inert,
-            alias,
             #[cfg(feature = "sql")]
             ext,
             #[cfg(feature = "sql")]
@@ -6500,12 +6510,9 @@ pub fn substitute(e: &RExpr, values: &[SubValue], pos: &mut usize) -> RExpr {
             }
             RExpr::Agg {
                 kind: *kind,
-                distinct: *distinct,
-                star: *star,
+                marks: *marks,
                 args: out,
                 lvl: *lvl,
-                inert: *inert,
-                alias: *alias,
                 #[cfg(feature = "sql")]
                 ext: ext.clone(),
                 #[cfg(feature = "sql")]
@@ -10819,7 +10826,7 @@ fn eval_other<E>(e: &RExpr, ctx: &Ctx<'_>) -> Result<OwnedValue, E> {
         }
         RExpr::Scalar(f, args) => eval_scalar::<E>(*f, args.as_slice(), ctx)?,
         // An EXISTS result-list term nobody reads.
-        RExpr::Agg { inert: true, .. } => OwnedValue::Null,
+        RExpr::Agg { marks, .. } if marks.has(AggMarks::INERT) => OwnedValue::Null,
         // An aggregate of an enclosing query that its owner did
         // not substitute: one in a clause that cannot aggregate.
         RExpr::Agg { lvl: 1.., .. } => {
