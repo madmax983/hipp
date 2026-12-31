@@ -592,6 +592,83 @@ async fn find_row<S: Storage>(
     Err(Error::CorruptPage { page })
 }
 
+/// A rowid table's rows from the largest rowid down (v0.17,
+/// `expr_index`): a reversed rowid range, read a row at a time.
+#[cfg(feature = "expr_index")]
+pub struct BackCursor {
+    /// The interior pages above `page`, and the child taken in each.
+    path: AVec<(u32, usize)>,
+    page: u32,
+    /// The leaf's cells still to come: those before this one.
+    pos: usize,
+}
+
+#[cfg(feature = "expr_index")]
+impl BackCursor {
+    /// Starts at the last row whose rowid is `max` or less.
+    pub async fn new<S: Storage>(
+        pager: &mut Pager<S>,
+        root: u32,
+        max: i64,
+    ) -> Result<BackCursor, S::Error> {
+        let mut path = AVec::new();
+        let (page, pos, hit) = find_row(pager, root, max, Some(&mut path)).await?;
+        Ok(BackCursor {
+            path,
+            page,
+            pos: pos + usize::from(hit),
+        })
+    }
+
+    /// The next row down: its rowid, its payload in `buf`.
+    pub async fn next_row_into<S: Storage>(
+        &mut self,
+        pager: &mut Pager<S>,
+        buf: &mut AVec<u8>,
+    ) -> Result<Option<i64>, S::Error> {
+        while self.pos == 0 {
+            // The nearest page above with a child further left, then
+            // down that child's right edge.
+            let Some((above, at)) = self.path.pop() else {
+                return Ok(None);
+            };
+            let Some(at) = at.checked_sub(1) else {
+                continue;
+            };
+            let (mut page, mut at) = (above, at);
+            loop {
+                let idx = pager.load(page).await?;
+                let d = pager.frame_data(idx);
+                let h = head::<S::Error>(d, page)?;
+                let n = usize::from(h.ncell);
+                if h.kind == KIND_LEAF_TABLE {
+                    self.page = page;
+                    self.pos = n;
+                    break;
+                }
+                if h.kind != KIND_INTERIOR_TABLE || self.path.len() > MAX_DEPTH {
+                    return Err(Error::CorruptPage { page });
+                }
+                let i = at.min(n);
+                self.path.push((page, i));
+                page = child_of::<S::Error>(d, &h, i, page)?;
+                at = usize::MAX;
+            }
+        }
+        let page = self.page;
+        let usable = pager.usable() as usize;
+        let idx = pager.load(page).await?;
+        let d = pager.frame_data(idx);
+        let h = head::<S::Error>(d, page)?;
+        let at = cell_ptr::<S::Error>(d, &h, self.pos - 1, page)?;
+        let m = cell_meta::<S::Error>(d, at, page, usable)?;
+        let local = copy_bytes(&d[m.local_off..m.local_off + m.local_len]);
+        assemble_payload_into(pager, local.as_slice(), m.payload_len, m.overflow, buf).await?;
+        self.pos -= 1;
+        Ok(Some(m.rowid))
+    }
+}
+
 /// Largest rowid in the table rooted at `root`, if any.
 pub async fn seek_max_rowid<S: Storage>(
     pager: &mut Pager<S>,
@@ -1175,12 +1252,15 @@ async fn find_entry<S: Storage>(
 // ----------------------------------------------------------------
 
 /// One component of a seek probe: `Min` sorts below every value
-/// (including NULL) — it pads a prefix probe to full key length.
+/// (including NULL) — it pads a prefix probe to full key length;
+/// `Max` sorts above every value (a walk that goes backwards).
 #[cfg(feature = "indexes")]
 #[derive(Clone)]
 pub enum KeyPart {
     Min,
     Val(OwnedValue),
+    #[cfg(feature = "expr_index")]
+    Max,
 }
 
 #[cfg(feature = "indexes")]
@@ -1194,6 +1274,8 @@ pub(crate) fn cmp_entry_probe(
     for j in 0..entry.len().min(probe.len()) {
         match &probe[j] {
             KeyPart::Min => return Ordering::Greater,
+            #[cfg(feature = "expr_index")]
+            KeyPart::Max => return Ordering::Less,
             KeyPart::Val(v) => {
                 let o = desc.get(j).copied().unwrap_or_default();
                 let c = compare_coll_in(&entry[j].as_value(), &v.as_value(), o.coll, enc);
@@ -1406,10 +1488,46 @@ pub struct IndexCursor {
     /// them, `key ..., primary key columns ..., handle`.
     #[cfg(all(feature = "without_rowid", feature = "planner"))]
     suffix: bool,
+    /// It goes backwards (`turn_back`): `next` and `seq` in its frames
+    /// are then the position after the entry or child to come.
+    #[cfg(feature = "expr_index")]
+    back: bool,
 }
 
 #[cfg(feature = "indexes")]
 impl IndexCursor {
+    /// Turns a cursor just opened round: its next entry is the one
+    /// before the first it would have given, then those before that.
+    /// (A fresh cursor over the whole index starts at its last entry.)
+    #[cfg(feature = "expr_index")]
+    pub fn turn_back(&mut self) {
+        self.back = true;
+        // The child each page above the last was left through is not
+        // done yet.
+        let above = self.stack.len().saturating_sub(1);
+        for f in self.stack.as_mut_slice().iter_mut().take(above) {
+            if let IdxFrame::Interior { seq, .. } = f {
+                *seq = seq.saturating_sub(1);
+            }
+        }
+    }
+
+    fn is_back(&self) -> bool {
+        #[cfg(feature = "expr_index")]
+        return self.back;
+        #[cfg(not(feature = "expr_index"))]
+        false
+    }
+
+    /// The step at position `at` of `n`, and the position after it.
+    fn turn(&self, at: usize, n: usize) -> Option<(usize, usize)> {
+        if self.is_back() {
+            at.checked_sub(1).map(|i| (i, i))
+        } else {
+            (at < n).then_some((at, at + 1))
+        }
+    }
+
     /// A cursor over the whole index, in key order.
     pub fn new(root: u32, desc: &[KeyOrder]) -> IndexCursor {
         let mut stack = AVec::new();
@@ -1423,6 +1541,8 @@ impl IndexCursor {
             view: crate::wr::WrView::Unknown,
             #[cfg(all(feature = "without_rowid", feature = "planner"))]
             suffix: false,
+            #[cfg(feature = "expr_index")]
+            back: false,
         }
     }
 
@@ -1540,17 +1660,23 @@ impl IndexCursor {
             if h.kind != KIND_LEAF_INDEX {
                 return Err(Error::Unsupported);
             }
+            let page = LazyPage::new::<S::Error>(snap, page, false)?;
             return Ok(IdxFrame::Leaf {
-                page: LazyPage::new::<S::Error>(snap, page, false)?,
-                next: 0,
+                next: if self.is_back() { page.ncell } else { 0 },
+                page,
             });
         }
         if h.kind != KIND_INTERIOR_INDEX {
             return Err(Error::Unsupported);
         }
+        let page = LazyPage::new::<S::Error>(snap, page, true)?;
         Ok(IdxFrame::Interior {
-            page: LazyPage::new::<S::Error>(snap, page, true)?,
-            seq: 0,
+            seq: if self.is_back() {
+                2 * page.ncell + 1
+            } else {
+                0
+            },
+            page,
         })
     }
 
@@ -1604,14 +1730,11 @@ impl IndexCursor {
                 Some(IdxFrame::Leaf { .. }) => {
                     let frame = self.stack.pop().expect("leaf frame");
                     if let IdxFrame::Leaf { mut page, next } = frame {
-                        if next >= page.ncell {
+                        let Some((at, next)) = self.turn(next, page.ncell) else {
                             continue;
-                        }
-                        let e = page.take_entry(pager, self.nfields, next).await?;
-                        self.stack.push(IdxFrame::Leaf {
-                            page,
-                            next: next + 1,
-                        });
+                        };
+                        let e = page.take_entry(pager, self.nfields, at).await?;
+                        self.stack.push(IdxFrame::Leaf { page, next });
                         return self.yield_entry(pager, e);
                     }
                     unreachable!()
@@ -1619,16 +1742,16 @@ impl IndexCursor {
                 Some(IdxFrame::Interior { .. }) => {
                     let frame = self.stack.pop().expect("interior frame");
                     if let IdxFrame::Interior { mut page, seq } = frame {
-                        if seq > 2 * page.ncell {
+                        let Some((at, seq)) = self.turn(seq, 2 * page.ncell + 1) else {
                             continue; // frame exhausted
-                        }
-                        if seq % 2 == 1 {
-                            let e = page.take_entry(pager, self.nfields, (seq - 1) / 2).await?;
-                            self.stack.push(IdxFrame::Interior { page, seq: seq + 1 });
+                        };
+                        if at % 2 == 1 {
+                            let e = page.take_entry(pager, self.nfields, at / 2).await?;
+                            self.stack.push(IdxFrame::Interior { page, seq });
                             return self.yield_entry(pager, e);
                         }
-                        let child = page.child::<S::Error>(seq / 2)?;
-                        self.stack.push(IdxFrame::Interior { page, seq: seq + 1 });
+                        let child = page.child::<S::Error>(at / 2)?;
+                        self.stack.push(IdxFrame::Interior { page, seq });
                         self.stack.push(IdxFrame::Unresolved { page: child });
                     } else {
                         unreachable!()

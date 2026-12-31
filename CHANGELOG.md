@@ -5,6 +5,17 @@ All notable changes to hipp. Versions follow the milestones in
 
 ## Unreleased (0.17)
 
+### The first rows of an index or a rowid range
+
+- `max`, `xl`: a SELECT that needs a few rows from one end of an index or a
+  rowid range reads only those: `ORDER BY id DESC LIMIT 10`,
+  `WHERE at < ? ORDER BY at DESC LIMIT 20`, `WHERE k = ? LIMIT 1`. In `xl` so
+  do `SELECT max(id)` and `min()` / `max()` of an indexed column, in
+  subqueries too. They read the whole range before. On a table of 2,000 rows,
+  `examples/bolt_latest` (new) runs 83.8% fewer instructions, and the cost of
+  such a query no longer grows with the table. Rows and their order are
+  unchanged.
+
 ### Smaller builds
 
 - Every profile is smaller on a microcontroller, with the same behaviour:

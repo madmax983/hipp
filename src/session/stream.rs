@@ -6,8 +6,8 @@
 //! - **The join** is the nested loop of `join_sources`, unrolled
 //!   into a resumable state machine (`Stream::depth`, one `Level`
 //!   per FROM source): the first source is read through its cursor
-//!   (a table's b-tree cursor, a virtual table's xFilter / xNext /
-//!   xEof / xColumn / xRowid), each inner source is opened again for
+//!   (a table's b-tree cursor, an index's (`xindex::Walk`), a
+//!   virtual table's xFilter / xNext / xEof / xColumn / xRowid), each inner source is opened again for
 //!   every combination of the sources before it — a virtual table's
 //!   filter re-evaluated with the outer row's values, as the pin's
 //!   xFilter — and a source whose rows hipp computes as a whole (a
@@ -54,6 +54,9 @@ enum Src {
     Idle,
     /// A table's b-tree, read row by row (the first source).
     Scan(ScanCursor),
+    /// The first source's access path, read row by row.
+    #[cfg(feature = "expr_index")]
+    Walk(super::xindex::Walk),
     /// `Level::cache`, replayed from the index given.
     Cached(usize),
     /// Rows computed for this combination, and the next one.
@@ -1012,6 +1015,20 @@ impl<S: Storage> Statement<'_, S> {
             lv.src = Src::Rows(self.access_rows(sp, a, &padded).await?, 0);
             return Ok(());
         }
+        // The first source is read once, so row by row where its path
+        // allows: a LIMIT or a met ORDER BY then ends the walk early.
+        // (Another database's pager is lent per statement run.)
+        #[cfg(feature = "expr_index")]
+        if d == 0
+            && lv.cache.is_none()
+            && !sp.temp
+            && sp.derived.is_none()
+            && let Some(a) = sp.access.as_deref()
+            && let Some(w) = alloc::boxed::Box::pin(self.walk_open(sp, a, &padded, 0)).await?
+        {
+            lv.src = Src::Walk(w);
+            return Ok(());
+        }
         if lv.cache.is_none() {
             let rows = if let Some(dp) = sp.derived.as_deref() {
                 #[cfg(feature = "planner")]
@@ -1103,6 +1120,20 @@ impl<S: Storage> Statement<'_, S> {
                     }
                 }
                 return self.vtab_next(c, sp.ncols, acc).await;
+            }
+            #[cfg(feature = "expr_index")]
+            Src::Walk(w) => {
+                let Some(a) = sp.access.as_deref() else {
+                    return Ok(false);
+                };
+                let Some((vals, rowid)) = self.walk_next(sp, a, w, 0, buf).await? else {
+                    return Ok(false);
+                };
+                for v in vals {
+                    acc.vals.push(v);
+                }
+                acc.rowids.push(rowid);
+                return Ok(true);
             }
             Src::Cached(pos) => match &lv.cache {
                 Some(r) => (r, pos),

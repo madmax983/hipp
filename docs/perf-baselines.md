@@ -1208,3 +1208,58 @@ of them need a real SQLite oracle (pin version, parser-stack messages,
 documented differences, the pin's freeblock layout).
 
 Size gates: tiny -160 B, full -208 B, max +16 B (a codegen shift), xl -24 B.
+
+## A walk of an index or a rowid range is read whole before its first row (baseline at a3bdeca)
+
+Workload: `examples/bolt_latest.rs` (new). It loads an event log of n rows
+and two indexes, then runs ten rounds of `max(id)`, `min(at)`, `max(at)`,
+the ten newest rows by id, one kind's ten newest rows, three pages of a
+feed (`WHERE at < ? ORDER BY at DESC LIMIT 20`) and two pages of an export
+(`WHERE id > ? ORDER BY id LIMIT 20`). `MemStorage`, release with debuginfo:
+
+```
+CARGO_PROFILE_RELEASE_DEBUG=true cargo build --release --example bolt_latest
+valgrind --tool=callgrind --callgrind-out-file=cg.out target/release/examples/bolt_latest 2000
+valgrind --tool=dhat --dhat-out-file=dh.json target/release/examples/bolt_latest 2000
+callgrind_annotate --inclusive=yes cg.out | grep access_rows
+```
+
+The plans are SQLite's, and deliver the rows in order. But the executor
+builds every row of the access path (`access_rows`) before the join sees
+the first one, so a query for one row costs as much as one for the table.
+
+| n    | total Ir      | load alone  | the reads     |
+|------|---------------|-------------|---------------|
+| 500  | 261,102,165   | 32,855,100  | 228,247,065   |
+| 1000 | 533,396,033   | 68,919,528  | 464,476,505   |
+| 2000 | 1,075,780,995 | 142,284,913 | 933,496,082   |
+| 4000 | 2,226,076,005 | 290,842,501 | 1,935,233,504 |
+
+n=2000: `access_rows` 858,901,259 inclusive (79.84%). dhat at n=2000:
+1,085,864 blocks / 134,944,741 B, peak 901,660 B.
+
+### After: the first loop walks its path a row at a time
+
+`xindex::Walk` reads the access path of a streamed SELECT's first loop as
+its rows are asked for, and the min() / max() early-out uses it too. A
+reversed path goes backwards from its end: `btree::BackCursor` over a rowid
+B-tree, `IndexCursor::turn_back` over an index. The loop that decides which
+entries belong to a range is shared with `access_walk`. Checksums are the
+same, and equal SQLite's.
+
+| n    | Ir before     | Ir after    | change     | the reads before | after      |
+|------|---------------|-------------|------------|------------------|------------|
+| 500  | 261,102,165   | 63,087,016  | **-75.8%** | 228,247,065      | 30,231,916 |
+| 1000 | 533,396,033   | 99,675,637  | **-81.3%** | 464,476,505      | 30,756,109 |
+| 2000 | 1,075,780,995 | 174,624,074 | **-83.8%** | 933,496,082      | 32,339,161 |
+| 4000 | 2,226,076,005 | 323,603,366 | **-85.5%** | 1,935,233,504    | 32,760,865 |
+
+The reads were O(n); they are now flat but for the trees' depth. ("The
+reads": the total less the baseline's load alone.) dhat at n=2000:
+1,085,864 -> 181,513 blocks (**-83.3%**), 134,944,741 -> 57,854,239 B
+(-57.1%), peak 901,660 -> 358,352 B.
+
+A query that reads its whole path does not pay for it: over 4,000 rows,
+`count(k)` over an index range -12.0%, `ORDER BY k DESC` -5.8%,
+`ORDER BY id DESC` -5.7%; an UPDATE through an index (`access_walk`) +0.6%.
+`bolt_workload` 1000 -1.5%, `bolt_lookup` 1000 +0.07%.
