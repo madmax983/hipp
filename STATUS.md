@@ -15,6 +15,27 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### Index seeks compare in the page (2027-01-01)
+
+`btree::LazyPage::search`, the binary search of every index read, decoded each
+cell it visited into owned values and cached them in a slot per cell. It now
+compares the record in the page image, as the write path's `index_search_raw`
+does, and the slots are gone. Cells that spill to overflow pages and UTF-16
+databases are reassembled first, as before.
+
+**Evidence.** `examples/bolt_keys` (new) runs 15.0% / 16.6% / 18.4% fewer
+instructions at n = 500 / 1000 / 2000 and allocates 15.4% fewer blocks; see
+[`docs/perf-baselines.md`](docs/perf-baselines.md). `tests/index_seek_v17.rs`
+holds seeks against scans of the same rows in the three encodings, with keys
+of up to 3,000 characters. 600 random scripts print the same before and after.
+
+**Size.** tiny 0, full -512 B (443,172), max -456 B (912,788), xl -656 B
+(1,347,524).
+
+**Honest gaps.** The pin was not available: the suite ran with the baseline's
+`hipp` shell as its oracle, and the same 18 tests fail with and without the
+change. A seek still copies each page image it visits.
+
 ### Third size pass: what fits a register (2026-12-30)
 
 SQL behaviour is unchanged; the Rust API changes are listed below. The savings

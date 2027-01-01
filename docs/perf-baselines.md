@@ -1244,3 +1244,26 @@ CARGO_PROFILE_RELEASE_DEBUG=true cargo build --release --example bolt_keys
 valgrind --tool=callgrind target/release/examples/bolt_keys 1000
 valgrind --tool=dhat target/release/examples/bolt_keys 1000
 ```
+
+### After: compare in place, drop the slot cache
+
+`LazyPage::search` decodes each visited record from the page image into one
+reused vector of borrowed values (`decode_index_values_into`, as
+`index_search_raw` does). Nothing is left to cache, so `LazyPage` holds no
+slots, and only the entries a cursor yields are decoded into owned values.
+Cells that spill to overflow pages, and every cell of a UTF-16 database, are
+reassembled first as before. Same checksums.
+
+| n    | before        | after         | Δ       |
+|------|---------------|---------------|---------|
+| 500  | 365,855,559   | 310,937,405   | -15.01% |
+| 1000 | 771,467,872   | 643,149,653   | -16.63% |
+| 2000 | 1,650,723,547 | 1,346,613,273 | -18.42% |
+
+n=1000: `seek_found` 175,928,133 -> 83,373,068, `LazyPage::search`
+130,164,924 -> 54,737,897. dhat (n=1000): 1,208,916 -> 1,022,743 blocks
+(-15.40%), 261,754,272 -> 227,121,200 bytes (-13.23%).
+
+Other workloads at 1000: `bolt_workload` -2.21% Ir (211,163,370), -0.66%
+blocks, -5.14% bytes; `bolt_lookup` +0.05% (142,044,747; it seeks no index);
+`bolt_overflow` -0.00% (908,751,477).

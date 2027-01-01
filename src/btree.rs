@@ -1199,7 +1199,7 @@ pub enum KeyPart {
 
 #[cfg(feature = "indexes")]
 pub(crate) fn cmp_entry_probe(
-    entry: &[OwnedValue],
+    entry: &[Value<'_>],
     probe: &[KeyPart],
     desc: &[KeyOrder],
     enc: crate::record::TextEnc,
@@ -1210,7 +1210,7 @@ pub(crate) fn cmp_entry_probe(
             KeyPart::Min => return Ordering::Greater,
             KeyPart::Val(v) => {
                 let o = desc.get(j).copied().unwrap_or_default();
-                let c = compare_coll_in(&entry[j].as_value(), &v.as_value(), o.coll, enc);
+                let c = compare_coll_in(&entry[j], &v.as_value(), o.coll, enc);
                 let c = if o.desc { c.reverse() } else { c };
                 if c != Ordering::Equal {
                     return c;
@@ -1221,9 +1221,9 @@ pub(crate) fn cmp_entry_probe(
     Ordering::Equal
 }
 
-/// One index page held by a cursor: the page image plus entries
-/// decoded on first use, so a seek decodes only the cells its
-/// binary search visits and a scan decodes only what it yields.
+/// One index page held by a cursor: the page image. A seek compares
+/// the cells its binary search visits in place, and only the entries
+/// the cursor yields are decoded into owned values.
 #[cfg(feature = "indexes")]
 #[cfg_attr(feature = "vm", derive(Clone))]
 struct LazyPage {
@@ -1232,117 +1232,73 @@ struct LazyPage {
     interior: bool,
     ncell: usize,
     rightmost: u32,
-    slots: AVec<Option<IndexEntry>>,
 }
 
 #[cfg(feature = "indexes")]
 impl LazyPage {
     fn new<E>(snap: AVec<u8>, page: u32, interior: bool) -> Result<LazyPage, E> {
         let h = head::<E>(snap.as_slice(), page)?;
-        let ncell = usize::from(h.ncell);
-        let mut slots = AVec::with_capacity(ncell);
-        for _ in 0..ncell {
-            slots.push(None);
-        }
         Ok(LazyPage {
             snap,
             page,
             interior,
-            ncell,
+            ncell: usize::from(h.ncell),
             rightmost: h.rightmost,
-            slots,
         })
     }
 
-    /// Decode entry `i` if it is not yet.
-    async fn fill<S: Storage>(
-        &mut self,
-        pager: &mut Pager<S>,
-        nfields: usize,
-        i: usize,
-    ) -> Result<(), S::Error> {
-        if matches!(self.slots.as_slice().get(i), Some(Some(_))) {
-            return Ok(());
+    /// The record of entry `i`, borrowed from the page image if the
+    /// whole of it is there. `None` for a cell that spills to
+    /// overflow pages and for every cell of a UTF-16 database
+    /// (`assemble_payload` transcodes its record): `payload` has those.
+    fn local<S: Storage>(&self, pager: &Pager<S>, i: usize) -> Result<Option<&[u8]>, S::Error> {
+        #[cfg(feature = "utf16")]
+        let in_place = crate::utf16::byte_order(pager.text_enc()).is_none();
+        #[cfg(not(feature = "utf16"))]
+        let in_place = true;
+        let snap = self.snap.as_slice();
+        let h = head::<S::Error>(snap, self.page)?;
+        let ptr = cell_ptr::<S::Error>(snap, &h, i, self.page)?;
+        let usable = pager.usable() as usize;
+        let l = index_cell_layout::<S::Error>(snap, ptr, usable, self.page, self.interior)?;
+        if !in_place || l.local_len != l.payload_len {
+            return Ok(None);
         }
-        let e = self.decode(pager, nfields, i).await?;
-        let slot = self
-            .slots
-            .as_mut_slice()
-            .get_mut(i)
-            .ok_or(Error::CorruptPage {
+        let at = ptr + l.payload_off;
+        match snap.get(at..at + l.local_len) {
+            Some(local) => Ok(Some(local)),
+            None => Err(Error::CorruptPage {
                 page: self.page.into(),
-            })?;
-        *slot = Some(e);
-        Ok(())
+            }),
+        }
     }
 
-    /// Decode entry `i` from the page image (not cached). A cell
-    /// whose payload is all on the page decodes in place from the
-    /// image, as `index_search_raw` compares it; one that spills to
-    /// overflow pages, and every cell of a UTF-16 database
-    /// (`assemble_payload` transcodes its record), is reassembled.
+    /// The record of entry `i`, reassembled.
+    async fn payload<S: Storage>(
+        &self,
+        pager: &mut Pager<S>,
+        i: usize,
+    ) -> Result<AVec<u8>, S::Error> {
+        let usable = pager.usable() as usize;
+        let snap = self.snap.as_slice();
+        let h = head::<S::Error>(snap, self.page)?;
+        let ptr = cell_ptr::<S::Error>(snap, &h, i, self.page)?;
+        let cell = parse_index_cell::<S::Error>(snap, ptr, usable, self.page, self.interior)?;
+        index_cell_payload(pager, &cell).await
+    }
+
+    /// Entry `i`, decoded.
     async fn decode<S: Storage>(
         &self,
         pager: &mut Pager<S>,
         nfields: usize,
         i: usize,
     ) -> Result<IndexEntry, S::Error> {
-        let usable = pager.usable() as usize;
-        let snap = self.snap.as_slice();
-        let h = head::<S::Error>(snap, self.page)?;
-        let ptr = cell_ptr::<S::Error>(snap, &h, i, self.page)?;
-        #[cfg(feature = "utf16")]
-        let in_place = crate::utf16::byte_order(pager.text_enc()).is_none();
-        #[cfg(not(feature = "utf16"))]
-        let in_place = true;
-        let l = index_cell_layout::<S::Error>(snap, ptr, usable, self.page, self.interior)?;
-        if in_place && l.local_len == l.payload_len {
-            let at = ptr + l.payload_off;
-            let local = snap.get(at..at + l.local_len).ok_or(Error::CorruptPage {
-                page: self.page.into(),
-            })?;
+        if let Some(local) = self.local(pager, i)? {
             return decode_index_entry::<S::Error>(local, nfields);
         }
-        let cell = parse_index_cell::<S::Error>(snap, ptr, usable, self.page, self.interior)?;
-        let p = index_cell_payload(pager, &cell).await?;
+        let p = self.payload(pager, i).await?;
         decode_index_entry::<S::Error>(p.as_slice(), nfields)
-    }
-
-    /// Entry `i` by value: the cached decode if a search left one
-    /// (the slot is emptied; a later `fill` decodes it again), else
-    /// a fresh decode that is not cached.
-    async fn take_entry<S: Storage>(
-        &mut self,
-        pager: &mut Pager<S>,
-        nfields: usize,
-        i: usize,
-    ) -> Result<IndexEntry, S::Error> {
-        if let Some(e) = self.slots.as_mut_slice().get_mut(i).and_then(Option::take) {
-            return Ok(e);
-        }
-        let e = self.decode(pager, nfields, i).await?;
-        if i >= self.slots.len() {
-            return Err(Error::CorruptPage {
-                page: self.page.into(),
-            });
-        }
-        Ok(e)
-    }
-
-    /// Entry `i`, decoded.
-    async fn entry<S: Storage>(
-        &mut self,
-        pager: &mut Pager<S>,
-        nfields: usize,
-        i: usize,
-    ) -> Result<&IndexEntry, S::Error> {
-        self.fill(pager, nfields, i).await?;
-        match self.slots.as_slice().get(i) {
-            Some(Some(e)) => Ok(e),
-            _ => Err(Error::CorruptPage {
-                page: self.page.into(),
-            }),
-        }
     }
 
     /// Child `i` of an interior page (`ncell` is the rightmost).
@@ -1365,20 +1321,29 @@ impl LazyPage {
     /// the equal entry's index and `true`, or the lower bound the
     /// search ended at (`lwr`: on an ordered page, the first entry
     /// greater than `probe`) and `false`.
-    /// Only the entries the search compares are decoded.
+    /// Only the entries the search compares are decoded, in place.
     async fn search<S: Storage>(
-        &mut self,
+        &self,
         pager: &mut Pager<S>,
         nfields: usize,
         probe: &[KeyPart],
         desc: &[KeyOrder],
     ) -> Result<(usize, bool), S::Error> {
         let (mut lo, mut hi) = (0usize, self.ncell);
+        let enc = pager.text_enc();
+        let mut vals: AVec<Value<'_>> = AVec::new();
         while lo < hi {
             let mid = lo + (hi - 1 - lo) / 2;
-            let enc = pager.text_enc();
-            let e = self.entry(pager, nfields, mid).await?;
-            match cmp_entry_probe(e.values.as_slice(), probe, desc, enc) {
+            let ord = if let Some(local) = self.local(pager, mid)? {
+                decode_index_values_into::<S::Error>(local, nfields, &mut vals)?;
+                cmp_entry_probe(vals.as_slice(), probe, desc, enc)
+            } else {
+                let p = self.payload(pager, mid).await?;
+                let mut vals = AVec::new();
+                decode_index_values_into::<S::Error>(p.as_slice(), nfields, &mut vals)?;
+                cmp_entry_probe(vals.as_slice(), probe, desc, enc)
+            };
+            match ord {
                 core::cmp::Ordering::Less => lo = mid + 1,
                 core::cmp::Ordering::Greater => hi = mid,
                 core::cmp::Ordering::Equal => return Ok((mid, true)),
@@ -1513,7 +1478,7 @@ impl IndexCursor {
                 if h.kind != KIND_LEAF_INDEX {
                     return Err(Error::Unsupported);
                 }
-                let mut lp = LazyPage::new::<S::Error>(snap, page, false)?;
+                let lp = LazyPage::new::<S::Error>(snap, page, false)?;
                 let (pos, found) = lp.search(pager, nfields, probe, desc).await?;
                 cur.stack.push(IdxFrame::Leaf {
                     page: lp,
@@ -1524,7 +1489,7 @@ impl IndexCursor {
             if h.kind != KIND_INTERIOR_INDEX {
                 return Err(Error::Unsupported);
             }
-            let mut lp = LazyPage::new::<S::Error>(snap, page, true)?;
+            let lp = LazyPage::new::<S::Error>(snap, page, true)?;
             // First divider >= probe (Equal only for a full-key
             // probe: prefix probes pad with Min and can never be
             // Equal to a real entry).
@@ -1625,11 +1590,11 @@ impl IndexCursor {
                 }
                 Some(IdxFrame::Leaf { .. }) => {
                     let frame = self.stack.pop().expect("leaf frame");
-                    if let IdxFrame::Leaf { mut page, next } = frame {
+                    if let IdxFrame::Leaf { page, next } = frame {
                         if next >= page.ncell {
                             continue;
                         }
-                        let e = page.take_entry(pager, self.nfields, next).await?;
+                        let e = page.decode(pager, self.nfields, next).await?;
                         self.stack.push(IdxFrame::Leaf {
                             page,
                             next: next + 1,
@@ -1640,12 +1605,12 @@ impl IndexCursor {
                 }
                 Some(IdxFrame::Interior { .. }) => {
                     let frame = self.stack.pop().expect("interior frame");
-                    if let IdxFrame::Interior { mut page, seq } = frame {
+                    if let IdxFrame::Interior { page, seq } = frame {
                         if seq > 2 * page.ncell {
                             continue; // frame exhausted
                         }
                         if seq % 2 == 1 {
-                            let e = page.take_entry(pager, self.nfields, (seq - 1) / 2).await?;
+                            let e = page.decode(pager, self.nfields, (seq - 1) / 2).await?;
                             self.stack.push(IdxFrame::Interior { page, seq: seq + 1 });
                             return self.yield_entry(pager, e);
                         }

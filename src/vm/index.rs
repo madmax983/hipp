@@ -24,7 +24,7 @@ use crate::arena::AVec;
 use crate::btree::{self, KeyPart};
 use crate::error::Error;
 use crate::pager::{Held, PagerCore, be_u32};
-use crate::record::{Affinity, KeyOrder, OwnedValue, compare_coll, compare_coll_in};
+use crate::record::{Affinity, KeyOrder, OwnedValue, Value, compare_coll, compare_coll_in};
 use core::cmp::Ordering;
 
 /// The value of a sync step, or return its pending I/O.
@@ -179,6 +179,7 @@ fn search(
     while lo < hi {
         let mid = lo + (hi - 1 - lo) / 2;
         let e = ready!(entry_of(core, pins, f, mid, nfields));
+        let e: AVec<Value<'_>> = e.iter().map(OwnedValue::as_value).collect();
         match btree::cmp_entry_probe(e.as_slice(), probe, desc, enc) {
             Ordering::Less => lo = mid + 1,
             Ordering::Greater => hi = mid,
