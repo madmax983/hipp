@@ -29,6 +29,14 @@ All notable changes to hipp. Versions follow the milestones in
   `arena::IntoIter`, and `AVec::append` and `split_off` are new. In
   `query::RExpr::Agg`, `marks` holds the four flags.
 
+### Faster index seeks
+
+- A read through an index, a TEXT primary key or a WITHOUT ROWID table
+  compares keys in the page instead of copying each one it visits.
+  `examples/bolt_keys` (new: sessions by token, UPSERT counters) runs 15.0% /
+  16.6% / 18.4% fewer instructions at n=500 / 1000 / 2000, with 15.4% fewer
+  allocations.
+
 ### A WAL database that SQLite holds (Linux)
 
 - **Fixed:** without shared-file locking (`max` with `std`, or a storage that
