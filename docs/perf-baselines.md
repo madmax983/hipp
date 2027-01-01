@@ -1208,3 +1208,39 @@ of them need a real SQLite oracle (pin version, parser-stack messages,
 documented differences, the pin's freeblock layout).
 
 Size gates: tiny -160 B, full -208 B, max +16 B (a codegen shift), xl -24 B.
+
+## LazyPage::search decodes each binary-search probe into owned values (baseline at f8c2e22)
+
+Workload: `examples/bolt_keys.rs` (new). Sessions with a TEXT primary key
+and an index on their user, and page counters in a WITHOUT ROWID table
+bumped by an UPSERT: n inserts, 2n reads by token, 2n counted views, 0.4n
+reads through the secondary index, a report and a DELETE. Its checksums
+(1024400 / 2513138 / 7063630) match SQLite 3.55.0 (Python's `sqlite3`).
+
+Every index seek of the read path goes through `IndexCursor::seek_found`.
+For each page on the way down it allocates a slot per cell
+(`Option<IndexEntry>`), then decodes each cell the binary search visits into
+an owned entry (a vector, and a copy of every text field) to compare one
+key. `index_search_raw`, the write path's search, compares in place.
+
+| n    | total Ir      |
+|------|---------------|
+| 500  | 365,855,559   |
+| 1000 | 771,467,872   |
+| 2000 | 1,650,723,547 |
+
+n=1000 profile, inclusive: `seek_found` 175,928,133 (22.80%), of which
+`LazyPage::search` 130,164,924 (16.87%) and `LazyPage::new` 17,550,396
+(2.27%); dropping the pages 41,359,502 (5.36%). dhat (n=1000): 1,208,916
+blocks, 261,754,272 bytes; t-gmax 543,188 B.
+
+`bolt_workload` 1000: 215,930,589 Ir, 230,256 blocks, 50,028,584 bytes.
+`bolt_lookup` 1000: 141,977,438 Ir. `bolt_overflow` 1000: 908,766,801 Ir.
+
+Reproduce:
+
+```bash
+CARGO_PROFILE_RELEASE_DEBUG=true cargo build --release --example bolt_keys
+valgrind --tool=callgrind target/release/examples/bolt_keys 1000
+valgrind --tool=dhat target/release/examples/bolt_keys 1000
+```
