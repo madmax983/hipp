@@ -1208,3 +1208,31 @@ of them need a real SQLite oracle (pin version, parser-stack messages,
 documented differences, the pin's freeblock layout).
 
 Size gates: tiny -160 B, full -208 B, max +16 B (a codegen shift), xl -24 B.
+
+## A written IN list is tested item by item for every row (baseline at f8c2e22)
+
+Workload: `examples/bolt_batches.rs` (new). n customers and 2n orders,
+then 10 pages of n/10 ids each run three reads and an UPDATE by
+`IN (?, ?, ...)`, as an ORM's eager loading does; a `NOT IN` suppression
+list and a batch DELETE end it. Its checksums (821118 / 3123515 / 12170153)
+match SQLite 3.55.0 (Python's `sqlite3`).
+
+`eval_in_list` computes every item of the list, copies the row's value,
+converts both by the left operand's affinity and compares them, until one is
+equal: rows × items. It runs after an index or rowid seek on the same list
+too, since the executor tests the whole WHERE clause on each row.
+
+| n    | list | total Ir      | `eval_in_list`, inclusive |
+|------|------|---------------|---------------------------|
+| 500  | 50   | 178,366,928   | 31,602,667 (17.72%)       |
+| 1000 | 100  | 437,513,502   | 121,733,501 (27.82%)      |
+| 2000 | 200  | 1,186,842,744 | 477,572,037 (40.24%)      |
+
+Reproduce:
+
+```bash
+CARGO_PROFILE_RELEASE_DEBUG=true cargo build --release --example bolt_batches
+valgrind --tool=callgrind --callgrind-out-file=cg.out target/release/examples/bolt_batches 1000
+valgrind --tool=dhat target/release/examples/bolt_batches 1000
+callgrind_annotate --inclusive=yes cg.out | grep eval_in_list
+```
