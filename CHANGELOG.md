@@ -29,6 +29,16 @@ All notable changes to hipp. Versions follow the milestones in
   `arena::IntoIter`, and `AVec::append` and `split_off` are new. In
   `query::RExpr::Agg`, `marks` holds the four flags.
 
+### Faster IN lists
+
+- `x IN (1, 2, ...)` over many rows searches a sorted copy of the list instead
+  of comparing each item, for literals and bound parameters.
+  `examples/bolt_batches` (new: an ORM's batches of ids) runs 14.7% / 25.5% /
+  38.2% fewer instructions at n=500 / 1000 / 2000 (lists of 50 / 100 / 200),
+  with 38.2% fewer allocations at n=1000.
+- **Rust API:** the items of a `query::RExpr::InList` are a `query::InItems`,
+  which reads as the `AVec` it was and is made from one with `into()`.
+
 ### A WAL database that SQLite holds (Linux)
 
 - **Fixed:** without shared-file locking (`max` with `std`, or a storage that

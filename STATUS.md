@@ -15,6 +15,29 @@ still against the 3.54.1 pin, under ADR 0001 (gating) and ADR 0004
 (the `xl` profile for leaves past `max`). Each unit records itself
 below.
 
+### IN lists are searched sorted (2027-01-02)
+
+`x [NOT] IN (list)` compared the row's value with each item, on every row, also
+after an index seek on the same list. The items are now a `query::InItems`:
+once four rows have been tested, it keeps the literals converted by the left
+operand's affinity and sorted under its collation, and `eval_in_list` searches
+them. Changing or cloning the expression drops the copy. Lists with a computed
+item, sets of `IN (SELECT ...)`, row values and application-defined collations
+are tested item by item as before.
+
+**Evidence.** `examples/bolt_batches` (new) runs 14.7% / 25.5% / 38.2% fewer
+instructions at n = 500 / 1000 / 2000 and allocates 38.2% fewer blocks at
+1000; see [`docs/perf-baselines.md`](docs/perf-baselines.md).
+`tests/in_list_v17.rs` holds each row's answer in a whole-table query against a
+query of that row alone. 2,500 random scripts print the same before and after.
+
+**Size.** tiny 0, full +736 B (444,420), max +1,004 B (914,248), xl +872 B
+(1,349,052).
+
+**Honest gaps.** The pin was not available: the suite ran with the baseline's
+`hipp` shell as its oracle. A row an index seek on the list found is still
+tested against the list once more.
+
 ### Third size pass: what fits a register (2026-12-30)
 
 SQL behaviour is unchanged; the Rust API changes are listed below. The savings

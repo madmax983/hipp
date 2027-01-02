@@ -703,7 +703,7 @@ fn add_terms(
             out.push(Term {
                 parent: ci,
                 key: key.clone(),
-                op: TOp::In(items.clone()),
+                op: TOp::In((**items).clone()),
                 val: RExpr::Literal(crate::record::OwnedValue::Null),
                 coll: expr_coll(x).unwrap_or_default(),
                 aff: crate::query::index_in_aff(x),
