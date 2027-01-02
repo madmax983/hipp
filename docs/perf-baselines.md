@@ -1236,3 +1236,35 @@ valgrind --tool=callgrind --callgrind-out-file=cg.out target/release/examples/bo
 valgrind --tool=dhat target/release/examples/bolt_batches 1000
 callgrind_annotate --inclusive=yes cg.out | grep eval_in_list
 ```
+
+dhat (n=1000): 513,368 blocks, 118,087,075 bytes, 200,606 of the blocks
+under `eval_in_list`; t-gmax 362,544 B.
+
+### After: search a sorted copy from the fifth row on
+
+The items of an `RExpr::InList` are an `InItems`, which keeps the list's
+values, converted by the comparison's affinity and sorted under its
+collation, once four rows have been tested item by item. Bound
+values are literals here. Lists with a computed item, substituted subquery
+sets, row values and collations that are not built in are tested as before.
+Same checksums.
+
+| n    | before        | after         | Δ       | `eval_in_list` after |
+|------|---------------|---------------|---------|----------------------|
+| 500  | 178,366,928   | 152,169,341   | -14.69% | 5,153,869 (3.39%)    |
+| 1000 | 437,513,502   | 326,016,811   | -25.48% | 10,700,803 (3.28%)   |
+| 2000 | 1,186,842,744 | 733,773,968   | -38.17% | 22,483,700 (3.06%)   |
+| 4000 | 3,515,477,381 | 1,671,984,142 | -52.44% | 46,676,177 (2.79%)   |
+
+`eval_in_list` was 1,891,603,774 Ir (53.81%) at n=4000: it grew 4x with each
+doubling of n, and now grows 2x. dhat (n=1000): 513,368 -> 317,035 blocks
+(-38.24%), 118,087,075 -> 114,860,053 bytes (-2.73%), same t-gmax.
+
+Why four rows: with the copy made on the second row, a statement that tests
+exactly two rows against 100 items ran 8% to 12% more instructions. With four
+it is +0.1% or less. Two TEXT items over 2,000 rows run 25.5% fewer.
+
+`bolt_workload` 1000: +0.01% (215,931,928). `bolt_lookup` 1000: 142,049,632;
+`bolt_overflow` 1000: 908,748,752.
+
+Size gates: tiny 0, full +736 B, max +1,004 B, xl +872 B.

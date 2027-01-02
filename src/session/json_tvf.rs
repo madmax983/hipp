@@ -300,7 +300,7 @@ pub(super) fn in_constraint(
                     _ => return None,
                 }
             }
-            Some((col?, RExpr::InList(null(), items, false, false)))
+            Some((col?, RExpr::InList(null(), items.into(), false, false)))
         }
         _ => None,
     }

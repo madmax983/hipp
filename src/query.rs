@@ -34,6 +34,7 @@
 //! query read the group's representative row (SQLite's rule).
 
 use alloc::boxed::Box;
+use core::cell::{Cell, OnceCell};
 
 use crate::arena::{AVec, Arena};
 use crate::error::{Error, Result, SchemaKind};
@@ -681,7 +682,7 @@ pub enum RExpr {
     /// comparison affinity for `IN (SELECT ...)`), while a
     /// written list converts by the left operand's affinity
     /// alone.
-    InList(Box<RExpr>, AVec<RExpr>, bool, bool),
+    InList(Box<RExpr>, InItems, bool, bool),
     /// A scalar subquery (v0.6): never evaluated directly — the
     /// executor computes it per outer row and substitutes the
     /// result as a `Literal` before `eval` runs (see
@@ -757,6 +758,113 @@ pub enum RExpr {
     /// before the result columns evaluate. Without `window` the
     /// variant cannot be built (`WinBox` is uninhabited).
     Win(WinBox, AVec<RExpr>),
+}
+
+/// The items of an [`RExpr::InList`] (v0.17). A list of literals tested
+/// on more than [`InItems::UNSORTED`] rows is also kept sorted, as the
+/// pin's ephemeral index holds it, so a row costs a search instead of a
+/// comparison per item.
+/// Changing the items, or copying them, forgets the sorted copy.
+#[derive(Debug, Default)]
+pub struct InItems {
+    items: AVec<RExpr>,
+    set: OnceCell<Box<InSet>>,
+    /// Rows tested item by item so far, or [`InItems::COMPUTED`].
+    tested: Cell<u8>,
+}
+
+/// The values of an IN list that are not NULL, converted by `aff` and
+/// sorted under `coll`.
+#[derive(Debug)]
+struct InSet {
+    aff: Affinity,
+    coll: Coll,
+    null: bool,
+    vals: AVec<OwnedValue>,
+}
+
+impl InItems {
+    /// How many rows are tested item by item first: sorting costs about
+    /// as much as testing three.
+    const UNSORTED: u8 = 4;
+    /// An item is not a literal, so every row computes the list.
+    const COMPUTED: u8 = u8::MAX;
+
+    /// The sorted values, for a comparison under `aff` and `coll`. `None`
+    /// where the items must be tested one by one: on the first rows (the
+    /// only ones of many statements), for an item that is not a literal,
+    /// and under a collation that is not built in, which need not be a
+    /// total order.
+    fn sorted<E>(&self, aff: Affinity, coll: Coll, ctx: &Ctx<'_>) -> Result<Option<&InSet>, E> {
+        if let Some(s) = self.set.get() {
+            return Ok((s.aff == aff && s.coll == coll).then_some(&**s));
+        }
+        let n = self.tested.get();
+        if n < Self::UNSORTED {
+            self.tested.set(n + 1);
+            return Ok(None);
+        }
+        if n == Self::COMPUTED || !matches!(coll, Coll::Binary | Coll::NoCase | Coll::Rtrim) {
+            return Ok(None);
+        }
+        let literal = |e: &RExpr| match e {
+            RExpr::Neg(v) => matches!(**v, RExpr::Literal(_)),
+            e => matches!(e, RExpr::Literal(_)),
+        };
+        if !self.items.iter().all(literal) {
+            self.tested.set(Self::COMPUTED);
+            return Ok(None);
+        }
+        let mut vals = AVec::new();
+        for i in self.items.iter() {
+            let v = eval_body::<E>(i, ctx)?;
+            if !matches!(v, OwnedValue::Null) {
+                vals.push(apply_cmp_affinity(v, aff));
+            }
+        }
+        crate::arena::sort_by(vals.as_mut_slice(), &mut |a: &OwnedValue, b| {
+            compare_coll(&a.as_value(), &b.as_value(), coll)
+        });
+        let null = vals.len() < self.items.len();
+        Ok(Some(self.set.get_or_init(|| {
+            Box::new(InSet {
+                aff,
+                coll,
+                null,
+                vals,
+            })
+        })))
+    }
+}
+
+impl From<AVec<RExpr>> for InItems {
+    fn from(items: AVec<RExpr>) -> InItems {
+        InItems {
+            items,
+            ..InItems::default()
+        }
+    }
+}
+
+impl Clone for InItems {
+    fn clone(&self) -> InItems {
+        self.items.clone().into()
+    }
+}
+
+impl core::ops::Deref for InItems {
+    type Target = AVec<RExpr>;
+    fn deref(&self) -> &AVec<RExpr> {
+        &self.items
+    }
+}
+
+impl core::ops::DerefMut for InItems {
+    fn deref_mut(&mut self) -> &mut AVec<RExpr> {
+        self.set = OnceCell::new();
+        self.tested = Cell::default();
+        &mut self.items
+    }
 }
 
 /// Written out, not derived: a derived `clone` is `#[inline]`, so the
@@ -3640,7 +3748,7 @@ fn res_row_in_list<E>(
             }
             RExpr::InList(
                 Box::new(RExpr::Scalar(ScalarFn::Vector, xp)),
-                items,
+                items.into(),
                 *neg,
                 false,
             )
@@ -3731,7 +3839,7 @@ fn res_in_list<E>(
             }
             RExpr::InList(
                 resolve_box::<E>(x, arena, cur, enclosing, &mut *planner)?,
-                out,
+                out.into(),
                 *neg,
                 false,
             )
@@ -6378,7 +6486,7 @@ fn in_sub_list(x: &RExpr, plan: &SubPlan, sx: RExpr, value: &SubValue, neg: bool
         }
         return RExpr::InList(
             Box::new(RExpr::Scalar(ScalarFn::Vector, lhs)),
-            rows,
+            rows.into(),
             neg,
             true,
         );
@@ -6394,7 +6502,7 @@ fn in_sub_list(x: &RExpr, plan: &SubPlan, sx: RExpr, value: &SubValue, neg: bool
         SubValue::One(v, aff) => list.push(wrap(v, *aff)),
         SubValue::Fail(_) => {}
     }
-    RExpr::InList(Box::new(sx), list, neg, true)
+    RExpr::InList(Box::new(sx), list.into(), neg, true)
 }
 
 /// `substitute`, boxed.
@@ -6445,7 +6553,7 @@ pub fn substitute(e: &RExpr, values: &[SubValue], pos: &mut usize) -> RExpr {
             for i in l.iter() {
                 out.push(substitute(i, values, pos));
             }
-            RExpr::InList(Box::new(sx), out, *neg, *sub)
+            RExpr::InList(Box::new(sx), out.into(), *neg, *sub)
         }
         RExpr::Between(x, a, b, neg) => RExpr::Between(
             substitute_box(x, values, pos),
@@ -6766,7 +6874,7 @@ pub fn substitute_group(
             for i in l.iter() {
                 out.push(substitute_group(i, values, pos, agg_values, agg_pos));
             }
-            RExpr::InList(Box::new(sx), out, *neg, *sub)
+            RExpr::InList(Box::new(sx), out.into(), *neg, *sub)
         }
         RExpr::Between(x, a, b, neg) => RExpr::Between(
             Box::new(substitute_group(x, values, pos, agg_values, agg_pos)),
@@ -7688,12 +7796,17 @@ fn adjust_set(l: &RExpr, r: &RExpr, lv: OwnedValue, rv: OwnedValue) -> (OwnedVal
 /// (v0.16): the left operand's comparison affinity applies to
 /// both values; a left operand without one converts nothing.
 fn adjust_in(x: &RExpr, xv: OwnedValue, iv: OwnedValue) -> (OwnedValue, OwnedValue) {
-    let aff = match cmp_class(x) {
+    let aff = in_list_aff(x);
+    (apply_cmp_affinity(xv, aff), apply_cmp_affinity(iv, aff))
+}
+
+/// The affinity `adjust_in` gives both values (`Blob` converts nothing).
+fn in_list_aff(x: &RExpr) -> Affinity {
+    match cmp_class(x) {
         CmpClass::Numeric => Affinity::Numeric,
         CmpClass::Text => Affinity::Text,
-        CmpClass::Blob | CmpClass::None => return (xv, iv),
-    };
-    (apply_cmp_affinity(xv, aff), apply_cmp_affinity(iv, aff))
+        CmpClass::Blob | CmpClass::None => Affinity::Blob,
+    }
 }
 
 /// How an index lookup converts a probe value compared with an
@@ -10178,7 +10291,7 @@ pub(crate) fn eval_body<E>(e: &RExpr, ctx: &Ctx<'_>) -> Result<OwnedValue, E> {
 #[inline(never)]
 fn eval_in_list<E>(
     x: &RExpr,
-    list: &[RExpr],
+    list: &InItems,
     neg: &bool,
     from_sub: &bool,
     ctx: &Ctx<'_>,
@@ -10188,6 +10301,19 @@ fn eval_in_list<E>(
         let mut any_null = matches!(xv, OwnedValue::Null);
         let mut hit = false;
         let coll = in_list_coll(x);
+        if !*from_sub {
+            let aff = in_list_aff(x);
+            if let Some(set) = list.sorted::<E>(aff, coll, ctx)? {
+                let xv = apply_cmp_affinity(xv, aff);
+                hit = !any_null
+                    && set
+                        .vals
+                        .as_slice()
+                        .binary_search_by(|v| compare_coll(&v.as_value(), &xv.as_value(), coll))
+                        .is_ok();
+                return Ok(in_result(hit, any_null || set.null, *neg));
+            }
+        }
         for item in list.iter() {
             let iv = eval_body::<E>(item, ctx)?;
             // An IN (SELECT ...) substitution converts both
@@ -10213,14 +10339,17 @@ fn eval_in_list<E>(
                 break;
             }
         }
-        if hit {
-            bool_val(!*neg)
-        } else if any_null {
-            OwnedValue::Null
-        } else {
-            bool_val(*neg)
-        }
+        in_result(hit, any_null, *neg)
     })
+}
+
+/// An IN test's answer: found, else NULL where a NULL was compared.
+fn in_result(hit: bool, null: bool, neg: bool) -> OwnedValue {
+    if null && !hit {
+        OwnedValue::Null
+    } else {
+        bool_val(hit != neg)
+    }
 }
 
 /// A CASE expression (out of line: see `eval`).
@@ -10785,9 +10914,7 @@ fn eval_other<E>(e: &RExpr, ctx: &Ctx<'_>) -> Result<OwnedValue, E> {
         RExpr::InList(x, list, neg, _) if matches!(**x, RExpr::Scalar(ScalarFn::Vector, _)) => {
             in_rows::<E>(x, list.as_slice(), *neg, ctx)?
         }
-        RExpr::InList(x, list, neg, from_sub) => {
-            eval_in_list::<E>(x, list.as_slice(), neg, from_sub, ctx)?
-        }
+        RExpr::InList(x, list, neg, from_sub) => eval_in_list::<E>(x, list, neg, from_sub, ctx)?,
         RExpr::Case { .. } => eval_case::<E>(e, ctx)?,
         RExpr::Between(x, lo, hi, neg) => {
             // (Without `functions`, `x` is computed twice, which only a
